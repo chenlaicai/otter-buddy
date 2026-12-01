@@ -42,11 +42,11 @@ intent:
 
 | 快照日 | 扫描时刻(UTC) | bugfix:feature | 失衡(旧口径) | reworkRate | D2 快照 | 重放 |
 |---|---|---|---|---|---|---|
-| 11-22 | 11-22T11:15Z | 268:133=2.015 | 触发（−20） | 29.28% | 6.7896 | ✓ |
-| 11-23 | 11-23T10:00Z | 264:132=2.000 | 触发（−20） | 28.90% | 7.7535 | ✓ |
+| 11-22 | 11-22T11:15Z | 268:133=2.0150 | 触发（−20） | 29.28% | 6.7896 | ✓ |
+| 11-23 | 11-23T08:00Z | 264:131=2.0153 | 触发（−20） | 28.90% | 7.7535 | ✓ |
 | 11-24 | 11-24T16:00Z | 269:139=1.935 | **解除（−0）** | 29.45% | 26.3771 | ✓ |
 
-**根因（主，+20 分）**：`scoreD2` 的失衡项是布尔阶跃——`isImbalanceTriggered`（原 src/usecases/health/health-score.ts:156）ratio≥2 全额扣 20。11-23 ratio 恰好压线 2.000（差 1 个 commit 就翻转），11-24 集中合入 6 个 BugFix + 8 个 feature 类 commit 后跌破 → 扣分瞬间消失，D2 +20。
+**根因（主，+20 分）**：`scoreD2` 的失衡项是布尔阶跃——`isImbalanceTriggered`（原 src/usecases/health/health-score.ts:156）ratio≥2 全额扣 20。11-23 ratio 压线 2.0153（仅超阈值 0.015，约 1 个 commit 的当量），11-24 集中合入 6 个 BugFix + 8 个 feature 类 commit 后跌破 2.0（1.9353）→ 扣分瞬间消失，D2 +20。
 
 **次因（−1.4 分）**：reworkRate 28.90%→29.45%。11-23T10Z~11-24T16Z 右端新增 6 个 BugFix PR（#1992/#1995/#2004/#2009/#2011/#2014）：分母 +27 文件、分子 +13 文件。13 个「返工文件」中高扇入共享文件占大头（tool-factory.ts 23→25、clients.ts 3→5、pi-session-factory.ts 20→22、sqlite-memory-repository.ts 6→8）——**不同根因的 bugfix 各碰一次同文件即计「返工」**，这是该指标的定义性行为（宏观统计口径），非误计；左端滚出 0 个 commit，无对冲干扰。
 
@@ -65,7 +65,7 @@ intent:
 
 ## 验证
 
-**Golden Gate 豁免声明**：本 PR 的 prompt 部分仅为噪声带对照段一行规则补充（方向判定），无 prompt 层交互场景可跑 golden replay；代码部分行为验证由 capability_test 承载（verify_by=capability_test，健康域 367/367 绿）。按 F20261014gvbx 豁免口径（verify_by ∈ {static_only, capability_test} 不计缺 golden 记录）声明豁免。
+**Golden Gate 落账记录**（检视修正后按现行口径执行）：verify_by=capability_test 按 daily-health-check 对账段现行口径应落账不豁免（检视獭指出首版豁免声明所引口径为旧版）。已本地跑 golden 套件 selftest 层落账：`PR_NUMBER=2079 npx vitest run --config vitest.capability.config.ts tests/capability/golden/golden.capability.test.ts` → 15 场景 selftest 全过（good_ok=true/bad_ok=false），results.jsonl 含 pr:2079 记录 15 条（2026-12-01T12:11Z）。
 
 **失败用例证据（bugfix，两层）**：
 - **行为级失败证据（缺陷真实存在于生产）**：health_snapshots 实测序列 6.79→7.75→26.38（相邻扫描日跳幅 18.62，超 7 日噪声带上带）——sqlite `SELECT metric_value FROM health_snapshots WHERE metric_key='D2'` 可复验；三窗口重放精确命中（误差 0），证明跳变由布尔失衡项翻转驱动。
@@ -76,7 +76,7 @@ intent:
 | 快照日 | 旧 D2（快照） | 新 D2 |
 |---|---|---|
 | 11-22 | 6.79 | 26.19 |
-| 11-23 | 7.75 | 27.75 |
+| 11-23 | 7.75 | 27.14 |
 | 11-24 | 26.38 | 26.38 |
 
 新序列日间波动 ±1.6 分（自然漂移量级）；旧序列单日 +18.6（破带）。

@@ -23,9 +23,9 @@ describe("D2 失衡连续惩罚（#2021：布尔阶跃致单日 ±20 破带误�
     expect(imbalancePenalty).toBeTypeOf("function");
   });
 
-  it("压线微扰不产生大跳变：#2021 现场输入（264:132→269:139）D2 跳幅 < 3", () => {
-    const day23 = d2(264, 132, 0.288986); // ratio 2.000，原布尔版评分 7.75
-    const day24 = d2(269, 139, 0.294492); // ratio 1.935，原布尔版评分 26.38
+  it("压线微扰不产生大跳变：现场输入（264:131→269:139）架构稳定分跳幅 < 3", () => {
+    const day23 = d2(264, 131, 0.288986); // ratio 2.0153（快照 metadata 实测），原布尔版评分 7.75
+    const day24 = d2(269, 139, 0.294492); // ratio 1.9353，原布尔版评分 26.38
     expect(Math.abs(day24 - day23)).toBeLessThan(3);
   });
 
@@ -56,7 +56,7 @@ describe("D2 失衡连续惩罚（#2021：布尔阶跃致单日 ±20 破带误�
   });
 
   it("attribution 带比值与扣分（经 computeHealthScore 由集成测试覆盖，此处验证公式锚点）", () => {
-    // 11-23 真实形态重放：压线 2.0 → 只罚线性爬升值，不再全额扣 20
-    expect(scoreD2(0.288986, imbalancePenalty(264, 132))).toBeCloseTo(27.75, 1);
+    // 11-23 真实形态重放（快照 metadata 264:131）：压线 2.015 → 只罚线性爬升值，不再全额扣 20
+    expect(scoreD2(0.288986, imbalancePenalty(264, 131))).toBeCloseTo(27.14, 1);
   });
 });
