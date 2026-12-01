@@ -187,8 +187,8 @@ export function checkMergeFactResource(
   if (resource.resourceType !== "fact") return { ok: false, reason: "not_merge_fact" };
   const title = resource.title ?? "";
   if (!title.includes("合入")) return { ok: false, reason: "not_merge_fact" };
-  // 号绑定收窄到 title（全新检视 严重1 处置）：合入声明所在处只有 title——content 顺带提及的
-  // 其他 #N 不参与绑定，否则多 PR 事实可拿次要号的 MERGED 证据归档（击穿防错配承诺）。
+  // 号绑定收窄到 title（全新检视处置）：合入声明所在处只有 title——content 顺带提及的
+  // 其他 PR 引用不参与绑定，否则多 PR 事实可拿次要号的 MERGED 证据归档（击穿防错配承诺）。
   const prNums = [...title.matchAll(/#(\d+)/g)].map(m => m[1]);
   if (prNums.length === 0) return { ok: false, reason: "no_pr_number" };
   // 格式硬约束（全锚定模板）：任何自由文本变体（含换行）都不匹配模板，直接落
