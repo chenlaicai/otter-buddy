@@ -3,7 +3,7 @@
  * 防 app.ts 漏传 deps 时海獭运行时才炸——无 deps 应抛明确错误，有 deps 应透传。
  */
 import { describe, it, expect, vi } from "vitest";
-import { buildOtterToolClient } from "../../src/bootstrap/clients";
+import { buildOtterToolClient, capSyncErrorDetails, SYNC_ERROR_DETAILS_LIMIT } from "../../src/bootstrap/clients";
 import type { UseCases } from "../../src/bootstrap/types";
 
 /** 最小 UseCases mock——本测试只触达 docs.sync，其余方法不调用 */
@@ -45,7 +45,7 @@ describe("buildOtterToolClient syncDocs 接线（F20260813mren 审视三轮 #11�
     await first;
   });
 
-  it("errorDetails 文件级明细透传到工具面（#2019：不再折叠丢弃）", async () => {
+  it("errorDetails 文件级明细透传到工具面（不再折叠丢弃）", async () => {
     const errorDetails = [{ file: "docs/features/2026/12/01/F20261201syerr-x.md", error: "frontmatter 解析失败：缺 id 字段" }];
     const syncDocs = vi.fn(async () => ({
       synced: 0, updated: 0, skipped: 0, archived: 0, errors: 1, errorDetails,
@@ -55,6 +55,15 @@ describe("buildOtterToolClient syncDocs 接线（F20260813mren 审视三轮 #11�
     // errors 计数兼容保留 + 明细原样穿透（工具层 JSON.stringify 直接带出）
     expect(result.errors).toBe(1);
     expect(result.errorDetails).toEqual(errorDetails);
+  });
+
+  it("errorDetails 装配层截断上限：大批失败时明细不撑爆返回体积，errors 计数保持全量", () => {
+    const full = Array.from({ length: 60 }, (_, i) => ({ file: `docs/f-${i}.md`, error: "解析失败" }));
+    expect(capSyncErrorDetails(full)).toHaveLength(SYNC_ERROR_DETAILS_LIMIT);
+    expect(capSyncErrorDetails(full)).toEqual(full.slice(0, SYNC_ERROR_DETAILS_LIMIT));
+    // 未超限原样保留
+    expect(capSyncErrorDetails(full.slice(0, 3))).toHaveLength(3);
+    expect(capSyncErrorDetails([])).toEqual([]);
   });
 });
 

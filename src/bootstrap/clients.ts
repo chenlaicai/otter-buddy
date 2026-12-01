@@ -144,6 +144,12 @@ export function buildResourceClient(uc: UseCases) {
   };
 }
 
+/** sync_docs 明细截断上限：大批失败时全量数组会撑爆工具返回体积（检视建议）。errors 计数始终全量，计数大于明细条数即知有截断。 */
+export const SYNC_ERROR_DETAILS_LIMIT = 50;
+export function capSyncErrorDetails(errors: Array<{ file: string; error: string }>): Array<{ file: string; error: string }> {
+  return errors.slice(0, SYNC_ERROR_DETAILS_LIMIT);
+}
+
 // eslint-disable-next-line max-lines-per-function -- 加 docs.sync 后超 60 行；Composition Root 集中装配，拆分降低可读性
 export function buildOtterToolClient(
   uc: UseCases,
@@ -304,7 +310,6 @@ export function buildOtterToolClient(
         syncInFlight = true;
         try {
           return await deps.syncDocs(rootDir);
-          // errors 计数兼容保留，errorDetails 携文件级明细（#2019）——不再折叠丢弃
         } finally {
           syncInFlight = false;
         }
