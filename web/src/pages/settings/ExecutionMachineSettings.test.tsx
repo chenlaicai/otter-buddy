@@ -36,11 +36,20 @@ describe('ExecutionMachineSettings', () => {
   })
 
   it('刷新失败显示真实错误，重试成功后恢复列表', async () => {
-    const fetchMock = vi.fn()
-      .mockImplementationOnce(() => Promise.resolve(jsonResponse({ error: 'unauthorized' }, 401)))
-      .mockImplementationOnce(() => Promise.resolve(jsonResponse({ machines: [
+    // URL 分发而非调用序队列：面板挂载会并发拉下载 manifest（按平台下载路由起），
+    // 固定次序 mock 会被 manifest 请求错位——重试后的 machines 请求拿到 undefined，列表不恢复
+    let machinesCalls = 0
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : (input as Request).url
+      if (url.includes('/api/connector/download/app/platforms')) {
+        return Promise.resolve(jsonResponse({ error: 'unauthorized' }, 401)) // manifest 不可得：面板自回落，不渲染 alert
+      }
+      machinesCalls += 1
+      if (machinesCalls === 1) return Promise.resolve(jsonResponse({ error: 'unauthorized' }, 401))
+      return Promise.resolve(jsonResponse({ machines: [
         { id: 'connector-b', name: 'B 机', online: true, lastSeenAt: '2026-11-25T08:00:00Z' },
-      ] })))
+      ] }))
+    })
     vi.stubGlobal('fetch', fetchMock)
     render(<ExecutionMachineSettings />)
     await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('登录已过期'))
@@ -48,6 +57,6 @@ describe('ExecutionMachineSettings', () => {
     fireEvent.click(screen.getByTitle('刷新执行机列表'))
     await waitFor(() => expect(screen.getByTestId('execution-machine-connector-b')).toBeTruthy())
     expect(screen.queryByRole('alert')).toBeNull()
-    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(machinesCalls).toBe(2) // 刷新恰好重发一次 machines 请求（manifest 请求另计）
   })
 })
