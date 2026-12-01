@@ -24,8 +24,10 @@ const MAX_ISSUES_PER_SPEAK = 10;
 /** 完整 UUID 形态判定：命中则直传仓库层，否则按唯一前缀（短锚）展开 */
 const FULL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** 短锚展开：完整 UUID 直传，非完整 UUID 形态按唯一前缀匹配——
- *  命中多条 = 歧义（列候选前 8 位），零命中 = 不存在（fail-closed，不猜不静默）。
+/** 短锚展开：完整 UUID 直传；空白条目直接拒（空串经 LIKE 转义会成 % 全表命中，
+ *  单事件库下被误判唯一，绝不能进匹配路径）；其余先精确匹配（存量自定义 id 优先，
+ *  避免存在更长同前缀兄弟时被误判歧义），miss 再按唯一前缀匹配——命中多条 = 歧义
+ *  （列候选完整 id），零命中 = 不存在（fail-closed，不猜不静默）。
  *  处置简报样本行只展示事件 id 前 8 位并承诺工具接受短锚，本函数是承诺的兑现点。
  *  解析失败条目不执行、经 parseErrors 参与部分失败回执，语义与执行失败一致。 */
 async function expandEventIds(
@@ -35,12 +37,18 @@ async function expandEventIds(
   const expandedIds: string[] = [];
   const parseErrors: string[] = [];
   for (const raw of ids) {
+    if (!raw.trim()) {
+      parseErrors.push('空白条目: eventIds 禁止空/空白字符串（空模式会全表命中，禁止猜事件）');
+      continue;
+    }
     if (FULL_UUID_RE.test(raw)) { expandedIds.push(raw); continue; }
+    const exact = await healingRepo.findById(raw);
+    if (exact) { expandedIds.push(exact.id); continue; }
     const matches = await healingRepo.findByIdPrefix(raw);
     if (matches.length === 0) {
       parseErrors.push(`${raw}: healing event 不存在: ${raw}`);
     } else if (matches.length > 1) {
-      parseErrors.push(`${raw}: 短锚歧义，匹配 ${matches.length} 条（${matches.map(m => m.id.slice(0, 8)).join(', ')}）`);
+      parseErrors.push(`${raw}: 短锚歧义，匹配 ${matches.length} 条（${matches.map(m => m.id).join(', ')}）`);
     } else {
       expandedIds.push(matches[0].id);
     }

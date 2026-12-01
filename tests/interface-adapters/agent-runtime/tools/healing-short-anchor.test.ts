@@ -105,7 +105,7 @@ describe('manage_healing_events 短锚支持（eventIds 唯一前缀匹配）', 
       expect((dismissed.resolution as { notes?: string } | null)?.notes).toBe('误报忽略');
     });
 
-    it('歧义短锚：isError 列候选 + 库无变更（fail-closed）', async () => {
+    it('歧义短锚：isError 列候选完整 id + 库无变更（fail-closed）', async () => {
       await repo.create(seedEvent({ id: EVT_A }));
       await repo.create(seedEvent({ id: EVT_B }));
       const result = await tool.execute('call-1', {
@@ -115,10 +115,39 @@ describe('manage_healing_events 短锚支持（eventIds 唯一前缀匹配）', 
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('0/1 成功');
       expect(result.content[0].text).toContain('短锚歧义，匹配 2 条');
-      expect(result.content[0].text).toContain(EVT_A.slice(0, 8));
-      expect(result.content[0].text).toContain(EVT_B.slice(0, 8));
+      // 候选列完整 id：短前缀命中多条时，前 8 位可能相同（如 8 位输入命中更长同前缀），
+      // 截短显示会重复无区分度
+      expect(result.content[0].text).toContain(EVT_A);
+      expect(result.content[0].text).toContain(EVT_B);
       expect(await repo.findAll('open')).toHaveLength(2);
       expect(await repo.findAll('resolved')).toHaveLength(0);
+    });
+
+    it('空白条目：isError fail-closed + 库无变更（空模式绝不能进匹配路径）', async () => {
+      await repo.create(seedEvent({ id: EVT_A }));
+      const result = await tool.execute('call-1', {
+        action: 'resolve',
+        eventIds: [''],
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('0/1 成功');
+      expect(result.content[0].text).toContain('空白条目');
+      expect(await repo.findAll('open')).toHaveLength(1);
+      expect(await repo.findAll('resolved')).toHaveLength(0);
+    });
+
+    it('精确 id 优先：存在更长同前缀兄弟时不误判歧义', async () => {
+      await repo.create(seedEvent({ id: 'evt-real' }));
+      await repo.create(seedEvent({ id: 'evt-real-x' }));
+      const result = await tool.execute('call-1', {
+        action: 'resolve',
+        eventIds: ['evt-real'],
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.content[0].text).toContain('1/1 成功');
+      const [resolved] = await repo.findAll('resolved');
+      expect(resolved.id).toBe('evt-real');
+      expect(await repo.findAll('open')).toHaveLength(1);
     });
 
     it('不存在短锚：isError 报不存在 + 库无变更（原 fail-closed 行为钉住）', async () => {
