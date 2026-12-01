@@ -71,6 +71,14 @@ const TRANSITIONS: ReadonlyMap<string, MatterTransition> = new Map([
     allowed: ['partner'],
     note: '裁决写入 resolution，獭按裁决执行后转待确认',
   }],
+  // WAITING_PARTNER → CLOSED：搭档裁决直关；L2 fact=owner 携机器证据一步闭环（与
+  // DONE_PENDING_CONFIRM→CLOSED 同构分流，语义分流见 usecase 宣告权守卫）。
+  // decision/null 闸不放宽（未补标口径）：owner 直关仍拒，须搭档确认两步。
+  ['WAITING_PARTNER->CLOSED', {
+    from: 'WAITING_PARTNER', to: 'CLOSED',
+    allowed: ['owner', 'partner'],
+    note: 'partner 裁决直关；L2 fact=owner 携机器证据一步闭环，未补标 decision/null 必须 partner 确认',
+  }],
   // WAITING_PARTNER → WAITING_OTTER：搭档打回/再改
   ['WAITING_PARTNER->WAITING_OTTER', {
     from: 'WAITING_PARTNER', to: 'WAITING_OTTER',
