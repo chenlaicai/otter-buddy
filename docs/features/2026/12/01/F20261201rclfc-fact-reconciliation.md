@@ -1,5 +1,5 @@
 ---
-id: F20261127rclfc
+id: F20261201rclfc
 title: "对账归档接受合入事实 fact：工具与日报对账段契约统一"
 summary: "#2046：archive_artifact_for_reconciliation 白名单拒绝一切 fact，但日报对账段真相源要求「合入事实」（title 含合入 + PR 已合入）可经对账归档——跨对话合入事实长期滞留 active。现在 fact 走 merge-fact 格式硬约束判据（title 含「合入」+ #N 号可解析 + evidence 整体匹配单行模板 gh pr view <N> --json state → MERGED/CLOSED），三类结构缺陷分类拒绝，file/url/game 仍一律拒绝。"
 change_type: fix
@@ -69,7 +69,7 @@ modules: [src/entities/conversation/conversation.ts, src/usecases/conversation/m
 | --- | --- | --- |
 | conversation.ts JSDoc 含特性编号，B10 机械闸非零退出 | 严重 | 注释锚点剥除（改「见特性文档僵局记录与裁决节」泛指） |
 | CI check head_not_covered（新 head 无检视覆盖） | 严重 | 流程项：delta 4 复核回执覆盖新 head 后重跑 CI 解锁 |
-| F-ID 未按定稿日期顺延（PR 跨 11-27） | 建议 | 采纳：按定稿改名规程改 F20261127rclfc（文档路径+frontmatter id；后缀保持 rclfc；分支历史 commit 保留旧号双向可搜） |
+| F-ID 未按定稿日期顺延（PR 跨 11-27） | 建议 | 采纳：按定稿改名规程改 F20261127rclfc（文档路径+frontmatter id；后缀保持 rclfc；分支历史 commit 保留旧号双向可搜）。后因合入落至 12-01，搭档指示再顺延为 F20261201rclfc（改名链 F20261126rclfc → F20261127rclfc → F20261201rclfc，产物分组同步改挂） |
 | artifact-tools 主 description 宽松口径与参数描述不一致 | 建议 | 采纳：主 description fact 子句同步硬模板口径 |
 | delta 4 复核 B4 发现：定稿改名后 PR/worktree/审视报告三条 active 产物仍挂旧号 groupId，新号 list_artifacts 为空 | 严重 | 产物分组一致性处置：三件产物以新号 F20261127rclfc 重登记（pr a7ba0656 / worktree e006acb4 / file 563d8a60），旧件转 superseded（supersededBy 指向新件）；worktree/分支目录与历史 commit 保留创建日旧号（规程口径，双向可搜） |
 
