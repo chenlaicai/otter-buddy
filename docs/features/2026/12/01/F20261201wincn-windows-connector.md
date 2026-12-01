@@ -200,7 +200,7 @@ PlatformProcessOps {
 |---|---|---|
 | `src/connector/platform/`（新目录） | 新增 | posix.ts / win32.ts / index.ts（契约类型） |
 | `src/connector/shell-action-executor.ts` | 修改 | 执行底座经 adapter（S1 结论定形态） |
-| `src/connector/main.ts` | 修改 | ppid watch 双判定；IPC shutdown handler |
+| `src/connector/main.ts` | 修改 | ppid watch 三重判定（含父进程身份锚）；IPC shutdown handler |
 | `src/frameworks/execution/ledger/sqlite-action-ledger.ts` | 修改 | win32 回收分支实装（退役 unsupported_platform） |
 | `src/frameworks/execution/hub-connector-supervisor.ts` | 修改 | stop() 平台分支（win32 先 IPC） |
 | `scripts/package-connector-app.mjs` | 修改 | windows launcher/zip/冒烟分支 |
