@@ -26,9 +26,9 @@ test('设置页 Web 添加设备：登录签发、公开核销、CLI 下载与�
   expect(downloadRect).not.toBeNull()
   expect(downloadRect!.y).toBeGreaterThanOrEqual(0)
   expect(downloadRect!.y + downloadRect!.height).toBeLessThanOrEqual(900)
-  // T5-b 后安装包下载入口两形态互斥：manifest 可得 → 按平台按钮（…-app-<platform>）；
+  // 按平台下载路由落地后，安装包下载入口两形态互斥：manifest 可得 → 按平台按钮（…-app-<platform>）；
   // manifest 不可得（CI e2e 无 release 包）→ 回落单按钮（…-app）。e2e 环境两种部署均单元素
-  // （CI 空 release 目录 / 本地仅 hub 平台包），.or() 兼容定位
+  // （CI 空 release 目录 / 本地仅 hub 平台包），.or() 兼容定位（特性文档实现进展节：下载路由）
   const appDownloadButton = page.getByTestId('download-connector-app')
     .or(page.getByTestId(/^download-connector-app-[a-z]+$/))
   await appDownloadButton.scrollIntoViewIfNeeded()
