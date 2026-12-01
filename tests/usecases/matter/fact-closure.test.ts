@@ -271,3 +271,107 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
     expect(hasMachineEvidence('abc')).toBe(false);         // hex 不足 7 位
   });
 });
+
+describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
+  let db: Database.Database;
+  let repo: SqliteMatterRepository;
+  let transition: TransitionMatter;
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    initSchema(db);
+    repo = new SqliteMatterRepository(db);
+    transition = new TransitionMatter(repo);
+  });
+
+  it('fact 型 L2 owner 携机器证据（PR 号）WAITING_PARTNER→CLOSED 一步成功（healing 09f143b5/e16676d3/e10b392d 回归钉）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'fact' }));
+    const updated = await transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '#2068 MERGED 9aefeb1bb924d8822b211061388fd18df2129dbf，fact 关账',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.closedAt).not.toBeNull();
+    expect(updated.resolvedBy).toBe(`otter:${OWNER}`);
+  });
+
+  it('存量 null 件迁移时补标 fact + 携证据一步成功（不经 DONE_PENDING_CONFIRM）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER' }));
+    const updated = await transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      closureKind: 'fact',
+      resolution: 'commit a1b2c3d 已合入 main',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.closureKind).toBe('fact');
+  });
+
+  it('fact 型缺机器证据被拒（一步闭环不放行零锚点散文）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'fact' }));
+    await expect(transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '搭档说可以关了',
+    })).rejects.toThrow(/机器证据/);
+  });
+
+  it('decision 型 L2 owner 直关被拒——闸不放宽，错误文案含合法两步路径', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
+    await expect(transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '#2068 MERGED',
+    })).rejects.toThrow(/两步：.*WAITING_PARTNER → DONE_PENDING_CONFIRM.*partner 确认/s);
+  });
+
+  it('decision 型即使带机器证据 owner 直关仍被拒（证据不豁免判断型）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
+    await expect(transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '#2068 MERGED 9aefeb1bb924d8822b211061388fd18df2129dbf',
+    })).rejects.toThrow(/宣告权拒绝/);
+  });
+
+  it('存量 null 视同 decision：owner 直关被拒（老数据不放开）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER' }));
+    await expect(transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '#2068 MERGED',
+    })).rejects.toThrow(/宣告权拒绝/);
+  });
+
+  it('partner 亲裁直关放行（无需证据形态约束）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
+    const updated = await transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: 'partner',
+      resolution: '搭档裁决：这事做完了，直接关',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.resolvedBy).toBe('partner');
+  });
+
+  it('owner 獭代执行搭档裁决（onBehalfOf=partner）直关放行 + resolvedBy 记实际执行獭', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
+    const updated = await transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, onBehalfOf: 'partner',
+      resolution: '代搭档执行：2068合入（授权原话过机械闸）',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.resolvedBy).toBe(`otter:${OWNER}`);
+  });
+
+  it('L1 owner 自关放行（宣告权守卫不拦，搭档可翻案）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', level: 'L1' }));
+    const updated = await transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: 'L1 獭拍板闭环',
+    });
+    expect(updated.state).toBe('CLOSED');
+  });
+
+  it('非 owner 非 partner 獭直关被触发者守卫拒（allowed=owner/partner）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'fact' }));
+    await expect(transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OTHER_OTTER,
+      resolution: '#2068 MERGED',
+    })).rejects.toThrow(/非法迁移触发者/);
+  });
+});

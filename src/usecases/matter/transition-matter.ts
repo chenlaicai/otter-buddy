@@ -13,10 +13,11 @@
  * 1. 矩阵守卫：from×to 必须在 合法迁移矩阵内（未列入 = 一律非法）
  * 2. 触发者守卫：矩阵条目的 allowed 集合（owner/partner/any_otter/system），
  *    触发者身份 = onBehalfOf ?? actor
- * 3. 宣告权守卫（L2 闭环分权）：DONE_PENDING_CONFIRM → CLOSED 时
+ * 3. 宣告权守卫（L2 闭环分权）：DONE_PENDING_CONFIRM/WAITING_PARTNER → CLOSED 时
  *    level=L2 必须搭档确认（触发者身份须为 partner，可代执行声明）；
  * L1 獭可自关留痕（搭档可翻案重开）；分流：
  *    closureKind='fact' 且 resolution 携机器证据时 owner 可直关；decision/null 闸不变
+ *    （WAITING_PARTNER 直关一步闭环见 F20261201mtfcd/#2069——decision 型拒绝文案附两步路径）
  * 4. 幂等：已是目标态短路返回；repo.transition 条件更新（WHERE state = ?）——
  *    并发迁移只有一方成功，另一方读到 changes=0 走幂等/冲突语义
  */
@@ -80,9 +81,11 @@ function assertCloseAuthority(
   matter: Matter, to: MatterState, actorIdentity: string,
   resolution: string | null | undefined, patchedClosureKind: MatterClosureKind | null | undefined,
 ): void {
-  if (matter.state !== 'DONE_PENDING_CONFIRM' || to !== 'CLOSED' || matter.level !== 'L2'
-    || actorIdentity === 'partner') {
-    return; // 非 L2 闭环场景 / 搭档亲自确认——不拦
+  // 两个直达闭环起点：DONE_PENDING_CONFIRM（标准）/ WAITING_PARTNER（一步闭环，F20261201mtfcd）
+  const isDirectClose = (matter.state === 'DONE_PENDING_CONFIRM' || matter.state === 'WAITING_PARTNER')
+    && to === 'CLOSED';
+  if (!isDirectClose || matter.level !== 'L2' || actorIdentity === 'partner') {
+    return; // 非 L2 直关场景 / 搭档亲自确认——不拦
   }
   // 补标优先于存量值（本次调用补标 fact + 直关一步合法；审计面 closure_kind 列留痕）
   const effectiveKind = patchedClosureKind ?? matter.closureKind ?? null;
@@ -95,6 +98,14 @@ function assertCloseAuthority(
       );
     }
     return; // fact 型 + 机器证据齐备 → owner 直关放行
+  }
+  if (matter.state === 'WAITING_PARTNER') {
+    throw new DomainError(
+      '宣告权拒绝：L2 decision 型 matter 不可从 WAITING_PARTNER 由 owner 直关——须两步：'
+      + 'partner 裁决（WAITING_PARTNER → DONE_PENDING_CONFIRM，可代执行声明）后 partner 确认闭环；'
+      + 'fact 型 owner 携机器证据（closure_kind=fact 或补标）可一步直关',
+      'validation',
+    );
   }
   throw new DomainError(
     '宣告权拒绝：L2 matter 的闭环必须搭档确认（DONE_PENDING_CONFIRM → CLOSED 仅 partner（含代执行声明）可触发；'

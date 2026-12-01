@@ -227,7 +227,6 @@ describe('matter 状态机：非法迁移拒绝', () => {
     ['WAITING_PARTNER', 'OPEN'],     // 无此迁移（打回走 WAITING_OTTER）
     ['WAITING_OTTER', 'OPEN'],       // 无反向迁移
     ['WAITING_OTTER', 'CLOSED'],     // 跳过 DONE_PENDING_CONFIRM
-    ['WAITING_PARTNER', 'CLOSED'],   // 跳过 DONE_PENDING_CONFIRM
     ['DONE_PENDING_CONFIRM', 'WAITING_PARTNER'], // 无反向迁移
   ] as Array<[MatterState, MatterState]>)('%s → %s 非法拒绝', async (from, to) => {
     await seedAndExpectIllegal(from, to, 'partner');
