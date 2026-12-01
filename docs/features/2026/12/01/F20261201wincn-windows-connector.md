@@ -69,7 +69,7 @@ intent:
 | 1 | shell 执行底座 | `src/connector/shell-action-executor.ts:4`（NodeExecutionEnv：进程组 kill/timeout） | detached+进程组，组杀 | Node on Windows 无进程组语义；`child.kill()`=TerminateProcess 单进程 | D1 平台适配层：win32 树杀（见取舍表） |
 | 2 | bash 语义 | `shell-action-executor.ts:231`（hub SDK bash 面的远程投影） | bash 即系统 shell | Windows 无预装 bash | 前置 Git for Windows（含 bash.exe）；缺失 → spawn_error + 人话提示；协议 bash-face 不变 |
 | 3 | 优雅退出 | `src/connector/main.ts:246-247`（SIGINT/SIGTERM → offline 帧） | SIGTERM 优雅链 | SIGTERM 不存在；taskkill（无 /F）对 console app 无效 | supervisor--managed 改走 IPC shutdown 消息（D1-③）；交互 Ctrl+C 的 SIGINT 保留 |
-| 4 | 孤儿兜底 | `main.ts:418-426`（--managed ppid===1 → 自退） | 父死 → init 收养 ppid=1 | 无收养语义；父 pid 可能被复用（误判风险） | 可移植化双判定：`ppid===1 ‖ !isPidAlive(ppid)`（POSIX 行为不变）——偿还 F20261125expot 欠账 |
+| 4 | 孤儿兜底 | `main.ts:418-426`（--managed ppid===1 → 自退） | 父死 → init 收养 ppid=1 | 无收养语义；父 pid 被复用后存活探测失效（残留 miss：永不自退） | 三重判定可移植化：`ppid===1 ‖ !isPidAlive(ppid) ‖ 父进程 creation_time 身份漂移`（启动时锚定父 pid 启动时间，复用即检出）——macOS 主战场行为不变，subreaper 环境为行为改善（披露见 D1）；偿还 F20261125expot 欠账 |
 | 5 | 崩溃动作回收 | `src/frameworks/execution/ledger/sqlite-action-ledger.ts:297-322`（win32 → unsupported_platform） | pgid+启动时间身份核验 → kill(-pgid) | 同 #1 无组语义 | win32 实装：pid+creation_time 身份 → taskkill /PID x /T /F；unsupported_platform 分支退役 |
 | 6 | 数据路径 | `main.ts:107,292`（os.homedir() → .otter/connector） | ~/.otter | homedir()=USERPROFILE ✓；.otter 无隐藏语义（外观差异）；OneDrive 重定向风险 | 代码不变；OneDrive 路径列入真机欠账清单 |
 | 7 | 实例锁 | `src/connector/instance-lock.ts`（O_EXCL + kill(pid,0)，EPERM 视为存活） | ✓ | NTFS O_EXCL ✓；EPERM 语义已兼容 | 代码不变，windows 单测覆盖 |
@@ -96,7 +96,12 @@ PlatformProcessOps {
 - `posix.ts`：现状搬运——detached spawn / `kill(-pgid, "SIGKILL")` / 既有 readProcessStart 实现。
 - `win32.ts`：spawn（windowsHide）/ 树杀 taskkill /T /F（取舍见下）/ PowerShell `(Get-Process -Id).StartTime` 身份锚 / `kill(pid,0)` 存活探测。
 
-消费点改造（四处）：shell-action-executor、sqlite-action-ledger `recoverStaleProcessGroup`（win32 分支实装）、main.ts ppid watch（双判定可移植化）、supervisor stop()（win32 先 IPC shutdown）。
+消费点改造（四处）：
+
+- **shell-action-executor**：执行底座经 adapter（S1 结论定形态）。
+- **sqlite-action-ledger `recoverStaleProcessGroup`（win32 分支实装）**：pid + creation_time 身份核验 → `taskkill /PID x /T /F`；**同构移植 POSIX 既有自杀防护分支**（`sqlite-action-ledger.ts` recoverStaleProcessGroup 内 `pgid===process.pid → identity_mismatch`——identity 校验防复用误杀，自指防护防把回收器自身列为击杀目标，两者缺一不可）；`unsupported_platform` 分支退役。
+- **main.ts ppid watch（三重判定可移植化）**：启动时捕获 `parentStart = readProcessStart(ppid)`，轮询条件 `ppid===1 ‖ !isPidAlive(ppid) ‖ (parentStart && readProcessStart(ppid) !== parentStart)`——父 pid 被复用时启动时间漂移即检出，闭合「复用 → 永不自退」残留缺口；parentStart 不可得（权限/接口缺失）时降级为双判定并如实报告。win32 侧 readProcessStart 为 PowerShell 调用（较重）：身份核验低频步进（每 N 次轮询一次），存活探测保持轻量——具体节奏实现 PR 定。**subreaper 披露**：Linux systemd 用户会话/容器内孤儿收养目标是 subreaper 而非 pid 1，`ppid===1` 臂不触发——三重判定使孤儿自退，属行为改善（macOS 主战场 launchd=pid1 行为不变）。
+- **supervisor stop()（win32 先 IPC shutdown）**：宽限超时再硬杀；POSIX 路径保持 SIGTERM 链不变。
 
 **留槽 S1（spike 项）**：pi-durable SDK（NodeExecutionEnv）内部进程组语义在 Windows 的实际行为未验证——实现 PR 首个任务在 windows runner 上实证；若 SDK 硬编码 POSIX 假设，win32 的 shell 执行走 adapter 直采 spawn（接口已隔离，改动收敛在执行器装配点）。
 
@@ -143,8 +148,8 @@ PlatformProcessOps {
 - **R1** pi-durable SDK win32 语义未知（S1 spike 前置；接口已隔离，最坏走 adapter 直采）。
 - **R2** better-sqlite3 win32 prebuilds 加载未实证（windows job 首个验证点；失败回退本地编译）。
 - **R3** Git bash 在 windows runner 预装属公开文档（S2 实证）；真机上需装 Git for Windows（C4 已声明为前置）。
-- **R4** Windows 路径形态（盘符根、大小写不敏感、反斜杠）——file executor 校验逻辑补 win32 测试。
-- **R5** 无真机：SmartScreen/防火墙首启、杀软误报、OneDrive 重定向 USERPROFILE、Task Scheduler 自启、跨机真实网络（runner 是同机回环）——**真机欠账清单**，第二台到位后按 dclab 六项形态补验。
+- **R4** Windows 路径形态（盘符根、大小写不敏感、反斜杠）——file executor 校验逻辑补 win32 测试；**长路径 260 上限**（MAX_PATH，file.write 深路径动作面；长路径启用与否属系统形态）；**文件锁语义差异**（append 目标被其他进程占用 → EBUSY/EPERM，动作回执须映射为诚实 failed 而非重试风暴；Windows 打开中的文件不可删除/改名——logger 保留策略在 win32 不得依赖 delete-while-open）。
+- **R5** 无真机：SmartScreen/防火墙首启、杀软误报、OneDrive 重定向 USERPROFILE、Task Scheduler 自启、跨机真实网络（runner 是同机回环）、文件锁竞争与深路径动作面（R4 两项在 runner 浅路径无竞争下验不出）——**真机欠账清单**，第二台到位后按 dclab 六项形态补验。
 - **R6** IPC shutdown 触及 mac 现有 --managed 链——POSIX 路径保持 SIGTERM 链不变（ipc 通道共存），回归由现有 supervisor 测试 + dclab V6 冒烟兜住。
 
 ## 不兼容更新
@@ -158,7 +163,7 @@ PlatformProcessOps {
 | bash 前置 | 要求 Git for Windows | PowerShell/cmd 语义映射；WSL | bash-face 协议语义零破坏；PS 映射是语义翻译黑洞（每条命令两种行为）；WSL 重且文件系统边界怪 |
 | 树杀 | taskkill /T /F | Job Objects（原生 addon） | 零原生编译面；Job Object 隔离更强但引入 node-gyp 构建链——真机阶段再评估升级 |
 | 优雅退出 | IPC shutdown 消息 | 命名事件 / 文件信号 / 本地 socket | Node ipc 通道现成、双向、与 spawn 原生集成；文件信号有竞态与清理债 |
-| 孤儿判定 | 双判定可移植化 | Job Object breakaway 通知 | 双判定 POSIX 行为不变、代码增量小（增量小是结果信息不是论据——论据是「父死」语义在两平台的最小一致近似）；Job 通知需原生面 |
+| 孤儿判定 | 三重判定（ppid===1 ‖ 存活探测 ‖ 父进程身份锚） | 仅披露复用缺口为已知边界；Job Object breakaway 通知 | 复用缺口用既有 readProcessStart 身份锚机制闭合（corph 同款模式）——披露只把洞告诉人，锚把洞补上；「POSIX 行为不变」如实收窄为「macOS 主战场行为不变」（subreaper 环境为改善，已披露）；Job 通知需原生编译面，不为本刀引入 |
 | conpty | 不做（管道） | node-pty + conpty | shell.exec 契约即非交互管道；pty 归未来交互终端项 |
 | 方案先行 | 文档 PR 呈搭档过目 | 直接开工 | 搭档原话「成稿呈你过目再开工」；跨平台是方向性投入，方向权在搭档 |
 
@@ -183,6 +188,7 @@ PlatformProcessOps {
 ## 验证
 
 - **V-a** POSIX 零回归：全量 vitest 绿 + dclab lab V2/V6 复跑绿。
+- **V-a2** 孤儿 watch 三分支单测（假时钟 + 假 readProcessStart）：父死自退、pid 复用（身份漂移触发自退）、parentStart 不可得降级双判定。
 - **V-b** windows job：build / test / package / smoke 四步全绿。
 - **V-c** windows e2e 五拍全绿（D2 第 3 条所列）。
 - **V-d** 发布物核对：zip + sha256 + 内嵌 node 版本一致断言。
