@@ -3,7 +3,7 @@ id: F20261127rclfc
 title: "对账归档接受合入事实 fact：工具与日报对账段契约统一"
 summary: "#2046：archive_artifact_for_reconciliation 白名单拒绝一切 fact，但日报对账段真相源要求「合入事实」（title 含合入 + PR 已合入）可经对账归档——跨对话合入事实长期滞留 active。现在 fact 走 merge-fact 格式硬约束判据（title 含「合入」+ #N 号可解析 + evidence 整体匹配单行模板 gh pr view <N> --json state → MERGED/CLOSED），三类结构缺陷分类拒绝，file/url/game 仍一律拒绝。"
 change_type: fix
-capability_test: "n/a: 集成测试 manage-key-info-reconciliation.integration.test.ts 20 用例（现场放行 + 四类拒绝面 + 两轮对抗回归 + 全锚定模板 13 形态），真实 sqlite 库验证审计三列落痕"
+capability_test: "n/a: 集成测试 manage-key-info-reconciliation.integration.test.ts 23 用例（现场放行 + 四类拒绝面 + 两轮对抗回归 + 全锚定模板 13 形态 + title 声明号绑定 3 形态），真实 sqlite 库验证审计三列落痕"
 intent:
   problem: "日报对账段（prompts/scheduled/daily-health-check.md）要求跨对话「合入事实」fact 经 archive_artifact_for_reconciliation 归档，但工具白名单仅 pr/worktree/branch——fact 一律拒绝。已合入事实长期滞留 active，反复制造对账噪声；其他对话无合法替代入口，直接改库绕过审计与归属闸。"
   solution: "实体层 checkMergeFactResource 格式硬约束判据（单一真相源）：resourceType=fact + title 含「合入」+ body #N PR 号可解析 + evidence 整体匹配全锚定模板「gh pr view <对应号> --json state → MERGED/CLOSED」（单倍空格、固定 → 字形、终态词大写、含换行即拒、全行仅一个号）→ 放行并写审计三列；三类结构缺陷（非合入事实/无法解析 PR/证据非严格模板）分类 fail-closed 报错；file/url/game 白名单外仍一律拒绝。工具 description 同步契约。"
@@ -34,7 +34,8 @@ modules: [src/entities/conversation/conversation.ts, src/usecases/conversation/m
   3. 工具 description 同步契约（可归档面、拒绝面、GOTCHA 不变）。
 - 设计取舍：
   - **信任模型与 pr/worktree/branch 一致**：工具做结构校验，PR 终态真实性由调用方核实（日报流程先 `gh pr view` 再调用），evidence 全文落审计三列事后可查——工具不执行外部命令（usecase 层无 gh 依赖，与既有实现同构）。
-  - **「号不匹配」并入 no_terminal_evidence 拒绝面**：evidence 模板捕获的 PR 号与 fact 声明的号无交集 = 终态证据缺失（防「拿别的 PR 的 MERGED 证据归档这个 fact」的错配）。
+  - **「号不匹配」并入 no_terminal_evidence 拒绝面 + 号绑定收窄到 title**：evidence 模板捕获的 PR 号必须 ∈ title（合入声明所在处）的 #N——content 顺带提及的其他号不参与绑定（全新检视 严重1 处置：全文集合判断下多 PR 事实可拿次要号证据归档，击穿防错配承诺，已收窄）。
+  - **title 门为子串匹配（已知边界）**：`includes("合入")` 不识别否定形态（「未合入」含「合入」子串）——语义否定识别属裁决 B 排除的自由文本判定域，真相源 daily-health-check.md 同口径；行为已由边界钉子测试约束并在本文档明示。
   - **全锚定模板是硬约束不是风格偏好**：自由文本上的语义判定属不可机械判定域（三轮对抗证伪，见僵局记录）——宽容变体（`\s+`、多箭头、大小写、引号、行内插叙）每一个都是变体绕过面。单一字面形态零宽容后，变体空间趋零；代价是调用方须按模板写 evidence，拒绝消息携带模板教学。
   - **file/url/game 不放松**：白名单外且非 fact 的类型维持原拒绝文案（错误信息不再误导性包含 fact）。
 
@@ -42,8 +43,8 @@ modules: [src/entities/conversation/conversation.ts, src/usecases/conversation/m
 
 - **失败用例证据（bugfix）**：
   - 修复前：issue 现场形态（fact + title 含合入 + #1378 + evidence MERGED）调用 → `非机械可判资源（fact）不能经对账路径归档`（issue 案发现场记录 + 修复前代码路径 `isReconciliationArchivableType` 白名单不含 fact，静态可证）。
-  - 修复后：20/20 用例全绿——现场放行（审计三列落痕断言）+ 四类拒绝面 + 对抗回归组（首轮 8 形态拼凑证据不写库 + 合法同行结构放行对照）+ 全锚定模板组（拒绝 10 形态：分号跨引用/MERGED_BUT_NOT 词尾/行内混排/跨行拼合/箭头变体/小写/引号/双空格/号不匹配/非严格参数；放行 3 形态：MERGED/CLOSED/首尾空白 trim）。
-- **全量**：tsc --noEmit 0 错误；eslint 0 错误；tests/usecases + architecture + interface-adapters 全目录 3210/3210。
+  - 修复后：23/23 用例全绿——现场放行（审计三列落痕断言）+ 四类拒绝面 + 对抗回归组（首轮 8 形态拼凑证据不写库 + 合法同行结构放行对照）+ 全锚定模板组（拒绝 10 形态：分号跨引用/MERGED_BUT_NOT 词尾/行内混排/跨行拼合/箭头变体/小写/引号/双空格/号不匹配/非严格参数；放行 3 形态：MERGED/CLOSED/首尾空白 trim）+ title 声明号绑定组（content 提及号拒绝/声明号放行/否定标题边界钉子）。
+- **全量**：tsc --noEmit 0 错误；eslint 0 错误；tests/usecases + architecture + interface-adapters 全目录 3213/3213。
 
 ### Delta 1 复核处置（发现 1 未闭环 + 文档漂移 + CI no_review）
 
@@ -76,12 +77,24 @@ modules: [src/entities/conversation/conversation.ts, src/usecases/conversation/m
 
 - archive_artifact_for_reconciliation 工具（fact 判据扩展；pr/worktree/branch 路径零变化）；日报对账段与工具契约一致化；审计三列模型原样。
 
+
+### 全新检视处置（检视獭-2068f 完整对抗检视，2026-12-01）
+
+背景：旧六轮审视（检视獭-rclfc）被搭档判定「错的离谱」，按指令解散并以全新独立上下文（DeepSeek V4 Pro，与旧审视方 kimi、实现方 GLM 均异源）重做完整对抗检视；旧报告对检视方完全屏蔽。报告只落对话，不进 PR。
+
+| 发现 | 级别 | 处置 |
+| --- | --- | --- |
+| 严重 1：号绑定是全文 #N 集合成员判断——多 PR 事实可拿 content 次要号的 MERGED 证据归档，击穿文档「防错配」承诺 | 严重 | 采纳「更好」取向：号提取收窄到 title（合入声明所在处），content 提及号不参与绑定；复现形态落回归测试钉死；文档口径同步实际能力 |
+| 建议 1：title 门为裸 includes 子串匹配，否定形态（未合入）放行 | 建议 | 语义保持（否定识别属裁决 B 排除域，真相源 daily-health-check 同口径）；补边界钉子测试 + 文档明示该边界 |
+| 建议 2：.review/review-2068.md 不该进代码 PR（且为被判不可信来源的过期 delta 3 报告） | 建议 | 采纳：移出本 PR；审视报告此后只落对话/worktree（untracked）；#2065 已带入 main 的同类文件按惯例问题单独呈搭档定夺 |
+| 建议 3：PR body 测试数拆分与 head 措辞过期 | 建议 | 待 gh 认证恢复后随 PR body 更新一并订正（本对话 sandbox gh token 过期、git push 无凭据） |
+
 ## 残留与后续
 
 | 项 | 需要搭档介入 | 说明 |
 | --- | --- | --- |
 | 全锚定模板是准入门槛 | 不需要 | evidence 须整体匹配 `gh pr view <对应号> --json state → MERGED/CLOSED`（与日报对账段操作指引同型）；自由文本/宽容变体判据经三轮对抗证伪后按搭档裁决 B 放弃 |
-| 跨仓 fact 的 #N 归属仓未区分 | 不需要 | 模板捕获号与 fact 声明号精确绑定（成员判断非集合交集），跨仓同号各查各的证据；审计 evidence 全文留痕可查 |
+| 跨仓 fact 的 #N 归属仓未区分 | 不需要 | 模板捕获号与 title 声明号成员判断绑定，跨仓同号各查各的证据；审计 evidence 全文留痕可查 |
 | 日报对账段 prompt 无需改动 | 不需要 | 真相源本来就是它，本修复是工具侧对齐 |
 | 定稿改名规程的产物分组迁移缺口 | 建议（非本 PR 范围） | F20260914prdb 定稿改名规程只覆盖「PR 标题/文档路径/frontmatter」三处，未含产物 groupId 迁移——本次 delta 4 复核实证该断点；是否将「产物分组改挂新号」补入 docs/README.md 成文节，留搭档拍板（跨域改动不入本 PR） |
 

@@ -163,6 +163,71 @@ describe("delta 3：全锚定模板（格式硬约束，搭档裁决 B）对抗�
   });
 });
 
+describe("delta 6：title 声明号绑定（全新检视 严重1）+ title 门边界钉子", () => {
+  function buildFixture() {
+    const db = createTestDb();
+    const now = new Date().toISOString();
+    db.prepare("INSERT INTO conversations (id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(
+      RECON_TARGET_CONVERSATION, "target", "active", now, now,
+    );
+    const repo = new SqliteConversationRepository(db);
+    const memoryIndex = { indexLinkedResource: async () => {} } as unknown as MemoryIndexGateway;
+    const uc = new ManageKeyInfo(repo, memoryIndex);
+    return { db, repo, uc };
+  }
+
+  it("content 提及的号不参与绑定：多 PR 事实不得拿次要号的 MERGED 证据归档", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      const id = "atk-titlebind";
+      await linkFactArtifactAt(repo, id, {
+        title: "AI 雷达持久化入库完成（PR #1378 已合入）",
+        content: "相关讨论见 #2046",
+      });
+      await expect(uc.archiveResourceForReconciliation({
+        artifactId: id, operatorOtterId: "otter-operator",
+        evidence: "gh pr view 2046 --json state → MERGED",
+      })).rejects.toThrow("PR 终态");
+      expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("active");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("声明号绑定不受 content 干扰：title 号的合法证据仍放行", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      const id = "ok-titlebind";
+      await linkFactArtifactAt(repo, id, {
+        title: "AI 雷达持久化入库完成（PR #1378 已合入）",
+        content: "相关讨论见 #2046",
+      });
+      const result = await uc.archiveResourceForReconciliation({
+        artifactId: id, operatorOtterId: "otter-operator",
+        evidence: "gh pr view 1378 --json state → MERGED",
+      });
+      expect(result.status).toBe("archived");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("title 门为子串匹配（边界钉子）：「未合入」含「合入」子串当前放行——语义否定识别属裁决 B 排除域，真相源同口径", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      const id = "ok-negative-title";
+      await linkFactArtifactAt(repo, id, { title: "评测工具集沉淀（PR #1378 未合入）" });
+      const result = await uc.archiveResourceForReconciliation({
+        artifactId: id, operatorOtterId: "otter-operator",
+        evidence: "gh pr view 1378 --json state → MERGED",
+      });
+      expect(result.status).toBe("archived");
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("archiveResourceForReconciliation（#1835）", () => {
   const RESOURCE_ID = "cb44aec8-b1a3-4616-bff8-8331bd0d3067"; // 真实资源 ID（issue 案发现场）
   const TARGET_CONVERSATION = "a9260c50-cef6-412e-a0b4-282287a13103"; // 资源所属对话

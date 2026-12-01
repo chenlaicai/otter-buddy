@@ -227,7 +227,7 @@ export class ManageKeyInfo {
       if (!mergeFact.ok) {
         const reasons: Record<string, string> = {
           not_merge_fact: "fact 归档仅限「合入事实」（title 须含「合入」）；非合入事实仍走原对话的 update_artifact_status",
-          no_pr_number: "合入事实无法解析 PR 号（title/content 须含 #N 引用）——无法机械核对，拒绝归档",
+          no_pr_number: "合入事实无法解析 PR 号（title 须含 #N 引用——合入声明所在处；content 提及的号不参与绑定）——无法机械核对，拒绝归档",
           no_terminal_evidence: "合入事实的 evidence 须整体匹配单行严格模板 gh pr view <PR号> --json state → MERGED/CLOSED（全行匹配、单倍空格、终态词大写、全行仅一个 PR 号；自由文本叙述不算 PR 终态证据）",
         };
         throw new DomainError(reasons[mergeFact.reason], "validation");
