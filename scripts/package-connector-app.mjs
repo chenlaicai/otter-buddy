@@ -200,20 +200,48 @@ fi
 exit "$code"
 `;
 
+// Windows 启动器（CRLF——cmd.exe 对 LF-only 的 label/goto 有历史边角 bug）：
+// 语义与 mac 启动器同构（缺文件人话提示 + 暂停；运行后非零退出也暂停给用户读输出）
+const LAUNCHER_WIN = [
+  "@echo off",
+  "rem OtterBuddy 设备端启动器（开发态，未签名）——如被 SmartScreen 拦截，点「仍要运行」。",
+  "setlocal",
+  'cd /d "%~dp0"',
+  'set "NODE_BIN=runtime\\node.exe"',
+  'set "APP_JS=app\\dist\\connector\\main.js"',
+  'if not exist "%NODE_BIN%" goto incomplete',
+  'if not exist "%APP_JS%" goto incomplete',
+  '"%NODE_BIN%" "%APP_JS%" %*',
+  'set "EXITCODE=%ERRORLEVEL%"',
+  'if not "%EXITCODE%"=="0" echo [OtterConnector] 退出码 %EXITCODE%（窗口停留供阅读输出）',
+  'if not "%EXITCODE%"=="0" pause',
+  "exit /b %EXITCODE%",
+  ":incomplete",
+  "echo [OtterConnector] 安装包不完整：缺少 runtime\\node.exe 或 app\\dist。请重新下载完整 zip 并完整解压后再双击。",
+  "pause",
+  "exit /b 1",
+].join("\r\n");
+
 // ── 组装 staging ──
 const staging = path.join(pkgDir, "release", "app-staging");
 rmSync(staging, { recursive: true, force: true });
 mkdirSync(path.join(staging, "runtime"), { recursive: true });
 mkdirSync(path.join(staging, "app"), { recursive: true });
 
-// 启动器
-writeFileSync(path.join(staging, "OtterConnector.command"), LAUNCHER, { mode: 0o755 });
-chmodSync(path.join(staging, "OtterConnector.command"), 0o755);
+// 启动器（平台对应形态；包平台 = 构建机平台，与内嵌 node 一致）
+const isWindows = process.platform === "win32";
+if (isWindows) {
+  writeFileSync(path.join(staging, "OtterConnector.cmd"), LAUNCHER_WIN);
+} else {
+  writeFileSync(path.join(staging, "OtterConnector.command"), LAUNCHER, { mode: 0o755 });
+  chmodSync(path.join(staging, "OtterConnector.command"), 0o755);
+}
 
-// 内嵌 node（realpath：process.execPath 可能是 symlink）
+// 内嵌 node（realpath：process.execPath 可能是 symlink）；win32 需 .exe 后缀（启动器与冒烟都按此名引用）
+const nodeBinName = isWindows ? "node.exe" : "node";
 const nodeSrc = realpathSync(process.execPath);
-cpSync(nodeSrc, path.join(staging, "runtime", "node"));
-chmodSync(path.join(staging, "runtime", "node"), 0o755);
+cpSync(nodeSrc, path.join(staging, "runtime", nodeBinName));
+if (!isWindows) chmodSync(path.join(staging, "runtime", nodeBinName), 0o755);
 
 // connector 产物 + README
 cpSync(path.join(pkgDir, "dist"), path.join(staging, "app", "dist"), { recursive: true });
@@ -230,10 +258,12 @@ console.log(`[package-connector-app] 拷入 ${String(packages.length)} 包（pru
 const smokeHome = mkdtempSync(path.join(os.tmpdir(), "otter-connector-smoke-"));
 let smokeOk = false;
 try {
-  const result = execFileSync(path.join(staging, "runtime", "node"), [path.join(staging, "app", "dist", "connector", "main.js")], {
+  // Windows 上 os.homedir() 先读 USERPROFILE——双写才能真隔离（与 supervisor 的 HOME+USERPROFILE 双覆同规）
+  const homeEnv = isWindows ? { HOME: smokeHome, USERPROFILE: smokeHome } : { HOME: smokeHome };
+  const result = execFileSync(path.join(staging, "runtime", nodeBinName), [path.join(staging, "app", "dist", "connector", "main.js")], {
     encoding: "utf8",
     cwd: staging,
-    env: { ...process.env, HOME: smokeHome },
+    env: { ...process.env, ...homeEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   console.error(`[package-connector-app] 冒烟异常：期望 exit 2，实际 0，输出：${result}`);
@@ -249,20 +279,32 @@ if (!smokeOk) {
   process.exit(1);
 }
 
-// ── zip（系统 zip；构建期依赖，非请求期）──
+// ── zip（构建期依赖：POSIX 用 zip CLI；win32 用 PowerShell Compress-Archive——
+// windows runner 无 zip.exe；Compress-Archive 不保留 unix 权限位，win 包无权限位语义）──
 const releaseDir = path.join(pkgDir, "release");
 const zipPath = path.join(releaseDir, zipName);
 rmSync(zipPath, { force: true });
-const zipBin = process.platform === "win32" ? "zip.exe" : "zip";
-try {
-  execFileSync(zipBin, ["-qr", zipPath, "."], { cwd: staging, stdio: ["ignore", "ignore", "pipe"] });
-} catch {
-  console.error(`[package-connector-app] zip 打包失败：${zipBin} 不可用或执行出错——安装 zip 后重试`);
-  process.exit(1);
+if (isWindows) {
+  try {
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      `Compress-Archive -Path .\\* -DestinationPath '${zipPath.replaceAll("'", "")}' -Force`],
+      { cwd: staging, stdio: ["ignore", "ignore", "pipe"], timeout: 120_000 });
+  } catch {
+    console.error("[package-connector-app] zip 打包失败：PowerShell Compress-Archive 不可用或执行出错");
+    process.exit(1);
+  }
+} else {
+  try {
+    execFileSync("zip", ["-qr", zipPath, "."], { cwd: staging, stdio: ["ignore", "ignore", "pipe"] });
+  } catch {
+    console.error("[package-connector-app] zip 打包失败：zip 不可用或执行出错——安装 zip 后重试");
+    process.exit(1);
+  }
 }
 const hash = createHash("sha256").update(readFileSync(zipPath)).digest("hex");
 writeFileSync(`${zipPath}.sha256`, `hash: ${hash}\n`);
 console.log(`[package-connector-app] ${zipPath}`);
 console.log(`[package-connector-app] sha256 ${hash}`);
-console.log(`[package-connector-app] 设备侧：解压 zip → 双击 OtterConnector.command（首启向导；引导文件 otter-connector-bootstrap.json 放同目录或下载目录可自动带入）`);
-console.log("[package-connector-app] 诚实标注：未签名/未公证（Gatekeeper 首次右键打开）；终端向导式交互，非 .app GUI");
+const launcherHint = isWindows ? "OtterConnector.cmd" : "OtterConnector.command";
+console.log(`[package-connector-app] 设备侧：解压 zip → 双击 ${launcherHint}（首启向导；引导文件 otter-connector-bootstrap.json 放同目录或下载目录可自动带入）`);
+console.log("[package-connector-app] 诚实标注：未签名/未公证（macOS Gatekeeper 首次右键打开 / Windows SmartScreen 视策略放行）；终端向导式交互，非 GUI 应用");

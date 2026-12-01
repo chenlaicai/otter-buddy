@@ -204,6 +204,48 @@ jobs:
       - name: Run guard replay + kill-finder 依赖单测
         run: npx vitest run tests/guard/ tests/frameworks/agent/allowed-service-ports.test.ts
 
+  # Windows connector 平台验证 job——执行底座在真 Windows 的实证面（Mac/Linux 上的
+  # 全绿验不出平台分支）。当前阶段：探针（shell 可用性 + SDK 执行/树杀/身份锚）+ 构建；
+  # 后续逐阶段扩：打包冒烟 → 定向单测 → 协议级 e2e 五拍（见特性文档 windows job 演进节）。
+  windows-connector:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Upgrade npm to match local version
+        run: npm install -g npm@11.17.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      # 探针：shell 探针（Git Bash 在场）+ 基础 exec / 树杀（marker 清点孙进程归零）
+      # / 启动时间身份锚（Ticks 双读一致）/ 存活探测——退出码即闸
+      - name: Run spike probes (shell / SDK exec / tree-kill / identity)
+        run: node scripts/spike-win32-sdk.mjs
+
+      - name: Build connector (tsc + alias + closure gate)
+        run: npx tsc -p tsconfig.connector.json && npx tsc-alias -f -p tsconfig.connector.json && node scripts/check-connector-closure.mjs
+
+      # 平台注入式单测 + 协议级 e2e 四套（in-process 双端 harness，无 bash 宿主依赖；
+      # shell-e2e 走真 SDK spawn——Git Bash 实路径，即平台面的协议级验证）
+      - name: Platform unit tests + connector e2e suites
+        run: npx vitest run tests/connector/orphan-watch.test.ts tests/frameworks/execution/process-identity.test.ts tests/frameworks/execution/hub-connector-supervisor.test.ts tests/frameworks/execution/connector-execution-e2e.test.ts tests/frameworks/execution/connector-shell-e2e.test.ts tests/frameworks/execution/connector-file-e2e.test.ts tests/frameworks/execution/connector-ws-gateway.test.ts
+
+      # 打包（windows 分支：.cmd 启动器 + PowerShell Compress-Archive + 内嵌 node 冒烟）
+      - name: Package connector app (windows branch)
+        run: node scripts/package-connector-app.mjs
+
   # SPA e2e 冒烟闸门——四轮对抗循环三次实证「静态检查绿 ≠ 运行时没崩」
   # （TS 编译过但设置页白屏 断言改了但恒假），真机验证必须进 CI 拦合入。
   # 流水线与本地完全同构：scripts/e2e-server.sh run（起服务→playwright→停服务，trap 始终清理）。

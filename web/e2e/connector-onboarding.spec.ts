@@ -20,14 +20,19 @@ test('设置页 Web 添加设备：登录签发、公开核销、CLI 下载与�
   await expect(machineSettings).toBeVisible()
   await expect(onboarding).toBeVisible()
   await expect(onboarding.getByText(/开发态：需要 Node\.js 22\+、npm 和命令行/)).toBeVisible()
-  await expect(onboarding.getByText(/开发态未签名：首次打开可能被 macOS 拦截/)).toBeVisible()
+  await expect(onboarding.getByText(/开发态未签名：首次打开可能被 macOS（右键「打开」放行）或 Windows SmartScreen（视策略）拦截/)).toBeVisible()
   await page.getByTestId('download-connector').scrollIntoViewIfNeeded()
   const downloadRect = await page.getByTestId('download-connector').boundingBox()
   expect(downloadRect).not.toBeNull()
   expect(downloadRect!.y).toBeGreaterThanOrEqual(0)
   expect(downloadRect!.y + downloadRect!.height).toBeLessThanOrEqual(900)
-  await page.getByTestId('download-connector-app').scrollIntoViewIfNeeded()
-  const appDownloadRect = await page.getByTestId('download-connector-app').boundingBox()
+  // 按平台下载路由落地后，安装包下载入口两形态互斥：manifest 可得 → 按平台按钮（…-app-<platform>）；
+  // manifest 不可得（CI e2e 无 release 包）→ 回落单按钮（…-app）。e2e 环境两种部署均单元素
+  // （CI 空 release 目录 / 本地仅 hub 平台包），.or() 兼容定位（特性文档实现进展节：下载路由）
+  const appDownloadButton = page.getByTestId('download-connector-app')
+    .or(page.getByTestId(/^download-connector-app-[a-z]+$/))
+  await appDownloadButton.scrollIntoViewIfNeeded()
+  const appDownloadRect = await appDownloadButton.boundingBox()
   expect(appDownloadRect).not.toBeNull()
   expect(appDownloadRect!.y).toBeGreaterThanOrEqual(0)
   expect(appDownloadRect!.y + appDownloadRect!.height).toBeLessThanOrEqual(900)
@@ -46,7 +51,7 @@ test('设置页 Web 添加设备：登录签发、公开核销、CLI 下载与�
 
   // 可执行安装包下载（登录态；字节/hash/版本头可核）
   const appDownloadEvent = page.waitForEvent('download')
-  await page.getByTestId('download-connector-app').click()
+  await appDownloadButton.click()
   const appDownload = await appDownloadEvent
   expect(appDownload.suggestedFilename()).toMatch(/^otter-connector-.+\.zip$/)
   const appDownloadedPath = await appDownload.path()
