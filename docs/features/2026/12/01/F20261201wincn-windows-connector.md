@@ -189,11 +189,11 @@ PlatformProcessOps {
 
 | 项 | 结论 | 证据（CI job windows-connector，run 46599161157） |
 |---|---|---|
-| S2 | windows-latest 预装 Git Bash 5.3.15（C:\Program Files\Git\bin\bash.exe），可执行 | PASS S-shell.present / S-shell.exec |
-| S1-exec | SDK NodeExecutionEnv 在 Windows 正常解析 shell 并执行 bash -c 链 | PASS B1.exec-basic（exit=0） |
-| S1-tree | cleanup 树杀完整：bash + node 孙进程全灭（marker 2→0，cleanup+settle≈2s） | PASS B2.tree-kill（首轮探针自匹配 bug 修正后取证） |
-| S1-identity | PowerShell StartTime.Ticks 双读一致、纯数字——win32 readProcessStart 数据源可用 | PASS B3.identity-ticks |
-| S1-ppid | kill(ppid, 0) 存活探测语义可用（孤儿 watch 第二臂） | PASS B4.ppid-alive-probe |
+| S2 | windows-latest 预装 Git Bash 5.3.15（C:\Program Files\Git\bin\bash.exe），可执行 | PASS probe-shell-present / probe-shell-exec |
+| S1-exec | SDK NodeExecutionEnv 在 Windows 正常解析 shell 并执行 bash -c 链 | PASS probe-exec-basic（exit=0） |
+| S1-tree | cleanup 树杀完整：bash + node 孙进程全灭（marker 2→0，cleanup+settle≈2s） | PASS probe-tree-kill（首轮探针自匹配 bug 修正后取证） |
+| S1-identity | PowerShell StartTime.Ticks 双读一致、纯数字——win32 readProcessStart 数据源可用 | PASS probe-identity-ticks |
+| S1-ppid | kill(ppid, 0) 存活探测语义可用（孤儿 watch 第二臂） | PASS probe-ppid-alive |
 
 探针工程教训（两轮实录，供后续 CI 探针引以为鉴）：①Win32_Process 命令行清点会命中查询进程自身（其命令行含 marker 字符串）——查询必须排除自身（$PID）；②CIM 冷启动可挂——spawnSync 必须带超时；③异步段必须带看门狗（首轮 cleanup 挂死致未设防的 top-level await 拖死探针，轻量探针前置才保住已得结论）。
 

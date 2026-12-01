@@ -229,8 +229,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # 探针：S-shell（Git Bash 在场）+ B1 基础 exec / B2 树杀（marker 清点孙进程归零）
-      # / B3 启动时间身份锚（Ticks 双读一致）/ B4 存活探测——退出码即闸
+      # 探针：shell 探针（Git Bash 在场）+ 基础 exec / 树杀（marker 清点孙进程归零）
+      # / 启动时间身份锚（Ticks 双读一致）/ 存活探测——退出码即闸
       - name: Run spike probes (shell / SDK exec / tree-kill / identity)
         run: node scripts/spike-win32-sdk.mjs
 
