@@ -108,6 +108,9 @@ async function makeHarness(devices: Device[] = []): Promise<Harness> {
     connectorEntry: "/dist/src/connector/main.js",
     homeDir,
     workspaceRoot: "/data",
+    // 显式锁 POSIX 分支：本文件既有用例断言的是 SIGTERM 链（macOS 生产形态）——
+    // 不锁的话在 windows runner 上默认走 win32 IPC 分支，断言必然反转
+    platform: "darwin" as NodeJS.Platform,
     deviceName: "hub-test",
     logger: {
       info: () => {},
