@@ -93,6 +93,10 @@ export class HubConnectorSupervisor {
       failureThreshold: options.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD,
       ...options,
     };
+    // HOME 会被子进程继承（含 bash 动作——cwd 在各对话工作区），相对路径随 cwd 漂移
+    // （2026-12-01 实证：gh 在沙箱 HOME 下找不到凭据，多对话 GitHub 例行任务全瘫），
+    // 一律 normalize 为绝对路径——身份/锁/台账物理位置不变（同一解析终点）。
+    this.opts.homeDir = path.resolve(options.homeDir);
     this.backoffMs = this.opts.backoffBaseMs;
   }
 
