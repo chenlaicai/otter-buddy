@@ -196,7 +196,7 @@ export interface OtterToolClient {
    * 海獭应传 worktree 绝对路径，否则默认扫主仓根扫不到刚写的文档。
    */
   docs: {
-    sync(rootDir?: string): Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number }>;
+    sync(rootDir?: string): Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number; errorDetails: Array<{ file: string; error: string }> }>;
   };
   /**
    * 派工台账工具（数据源切 dispatch_records 正式表）。

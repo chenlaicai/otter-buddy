@@ -149,7 +149,7 @@ export function buildOtterToolClient(
   uc: UseCases,
   deps?: {
     /** 审视二轮：文档同步（sync_docs 工具）。由 app.ts 装配时注入。 */
-    syncDocs?: (rootDir?: string) => Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number }>;
+    syncDocs?: (rootDir?: string) => Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number; errorDetails: Array<{ file: string; error: string }> }>;
     /** 派工台账正式表 repo（dispatch client 数据源） */
     dispatchRepo?: DispatchRecordRepository;
     /** 统一交接入口（restart_otter 工具重启别人走统一管线）。
@@ -304,6 +304,7 @@ export function buildOtterToolClient(
         syncInFlight = true;
         try {
           return await deps.syncDocs(rootDir);
+          // errors 计数兼容保留，errorDetails 携文件级明细（#2019）——不再折叠丢弃
         } finally {
           syncInFlight = false;
         }

@@ -464,7 +464,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // 显式传非主仓 rootDir（worktree）时归档自动禁用
       // （canonical 守卫，防 worktree 部分检出误归档主仓文档→归档-复活振荡重灌）
       const r = await syncDocuments(repos, memoryIndex, logger, rootDir ?? options.rootDir ?? process.cwd(), { canonicalRootDir: appRootDir });
-      return { synced: r.synced, updated: r.updated, skipped: r.skipped, archived: r.archived, errors: r.errors.length };
+      return { synced: r.synced, updated: r.updated, skipped: r.skipped, archived: r.archived, errors: r.errors.length, errorDetails: r.errors };
     },
     /** dispatch 工具指向派工台账正式表 */
     dispatchRepo: repos.dispatchRecord,

@@ -18,7 +18,7 @@ describe("buildOtterToolClient syncDocs 接线（F20260813mren 审视三轮 #11�
   it("有 deps.syncDocs 时透传调用", async () => {
     // 不断言调用参数（绑定实现细节）——让 mock 把 rootDir 编进返回值，断言返回值即验证透传
     const syncDocs = vi.fn(async (rootDir?: string) => ({
-      synced: rootDir === "/some/root" ? 1 : 0, updated: 0, skipped: 0, archived: 0, errors: 0,
+      synced: rootDir === "/some/root" ? 1 : 0, updated: 0, skipped: 0, archived: 0, errors: 0, errorDetails: [],
     }));
     const client = buildOtterToolClient(minimalUseCases(), { syncDocs });
     const result = await client.docs.sync("/some/root");
@@ -35,7 +35,7 @@ describe("buildOtterToolClient syncDocs 接线（F20260813mren 审视三轮 #11�
     const gate = new Promise<void>(r => { release = r; });
     const syncDocs = vi.fn(async () => {
       await gate;
-      return { synced: 0, updated: 0, skipped: 0, archived: 0, errors: 0 };
+      return { synced: 0, updated: 0, skipped: 0, archived: 0, errors: 0, errorDetails: [] };
     });
     const client = buildOtterToolClient(minimalUseCases(), { syncDocs });
 
@@ -43,6 +43,18 @@ describe("buildOtterToolClient syncDocs 接线（F20260813mren 审视三轮 #11�
     await expect(client.docs.sync()).rejects.toThrow("同步进行中");
     release();
     await first;
+  });
+
+  it("errorDetails 文件级明细透传到工具面（#2019：不再折叠丢弃）", async () => {
+    const errorDetails = [{ file: "docs/features/2026/12/01/F20261201syerr-x.md", error: "frontmatter 解析失败：缺 id 字段" }];
+    const syncDocs = vi.fn(async () => ({
+      synced: 0, updated: 0, skipped: 0, archived: 0, errors: 1, errorDetails,
+    }));
+    const client = buildOtterToolClient(minimalUseCases(), { syncDocs });
+    const result = await client.docs.sync("/some/root");
+    // errors 计数兼容保留 + 明细原样穿透（工具层 JSON.stringify 直接带出）
+    expect(result.errors).toBe(1);
+    expect(result.errorDetails).toEqual(errorDetails);
   });
 });
 
