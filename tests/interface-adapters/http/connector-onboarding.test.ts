@@ -35,6 +35,7 @@ function buildTestApp(
   appArtifact: ConnectorArtifact,
   logger: ReturnType<typeof testLogger>,
   now: () => number,
+  appArtifacts: ConnectorArtifact[] = [],
 ): Hono {
   const controllers = { inbound: {} } as unknown as Controllers;
   return createRouter(controllers, logger as never, {
@@ -44,16 +45,18 @@ function buildTestApp(
       artifact,
       logger as never,
       repo,
-      appArtifact,
+      { hub: appArtifact, platforms: appArtifacts },
     ),
   });
 }
 
 const packageBytes = new TextEncoder().encode("connector-cli-package-fixture");
 const appPackageBytes = new TextEncoder().encode("connector-app-package-fixture");
+const winPackageBytes = new TextEncoder().encode("connector-app-package-windows-fixture");
 
-/** fixture：CLI tarball 与 app zip 产物文件落临时目录（版本固定 0.1.0） */
-async function writeFixtureArtifacts(tempDir: string): Promise<{ artifact: ConnectorArtifact; appArtifact: ConnectorArtifact }> {
+/** fixture：CLI tarball 与 app zip 产物文件落临时目录（版本固定 0.1.0）；
+ *  多平台清单 fixture：macos（hub 自有）+ windows 两个 zip 落同一 release 目录 */
+async function writeFixtureArtifacts(tempDir: string): Promise<{ artifact: ConnectorArtifact; appArtifact: ConnectorArtifact; appArtifacts: ConnectorArtifact[] }> {
   const artifact: ConnectorArtifact = {
     filePath: path.join(tempDir, "otter-buddy-connector-0.1.0.tgz"),
     fileName: "otter-buddy-connector-0.1.0.tgz",
@@ -66,7 +69,13 @@ async function writeFixtureArtifacts(tempDir: string): Promise<{ artifact: Conne
     version: "0.1.0",
   };
   await writeFile(appArtifact.filePath, appPackageBytes);
-  return { artifact, appArtifact };
+  const winArtifact: ConnectorArtifact = {
+    filePath: path.join(tempDir, "otter-connector-windows-x64-0.1.0.zip"),
+    fileName: "otter-connector-windows-x64-0.1.0.zip",
+    version: "0.1.0",
+  };
+  await writeFile(winArtifact.filePath, winPackageBytes);
+  return { artifact, appArtifact, appArtifacts: [appArtifact, winArtifact] };
 }
 
 describe("connector Web 接入：签发、核销与 CLI 下载", () => {
@@ -77,6 +86,7 @@ describe("connector Web 接入：签发、核销与 CLI 下载", () => {
   let tempDir: string;
   let artifact: ConnectorArtifact;
   let appArtifact: ConnectorArtifact;
+  let appArtifacts: ConnectorArtifact[];
   let issuedAtMs: number;
 
   beforeEach(async () => {
@@ -84,9 +94,9 @@ describe("connector Web 接入：签发、核销与 CLI 下载", () => {
     repo = new SqliteConnectorRegistryRepository(db);
     logger = testLogger();
     tempDir = await mkdtemp(path.join(tmpdir(), "connector-onboarding-"));
-    ({ artifact, appArtifact } = await writeFixtureArtifacts(tempDir));
+    ({ artifact, appArtifact, appArtifacts } = await writeFixtureArtifacts(tempDir));
     issuedAtMs = Date.now();
-    app = buildTestApp(repo, artifact, appArtifact, logger, () => issuedAtMs);
+    app = buildTestApp(repo, artifact, appArtifact, logger, () => issuedAtMs, appArtifacts);
   });
 
   afterEach(async () => {
@@ -309,5 +319,48 @@ describe("connector Web 接入：签发、核销与 CLI 下载", () => {
       gateway.dispose();
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
+  });
+});
+
+describe("connector 多平台下载（U1=b：设备按平台下载）", () => {
+  let app: Hono;
+  let logger: ReturnType<typeof testLogger>;
+  let tempDir: string;
+
+  beforeEach(async () => {
+    const db = createTestDb();
+    const repo = new SqliteConnectorRegistryRepository(db);
+    logger = testLogger();
+    tempDir = await mkdtemp(path.join(tmpdir(), "connector-onboarding-multi-"));
+    const { appArtifact, appArtifacts } = await writeFixtureArtifacts(tempDir);
+    app = buildTestApp(repo, appArtifact, appArtifact, logger, () => Date.now(), appArtifacts);
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("多平台清单：manifest 罗列 release 目录扫到的平台；匿名 401", async () => {
+    expect((await app.request("/api/connector/download/app/platforms")).status).toBe(401);
+    const res = await app.request("/api/connector/download/app/platforms", { headers: USER });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { platforms: Array<{ platform: string; fileName: string; version: string }> };
+    expect(body.platforms.map(p => p.platform).sort()).toEqual(["macos", "windows"]);
+    expect(body.platforms.every(p => p.version === "0.1.0")).toBe(true);
+  });
+
+  it("按平台下载：windows 参数 → windows 包字节与文件名；白名单外 400；白名单内缺包 503", async () => {
+    const win = await app.request("/api/connector/download/app?platform=windows", { headers: USER });
+    expect(win.status).toBe(200);
+    expect(new Uint8Array(await win.arrayBuffer())).toEqual(winPackageBytes);
+    expect(win.headers.get("Content-Disposition")).toContain("otter-connector-windows-x64-0.1.0.zip");
+
+    const bad = await app.request("/api/connector/download/app?platform=android", { headers: USER });
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toMatchObject({ code: "invalid_platform" });
+
+    const missing = await app.request("/api/connector/download/app?platform=linux", { headers: USER });
+    expect(missing.status).toBe(503);
+    expect(await missing.json()).toMatchObject({ code: "connector_app_package_missing", platform: "linux" });
   });
 });

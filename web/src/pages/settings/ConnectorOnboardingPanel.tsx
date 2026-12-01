@@ -1,10 +1,18 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Check, Copy, Download, MonitorSmartphone, Plus, Terminal } from 'lucide-react'
 
 interface IssuedCode {
   code: string
   expiresAt: string
 }
+
+interface AppPlatformEntry {
+  platform: string
+  fileName: string
+  version: string
+}
+
+const PLATFORM_LABELS: Record<string, string> = { macos: 'macOS 版', windows: 'Windows 版', linux: 'Linux 版' }
 
 async function responseError(res: Response, fallback: string): Promise<string> {
   if (res.status === 401) return '登录已过期，请刷新页面重新登录（HTTP 401）'
@@ -21,6 +29,16 @@ export function ConnectorOnboardingPanel() {
   const [downloaded, setDownloaded] = useState(false)
   const [appDownloading, setAppDownloading] = useState(false)
   const [appDownloaded, setAppDownloaded] = useState(false)
+  // 多平台清单（U1=b：设备按平台下载）；拿不到 → 空清单回落单按钮（hub 自有平台包）
+  const [appPlatforms, setAppPlatforms] = useState<AppPlatformEntry[]>([])
+  useEffect(() => {
+    // Promise.resolve 包一层：fetch 实现异常（如测试桩返回 undefined）也走 catch 回落，不炸渲染
+    Promise.resolve()
+      .then(() => fetch('/api/connector/download/app/platforms', { credentials: 'same-origin' }))
+      .then(res => res.ok ? res.json() : Promise.reject(new Error(`HTTP ${String(res.status)}`)))
+      .then((body: { platforms?: AppPlatformEntry[] }) => setAppPlatforms(body.platforms ?? []))
+      .catch(() => { /* manifest 不可得：回落单按钮，不打扰 */ })
+  }, [])
   const [bootstrapDownloading, setBootstrapDownloading] = useState(false)
   const [bootstrapDownloaded, setBootstrapDownloaded] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -63,16 +81,22 @@ export function ConnectorOnboardingPanel() {
     URL.revokeObjectURL(url)
   }
 
-  async function downloadAppPackage() {
+  async function downloadAppPackage(platform?: string) {
     if (appDownloading) return
     setAppDownloading(true)
     setAppDownloaded(false)
     setError(null)
     try {
-      const res = await fetch('/api/connector/download/app', { credentials: 'same-origin' })
+      const url = platform === undefined
+        ? '/api/connector/download/app'
+        : `/api/connector/download/app?platform=${encodeURIComponent(platform)}`
+      const res = await fetch(url, { credentials: 'same-origin' })
       if (!res.ok) throw new Error(await responseError(res, '安装包下载失败'))
       const version = res.headers.get('X-Otter-Connector-Version')
-      await saveBlobDownload(res, `otter-connector-${version ?? 'unknown'}.zip`)
+      const fallbackName = platform === 'windows'
+        ? `otter-connector-windows-${version ?? 'unknown'}.zip`
+        : `otter-connector-${version ?? 'unknown'}.zip`
+      await saveBlobDownload(res, fallbackName)
       setAppDownloaded(true)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -155,25 +179,38 @@ export function ConnectorOnboardingPanel() {
 
       <div data-testid="app-package-section" className="space-y-2">
         <div className="flex items-center gap-1.5 text-[11px] font-semibold text-stone-700">
-          <MonitorSmartphone size={13} className="text-otter-600" />macOS 安装包（双击启动）
+          <MonitorSmartphone size={13} className="text-otter-600" />{appPlatforms.length > 0 ? '安装包（按平台下载，双击启动）' : 'macOS 安装包（双击启动）'}
         </div>
         <div className="rounded-lg bg-amber-400/10 px-2.5 py-2 text-[10px] leading-relaxed text-amber-700">
-          开发态未签名：首次打开可能被 macOS 拦截，请右键选「打开」或在系统设置放行；内嵌 Node 运行时，目标电脑无需安装 Node/npm。终端向导式交互，不是 .app 图形界面。
+          开发态未签名：首次打开可能被 macOS（右键「打开」放行）或 Windows SmartScreen（视策略）拦截；内嵌 Node 运行时，目标电脑无需安装 Node/npm。终端向导式交互，不是图形界面应用。
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="download-connector-app"
-            onClick={() => void downloadAppPackage()}
-            disabled={appDownloading}
-            className="px-2.5 py-1.5 text-[11px] rounded-lg glass-card text-stone-600 hover:bg-white/50 flex items-center gap-1.5 disabled:opacity-50"
-          >
-            <Download size={13} />{appDownloading ? '下载中…' : '下载安装包（zip）'}
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {appPlatforms.length > 0 ? appPlatforms.map(entry => (
+            <button
+              key={entry.platform}
+              type="button"
+              data-testid={`download-connector-app-${entry.platform}`}
+              onClick={() => void downloadAppPackage(entry.platform)}
+              disabled={appDownloading}
+              className="px-2.5 py-1.5 text-[11px] rounded-lg glass-card text-stone-600 hover:bg-white/50 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Download size={13} />{appDownloading ? '下载中…' : `下载 ${PLATFORM_LABELS[entry.platform] ?? `${entry.platform} 版`}（zip）`}
+            </button>
+          )) : (
+            <button
+              type="button"
+              data-testid="download-connector-app"
+              onClick={() => void downloadAppPackage()}
+              disabled={appDownloading}
+              className="px-2.5 py-1.5 text-[11px] rounded-lg glass-card text-stone-600 hover:bg-white/50 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Download size={13} />{appDownloading ? '下载中…' : '下载安装包（zip）'}
+            </button>
+          )}
           {appDownloaded && <span className="text-[10px] text-teal-600 flex items-center gap-1"><Check size={12} />已下载</span>}
         </div>
         <p className="text-[10px] text-stone-400">
-          步骤：下载 zip 并解压 → 双击 <code>OtterConnector.command</code> → 向导输入中枢地址与配对码（配对码可下载引导文件自动带入）→ 输入设备名完成配对并常驻。之后双击同一启动器即自动重连。
+          步骤：下载 zip 并解压 → 双击启动器（macOS：OtterConnector.command；Windows：OtterConnector.cmd）→ 向导输入中枢地址与配对码（配对码可下载引导文件自动带入）→ 输入设备名完成配对并常驻。之后双击同一启动器即自动重连。
         </p>
         {issued && (
           <div className="flex items-center gap-2">

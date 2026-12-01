@@ -201,7 +201,9 @@ PlatformProcessOps {
 
 - **平台语义层已落地**：process-identity.ts 平台化（readProcessStart 双实现 + killProcessGroup 状态对齐 signaled/process_not_found/signal_failed）+ orphan-watch 三重判定 + supervisor IPC 优雅停机 + 台账 win32 unsupported_platform 分支退役；本域 176 例全绿（POSIX 零回归 + win32 分支注入式单测，macOS 上可测 win32 路径）。
 - **适配层落点调整（设计面记录）**：平台操作落 `src/frameworks/execution/process-identity.ts` 而非方案原拟的 `src/connector/platform/`——分层约束：台账在 frameworks/execution 域不能反向依赖 connector，两个消费点（台账回收/孤儿 watch）共用同一实现，connector 正向引入方向不变。落点属 L1 自治（方向与 D1 语义一致）。
-- 待做：打包 windows 分支（D3）→ e2e 五拍进 CI（D2）→ hub 多平台下载路由（T5-b，U1=b 已定稿）。
+- **D3 打包已落地**（commit d3dcf803a）：OtterConnector.cmd 启动器（CRLF）+ 内嵌 node.exe 平台后缀 + 冒烟 HOME+USERPROFILE 双覆（Windows os.homedir() 先读 USERPROFILE，单写 HOME 隔离不住——与 supervisor 同规）+ zip 平台分支（PowerShell Compress-Archive）。真 runner 出包：`otter-connector-windows-x64-0.1.0.zip` sha256 `d44fc8a0adaa3666…`（CI run 46603081945 windows job）；mac 路径零回归本机实证。
+- **D2 windows 验证形态（落地时简化并如实记录）**：协议级验证复用既有四套 in-process e2e（execution/shell/file/ws-gateway——双端 harness 无 bash 宿主依赖，shell-e2e 走真 SDK spawn 即平台面验证）纳入 windows job vitest 步骤；「打包产物 --pair 对真 hub 的五拍」属产品形态全链，runner 上无法驱动对话动作（无 LLM）且跨机网络/真实配对属真机形态——划入多入口补验阶段的真机欠账清单（与 R5 同清单），不在 CI 伪造。
+- **T5-b 下载路由已落地**（U1=b 定稿执行）：ConnectorOnboardingController 增多平台清单（appArtifacts，boot 时扫 release 目录 otter-connector-*.zip，扫描失败降级为 hub 自有平台单包）+ downloadApp 按 ?platform= 路由（白名单外 400 / 白名单内缺包 503 fail-closed，与既有缺包同码）+ GET /api/connector/download/app/platforms manifest；web 添加设备页按 manifest 渲染「下载 macOS 版 / 下载 Windows 版」（manifest 不可得回落单按钮兜底）。controller 11 例 + web 面板 9 例全绿。
 
 ## 验证
 

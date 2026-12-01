@@ -237,10 +237,10 @@ jobs:
       - name: Build connector (tsc + alias + closure gate)
         run: npx tsc -p tsconfig.connector.json && npx tsc-alias -f -p tsconfig.connector.json && node scripts/check-connector-closure.mjs
 
-      # 平台注入式单测（无真实 POSIX 进程/路径依赖，Windows 可跑）：
-      # 身份令牌/组杀（win32 分支 runner 注入）、孤儿 watch 三重判定、supervisor IPC 停机
-      - name: Platform-injection unit tests
-        run: npx vitest run tests/connector/orphan-watch.test.ts tests/frameworks/execution/process-identity.test.ts tests/frameworks/execution/hub-connector-supervisor.test.ts
+      # 平台注入式单测 + 协议级 e2e 四套（in-process 双端 harness，无 bash 宿主依赖；
+      # shell-e2e 走真 SDK spawn——Git Bash 实路径，即平台面的协议级验证）
+      - name: Platform unit tests + connector e2e suites
+        run: npx vitest run tests/connector/orphan-watch.test.ts tests/frameworks/execution/process-identity.test.ts tests/frameworks/execution/hub-connector-supervisor.test.ts tests/frameworks/execution/connector-execution-e2e.test.ts tests/frameworks/execution/connector-shell-e2e.test.ts tests/frameworks/execution/connector-file-e2e.test.ts tests/frameworks/execution/connector-ws-gateway.test.ts
 
       # 打包（windows 分支：.cmd 启动器 + PowerShell Compress-Archive + 内嵌 node 冒烟）
       - name: Package connector app (windows branch)

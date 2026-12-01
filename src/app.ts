@@ -810,6 +810,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const connectorAppPlatform = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
   const connectorAppArchLabel = process.platform === "darwin" ? "universal" : process.arch;
   const connectorAppFileName = `otter-connector-${connectorAppPlatform}-${connectorAppArchLabel}-${connectorCliVersion}.zip`;
+  // 多平台清单（U1=b：设备按平台下载；部署面往 release 目录放其他平台的 zip 即可被扫到；
+  // 扫描失败/目录缺失 → 只降级为 hub 自有平台单包，不影响既有下载路径）
+  let connectorAppArtifacts: Array<{ filePath: string; fileName: string; version: string }> = [];
+  try {
+    const releaseDir = path.join(connectorPackageRoot, "packages", "connector", "release");
+    connectorAppArtifacts = fs.readdirSync(releaseDir)
+      .filter(f => /^otter-connector-(macos|windows|linux)-[a-z0-9]+-[\d.]+\.zip$/.test(f))
+      .map(f => ({ filePath: path.join(releaseDir, f), fileName: f, version: connectorCliVersion }));
+  } catch {
+    logger.warn?.("connector app release dir scan failed — multi-platform download degraded to hub-platform only", {});
+  }
   const remoteActionRegistry = new SqliteRemoteActionRegistry(db); // 登记落点 + 摘要数据源
   const hubBootEpoch = Date.now(); // actionId 前缀纪元（跨重启防碰撞）
   // Origin 白名单：OTTER_WS_ALLOWED_ORIGINS 逗号分隔 exact match；未配置=空
@@ -947,11 +958,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         },
         logger,
         connectorRepo,
-        {
-          filePath: path.join(connectorPackageRoot, "packages", "connector", "release", connectorAppFileName),
-          fileName: connectorAppFileName,
-          version: connectorCliVersion,
-        },
+        { hub: { filePath: path.join(connectorPackageRoot, "packages", "connector", "release", connectorAppFileName), fileName: connectorAppFileName, version: connectorCliVersion }, platforms: connectorAppArtifacts },
       ),
     },
   );
