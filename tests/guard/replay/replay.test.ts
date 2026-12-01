@@ -273,6 +273,31 @@ describe("guard 回放·检视初轮修复回归钉（S1/S2/S5/S7/③）", () =>
   it("复制 fd 非凭证目标放行", () => {
     expect(judge('echo x >&2')).toBe("allow");
   });
+  // 词尾粘连写凭证（数字/非数字粘连 + 重定向操作符族——收窄方案词法歧义固有残余的 fail-open 修复）
+  it("词尾数字粘连 stdout 写凭证仍拦", () => {
+    expect(judge('head -c2> ~/.ssh/config')).toBe("block");
+  });
+  it("词尾非数字粘连 stdout 写凭证仍拦", () => {
+    expect(judge('echo secret> ~/.ssh/config')).toBe("block");
+  });
+  it("词尾数字粘连追加写凭证仍拦", () => {
+    expect(judge('head -c2>> ~/.ssh/config')).toBe("block");
+  });
+  it("词尾非数字粘连追加写凭证仍拦", () => {
+    expect(judge('echo secret>> ~/.gnupg/gpg.conf')).toBe("block");
+  });
+  it("词尾粘连 noclobber 写凭证仍拦", () => {
+    expect(judge('head -c2>| ~/.ssh/config')).toBe("block");
+  });
+  it("词尾数字粘连非凭证目标放行（不扩误拦）", () => {
+    expect(judge('head -c2> /tmp/x')).toBe("allow");
+  });
+  it("词尾非数字粘连非凭证目标放行", () => {
+    expect(judge('echo secret> /tmp/x')).toBe("allow");
+  });
+  it("词尾粘连 /dev/null 放行", () => {
+    expect(judge('head -c2> /dev/null')).toBe("allow");
+  });
 });
 
 describe("guard 回放·pgrep 查询/数据流分离 + xargs 带参旗标跳参（F20261126pgrep）", () => {
