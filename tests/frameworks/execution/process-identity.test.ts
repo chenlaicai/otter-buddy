@@ -65,12 +65,13 @@ describe("killProcessGroup", () => {
 
   it("POSIX：killFn 收到 -pid（组语义）；ESRCH → process_not_found；其他 throw → signal_failed", () => {
     const killed: Array<number> = [];
-    const ok = killProcessGroup(4242, { killFn: (pid) => { killed.push(pid); } });
+    // platform 显式注入：不锁的话在 windows runner 上默认走 win32 分支（taskkill 真实执行）
+    const ok = killProcessGroup(4242, { platform: "linux" as NodeJS.Platform, killFn: (pid) => { killed.push(pid); } });
     expect(ok).toEqual({ status: "signaled" });
     expect(killed).toEqual([-4242]); // 负 pid = 进程组
-    const esrch = killProcessGroup(4242, { killFn: () => { throw Object.assign(new Error("no process"), { code: "ESRCH" }); } });
+    const esrch = killProcessGroup(4242, { platform: "linux" as NodeJS.Platform, killFn: () => { throw Object.assign(new Error("no process"), { code: "ESRCH" }); } });
     expect(esrch).toEqual({ status: "process_not_found" });
-    const denied = killProcessGroup(4242, { killFn: () => { throw Object.assign(new Error("denied"), { code: "EPERM" }); } });
+    const denied = killProcessGroup(4242, { platform: "linux" as NodeJS.Platform, killFn: () => { throw Object.assign(new Error("denied"), { code: "EPERM" }); } });
     expect(denied.status).toBe("signal_failed");
     expect(denied.error).toBe("denied");
   });
