@@ -63,44 +63,62 @@ describe("D1 质量成本（搭档裁决：保留原锚点，37.9% 红是 harnes
 
 describe("D2 架构稳定（搭档裁决：bugfix 返工率公式）", () => {
   it("reworkRate=0 无返工 = 100", () => {
-    expect(scoreD2(0, false)).toBe(100);
+    expect(scoreD2(0, 0)).toBe(100);
   });
   it("reworkRate=0.10 返工率 10% → 75（绿边界——10 个修复 1 个返工）", () => {
-    expect(scoreD2(0.10, false)).toBeCloseTo(75, 5);
+    expect(scoreD2(0.10, 0)).toBeCloseTo(75, 5);
   });
   it("reworkRate=0.20 返工率 20% → 50（黄边界——5 个修复 1 个返工）", () => {
-    expect(scoreD2(0.20, false)).toBeCloseTo(50, 5);
+    expect(scoreD2(0.20, 0)).toBeCloseTo(50, 5);
   });
   it("reworkRate=0.278 实测返工率 27.8% → 30.5（红——457 文件中 127 个返工）", () => {
-    expect(scoreD2(0.278, false)).toBeCloseTo(30.5, 0);
+    expect(scoreD2(0.278, 0)).toBeCloseTo(30.5, 0);
   });
   it("reworkRate=0.40 返工率 40% → 0（红——近半修复在返工，clamp）", () => {
-    expect(scoreD2(0.40, false)).toBe(0);
+    expect(scoreD2(0.40, 0)).toBe(0);
   });
   it("reworkRate>0.40 clamp 在 0", () => {
-    expect(scoreD2(0.80, false)).toBe(0);
+    expect(scoreD2(0.80, 0)).toBe(0);
   });
   it("失衡再扣 20", () => {
-    expect(scoreD2(0, true)).toBe(80);
+    expect(scoreD2(0, 20)).toBe(80);
   });
   it("reworkRate=0.20 + 失衡：100 - 50 - 20 = 30", () => {
-    expect(scoreD2(0.20, true)).toBeCloseTo(30, 5);
+    expect(scoreD2(0.20, 20)).toBeCloseTo(30, 5);
   });
-  it("bugfix:feature ≥2 判失衡（与信号引擎同口径）", () => {
+  it("bugfix:feature 2.5 重度失衡罚满 20（封顶锚点与原布尔全额等值，#2021 连续化）", () => {
     const r = computeHealthScore({
       ...BASE_INPUT,
-      changeTypes: { BugFix: 40, "New Feature": 20 },
+      changeTypes: { BugFix: 50, "New Feature": 20 },
     });
     const d2 = r.dimensions.find(d => d.dimension === "D2")!;
-    expect(d2.score).toBe(80); // 0 hotspot + imbalance -20
+    expect(d2.score).toBe(80); // 0 hotspot + imbalance -20（2.5 封顶）
+    expect(d2.attribution).toContain("2.50 失衡（−20.0 分）");
+  });
+  it("bugfix:feature 压线 2.0 仅线性微罚不成阶跃（#2021 现场：布尔版单日 ±20 破带）", () => {
+    const r = computeHealthScore({
+      ...BASE_INPUT,
+      changeTypes: { BugFix: 40, "New Feature": 20 }, // ratio=2.0 → penalty=0
+    });
+    const d2 = r.dimensions.find(d => d.dimension === "D2")!;
+    expect(d2.score).toBe(100);
+  });
+  it("bugfix:feature 轻度失衡 2.2 → 扣 8（线性爬升中点附近）", () => {
+    const r = computeHealthScore({
+      ...BASE_INPUT,
+      changeTypes: { BugFix: 44, "New Feature": 20 }, // 2.2 → (0.2)*40=8
+    });
+    const d2 = r.dimensions.find(d => d.dimension === "D2")!;
+    expect(d2.score).toBe(92);
+    expect(d2.attribution).toContain("2.20 失衡（−8.0 分）");
   });
   it("生产量级：60天窗口 457 bugfix 文件/127 返工 → reworkRate=0.278，D2≈30（S5 防玩具值掩盖）", () => {
     // 实测 2026-09-20：git log --since='60 days ago' bugfix commits, files fixed ≥2 times
     const bugfixFiles = 457;
     const reworkedFiles = 127;
     const reworkRate = reworkedFiles / bugfixFiles; // 0.278
-    expect(scoreD2(reworkRate, false)).toBeCloseTo(100 - reworkRate * 250, 5);
-    expect(scoreD2(reworkRate, false)).toBeCloseTo(30.5, 0); // 约 30 分，红区
+    expect(scoreD2(reworkRate, 0)).toBeCloseTo(100 - reworkRate * 250, 5);
+    expect(scoreD2(reworkRate, 0)).toBeCloseTo(30.5, 0); // 约 30 分，红区
   });
 });
 

@@ -123,20 +123,24 @@ export function scoreD1(bugfixRatio: number): number {
   return clamp(100 * Math.max(0, (0.4 - bugfixRatio) / 0.2));
 }
 
-/** 架构稳定：bugfix 返工率线性扣分 + bugfix:feature 失衡（≥2 倍）再扣 20
+/** 架构稳定：bugfix 返工率线性扣分 + bugfix:feature 失衡连续惩罚（2.0 起线性爬升，2.5 封顶 20）
  * 搭档裁决（2026-09-20）：从「修改集中度」换为「bugfix 返工率」——直接测「补丁失效」，
  * 天然剥离 feature 活跃度（feature 改动不进分子），与 （bugfix 占比面）和 bug_recurrence
  * 信号（同文件反复出 bug）错位：测「修 bug 的占比」，返工率测「修了没修好」。
  *  实测 60 天窗口：457 个文件被 bugfix 碰过，127 个 ≥2 次，返工率 27.8%。
- *  公式锚点：100 − reworkRate×250
+ *  公式锚点：100 − reworkRate×250 − imbalancePenalty
  *    10%→75（绿）——「10 个修复 1 个返工」
  *    20%→50（黄）——「5 个修复 1 个返工」
  *    40%→ 0（红）——「近半修复在返工」
  *  与 bug_recurrence 信号区分：返工率是宏观统计（全仓口径），recurrence 是微观信号（单文件 3 次/30 天）
+ * 2026-12-01 排查 #2021：失衡项原为布尔阶跃（ratio≥2 全额扣 20），ratio 压线时
+ * 单日翻转造成 D2 ±20 阶跃（11-23 ratio 2.0→D2 7.75，11-24 ratio 1.94→26.38，
+ * 跳幅 18.6 超 7 日噪声带误报 issue）。连续化后压线微扰 ≈±4 分以内，
+ * 封顶锚点（ratio≥2.5 罚满 20）与原布尔全额等值。
  * 教训：锚点宣称数字必须用公式反推验证，不能拍脑袋写——本 PR 因此栽了三轮 */
-export function scoreD2(bugfixReworkRate: number, imbalanceTriggered: boolean): number {
-  const penalty = bugfixReworkRate * 250;
-  return clamp(100 - penalty - (imbalanceTriggered ? 20 : 0));
+export function scoreD2(bugfixReworkRate: number, imbalancePenaltyValue: number): number {
+  const penalty = bugfixReworkRate * 250 + imbalancePenaltyValue;
+  return clamp(100 - penalty);
 }
 
 /** 交付活力：active 占比给分，regressed（×1.5）/stalled（×0.5，pr-stalled 投影）占比扣分
@@ -158,11 +162,14 @@ export function scoreD5(critical: number, warning: number, activeChains: number)
   return clamp(100 - (cd * 40 + wd * 30));
 }
 
-/** bugfix:feature ≥2 判失衡（与信号引擎 hotspot_imbalance 同口径） */
-function isImbalanceTriggered(changeTypes: Record<string, number>): boolean {
-  const bugfix = changeTypes["BugFix"] ?? 0;
-  const feature = (changeTypes["New Feature"] ?? 0) + (changeTypes["Feature Update"] ?? 0);
-  return feature > 0 && bugfix / feature >= 2;
+/** bugfix:feature 失衡连续惩罚（0-20）：ratio 2.0 起线性爬升，2.5 封顶 20 分。
+ * 阈值语义与信号引擎 hotspot_imbalance 同源（≥2 判失衡），但惩罚幅度随超阈程度线性增长，
+ * 消除布尔阶跃在压线区的 ±20 跳变（#2021 排查结论，2026-12-01）。
+ * 锚点：2.0→0、2.125→5、2.25→10、2.5→20（封顶，与原布尔全额等值）。 */
+export function imbalancePenalty(bugfix: number, feature: number): number {
+  if (feature <= 0) return 0;
+  const ratio = bugfix / feature;
+  return Math.max(0, Math.min(20, (ratio - 2) * 40));
 }
 
 function dimensionD1(input: HealthScoreInput): DimensionScore {
@@ -182,14 +189,19 @@ function dimensionD1(input: HealthScoreInput): DimensionScore {
 function dimensionD2(input: HealthScoreInput): DimensionScore {
   // 搭档裁决：从「修改集中度」换为「bugfix 返工率」——直接测「补丁失效」
   const reworkRate = input.bugfixReworkRate;
-  const imbalance = isImbalanceTriggered(input.changeTypes);
-  const score = scoreD2(reworkRate, imbalance);
+  const bugfix = input.changeTypes["BugFix"] ?? 0;
+  const feature = (input.changeTypes["New Feature"] ?? 0) + (input.changeTypes["Feature Update"] ?? 0);
+  const penalty = imbalancePenalty(bugfix, feature);
+  const score = scoreD2(reworkRate, penalty);
   const parts: string[] = [];
   if (reworkRate > 0 && input.hotspotFiles.length > 0) {
     const top = input.hotspotFiles[0]!;
     parts.push(`bugfix 返工率 ${(reworkRate * 100).toFixed(1)}%（${top.file} 等修了又修）`);
   }
-  if (imbalance) parts.push("bugfix:feature ≥2 失衡");
+  // 归因带比值与扣分：后续排查可直接从快照明细解释 D2 构成（#2021 教训：当时 metadata 无比值，只能重放反推）
+  if (penalty > 0 && feature > 0) {
+    parts.push(`bugfix:feature ${(bugfix / feature).toFixed(2)} 失衡（−${penalty.toFixed(1)} 分）`);
+  }
   return {
     dimension: "D2",
     name: DIMENSION_NAMES.D2,
