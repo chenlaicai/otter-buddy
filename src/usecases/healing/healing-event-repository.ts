@@ -7,8 +7,10 @@ export interface HealingEventRepository {
   create(event: HealingEvent): Promise<void>;
   findById(id: string): Promise<HealingEvent | null>;
   /** 按完整 id 前缀匹配（短锚展开数据源）——全状态匹配，命中多条时调用方
-   *  以歧义报错 fail-closed（前缀唯一才允许展开为完整 id 处置）。 */
-  findByIdPrefix(prefix: string): Promise<HealingEvent[]>;
+   *  以歧义报错 fail-closed（前缀唯一才允许展开为完整 id 处置）。
+   *  limit 为候选展示上限：实现返回上限+1 条（多出的 1 条是截断探针），
+   *  调用方据此区分「恰好 N 条」与「超过 N 条」。 */
+  findByIdPrefix(prefix: string, limit?: number): Promise<HealingEvent[]>;
   findOpen(limit?: number): Promise<HealingEvent[]>;
   findAll(status: HealingEventStatus, limit?: number): Promise<HealingEvent[]>;
   findByConversation(conversationId: string, errorType?: string): Promise<HealingEvent[]>;

@@ -36,6 +36,9 @@ async function expandEventIds(
 ): Promise<{ expandedIds: string[]; parseErrors: string[] }> {
   const expandedIds: string[] = [];
   const parseErrors: string[] = [];
+  // 歧义候选展示上限：生产库 healing_events 已达 5451 行（2026-12-01 实测），
+  // 短前缀输入可命中数十条，无界候选会撑爆回执——超限时列前 20 条并标注总量超限。
+  const CANDIDATE_CAP = 20;
   for (const raw of ids) {
     if (!raw.trim()) {
       parseErrors.push('空白条目: eventIds 禁止空/空白字符串（空模式会全表命中，禁止猜事件）');
@@ -44,9 +47,12 @@ async function expandEventIds(
     if (FULL_UUID_RE.test(raw)) { expandedIds.push(raw); continue; }
     const exact = await healingRepo.findById(raw);
     if (exact) { expandedIds.push(exact.id); continue; }
-    const matches = await healingRepo.findByIdPrefix(raw);
+    const matches = await healingRepo.findByIdPrefix(raw, CANDIDATE_CAP);
     if (matches.length === 0) {
       parseErrors.push(`${raw}: healing event 不存在: ${raw}`);
+    } else if (matches.length > CANDIDATE_CAP) {
+      const shown = matches.slice(0, CANDIDATE_CAP).map(m => m.id).join(', ');
+      parseErrors.push(`${raw}: 短锚歧义，匹配超过 ${CANDIDATE_CAP} 条（列前 ${CANDIDATE_CAP} 条：${shown}）`);
     } else if (matches.length > 1) {
       parseErrors.push(`${raw}: 短锚歧义，匹配 ${matches.length} 条（${matches.map(m => m.id).join(', ')}）`);
     } else {

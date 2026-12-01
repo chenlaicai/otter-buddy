@@ -1,12 +1,12 @@
 ---
 id: F20261201anchr
 title: "manage_healing_events 短锚支持：resolve/dismiss 的 eventIds 唯一前缀匹配"
-summary: "#2002：处置简报承诺「manage_healing_events 接受事件 id 前 8 位短锚」，但工具层把输入原样透传仓库层做 `WHERE id = ?` 精确匹配，短锚必然报「不存在」，处置被迫绕道 SQLite 查完整 UUID。现在 resolve/dismiss 的 eventIds 支持完整 UUID 或唯一前缀短锚：非完整 UUID 形态按前缀 LIKE（通配符转义）匹配展开，命中多条 = 歧义报错并列候选前 8 位，零命中 = 不存在报错，解析失败与执行失败合并列明（部分失败语义不变）。"
+summary: "#2002：处置简报承诺「manage_healing_events 接受事件 id 前 8 位短锚」，但工具层把输入原样透传仓库层做 `WHERE id = ?` 精确匹配，短锚必然报「不存在」，处置被迫绕道 SQLite 查完整 UUID。现在 resolve/dismiss 的 eventIds 支持完整 UUID 或唯一前缀短锚：空白条目直接拒、非 UUID 形态先精确匹配再前缀 LIKE（通配符转义）展开，命中多条 = 歧义报错列候选完整 id（超 20 条截断标注），零命中 = 不存在报错，解析失败与执行失败合并列明（部分失败语义不变）。"
 change_type: fix
 capability_test: "n/a: 工具单元测试 healing-short-anchor.test.ts 14 用例（repo 层唯一/多条/零命中/通配符转义 + 工具层唯一短锚 resolve 与 dismiss/歧义 fail-closed/空白条目/精确优先/不存在/已终态仓库层拦截/混合输入/混合部分失败），不涉面向用户的能力行为面"
 intent:
   problem: "处置简报（self-healing-analysis.md）样本行只展示事件 id 前 8 位并承诺工具接受短锚，实际 resolve/dismiss 对存在事件传入唯一 8 位前缀返回「不存在」（工具层无前缀展开、仓库层精确匹配），处置獭每批都要额外查完整 UUID；简报承诺与工具行为长期不一致。"
-  solution: "仓库接口与 SQLite 实现新增 findByIdPrefix（LIKE + ESCAPE 通配符转义，全状态匹配）；工具层 resolve/dismiss 在执行前做短锚展开——完整 UUID 直传，非完整 UUID 形态按前缀匹配：唯一命中展开为完整 id，命中多条报「短锚歧义」并列候选前 8 位，零命中报「不存在」（fail-closed 不猜不静默）；解析失败条目与仓库层执行失败合并进部分失败回执，既有部分失败语义不变。工具 description 与 eventIds 字段描述同步契约。"
+  solution: "仓库接口与 SQLite 实现新增 findByIdPrefix（LIKE + ESCAPE 通配符转义，全状态匹配，候选上限+1 截断探针）；工具层 resolve/dismiss 在执行前做短锚展开——空白条目直接拒，完整 UUID 直传，其余先精确匹配再前缀匹配：唯一命中展开为完整 id，命中多条报「短锚歧义」列候选完整 id（超 20 条截断标注），零命中报「不存在」（fail-closed 不猜不静默）；解析失败条目与仓库层执行失败合并进部分失败回执，既有部分失败语义不变。工具 description 与 eventIds 字段描述同步契约。"
   expected_effect: "对存在事件传入唯一 8 位前缀可直连处置成功（验证断言：唯一/歧义/不存在三类 fixture 测试钉住）；歧义与不存在均 fail-closed 报错且库无变更；简报承诺与工具行为一致，批量处置不再绕道查库。"
   verify_by:
     type: behavior_check
@@ -41,11 +41,11 @@ modules: [src/interface-adapters/agent-runtime/tools/healing-tools.ts, src/frame
   - **空白条目 fail-closed（检视严重发现处置）**：空字符串经 LIKE 转义后成 `%` 全表命中——单事件库下被误判「唯一」并真实处置（检视獭实测复现）。空白条目在进匹配路径前直接拒。
   - **精确匹配优先（检视建议项处置）**：非 UUID 输入先 findById 精确命中再前缀匹配——存量自定义 id（如测试常用的 'evt-xxx' 形态）在存在更长同前缀兄弟时不被前缀语义误判歧义；两段全 miss 仍报「不存在」，报错语义不变。
   - **歧义候选列完整 id（检视建议项处置）**：候选列表用完整 id——短前缀（尤其 8 位输入命中更长同前缀）截短显示会重复无区分度。
-  - **LIKE 全表扫描接受现状（检视建议项，不改）**：healing_events 表量级为自愈事件（数百级），LIKE 前缀扫描成本可忽略；歧义候选不截断（报错路径本身要求人工介入，全列信息有助于裁决）。
+  - **候选上限截断（检视建议项处置，推翻初版「接受现状」）**：初版以「表量数百级」为由接受无界候选，被生产库实测证伪——healing_events 实测 5451 行（2026-12-01，data/otter-buddy.db），2 位前缀最热命中 34 条。现 findByIdPrefix 以候选上限+1 截断探针查询（LIMIT 21），工具层歧义报错最多列前 20 条并标注总量超限；报错路径 fail-closed 语义不变，回执不无界。
 
 ## Verification
 
-- 自动化测试：healing-short-anchor.test.ts 14 用例全绿（repo 层 4：唯一/多条/零命中/通配符转义；工具层 10：唯一短锚 resolve、唯一短锚 dismiss 落 resolution、歧义 fail-closed 列候选完整 id、空白条目 fail-closed、精确 id 优先不误判歧义、不存在 fail-closed、已终态仓库层拦截、混合输入全成功、混合部分失败列明）。
+- 自动化测试：healing-short-anchor.test.ts 14 用例全绿（repo 层 4：唯一/多条/零命中/通配符转义；工具层 10：唯一短锚 resolve、唯一短锚 dismiss 落 resolution、歧义 fail-closed 列候选完整 id、歧义候选超限截断标注、空白条目 fail-closed、精确 id 优先不误判歧义、不存在 fail-closed、已终态仓库层拦截、混合输入全成功、混合部分失败列明）。
 - 全量回归：`npx vitest run` 557 文件通过，2 个既有失败文件（memory-vec-hygiene / durable-runtime）经 stash 基线验证为 main 上既有环境性失败，与本修复无关。
 - tsc --noEmit 全仓干净。
 

@@ -123,6 +123,28 @@ describe('manage_healing_events 短锚支持（eventIds 唯一前缀匹配）', 
       expect(await repo.findAll('resolved')).toHaveLength(0);
     });
 
+    it('歧义候选超限截断：超 20 条时报错列前 20 并标注总量超限 + 库无变更', async () => {
+      // 22 条同 2 位前缀事件；createdAt 递增保证 ORDER BY DESC 稳定（最新在前），
+      // 前 20 条为 i=21..2，被截掉的为 i=1、i=0
+      const ids: string[] = [];
+      for (let i = 0; i < 22; i++) {
+        const id = `f${String(i).padStart(4, '0')}-aaa-bbb`;
+        ids.push(id);
+        await repo.create(seedEvent({ id, createdAt: new Date(Date.now() + i).toISOString() }));
+      }
+      const result = await tool.execute('call-1', {
+        action: 'resolve',
+        eventIds: ['f'],
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('0/1 成功');
+      expect(result.content[0].text).toContain('匹配超过 20 条');
+      expect(result.content[0].text).toContain(ids[21]);
+      expect(result.content[0].text).not.toContain(ids[1]);
+      expect(await repo.findAll('open')).toHaveLength(22);
+      expect(await repo.findAll('resolved')).toHaveLength(0);
+    });
+
     it('空白条目：isError fail-closed + 库无变更（空模式绝不能进匹配路径）', async () => {
       await repo.create(seedEvent({ id: EVT_A }));
       const result = await tool.execute('call-1', {
