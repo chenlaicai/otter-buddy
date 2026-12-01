@@ -1,0 +1,28 @@
+# 单服务编排——hub 容器（本机 Docker 模拟云端）
+# LAB_DIR / LAB_PORT 由 lab-up.sh export 注入；Lab 目录在仓外（~/otter-docker-lab），
+# 清场 = lab-down.sh（compose down -v + 删 Lab 目录）。
+# 镜像由 lab-up.sh 用 `docker build` 预构建（不依赖 compose buildx 插件——OrbStack
+# 独立 docker-compose 无 buildx，Docker Desktop 的 cli-plugins 需要 sudo 安装）。
+# init: true（tini 作 PID 1）：hub 不能是容器 PID 1——connector --managed 的 ppid watch
+# 把 ppid===1 误判为「父进程死亡被 init 收养」而 200ms 自退（容器形态实证，2026-12-01）。
+#
+# 数据卷必须用 named volume（VM 内原生文件系统），禁止 bind mount 跨 VM 共享 hub 的
+# SQLite——virtiofs 文件锁语义不可靠，宿主进程开合 DB 会让容器内 hub 持有 deleted
+# inode（写入进幽灵文件、主文件停止接收更新，实证 2026-12-01）。宿主侧对账查询走
+# `docker exec`，不走宿主 sqlite。
+services:
+  hub:
+    image: otter-dclab-hub:lab
+    container_name: otter-dclab-hub
+    init: true
+    ports:
+      - "127.0.0.1:${LAB_PORT:-13200}:3000"
+    volumes:
+      - dclab-data:/data
+      - ${LAB_DIR}/config.yaml:/config/config.yaml:ro
+    environment:
+      OTTER_EMBEDDING: "off"
+    restart: unless-stopped
+
+volumes:
+  dclab-data:
