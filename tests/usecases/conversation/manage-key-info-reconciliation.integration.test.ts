@@ -226,6 +226,20 @@ describe("delta 6：title 声明号绑定（全新检视 严重1）+ title 门�
       db.close();
     }
   });
+  it("title 内多号为成员判断（边界钉子）：title 含「合入」即视为对号集合的合入声明，非首号证据也过闸——位置锚定属裁决 B 排除域", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      const id = "ok-title-multinum";
+      await linkFactArtifactAt(repo, id, { title: "A 已合入（PR #1378）fixes #2046" });
+      const result = await uc.archiveResourceForReconciliation({
+        artifactId: id, operatorOtterId: "otter-operator",
+        evidence: "gh pr view 2046 --json state → MERGED",
+      });
+      expect(result.status).toBe("archived");
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("archiveResourceForReconciliation（#1835）", () => {
