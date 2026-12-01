@@ -20,6 +20,7 @@ function makeDeps(): { repo: SignalRepository; healing: HealingEventRepository &
     events,
     async create(e: HealingEvent) { events.push(e); },
     async findById(id: string) { return events.find(e => e.id === id) ?? null; },
+    async findByIdPrefix() { return []; },
     async findOpen() { return events.filter(e => e.status === "open"); },
     async findAll(status: string) { return events.filter(e => e.status === status); },
     async findByConversation() { return []; },

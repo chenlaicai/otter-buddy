@@ -36,6 +36,17 @@ export class SqliteHealingEventRepository implements HealingEventRepository {
     return row ? rowToHealingEvent(row) : null;
   }
 
+  async findByIdPrefix(prefix: string, limit = 50): Promise<HealingEvent[]> {
+    // LIKE 通配符转义：短锚理论上是十六进制+连字符，但输入不经白名单校验，
+    // 带 %/_/反斜杠的输入会改写匹配语义（如 % 全表命中后误判唯一），先转义再拼接。
+    // LIMIT 取上限+1：多出的 1 条是截断探针，调用方据此区分「恰好 N 条」与「更多」。
+    const escaped = prefix.replace(/[\\%_]/g, '\\$&');
+    const rows = this.db.prepare(
+      "SELECT * FROM healing_events WHERE id LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?",
+    ).all(`${escaped}%`, limit + 1) as HealingEventRow[];
+    return rows.map(rowToHealingEvent);
+  }
+
   async findOpen(limit = 50): Promise<HealingEvent[]> {
     const rows = this.db.prepare(
       'SELECT * FROM healing_events WHERE status = ? ORDER BY created_at DESC LIMIT ?',
