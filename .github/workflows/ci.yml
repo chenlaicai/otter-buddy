@@ -234,8 +234,17 @@ jobs:
       - name: Run spike probes (shell / SDK exec / tree-kill / identity)
         run: node scripts/spike-win32-sdk.mjs
 
-      - name: Build TypeScript
-        run: npx tsc && npx tsc-alias -f
+      - name: Build connector (tsc + alias + closure gate)
+        run: npx tsc -p tsconfig.connector.json && npx tsc-alias -f -p tsconfig.connector.json && node scripts/check-connector-closure.mjs
+
+      # 平台注入式单测（无真实 POSIX 进程/路径依赖，Windows 可跑）：
+      # 身份令牌/组杀（win32 分支 runner 注入）、孤儿 watch 三重判定、supervisor IPC 停机
+      - name: Platform-injection unit tests
+        run: npx vitest run tests/connector/orphan-watch.test.ts tests/frameworks/execution/process-identity.test.ts tests/frameworks/execution/hub-connector-supervisor.test.ts
+
+      # 打包（windows 分支：.cmd 启动器 + PowerShell Compress-Archive + 内嵌 node 冒烟）
+      - name: Package connector app (windows branch)
+        run: node scripts/package-connector-app.mjs
 
   # SPA e2e 冒烟闸门——四轮对抗循环三次实证「静态检查绿 ≠ 运行时没崩」
   # （TS 编译过但设置页白屏 断言改了但恒假），真机验证必须进 CI 拦合入。
