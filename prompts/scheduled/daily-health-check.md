@@ -3,7 +3,7 @@ task_name: 每日对话健康检查
 budget_bytes: 10750
 ---
 
-回顾昨日对话，按情绪/系统/獭行为拆 GitHub issue（label: daily-review）；自己干或派小獭。没信号不报；只查本系统，memory 先核实归属。
+回顾昨日对话，按情绪/系统/獭行为拆 issue（label: daily-review）；自己干或派小獭。没信号不报；只查本系统，memory 先核实归属。
 
 > `<主仓>`=獭主仓绝对路径（cwd=对话工作区，R4.5）。
 ## 必须检查的数据源（先跑完再分析）
@@ -16,11 +16,11 @@ budget_bytes: 10750
 5. **RHI 健康信号**：`curl http://localhost:<port>/api/health/overview` 与 `/api/health/signals`——critical 优先
 6. **signal_events**：`query_signals(status=pending)` 查悬置信号（跨对话统计用 sqlite3）
 7. **上下文压缩观测**：`grep '"msg":"SDK compaction failed"' <主仓>/data/logs/otter-buddy.log` 按日计数（禁 jq）。≥20 或连续 3 日递增 → bug issue（关联 messageId/otterId）；≥3 记观察行，连续 2 日 ≥3 升 issue；shadow 日配对差 ≥3 计异常；无异常写「failed=N，健康」
-8. **pending滞留**（前置dbPath）：`cd <主仓> && sqlite3 "file:data/otter-buddy.db?mode=ro" "SELECT p.id,t.name,p.role,p.triggered_at FROM scheduled_task_pending_items p LEFT JOIN scheduled_tasks t ON t.id=p.task_id WHERE p.status='pending' AND datetime(p.triggered_at)<datetime('now','-24 hours')"`。逐条提醒；超48h升issue附id；无行写「滞留0」
+8. **pending滞留**：`cd <主仓> && sqlite3 "file:data/otter-buddy.db?mode=ro" "SELECT p.id,t.name,p.role,p.triggered_at FROM scheduled_task_pending_items p LEFT JOIN scheduled_tasks t ON t.id=p.task_id WHERE p.status='pending' AND datetime(p.triggered_at)<datetime('now','-24 hours')"`。逐条提醒；超48h升issue附id；无行写「滞留0」
 
 ## RHI 信号处置段（必调 triage_signal，禁止只列数字）
 1. **critical**：`list_rhi_signals(severity=critical)` 全处置
-2. **处置**：`bind_issue`（note=依据）/ `dismiss`（note必填）/ `in_progress`；同类 >10 用 `batch_bind`；同issue同忽略用 `batch_dismiss+filterIssueNumber`（note含issue/理由），异质逐条
+2. **处置**：`bind_issue`（note=依据）/ `dismiss`（note必填）/ `in_progress`；同类 >10 用 `batch_bind`；同 issue 同忽略用 `batch_dismiss+filterIssueNumber`（note含issue/理由），异质逐条
 3. **未接**：`list_rhi_signals(triageStatus=null)` 全归口；同模块同类 warning ≥5 按 critical，零散汇总
 4. **自检**：critical N=开M+并入K+dismiss D，不等则补查遗漏
 5. **关单遗留**：`list_rhi_signals(triageStatus=triaged, closedIssueOnly=true)`；日报列数量/issue/ID，人工转绑或dismiss，不自动改状态；0写「关单遗留：0」
@@ -40,7 +40,7 @@ budget_bytes: 10750
 `git worktree list --porcelain` + `git branch --format='%(refname:short)'` 全量扫（保护分支除外；勿用 glob 漏形态），逐分支 `gh pr list --head <b> --state all --json number,state --limit 1` 关联 PR，按 post-merge-cleanup 矩阵：已终结+干净→自动清理+产物 archived（硬验证）；dirty 一律不自动删→待裁决；OPEN→跳过；无 PR→两证核验；detached→待裁决注 sha。报告：`worktree 收敛: 自动清 N ｜ OPEN M ｜ 待裁决 K ｜ 登记缺失 L`（逐项列 K）。对账：active 产物 url 不在盘→archived；登记缺失计 L。
 
 ## 观测器信噪比自监控（误报率比检出率更决定告警生死）
-1. **昨日统计**（日报末尾固定段）：healing resolve X / dismiss Y（dismiss 率 = Y/(X+Y)）；RHI 不处置率 L/(M+K+L)（取昨日闭环自检行）；产给搭档物件数；人工 dismiss 用时间差 <30 天分离
+1. **昨日统计**（日报末尾固定段）：healing resolve X / dismiss Y（dismiss 率 = Y/(X+Y)）；RHI 不处置率 L/(M+K+L)（取昨日闭环自检行）；产搭档物件数；人工 dismiss 按时间差 <30 天分离
 2. **趋势**：与近 7 日均值比突增 → 标「信号源可能劣化」
 3. **降级触发线**：任一信号源/healing 类型连续两周 dismiss/不处置率 >50% → 日报建议降级/关停/调阈值（含数据锚点）；未达线一行数字
 
@@ -50,7 +50,7 @@ budget_bytes: 10750
 3. **核对/处置**：每条 read 对应文件行核对（存在/行号有效/内容实质相符）；产出 N/通过 M/失败 K（失败附断言原文+实际内容）+ 模型对照行；任一不通过开 P1 issue（标题含「编造锚点」）；同獭 7 日 ≥2 次升 P0
 
 ## 噪声带对照
-指标涨跌对照近 7 日序列（`/api/health/trends`）今日值 vs min-max：带内不作信号（写「带内」），超带才进 issue。仅限比率/均值/日增量；累积量只报日增量；<7 日标「基线不足」。**方向判定**：反向指标（分数越高越健康，如 D2 架构稳定）上涨超带是改善，日报记一行「改善超带」知晓、不开 bug issue；下跌超带才按异常处理（教训：2026-11-24 D2 改善型跳升被当 bug 误报，排查与修复见 2026-12-01 特性文档）。
+对照 `/api/health/trends` 近 7 日值 vs min-max：带内写「带内」不报。比率/均值/日增量口径，累积量报日增量，<7 日「基线不足」。反向指标涨超带=改善不立案（跳幅 >10 分核口径，口径缺陷也能涨）；跌超带按异常。
 ## 产出前检查清单（硬门禁）
 产出前列清单逐项自查，漏一项不许产出（每项注来源；无异常写「无异常」）：```
 [ ] 1. 对话历史  [ ] 2. GitHub issues/PRs  [ ] 3. self-healing events  [ ] 4. memory
@@ -84,7 +84,7 @@ guard_intercept 样本 = 修复-回归循环原料：
 - **覆盖核实**：query 默认 50 条 + 单 status，errorType 逐类排查；处置完重跑验证无遗漏，产出「昨日 N → resolved M / open K」
 
 ## signal 对账段（獭间信号协议消费方闭环）
-`query_signals(status=pending)` 逐项：objection/blocked 超 24h 未裁决 → 提 issue；同小獭单日 ≥3 条 dismissed → 列发起者统计，连续两日提 issue；抽 2-3 条已裁决信号核 resolution 有理由且锚点成立，不成立提 issue；query_signals(type=halt) 核「谁停了谁」，无理由 halt 提 issue。无异常写「signal 对账：无异常」。
+`query_signals(status=pending)` 逐项：objection/blocked 超 24h 未裁决 → 提 issue；同小獭单日 ≥3 dismissed 列发起者，连续两日提 issue；抽 2-3 条已裁决核 resolution 有理由且锚点成立，不成立提 issue；query_signals(type=halt) 核「谁停了谁」，无理由 halt 提 issue。无异常写「signal 对账：无异常」。
 
 ## issue 产出规范
 issue 必含案发现场（证据真实、含锚点）与影响。方案须标「已排查结论」（附证据链）或「排查方向（假设）」（标置信度）；写不出标「暂不修复」。**标签/标题/聚合**：type+priority+daily-review 各一；标题 `[模块] 一句话摘要`；同根因合一条。不完整率 >5% 日报标红

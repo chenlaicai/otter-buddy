@@ -10,7 +10,7 @@
  * 维度口径（实测校准版）：
  * - 质量成本: bugfix_ratio 分段线性 min(100, 100×max(0,(0.55-ratio)/0.30))
  *   三档锚点：≤25% 满分 / 40% = 50 / ≥55% 归零
- * - 架构稳定: 100 - bugfixReworkRate×250 - imbalance触发?20:0（返工率，与 /信号错位）
+ * - 架构稳定: 100 - bugfixReworkRate×250 - 失衡连续惩罚 clamp((ratio−2)×40, 0, 20)（返工率，与占比面、单文件复发信号错位：占比测「修 bug 的量」，返工率测「修了没修好」）
  * - 交付活力: active占比×100 - regressed（×1.5）/stalled（×0.5，pr-stalled 投影）占比扣分（四态：
  * pr-stalled 投影 stalled 顶上原 zombie 权重位，降至 ×50；分母口径不变——
  *   active+stalled 仍为「活跃+停滞中」链）
@@ -133,9 +133,9 @@ export function scoreD1(bugfixRatio: number): number {
  *    20%→50（黄）——「5 个修复 1 个返工」
  *    40%→ 0（红）——「近半修复在返工」
  *  与 bug_recurrence 信号区分：返工率是宏观统计（全仓口径），recurrence 是微观信号（单文件 3 次/30 天）
- * 2026-12-01 排查 #2021：失衡项原为布尔阶跃（ratio≥2 全额扣 20），ratio 压线时
- * 单日翻转造成 D2 ±20 阶跃（11-23 ratio 2.0→D2 7.75，11-24 ratio 1.94→26.38，
- * 跳幅 18.6 超 7 日噪声带误报 issue）。连续化后压线微扰 ≈±4 分以内，
+ * 2026-12-01 排查（日报误报现场，重放数据见特性文档）：失衡项原为布尔阶跃（比值≥2 全额扣 20），比值压线时
+ * 单日翻转造成 ±20 分阶跃（11-23 比值 2.0→评分 7.75，11-24 比值 1.94→26.38，
+ * 跳幅 18.6 超噪声带误报）。连续化后压线微扰 ≈±4 分以内，
  * 封顶锚点（ratio≥2.5 罚满 20）与原布尔全额等值。
  * 教训：锚点宣称数字必须用公式反推验证，不能拍脑袋写——本 PR 因此栽了三轮 */
 export function scoreD2(bugfixReworkRate: number, imbalancePenaltyValue: number): number {
@@ -164,7 +164,7 @@ export function scoreD5(critical: number, warning: number, activeChains: number)
 
 /** bugfix:feature 失衡连续惩罚（0-20）：ratio 2.0 起线性爬升，2.5 封顶 20 分。
  * 阈值语义与信号引擎 hotspot_imbalance 同源（≥2 判失衡），但惩罚幅度随超阈程度线性增长，
- * 消除布尔阶跃在压线区的 ±20 跳变（#2021 排查结论，2026-12-01）。
+ * 消除布尔阶跃在压线区的 ±20 跳变（2026-12-01 排查结论）。
  * 锚点：2.0→0、2.125→5、2.25→10、2.5→20（封顶，与原布尔全额等值）。 */
 export function imbalancePenalty(bugfix: number, feature: number): number {
   if (feature <= 0) return 0;
@@ -198,7 +198,7 @@ function dimensionD2(input: HealthScoreInput): DimensionScore {
     const top = input.hotspotFiles[0]!;
     parts.push(`bugfix 返工率 ${(reworkRate * 100).toFixed(1)}%（${top.file} 等修了又修）`);
   }
-  // 归因带比值与扣分：后续排查可直接从快照明细解释 D2 构成（#2021 教训：当时 metadata 无比值，只能重放反推）
+  // 归因带比值与扣分并落快照 metadata：排查可直接解释架构稳定分构成（教训：metadata 无比值时只能重放反推）
   if (penalty > 0 && feature > 0) {
     parts.push(`bugfix:feature ${(bugfix / feature).toFixed(2)} 失衡（−${penalty.toFixed(1)} 分）`);
   }
@@ -336,6 +336,8 @@ export function buildHealthIndexRows(result: HealthScoreResult): Array<{
       metricType: "health_index",
       metricKey: d.dimension,
       metricValue: d.score,
+      // 维度行落归因明细：非最低维度也能从快照直接排查（原仅 overall 行落，排查时只能重放反推）
+      metadata: d.attribution ? JSON.stringify({ attribution: d.attribution }) : undefined,
     });
   }
   if (result.overall !== null) {

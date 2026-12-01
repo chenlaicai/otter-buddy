@@ -56,15 +56,20 @@ intent:
 
 ## 修复方案（修法决策树①，既有语义内修）
 
-1. **失衡惩罚连续化**（health-score.ts）：`isImbalanceTriggered`（布尔）→ `imbalancePenalty(bugfix, feature)` = `clamp((ratio−2)×40, 0, 20)`。锚点：2.0→0、2.125→5、2.25→10、**2.5→20 封顶（与原布尔全额等值）**。阈值语义（≥2 判失衡）与信号引擎 hotspot_imbalance 同源不变；搭档裁决的两个数值锚点（2.0 阈值、20 分封顶）保留，只消除压线阶跃。压线微扰 ±0.1 ratio ≈ ±4 分，与日间自然漂移同量级。
-2. **attribution 带明细**：失衡归因从「bugfix:feature ≥2 失衡」改为「bugfix:feature 2.50 失衡（−20.0 分）」——后续排查可直接从快照归因解释 D2 构成，无需再重放反推。
+1. **失衡惩罚连续化**（health-score.ts）：`isImbalanceTriggered`（布尔）→ `imbalancePenalty(bugfix, feature)` = `clamp((ratio−2)×40, 0, 20)`。锚点：2.0→0、2.125→5、2.25→10、**2.5→20 封顶（与原布尔全额等值）**。
+   **如实声明（检视修正）：这是惩罚幅度的实质变化，不是纯技术修**——判失衡阈值（≥2）语义不变，但 2.0~2.5 区间的扣分从「压线即罚满 20」变为线性爬升（2.0 扣 0、2.015 扣 0.6）；≥2.5 与原布尔全额等值。设计判断：压线失衡（程度轻微）不该承受与重度失衡同额的惩罚——但此为搭档裁决公式的实质修改，**随 PR 终审呈搭档确认新基线**。
+2. **attribution 带明细并落快照**：失衡归因从「bugfix:feature ≥2 失衡」改为「bugfix:feature 2.50 失衡（−20.0 分）」；且 buildHealthIndexRows 的**维度行补 metadata（attribution）**——此前只有 overall 行落归因，D2 非最低维度时快照无任何明细可查（本次排查只能重放反推的根因之一）。修复后任何维度非满分都能从 health_snapshots.metadata 直接读归因。
 3. **噪声带方向判定**（daily-health-check.md）：反向指标上涨超带标「改善超带」记一行知晓、不开 bug issue；下跌超带才按异常处理。
 
 **机制识别检查点**：无新增配置/生命周期/定时任务/信号类型/持久化/记忆性决策分支/跨模块调用——纯函数改写，`narrow-fix`。
 
 ## 验证
 
-**失败用例证据（bugfix）**：修复前 `tests/usecases/health/d2-imbalance-continuity.test.ts` 9/9 红——`imbalancePenalty` 未导出（SyntaxError 编译期失败），vitest 输出 "Test Files 1 failed (1), Tests 9 failed (9)"（2026-12-01 19:13 本地跑）。修复后同文件 9/9 绿 + health-score.test.ts 51/51 绿，共 60/60（19:14 本地跑）。
+**Golden Gate 豁免声明**：本 PR 的 prompt 部分仅为噪声带对照段一行规则补充（方向判定），无 prompt 层交互场景可跑 golden replay；代码部分行为验证由 capability_test 承载（verify_by=capability_test，健康域 367/367 绿）。按 F20261014gvbx 豁免口径（verify_by ∈ {static_only, capability_test} 不计缺 golden 记录）声明豁免。
+
+**失败用例证据（bugfix，两层）**：
+- **行为级失败证据（缺陷真实存在于生产）**：health_snapshots 实测序列 6.79→7.75→26.38（相邻扫描日跳幅 18.62，超 7 日噪声带上带）——sqlite `SELECT metric_value FROM health_snapshots WHERE metric_key='D2'` 可复验；三窗口重放精确命中（误差 0），证明跳变由布尔失衡项翻转驱动。
+- **新增验证面缺失证据**：修复前 `tests/usecases/health/d2-imbalance-continuity.test.ts` 9/9 红——`imbalancePenalty` 未导出（SyntaxError 编译期失败），vitest 输出 "Test Files 1 failed (1), Tests 9 failed (9)"（2026-12-01 19:13 本地跑）。如实声明：编译期红证明的是新验证面缺失，非旧行为的断言失败；旧行为缺陷由上一条快照证据承载。修复后 9/9 绿 + health-score.test.ts 51/51 绿（60/60，19:14）；第二轮检视修复后健康域全量 367/367 绿（19:40）。
 
 **真实数据重放对照**（新公式）：
 

@@ -344,4 +344,21 @@ describe("health_index 行构建", () => {
       expect(row.snapshotDate).toBe("2026-08-29");
     }
   });
+  it("维度行落归因明细 metadata（非满分维度可从快照直接排查，不再只能重放反推）", () => {
+    // 重度失衡形态：bugfix 50 / feature 20 = 2.5 → 罚满 20，架构稳定分归因应含比值与扣分
+    const r = computeHealthScore({
+      ...BASE_INPUT,
+      bugfixReworkRate: 0.2,
+      hotspotFiles: [{ file: "src/a.ts", count: 3 }],
+      changeTypes: { BugFix: 50, "New Feature": 20 },
+    });
+    const rows = buildHealthIndexRows(r);
+    const d2 = rows.find(row => row.metricKey === "D2")!;
+    const meta = JSON.parse(d2.metadata!);
+    expect(meta.attribution).toContain("2.50 失衡");
+    expect(meta.attribution).toContain("−20.0 分");
+    // 满分维度无归因 → metadata undefined（不落空串伪造行）
+    const d1 = rows.find(row => row.metricKey === "D1");
+    expect(d1?.metadata).toBeUndefined();
+  });
 });
