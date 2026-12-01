@@ -144,12 +144,18 @@ export function buildResourceClient(uc: UseCases) {
   };
 }
 
+/** sync_docs 明细截断上限：大批失败时全量数组会撑爆工具返回体积（检视建议）。errors 计数始终全量，计数大于明细条数即知有截断。 */
+export const SYNC_ERROR_DETAILS_LIMIT = 50;
+export function capSyncErrorDetails(errors: Array<{ file: string; error: string }>): Array<{ file: string; error: string }> {
+  return errors.slice(0, SYNC_ERROR_DETAILS_LIMIT);
+}
+
 // eslint-disable-next-line max-lines-per-function -- 加 docs.sync 后超 60 行；Composition Root 集中装配，拆分降低可读性
 export function buildOtterToolClient(
   uc: UseCases,
   deps?: {
     /** 审视二轮：文档同步（sync_docs 工具）。由 app.ts 装配时注入。 */
-    syncDocs?: (rootDir?: string) => Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number }>;
+    syncDocs?: (rootDir?: string) => Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number; errorDetails: Array<{ file: string; error: string }> }>;
     /** 派工台账正式表 repo（dispatch client 数据源） */
     dispatchRepo?: DispatchRecordRepository;
     /** 统一交接入口（restart_otter 工具重启别人走统一管线）。

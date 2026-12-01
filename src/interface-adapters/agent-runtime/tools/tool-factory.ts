@@ -2060,7 +2060,7 @@ function createGetRelatedTool(ctx: ToolContext): AgentTool {
 function createSyncDocsTool(ctx: ToolContext): AgentTool {
   return {
     name: "sync_docs",
-    description: `同步特性/研究文档入库. When: 刚写完或修改了 docs/features/ 或 docs/research/ 下的文档——不调的话要等系统重启才会入库（search_memory 搜不到、provenance 不可查）. Output: { synced, updated, skipped, archived, errors } 同步统计. TIP: 写完文档后建议顺手 sync_docs + link_memory（当前讨论 produced 本文档），文档立即可检索且关系链成型. BOUNDARY: 在 worktree 里写文档时必须传 root_dir=worktree 绝对路径（默认扫主仓根，扫不到 worktree 里刚写的文档）；并发调用会返回'同步进行中'，稍后重试即可.`,
+    description: `同步特性/研究文档入库. When: 刚写完或修改了 docs/features/ 或 docs/research/ 下的文档——不调的话要等系统重启才会入库（search_memory 搜不到、provenance 不可查）. Output: { synced, updated, skipped, archived, errors, errorDetails } 同步统计；errors 为全量计数，errorDetails 为文件级明细（[{file, error}]，上限 50 条——计数大于明细条数即有截断，全量见服务日志）. TIP: 写完文档后建议顺手 sync_docs + link_memory（当前讨论 produced 本文档），文档立即可检索且关系链成型. BOUNDARY: 在 worktree 里写文档时必须传 root_dir=worktree 绝对路径（默认扫主仓根，扫不到 worktree 里刚写的文档）；并发调用会返回'同步进行中'，稍后重试即可.`,
     parameters: {
       type: "object",
       properties: {
