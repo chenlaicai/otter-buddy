@@ -37,7 +37,7 @@ import { ConnectorWsGateway } from "@frameworks/execution/connector-ws-gateway";
 import { RemoteExecutionMachine } from "@frameworks/execution/remote-execution-machine";
 import { SqliteRemoteActionRegistry } from "@frameworks/db/execution/sqlite-remote-action-registry";
 import { ConnectorPairController } from "@interface-adapters/http/controllers/connector-pair-controller";
-import { ConnectorOnboardingController } from "@interface-adapters/http/controllers/connector-onboarding-controller";
+import { ConnectorOnboardingController, versionFromAppFileName } from "@interface-adapters/http/controllers/connector-onboarding-controller";
 import { IssueConnectorPairingCode } from "@usecases/execution/issue-connector-pairing-code";
 import { DEPRECATED_OWNER_PASSWORD_ENV, resolveOwnerPassword, verifyOwnerPassword } from "@interface-adapters/http/auth/owner-password";
 import { createSessionSigner } from "@interface-adapters/http/auth/session-cookie";
@@ -817,7 +817,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const releaseDir = path.join(connectorPackageRoot, "packages", "connector", "release");
     connectorAppArtifacts = fs.readdirSync(releaseDir)
       .filter(f => /^otter-connector-(macos|windows|linux)-[a-z0-9]+-[\d.]+\.zip$/.test(f))
-      .map(f => ({ filePath: path.join(releaseDir, f), fileName: f, version: connectorCliVersion }));
+      // version 从文件名提取（如实标注部署面包体自身版本；异版 zip 不谎报 hub 版本）；
+      // filter 已保证形态，fallback 仅为防御双 regex 间窗口
+      .map(f => ({ filePath: path.join(releaseDir, f), fileName: f, version: versionFromAppFileName(f) ?? connectorCliVersion }));
   } catch {
     logger.warn?.("connector app release dir scan failed — multi-platform download degraded to hub-platform only", {});
   }

@@ -20,6 +20,14 @@ export function platformFromAppFileName(fileName: string): string | null {
   return match ? match[1]! : null;
 }
 
+/** 从安装包文件名提取版本段（与平台段同一文件名形态契约）；形态不符 → null。
+ *  部署面放异版 zip 时 manifest 与 X-Otter-Connector-Version 如实标注文件名版本，
+ *  不得谎报为 hub 构建版本（扫描处 fallback 仅防御形态双检间的窗口）。 */
+export function versionFromAppFileName(fileName: string): string | null {
+  const match = /^otter-connector-[a-z]+-[a-z0-9]+-([\d.]+)\.zip$/.exec(fileName);
+  return match ? match[1]! : null;
+}
+
 /** 配对码形态校验（与签发字母表完全同规，不含 0/1/I/O；形态不过的直接 400，不进 repo 查询） */
 const PAIRING_CODE_SHAPE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/;
 

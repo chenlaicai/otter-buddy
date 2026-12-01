@@ -8,8 +8,22 @@ import { spawnSync } from "node:child_process";
 /** 同步外部命令运行器签名（测试注入用） */
 export type SyncRunner = (command: string, args: readonly string[]) => { status: number | null; stdout: string; stderr: string };
 
-const defaultRunner: SyncRunner = (command, args) =>
-  spawnSync(command, args as string[], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+/**
+ * 生产同步 runner 的超时上界：win32 PowerShell/taskkill 一次挂死即拖死 hub boot sweep
+ * 与孤儿 watch 的启动路径，且同步调用无看门狗可救（win32 SDK spike 探针实证 CIM 冷启动
+ * 可挂数分钟——Get-Process/taskkill 走不同 API 面，此为同源教训对生产路径的等价防护，
+ * 上界取探针树杀档 30s）。超时截断后 status=null：读身份降级 null（不可读既有语义）、
+ * 树杀降级 signal_failed（调用方既有降级短路），两路消费均安全。
+ */
+export const SYNC_RUNNER_TIMEOUT_MS = 30_000;
+
+/** 构造带超时上界的同步 runner（生产默认 30s；测试注入短超时验证截断行为） */
+export function makeSyncRunner(timeoutMs: number): SyncRunner {
+  return (command, args) =>
+    spawnSync(command, args as string[], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" }, timeout: timeoutMs });
+}
+
+const defaultRunner: SyncRunner = makeSyncRunner(SYNC_RUNNER_TIMEOUT_MS);
 
 /**
  * POSIX：ps lstart。秒级精度但同一系统上可重复读取；强制 C locale

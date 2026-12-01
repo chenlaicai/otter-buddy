@@ -11,7 +11,7 @@ import type { IncomingMessage } from "node:http";
 import type { Hono } from "hono";
 import { createRouter, type Controllers } from "@interface-adapters/http/router";
 import { ConnectorPairController } from "@interface-adapters/http/controllers/connector-pair-controller";
-import { ConnectorOnboardingController, type ConnectorArtifact } from "@interface-adapters/http/controllers/connector-onboarding-controller";
+import { ConnectorOnboardingController, versionFromAppFileName, type ConnectorArtifact } from "@interface-adapters/http/controllers/connector-onboarding-controller";
 import { IssueConnectorPairingCode, CONNECTOR_PAIRING_CODE_TTL_MS } from "@usecases/execution/issue-connector-pairing-code";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
 import { ConnectorWsGateway } from "@frameworks/execution/connector-ws-gateway";
@@ -54,8 +54,10 @@ const packageBytes = new TextEncoder().encode("connector-cli-package-fixture");
 const appPackageBytes = new TextEncoder().encode("connector-app-package-fixture");
 const winPackageBytes = new TextEncoder().encode("connector-app-package-windows-fixture");
 
-/** fixture：CLI tarball 与 app zip 产物文件落临时目录（版本固定 0.1.0）；
- *  多平台清单 fixture：macos（hub 自有）+ windows 两个 zip 落同一 release 目录 */
+/** fixture：CLI tarball 与 app zip 产物文件落临时目录（hub 自有包版本 0.1.0）；
+ *  多平台清单 fixture：macos（hub 自有）+ windows 两个 zip 落同一 release 目录。
+ *  windows 包故意用异版 0.0.9（fileName/version 同步异版）：锁「异版 zip 的
+ *  manifest 与下载响应头如实标注文件名版本，不得谎报为 hub 版本」。 */
 async function writeFixtureArtifacts(tempDir: string): Promise<{ artifact: ConnectorArtifact; appArtifact: ConnectorArtifact; appArtifacts: ConnectorArtifact[] }> {
   const artifact: ConnectorArtifact = {
     filePath: path.join(tempDir, "otter-buddy-connector-0.1.0.tgz"),
@@ -70,9 +72,9 @@ async function writeFixtureArtifacts(tempDir: string): Promise<{ artifact: Conne
   };
   await writeFile(appArtifact.filePath, appPackageBytes);
   const winArtifact: ConnectorArtifact = {
-    filePath: path.join(tempDir, "otter-connector-windows-x64-0.1.0.zip"),
-    fileName: "otter-connector-windows-x64-0.1.0.zip",
-    version: "0.1.0",
+    filePath: path.join(tempDir, "otter-connector-windows-x64-0.0.9.zip"),
+    fileName: "otter-connector-windows-x64-0.0.9.zip",
+    version: "0.0.9",
   };
   await writeFile(winArtifact.filePath, winPackageBytes);
   return { artifact, appArtifact, appArtifacts: [appArtifact, winArtifact] };
@@ -346,14 +348,16 @@ describe("connector 多平台下载（U1=b：设备按平台下载）", () => {
     expect(res.status).toBe(200);
     const body = await res.json() as { platforms: Array<{ platform: string; fileName: string; version: string }> };
     expect(body.platforms.map(p => p.platform).sort()).toEqual(["macos", "windows"]);
-    expect(body.platforms.every(p => p.version === "0.1.0")).toBe(true);
+    // 异版如实透传：macos（hub 自有）0.1.0，windows（部署面异版包）0.0.9——不得统一覆盖为 hub 版本
+    expect(body.platforms.map(p => [p.platform, p.version]).sort()).toEqual([["macos", "0.1.0"], ["windows", "0.0.9"]]);
   });
 
   it("按平台下载：windows 参数 → windows 包字节与文件名；白名单外 400；白名单内缺包 503", async () => {
     const win = await app.request("/api/connector/download/app?platform=windows", { headers: USER });
     expect(win.status).toBe(200);
     expect(new Uint8Array(await win.arrayBuffer())).toEqual(winPackageBytes);
-    expect(win.headers.get("Content-Disposition")).toContain("otter-connector-windows-x64-0.1.0.zip");
+    expect(win.headers.get("Content-Disposition")).toContain("otter-connector-windows-x64-0.0.9.zip");
+    expect(win.headers.get("X-Otter-Connector-Version")).toBe("0.0.9");
 
     const bad = await app.request("/api/connector/download/app?platform=android", { headers: USER });
     expect(bad.status).toBe(400);
@@ -362,5 +366,14 @@ describe("connector 多平台下载（U1=b：设备按平台下载）", () => {
     const missing = await app.request("/api/connector/download/app?platform=linux", { headers: USER });
     expect(missing.status).toBe(503);
     expect(await missing.json()).toMatchObject({ code: "connector_app_package_missing", platform: "linux" });
+  });
+});
+
+describe("versionFromAppFileName（文件名版本段提取，与 platformFromAppFileName 同一形态契约）", () => {
+  it("提取版本段；形态不符 → null", () => {
+    expect(versionFromAppFileName("otter-connector-windows-x64-0.0.9.zip")).toBe("0.0.9");
+    expect(versionFromAppFileName("otter-connector-macos-universal-1.2.3.zip")).toBe("1.2.3");
+    expect(versionFromAppFileName("otter-connector-app.zip")).toBeNull();
+    expect(versionFromAppFileName("otter-buddy-connector-0.1.0.tgz")).toBeNull();
   });
 });

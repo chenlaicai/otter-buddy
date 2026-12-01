@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   killProcessGroup,
+  makeSyncRunner,
   posixReadProcessStart,
   win32ReadProcessStart,
   type SyncRunner,
@@ -74,5 +75,19 @@ describe("killProcessGroup", () => {
     const denied = killProcessGroup(4242, { platform: "linux" as NodeJS.Platform, killFn: () => { throw Object.assign(new Error("denied"), { code: "EPERM" }); } });
     expect(denied.status).toBe("signal_failed");
     expect(denied.error).toBe("denied");
+  });
+});
+
+describe("makeSyncRunner（生产 runner 超时上界，真实 spawnSync）", () => {
+  it("命令超过 timeout 被截断：status null、不无限等待；消费侧两路降级安全", () => {
+    // 真实子进程验证截断行为（生产 defaultRunner 即 makeSyncRunner(30s) 同构造）——
+    // 超时后 spawnSync 返回 status=null：读身份降级 null（不可读既有语义）、
+    // 树杀降级 signal_failed（调用方既有降级短路），消费侧行为已由上方注入用例锁死
+    const run = makeSyncRunner(500);
+    const start = Date.now();
+    const result = run("node", ["-e", "setTimeout(() => {}, 30000)"]);
+    const elapsed = Date.now() - start;
+    expect(result.status).toBeNull();
+    expect(elapsed).toBeLessThan(10_000); // 远小于被测命令的 30s = 截断生效（CI 慢机余量到 10s）
   });
 });

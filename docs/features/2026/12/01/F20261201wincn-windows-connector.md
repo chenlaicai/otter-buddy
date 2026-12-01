@@ -3,7 +3,7 @@ id: F20261201wincn
 title: "Windows connector：跨平台适配层与无真机受限验证方案"
 summary: "第二台电脑为 Windows，connector 需要 Windows 形态才能开始多入口补验。本方案盘点 connector 十一处平台差异面（进程组/信号/孤儿判定/崩溃回收/bash 依赖/启动器/发布物路由），设计单一平台适配层（posix.ts/win32.ts 双实现）+ Windows CI 构建矩阵（windows-latest 上 build/test/package/smoke/协议级 e2e 五拍）+ Windows 安装包（.cmd 启动器 + 内嵌 node.exe）；无真机期间以 GitHub Actions windows runner 扛协议级验证，真机形态欠账（SmartScreen/杀软/OneDrive 路径/自启/跨机网络）显式列清单留待第二台电脑到位补验。"
 change_type: feature
-capability_test: "n/a: 方案先行文档——验收断言以本档 T1-T5 为纲，实现 PR 另立特性文档承接实测证据"
+capability_test: "n/a: CI windows job（build/test/package/smoke + 四套协议级 e2e）承担实测验收，见 PR #2075 check runs；真机五拍形态调整见本档实现进展节；无 tests/capability/ 用例"
 created_in_conversation: 6af46649-f93f-4c5b-a6d2-245a4ed33e9f
 created_at: 2026-12-01T14:40:00+08:00
 tags: [connector, windows, cross-platform, ci, verification]
