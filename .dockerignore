@@ -1,0 +1,10 @@
+node_modules
+web/node_modules
+data
+models
+.git
+.otter
+docs
+tests
+coverage
+deploy
