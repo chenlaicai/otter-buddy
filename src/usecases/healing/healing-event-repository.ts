@@ -6,6 +6,9 @@ export interface HealingEventRepository {
    * 任何字段不得静默丢弃，写入后 findById 必须能读回同值） */
   create(event: HealingEvent): Promise<void>;
   findById(id: string): Promise<HealingEvent | null>;
+  /** 按完整 id 前缀匹配（短锚展开数据源）——全状态匹配，命中多条时调用方
+   *  以歧义报错 fail-closed（前缀唯一才允许展开为完整 id 处置）。 */
+  findByIdPrefix(prefix: string): Promise<HealingEvent[]>;
   findOpen(limit?: number): Promise<HealingEvent[]>;
   findAll(status: HealingEventStatus, limit?: number): Promise<HealingEvent[]>;
   findByConversation(conversationId: string, errorType?: string): Promise<HealingEvent[]>;
