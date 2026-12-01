@@ -25,9 +25,10 @@ const fail = (name, detail) => { failures += 1; console.log(`FAIL ${name} :: ${d
 const sleep = (ms) => sleepImpl(ms, undefined, { ref: false });
 
 // 按 marker 清点进程（PowerShell CIM 查询命令行）——返回命中数；查询失败返回 -1。
-// spawnSync 带 10s 超时（CIM 服务未就绪时防挂死）。
+// 两个防坑（首轮实证）：①查询进程自身命令行含 marker 字符串，必须排除自身（$PID）；
+// ② spawnSync 带 10s 超时（CIM 服务未就绪时防挂死）。
 function countByMarker(marker) {
-  const ps = `Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${marker}%'" | Measure-Object | Select-Object -ExpandProperty Count`;
+  const ps = `Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${marker}%'" | Where-Object { $_.ProcessId -ne $PID } | Measure-Object | Select-Object -ExpandProperty Count`;
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 10_000 });
   if (r.error || r.status !== 0) {
     console.log(`WARN countByMarker failed :: status=${String(r.status)} err=${String(r.error ?? r.stderr).slice(0, 200)}`);
@@ -83,12 +84,14 @@ async function probeTreeKill() {
   const tmp = mkdtempSync(join(tmpdir(), "sdk-spike-"));
   const marker = `spiketree${String(Date.now())}`;
   const grandchild = join(tmp, "grandchild.js");
-  writeFileSync(grandchild, `// ${marker}\nsetInterval(() => {}, 500);\n`);
+  // marker 进 argv（命令行可查）——只写文件内容时 Win32_Process 的 CommandLine
+  // 不含 marker，清点会漏检（首轮实证：清点到的是查询进程自身）
+  writeFileSync(grandchild, `// ${marker}\nconst markerArg = process.argv[1];\nif (markerArg !== "${marker}") process.exit(2);\nsetInterval(() => {}, 500);\n`);
   const env = new NodeExecutionEnv({ cwd: tmp });
   let shellPid = null;
   console.log(`PROGRESS B2 :: staged marker=${marker}`);
   const execPromise = env.exec(
-    "node grandchild.js & sleep 60",
+    `node grandchild.js ${marker} & sleep 60`,
     { cwd: tmp, onSpawn: (pid) => { shellPid = pid; console.log(`PROGRESS B2 :: onSpawn pid=${String(pid)}`); } },
     BACKGROUND_CONTEXT,
   ).catch((err) => ({ thrown: String(err) }));
