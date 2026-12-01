@@ -374,4 +374,25 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
       resolution: '#2068 MERGED',
     })).rejects.toThrow(/非法迁移触发者/);
   });
+
+  it('decision 存量补标 fact + 机器证据：owner 一步直关放行（补标视同声明为事实型——既有取舍钉边界，审计面 closure_kind 列留痕）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
+    const updated = await transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      closureKind: 'fact',
+      resolution: '#2068 MERGED 9aefeb1bb924d8822b211061388fd18df2129dbf',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.closureKind).toBe('fact');   // 补标持久化，审计可查「decision 存量被补标后直关」
+    expect(updated.resolvedBy).toBe(`otter:${OWNER}`);
+  });
+
+  it('decision 存量补标 fact 但缺机器证据仍拒（补标不豁免证据）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
+    await expect(transition.execute({
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      closureKind: 'fact',
+      resolution: '搭档说关了吧',
+    })).rejects.toThrow(/机器证据/);
+  });
 });

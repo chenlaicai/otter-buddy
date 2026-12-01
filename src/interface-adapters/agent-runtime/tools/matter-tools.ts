@@ -183,7 +183,7 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
   };
   return {
     name: "transition_matter",
-    description: "迁移本对话一件待办的状态（matters 表——状态迁移走 usecase 单入口）. When: 通道 A 对话直复——搭档回复了某件 open matter 的裁决，獭代执行板上迁移并复述确认（on_behalf_of='partner'）；或獭认领 OPEN 事项（→WAITING_OTTER）、宣称完成（→DONE_PENDING_CONFIRM）. Not for: 查清单（用 list_matters）/ 跨对话迁移（守卫拒绝）. Output: 迁移确认（新状态 + 结果/等待方回显）. GOTCHA: ①迁移矩阵守卫（非法组合拒绝）；②触发者守卫——partner 专属迁移（裁决/翻案/不做）须 on_behalf_of='partner' 代执行声明，owner 专属迁移（干完呈拍板/宣称完成）须 owner 自己或 on_behalf_of=<ownerId>；③宣告权（闭环口径分流）——L2 闭环（DONE_PENDING_CONFIRM→CLOSED）：decision 型（含未标注的存量件）必须搭档确认，代执行声明 on_behalf_of='partner' 也算（resolution 必填「代搭档执行：<原话>」）；fact 型（closure_kind='fact'，可迁移时补标）owner 可直关，但 resolution 必带机器证据（#PR号 / commit sha；mergedAt 关键词不单独算），缺证据照拒；④闭环类迁移必须填 resolution；⑤代执行（on_behalf_of 非空）任何迁移都必须填 resolution——写明「代搭档执行：<原话>」留痕.",
+    description: "迁移本对话一件待办的状态（matters 表——状态迁移走 usecase 单入口）. When: 通道 A 对话直复——搭档回复了某件 open matter 的裁决，獭代执行板上迁移并复述确认（on_behalf_of='partner'）；或獭认领 OPEN 事项（→WAITING_OTTER）、宣称完成（→DONE_PENDING_CONFIRM）. Not for: 查清单（用 list_matters）/ 跨对话迁移（守卫拒绝）. Output: 迁移确认（新状态 + 结果/等待方回显）. GOTCHA: ①迁移矩阵守卫（非法组合拒绝）；②触发者守卫——partner 专属迁移（裁决/翻案/不做）须 on_behalf_of='partner' 代执行声明，owner 专属迁移（干完呈拍板/宣称完成）须 owner 自己或 on_behalf_of=<ownerId>；③宣告权（闭环口径分流）——L2 闭环（DONE_PENDING_CONFIRM 或 WAITING_PARTNER →CLOSED）：未补标 decision 型（含未标注的存量件）必须搭档确认，代执行声明 on_behalf_of='partner' 也算（resolution 必填「代搭档执行：<原话>」）；fact 型（closure_kind='fact'，可迁移时补标）owner 可直关，但 resolution 必带机器证据（#PR号 / commit sha；mergedAt 关键词不单独算），缺证据照拒；WAITING_PARTNER 直关的 decision 型拒绝文案附两步路径；④闭环类迁移必须填 resolution；⑤代执行（on_behalf_of 非空）任何迁移都必须填 resolution——写明「代搭档执行：<原话>」留痕.",
     parameters: {
       type: "object",
       properties: {

@@ -17,7 +17,7 @@
  *    level=L2 必须搭档确认（触发者身份须为 partner，可代执行声明）；
  * L1 獭可自关留痕（搭档可翻案重开）；分流：
  *    closureKind='fact' 且 resolution 携机器证据时 owner 可直关；decision/null 闸不变
- *    （WAITING_PARTNER 直关一步闭环见 F20261201mtfcd/#2069——decision 型拒绝文案附两步路径）
+ *    （WAITING_PARTNER 直关一步闭环走同一分流——decision 型拒绝文案附两步路径）
  * 4. 幂等：已是目标态短路返回；repo.transition 条件更新（WHERE state = ?）——
  *    并发迁移只有一方成功，另一方读到 changes=0 走幂等/冲突语义
  */
@@ -81,7 +81,7 @@ function assertCloseAuthority(
   matter: Matter, to: MatterState, actorIdentity: string,
   resolution: string | null | undefined, patchedClosureKind: MatterClosureKind | null | undefined,
 ): void {
-  // 两个直达闭环起点：DONE_PENDING_CONFIRM（标准）/ WAITING_PARTNER（一步闭环，F20261201mtfcd）
+  // 两个直达闭环起点：DONE_PENDING_CONFIRM（标准）/ WAITING_PARTNER（一步闭环）
   const isDirectClose = (matter.state === 'DONE_PENDING_CONFIRM' || matter.state === 'WAITING_PARTNER')
     && to === 'CLOSED';
   if (!isDirectClose || matter.level !== 'L2' || actorIdentity === 'partner') {
