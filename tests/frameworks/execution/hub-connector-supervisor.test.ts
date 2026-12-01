@@ -145,6 +145,19 @@ describe("HubConnectorSupervisor", () => {
     expect(JSON.stringify(logged)).not.toContain("codePrefix");
   });
 
+  it("homeDir 相对路径：normalize 为绝对（HOME 不随子进程 cwd 漂移——2026-12-01 gh 失联事故回归）", async () => {
+    const h = await makeHarness();
+    const relative = path.relative(process.cwd(), h.homeDir);
+    h.options.homeDir = relative;
+    const sup = new HubConnectorSupervisor(h.options);
+    await sup.start();
+    expect(h.spawnCalls).toHaveLength(1);
+    const { env } = h.spawnCalls[0]!;
+    expect(path.isAbsolute(env.HOME!)).toBe(true);
+    expect(env.HOME).toBe(path.resolve(relative));
+    expect(env.USERPROFILE).toBe(env.HOME);
+  });
+
   it("身份在册（token 有效）：无码 spawn（凭据重连）", async () => {
     const h = await makeHarness([{ id: "dev-1", name: "hub", pairToken: "tok-1", createdAt: "2026-11-25T00:00:00Z", lastSeenAt: null }]);
     await writeIdentity(h.homeDir, "dev-1", "tok-1");
