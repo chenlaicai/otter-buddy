@@ -103,7 +103,7 @@ PlatformProcessOps {
 - **main.ts ppid watch（三重判定可移植化）**：启动时捕获 `parentStart = readProcessStart(ppid)`，轮询条件 `ppid===1 ‖ !isPidAlive(ppid) ‖ (parentStart && readProcessStart(ppid) !== parentStart)`——父 pid 被复用时启动时间漂移即检出，闭合「复用 → 永不自退」残留缺口；parentStart 不可得（权限/接口缺失）时降级为双判定并如实报告。win32 侧 readProcessStart 为 PowerShell 调用（较重）：身份核验低频步进（每 N 次轮询一次），存活探测保持轻量——具体节奏实现 PR 定。**subreaper 披露**：Linux systemd 用户会话/容器内孤儿收养目标是 subreaper 而非 pid 1，`ppid===1` 臂不触发——三重判定使孤儿自退，属行为改善（macOS 主战场 launchd=pid1 行为不变）。
 - **supervisor stop()（win32 先 IPC shutdown）**：宽限超时再硬杀；POSIX 路径保持 SIGTERM 链不变。
 
-**留槽 S1（spike 项）**：pi-durable SDK（NodeExecutionEnv）内部进程组语义在 Windows 的实际行为未验证——实现 PR 首个任务在 windows runner 上实证；若 SDK 硬编码 POSIX 假设，win32 的 shell 执行走 adapter 直采 spawn（接口已隔离，改动收敛在执行器装配点）。
+**S1（已实证，2026-12-01 windows runner 三轮）**：pi-durable 1.5.0 的 Windows 语义**源码级与实测双重确认**——killProcessTree 已有 win32 分支（taskkill /F /T，env/node.js:214-235，detached fire-and-forget）、shell 解析已搜 Git Bash 候选路径（:190-194，实测命中 C:\Program Files\Git\bin\bash.exe 5.3.15）、spawn 已带 windowsHide。探针 B1（基础 exec）/B2（树杀：marker 2→0，bash+node 孙进程全灭，cleanup+settle≈2s）全 PASS——**最坏情形（adapter 直采）不需要，shell 执行继续走 SDK env**。适配层收窄为：台账回收（killProcessGroup+win32 readProcessStart）、孤儿 watch 三重判定、supervisor IPC 停机、打包分支。
 
 ### D2 Windows CI job（ci.yml 新增 `windows-build`，windows-latest）
 
@@ -180,10 +180,28 @@ PlatformProcessOps {
 
 ## 未决问题（留槽，不猜满）
 
-- **U1** 分发路径三选一（D4）——呈搭档/大獭拍板（推荐 b，可先 a 过渡）。
-- **U2** 搭档 Windows 机版本/架构/能否装 Git for Windows——真机到位时确认（本方案假设 Win10/11 x64——**假设，未确认**）。
+- ~~**U1** 分发路径三选一（D4）——呈搭档/大獭拍板~~ **已定稿（2026-12-01 搭档）：选 (b) hub 多平台目录**——搭档原话「这个不就是非常明确的先打开 web、然后下载执行机程序啊（也就是b）」；Web 下载/配对路径本就是已验证产品流程，按其愿景延伸。
+- **U2** 搭档 Windows 机版本/架构/能否装 Git for Windows——真机到位时确认（本方案假设 Win10/11 x64——**假设，未确认**；windows-latest runner 已实证 Git Bash 5.3.15 在场——S2 结论）。
 - **U3** pi-durable SDK win32 实测——S1 spike（实现 PR 首个任务）。
 - **U4** 第二台电脑与 hub 的网络拓扑（局域网直达/公网/中继）——多入口阶段定。
+
+## S1/S2 spike 结论（2026-12-01，windows-latest runner 实录）
+
+| 项 | 结论 | 证据（CI job windows-connector，run 46599161157） |
+|---|---|---|
+| S2 | windows-latest 预装 Git Bash 5.3.15（C:\Program Files\Git\bin\bash.exe），可执行 | PASS S-shell.present / S-shell.exec |
+| S1-exec | SDK NodeExecutionEnv 在 Windows 正常解析 shell 并执行 bash -c 链 | PASS B1.exec-basic（exit=0） |
+| S1-tree | cleanup 树杀完整：bash + node 孙进程全灭（marker 2→0，cleanup+settle≈2s） | PASS B2.tree-kill（首轮探针自匹配 bug 修正后取证） |
+| S1-identity | PowerShell StartTime.Ticks 双读一致、纯数字——win32 readProcessStart 数据源可用 | PASS B3.identity-ticks |
+| S1-ppid | kill(ppid, 0) 存活探测语义可用（孤儿 watch 第二臂） | PASS B4.ppid-alive-probe |
+
+探针工程教训（两轮实录，供后续 CI 探针引以为鉴）：①Win32_Process 命令行清点会命中查询进程自身（其命令行含 marker 字符串）——查询必须排除自身（$PID）；②CIM 冷启动可挂——spawnSync 必须带超时；③异步段必须带看门狗（首轮 cleanup 挂死致未设防的 top-level await 拖死探针，轻量探针前置才保住已得结论）。
+
+## 实现进展（随实现推进更新）
+
+- **平台语义层已落地**：process-identity.ts 平台化（readProcessStart 双实现 + killProcessGroup 状态对齐 signaled/process_not_found/signal_failed）+ orphan-watch 三重判定 + supervisor IPC 优雅停机 + 台账 win32 unsupported_platform 分支退役；本域 176 例全绿（POSIX 零回归 + win32 分支注入式单测，macOS 上可测 win32 路径）。
+- **适配层落点调整（设计面记录）**：平台操作落 `src/frameworks/execution/process-identity.ts` 而非方案原拟的 `src/connector/platform/`——分层约束：台账在 frameworks/execution 域不能反向依赖 connector，两个消费点（台账回收/孤儿 watch）共用同一实现，connector 正向引入方向不变。落点属 L1 自治（方向与 D1 语义一致）。
+- 待做：打包 windows 分支（D3）→ e2e 五拍进 CI（D2）→ hub 多平台下载路由（T5-b，U1=b 已定稿）。
 
 ## 验证
 
