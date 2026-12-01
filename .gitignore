@@ -131,3 +131,6 @@ data/guard-replay-candidates-*
 # 覆写、停止后残留（release 只关端口不删文件），运行时产物不进 git；名字跟
 # db 文件走，故用全局通配而非锚定 data/ 路径）
 *.otter-instance.lock
+
+# 审视报告不进仓（F20261201rvclr）：报告落对话/worktree 本地，PR 仅闸门简短回执
+.review/
