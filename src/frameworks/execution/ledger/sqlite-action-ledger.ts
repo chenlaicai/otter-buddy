@@ -11,7 +11,7 @@ import type {
   SweepReport,
 } from "@entities/execution/action-record";
 import type { ActionLedger } from "@usecases/ports/action-ledger";
-import { readProcessStart } from "../process-identity";
+import { readProcessStart, killProcessGroup } from "../process-identity";
 
 /**
  * 本机动作台账 sqlite 实现。
@@ -302,21 +302,20 @@ export class SqliteActionLedger implements ActionLedger {
       return { status: "missing_pgid", pgid: null };
     }
     if (!row.process_started_at) return { status: "missing_start_time", pgid };
-    if (process.platform === "win32") return { status: "unsupported_platform", pgid };
+    // 自指防护（两平台共用）：台账里记录的 pid 若等于回收器自身——identity 校验防
+    // 复用误杀，自指防把回收器自己列为击杀目标，两者缺一不可
     if (pgid === process.pid) return { status: "identity_mismatch", pgid };
     const observedStartedAt = readProcessStart(pgid);
     if (!observedStartedAt) return { status: "leader_not_found", pgid };
     if (observedStartedAt !== row.process_started_at) {
       return { status: "identity_mismatch", pgid, expectedProcessStartedAt: row.process_started_at, observedStartedAt };
     }
-    try {
-      process.kill(-pgid, "SIGKILL");
-      return { status: "signaled", pgid, processStartedAt: observedStartedAt };
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ESRCH") return { status: "process_not_found", pgid };
-      return { status: "signal_failed", pgid, error: error instanceof Error ? error.message : String(error) };
-    }
+    // 平台差异收口在 killProcessGroup（POSIX 组杀 / win32 taskkill /F /T）——
+    // 旧 win32 unsupported_platform 分支随平台化 readProcessStart 退役
+    const kill = killProcessGroup(pgid);
+    if (kill.status === "signaled") return { status: "signaled", pgid, processStartedAt: observedStartedAt };
+    if (kill.status === "process_not_found") return { status: "process_not_found", pgid };
+    return { status: "signal_failed", pgid, error: kill.error };
   }
 
   /**

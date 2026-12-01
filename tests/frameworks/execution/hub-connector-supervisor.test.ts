@@ -22,10 +22,22 @@ class FakeChild extends EventEmitter {
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   kills: Array<string | number> = [];
+  // win32 IPC 通道仿真：connected 可翻转（通道失联回落硬杀用例）；
+  // autoExitOnShutdown = 收到 shutdown 消息后自动正常退出（connector 自行收尾的语义）
+  connected = true;
+  sent: unknown[] = [];
+  autoExitOnShutdown = false;
   private static nextPid = 41000;
   constructor() {
     super();
     this.pid = FakeChild.nextPid++;
+  }
+  send(message: unknown): boolean {
+    this.sent.push(message);
+    if (this.autoExitOnShutdown && (message as { type?: string })?.type === "shutdown") {
+      queueMicrotask(() => this.exitNormally());
+    }
+    return true;
   }
   kill(signal?: string | number): boolean {
     if (signal === undefined || signal === "SIGTERM" || signal === 15) signal = "SIGTERM";
@@ -239,6 +251,29 @@ describe("HubConnectorSupervisor", () => {
     h.children[0]!.crash(); // stopping 后 exit 不再触发 respawn
     await new Promise(r => setTimeout(r, 20));
     expect(h.spawnCalls).toHaveLength(1);
+  });
+
+  it("win32 stop：优雅停机走 IPC shutdown（不发 SIGTERM），connector 自行收尾后正常退出", async () => {
+    const h = await makeHarness();
+    const sup = new HubConnectorSupervisor({ ...h.options, platform: "win32" as NodeJS.Platform });
+    await sup.start();
+    const child = h.children[0]!;
+    child.autoExitOnShutdown = true; // connector 收到 shutdown → 自行收尾 → exit 0
+    await sup.stop();
+    expect(child.sent).toEqual([{ type: "shutdown" }]);
+    expect(child.kills).not.toContain("SIGTERM"); // 硬杀未发生——IPC 优雅链足够
+    expect(child.kills).not.toContain("SIGKILL");
+  });
+
+  it("win32 stop：通道失联（connected=false）回落 SIGTERM 硬杀兼底", async () => {
+    const h = await makeHarness();
+    const sup = new HubConnectorSupervisor({ ...h.options, platform: "win32" as NodeJS.Platform });
+    await sup.start();
+    const child = h.children[0]!;
+    child.connected = false;
+    await sup.stop();
+    expect(child.sent).toHaveLength(0); // 通道不可用不硬发
+    expect(child.kills).toContain("SIGTERM"); // 回落硬杀（win32 上即 TerminateProcess）
   });
 
   it("幂等：重复 start 不重复 spawn", async () => {

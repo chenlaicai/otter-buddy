@@ -55,6 +55,7 @@ import { FileActionExecutor } from "./file-action-executor";
 import { acquireInstanceLock, releaseInstanceLock } from "./instance-lock";
 import { askHubUrl, isInteractive, runFirstRunWizard, type DeviceIdentity } from "./first-run-wizard";
 import { ConnectorLogger, connectorLogFilePath } from "./logger";
+import { startOrphanWatchInterval } from "./orphan-watch";
 
 interface Args {
   hub?: string;
@@ -223,7 +224,7 @@ let currentVersion: number = CONNECTOR_PROTOCOL_VERSION;
 /** （检视）：优雅退出中——重连循环见此标志不再起新连接 */
 let exiting = false;
 
-function registerSignalHandlersOnce(shutdown: () => Promise<void>): void {
+function registerSignalHandlersOnce(shutdown: () => Promise<void>): { requestGracefulShutdown: (reason: string) => void } {
   let shuttingDown = false;
   const goOffline = (signal: string): void => {
     if (shuttingDown) return; // 双信号幂等——重复 offline 帧不叠退出链
@@ -245,6 +246,13 @@ function registerSignalHandlersOnce(shutdown: () => Promise<void>): void {
   };
   process.on("SIGINT", () => goOffline("SIGINT"));
   process.on("SIGTERM", () => goOffline("SIGTERM"));
+  // Windows 无 SIGTERM/信号收发语义：--managed 的优雅停机走 supervisor 的 stdio ipc
+  // 通道（hub-connector-supervisor stop() 发 {type:"shutdown"}，connector 侧接住后
+  // 走与 SIGTERM 完全同一条收尾链）。POSIX spawn 未开 ipc 通道时收不到，行为不变。
+  process.on("message", (msg: unknown) => {
+    if ((msg as { type?: string } | null)?.type === "shutdown") goOffline("ipc-shutdown");
+  });
+  return { requestGracefulShutdown: goOffline };
 }
 
 /** 回执发帧闭包：读当前连接（currentWs/currentSid）。执行期间重连时的两个窗口（检视
@@ -414,26 +422,16 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv);
   const { identity, hub } = await establishIdentityAndHub(args);
 
-  // 受管模式 ppid watch：父进程（中枢 supervisor）死亡 → 本进程被 init 收养（ppid=1）
-  // → 自退（SIGTERM 走既有优雅退出链：取消 shell 进程组 + 台账 interrupted + offline 帧）。
+  // 受管模式孤儿 watch 已移至 registerSignalHandlersOnce 之后（触发时直调
+  // requestGracefulShutdown 走完整收尾链——Windows 无 SIGTERM 自投递语义，直调函数
+  // 是两平台一致的最小路径；旧实现 self-SIGTERM 在 Windows 上无接收方）。
   // 仅 --managed 启用——手动 nohup/双击常驻场景父进程死亡不该带走 connector（语义不变）。
-  // 扫描间隔 200ms（spike 实测：父死后 200ms 内退出，扫描零残留）。
-  if (args.managed) {
-    const ppidWatch = setInterval(() => {
-      if (process.ppid === 1) {
-        log("parent supervisor died (orphaned) — self-terminating", { ppid: process.ppid });
-        clearInterval(ppidWatch);
-        process.kill(process.pid, "SIGTERM");
-      }
-    }, 200);
-    ppidWatch.unref();
-  }
 
   // 断线自动重连：指数退避，重连=新会话（hub 侧 sid 代际隔离跨会话重放）
   const runtime = await buildRuntime(identity, args.workspaceRoot); // 执行栈（台账清扫后才开始执行动作）
   // 信号处理注册一次（runtime 后——自杀收尾读 dispatcher 在途集）。
   // 先取消 shell 进程组（不留孤儿进程），再落台账 interrupted 收尾。
-  registerSignalHandlersOnce(async () => {
+  const graceful = registerSignalHandlersOnce(async () => {
     await runtime.shellExecutor.shutdown("connector shutting down (graceful offline)")
       .catch(err => log("shell executor shutdown failed (non-fatal)", { error: String(err) }));
     // 读器句柄全量关闭（进程内资源随下线释放）
@@ -441,6 +439,19 @@ async function main(): Promise<void> {
       .catch(err => log("file executor close failed (non-fatal)", { error: String(err) }));
     await runtime.dispatcher.markInflightInterrupted();
   });
+  // 受管模式孤儿 watch（三重判定，见 orphan-watch.ts）：父死后直调 requestGracefulShutdown
+  // 走完整收尾链（取消 shell 进程组 + 台账 interrupted + offline 帧）。扫描间隔 200ms
+  // （spike 实测：父死后 200ms 内退出，扫描零残留）；身份锚低频步进见 orphan-watch 默认值。
+  if (args.managed) {
+    startOrphanWatchInterval(
+      process.ppid,
+      (reason) => graceful.requestGracefulShutdown(reason),
+      {
+        onDegraded: () => log("parent identity anchor unavailable — degraded to alive-probe watch", { ppid: process.ppid }),
+        onTriggered: (reason) => log("parent supervisor died (orphaned) — self-terminating", { ppid: process.ppid, reason }),
+      },
+    );
+  }
   let backoff = RECONNECT_BASE_MS;
   for (;;) {
     const outcome = await connectOnce(hub, identity, runtime);

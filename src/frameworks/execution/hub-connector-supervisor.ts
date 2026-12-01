@@ -56,6 +56,8 @@ export interface HubConnectorSupervisorOptions {
   stableMs?: number;
   /** 连败告警阈值 */
   failureThreshold?: number;
+  /** 平台注入（测试用；缺省 process.platform）——Windows 优雅停机走 IPC 通道 */
+  platform?: NodeJS.Platform;
 }
 
 const DEFAULT_BACKOFF_BASE_MS = 1_000;
@@ -73,6 +75,11 @@ interface DeviceIdentityFile {
 export class HubConnectorSupervisor {
   private readonly opts: Required<Pick<HubConnectorSupervisorOptions, "backoffBaseMs" | "backoffMaxMs" | "stableMs" | "failureThreshold">>
     & HubConnectorSupervisorOptions;
+
+  /** 平台注入点（测试用）；缺省真实平台 */
+  private get platform(): NodeJS.Platform {
+    return this.opts.platform ?? process.platform;
+  }
 
   private child: ChildProcess | null = null;
   private backoffMs: number;
@@ -109,7 +116,20 @@ export class HubConnectorSupervisor {
     await this.ensureConnector();
   }
 
-  /** 停止级联：SIGTERM 优雅退出 → 超时 SIGKILL；幂等。 */
+  /** Windows 无 SIGTERM/信号收发语义：优雅停机走 stdio ipc 通道（connector 侧
+   *  process.on("message") 接住后走与 SIGTERM 同一条收尾链）。通道未开/已断 → false
+   *  （调用方回落硬杀——grace 超时的 SIGKILL 在 Windows 即 TerminateProcess） */
+  private sendIpcShutdown(child: ChildProcess): boolean {
+    if (!child.connected) return false;
+    try {
+      child.send({ type: "shutdown" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 停止级联：优雅退出（POSIX=SIGTERM / win32=IPC shutdown）→ 超时硬杀；幂等。 */
   async stop(): Promise<void> {
     if (!this.startRequested) return;
     this.stopping = true;
@@ -127,7 +147,12 @@ export class HubConnectorSupervisor {
         clearTimeout(killTimer);
         resolve();
       });
-      child.kill("SIGTERM");
+      // Windows：child.kill("SIGTERM") 实为 TerminateProcess 硬杀（无优雅窗口）——
+      // 先走 IPC shutdown（connector 自取消 shell 进程组 + 落台账 interrupted + offline），
+      // 通道不可用再硬杀兜底；POSIX 链路不变
+      if (!(this.platform === "win32" && this.sendIpcShutdown(child))) {
+        child.kill("SIGTERM");
+      }
     });
   }
 
@@ -195,9 +220,12 @@ export class HubConnectorSupervisor {
       HOME: this.opts.homeDir,
       USERPROFILE: this.opts.homeDir,
     };
+    const stdio: Array<"ignore" | "pipe" | "ipc"> = ["ignore", "pipe", "pipe"];
+    // Windows 优雅停机通道（POSIX 不开——SIGTERM 链不变）
+    if (this.platform === "win32") stdio.push("ipc");
     const child = this.opts.spawnFn
       ? this.opts.spawnFn(args, env)
-      : spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"], detached: false });
+      : spawn(process.execPath, args, { env, stdio, detached: false });
     this.child = child;
     this.startedAt = this.opts.now?.() ?? Date.now();
     this.opts.logger.info("hub connector spawned", { pid: child.pid, paired: extraArgs.length > 0 });

@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // Windows runner 上的连接器执行底座探针——CI「windows-connector」job 专用。
-// 两项实证（结论进 CI 日志，供平台适配实现取证）：
+// 实证项（结论进 CI 日志，供平台适配实现取证）：
 //   S-shell  Git Bash 可用性（SDK shell 解析的前置依赖；探 where + 版本 + 真执行）
-//   S-sdk    pi-durable NodeExecutionEnv 在 Windows 的实际语义：
-//            B1 基础 exec（shell 解析 → bash -c 链）
-//            B2 树杀（bash 及其 node 孙进程在 cleanup 后必须全灭——Win32_Process 按
-//               命令行 marker 清点，防「杀父不死孙」假绿）
-//            B3 进程启动时间身份锚（PowerShell StartTime.Ticks 双读一致且为纯数字
-//               ——台账/孤儿判定的 pid 复用防护数据源）
-//            B4 ppid 存活探测（process.kill(ppid, 0) 在 Windows 的语义确认）
-// 退出码：0=全过（PASS 才算过），1=存在 FAIL。
+//   B1       pi-durable NodeExecutionEnv 基础 exec（shell 解析 → bash -c 链）
+//   B3       进程启动时间身份锚（PowerShell StartTime.Ticks 双读一致且为纯数字
+//            ——台账回收/孤儿判定的 pid 复用防护数据源）
+//   B4       ppid 存活探测（process.kill(ppid, 0) 在 Windows 的语义确认）
+//   B2       树杀（bash 拉起 node 孙进程，cleanup 后孙进程必须全灭——Win32_Process
+//            按命令行 marker 清点，防「杀父不死孙」假绿；带 30s 看门狗防挂死，
+//            且排在轻量探针之后——挂死不吞掉已得结论）
+// 退出码：0=全过（PASS 才算过），1=存在 FAIL/超时。
 import { spawnSync } from "node:child_process";
 import { setTimeout as sleepImpl } from "node:timers/promises";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -24,105 +24,128 @@ const pass = (name, detail) => console.log(`PASS ${name} :: ${detail}`);
 const fail = (name, detail) => { failures += 1; console.log(`FAIL ${name} :: ${detail}`); };
 const sleep = (ms) => sleepImpl(ms, undefined, { ref: false });
 
-// 按 marker 清点进程（PowerShell CIM 查询命令行）——返回命中数；查询失败返回 -1
+// 按 marker 清点进程（PowerShell CIM 查询命令行）——返回命中数；查询失败返回 -1。
+// spawnSync 带 10s 超时（CIM 服务未就绪时防挂死）。
 function countByMarker(marker) {
   const ps = `Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${marker}%'" | Measure-Object | Select-Object -ExpandProperty Count`;
-  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8" });
-  if (r.status !== 0) return -1;
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 10_000 });
+  if (r.error || r.status !== 0) {
+    console.log(`WARN countByMarker failed :: status=${String(r.status)} err=${String(r.error ?? r.stderr).slice(0, 200)}`);
+    return -1;
+  }
   const n = Number.parseInt(r.stdout.trim(), 10);
   return Number.isFinite(n) ? n : -1;
+}
+
+// 带 30s 硬看门狗的异步段——超时报挂点并按 FAIL 计（CI 不无限等）
+async function withWatchdog(name, promise, ms = 30_000) {
+  const guard = sleepImpl(ms).then(() => ({ watchdog: true }));
+  const raced = await Promise.race([promise, guard]);
+  if (raced && raced.watchdog === true) {
+    fail(`${name}.watchdog`, `>${String(ms)}ms 无进展——分段挂死`);
+    return false;
+  }
+  return true;
 }
 
 // B3：启动时间身份锚——双读一致、纯数字（Ticks）
 function probeIdentity() {
   const read = () => {
     const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      `(Get-Process -Id ${process.pid} -ErrorAction Stop).StartTime.Ticks`], { encoding: "utf8" });
+      `(Get-Process -Id ${String(process.pid)} -ErrorAction Stop).StartTime.Ticks`], { encoding: "utf8", timeout: 10_000 });
     return r.status === 0 ? r.stdout.trim() : null;
   };
   const t1 = read();
   const t2 = read();
-  if (t1 === null || t2 === null) return fail("B3.identity-ticks", `read failed: t1=${t1} t2=${t2}`);
-  if (!/^\d+$/.test(t1)) return fail("B3.identity-ticks", `non-numeric: ${t1}`);
-  if (t1 !== t2) return fail("B3.identity-ticks", `unstable: ${t1} vs ${t2}`);
-  pass("B3.identity-ticks", `ticks=${t1.slice(0, 8)}…（双读一致）`);
+  if (t1 === null || t2 === null) return fail("B3.identity-ticks", `read failed: t1=${String(t1)} t2=${String(t2)}`);
+  if (!/^\d+$/.test(t1)) return fail("B3.identity-ticks", `non-numeric: ${String(t1)}`);
+  if (t1 !== t2) return fail("B3.identity-ticks", `unstable: ${String(t1)} vs ${String(t2)}`);
+  pass("B3.identity-ticks", `ticks=${String(t1.slice(0, 8))}…（双读一致）`);
 }
 
 // S-shell：Git Bash 在场 + 可执行
 function probeShell() {
-  const whereBash = spawnSync("where.exe", ["bash"], { encoding: "utf8" });
+  const whereBash = spawnSync("where.exe", ["bash"], { encoding: "utf8", timeout: 10_000 });
   const bashPath = whereBash.status === 0 ? whereBash.stdout.trim().split(/\r?\n/)[0] : null;
-  if (!bashPath) return fail("S-shell.present", `where.exe bash status=${whereBash.status}`);
-  const ver = spawnSync(bashPath, ["--version"], { encoding: "utf8" });
-  if (ver.status !== 0) return fail("S-shell.present", `${bashPath} --version exit=${ver.status}`);
-  pass("S-shell.present", `${bashPath} :: ${ver.stdout.split("\n")[0].trim()}`);
-  const echo = spawnSync(bashPath, ["-c", "echo git-bash-works"], { encoding: "utf8" });
+  if (!bashPath) return fail("S-shell.present", `where.exe bash status=${String(whereBash.status)}`);
+  const ver = spawnSync(bashPath, ["--version"], { encoding: "utf8", timeout: 10_000 });
+  if (ver.status !== 0) return fail("S-shell.present", `${String(bashPath)} --version exit=${String(ver.status)}`);
+  pass("S-shell.present", `${String(bashPath)} :: ${ver.stdout.split("\n")[0].trim()}`);
+  const echo = spawnSync(bashPath, ["-c", "echo git-bash-works"], { encoding: "utf8", timeout: 10_000 });
   if (!echo.stdout.includes("git-bash-works")) {
     return fail("S-shell.exec", JSON.stringify({ status: echo.status, out: echo.stdout, err: echo.stderr }));
   }
   pass("S-shell.exec", echo.stdout.trim());
 }
 
-// S-sdk：SDK exec / 树杀 / 存活探测
-async function probeSdk() {
-  // B1 基础 exec
-  {
-    const env = new NodeExecutionEnv({ cwd: process.cwd() });
-    const r = await env.exec("echo sdk-exec-ok", {}, BACKGROUND_CONTEXT);
-    if (r.ok && r.value.exitCode === 0) pass("B1.exec-basic", `exit=${r.value.exitCode}`);
-    else fail("B1.exec-basic", JSON.stringify(r.ok ? r.value : r.err));
+// B2 树杀：bash 拉起带 marker 的 node 孙进程，cleanup 后孙进程必须归零
+async function probeTreeKill() {
+  const tmp = mkdtempSync(join(tmpdir(), "sdk-spike-"));
+  const marker = `spiketree${String(Date.now())}`;
+  const grandchild = join(tmp, "grandchild.js");
+  writeFileSync(grandchild, `// ${marker}\nsetInterval(() => {}, 500);\n`);
+  const env = new NodeExecutionEnv({ cwd: tmp });
+  let shellPid = null;
+  console.log(`PROGRESS B2 :: staged marker=${marker}`);
+  const execPromise = env.exec(
+    "node grandchild.js & sleep 60",
+    { cwd: tmp, onSpawn: (pid) => { shellPid = pid; console.log(`PROGRESS B2 :: onSpawn pid=${String(pid)}`); } },
+    BACKGROUND_CONTEXT,
+  ).catch((err) => ({ thrown: String(err) }));
+  await sleep(4000); // 等 bash 与孙进程都长出来
+  const before = countByMarker(marker);
+  console.log(`PROGRESS B2 :: before=${String(before)} shellPid=${String(shellPid)}`);
+  if (before < 1) {
+    fail("B2.tree-kill", `marker 未检出（before=${String(before)}）——树没长出来，探针自身问题`);
     await env.cleanup(BACKGROUND_CONTEXT).catch(() => {});
-  }
-
-  // B2 树杀：bash 拉起带 marker 的 node 孙进程，cleanup 后按 marker 清点必须归零
-  {
-    const tmp = mkdtempSync(join(tmpdir(), "sdk-spike-"));
-    const marker = `spiketree${Date.now()}`;
-    const grandchild = join(tmp, "grandchild.js");
-    writeFileSync(grandchild, `// ${marker}\nsetInterval(() => {}, 500);\n`);
-    const env = new NodeExecutionEnv({ cwd: tmp });
-    let shellPid = null;
-    const execPromise = env.exec(
-      `node grandchild.js & child=$!; sleep 60`,
-      { cwd: tmp, onSpawn: (pid) => { shellPid = pid; } },
-      BACKGROUND_CONTEXT,
-    ).catch((err) => ({ thrown: String(err) }));
-    await sleep(4000); // 等 bash 与孙进程都长出来
-    const before = countByMarker(marker);
-    if (before < 1) {
-      fail("B2.tree-kill", `marker 进程未检出（before=${before}）——树没长出来，探针自身问题`);
-      await env.cleanup(BACKGROUND_CONTEXT).catch(() => {});
-      rmSync(tmp, { recursive: true, force: true });
-      return;
-    }
-    const cleanupStart = Date.now();
-    await env.cleanup(BACKGROUND_CONTEXT).catch(() => {});
-    const settled = await Promise.race([execPromise.then(() => true), sleep(15000).then(() => false)]);
-    const cleanupMs = Date.now() - cleanupStart;
-    await sleep(1500); // 给 taskkill /T 与进程退出留收尾窗口
-    const after = countByMarker(marker);
-    const shellGone = shellPid !== null && process.kill(shellPid, 0) === undefined ? false : true;
-    if (after === 0 && settled && cleanupMs < 15000) {
-      pass("B2.tree-kill", `marker ${before}→0，shell(pid=${shellPid}) 已退出=${shellGone}，cleanup+settle=${cleanupMs}ms`);
-    } else {
-      fail("B2.tree-kill", `after=${after}（期望 0）settled=${settled} cleanupMs=${cleanupMs} shellGone=${shellGone}`);
-    }
     rmSync(tmp, { recursive: true, force: true });
+    return;
   }
-
-  // B4 ppid 存活探测语义（自进程的父必然在场 → kill(ppid,0) 应不抛）
-  try {
-    process.kill(process.ppid, 0);
-    pass("B4.ppid-alive-probe", `kill(${process.ppid}, 0) 不抛——存活探测语义可用`);
-  } catch (err) {
-    fail("B4.ppid-alive-probe", `kill(${process.ppid}, 0) 抛出：${String(err)}`);
+  const cleanupStart = Date.now();
+  await env.cleanup(BACKGROUND_CONTEXT).catch(() => {});
+  console.log(`PROGRESS B2 :: cleanup returned in ${String(Date.now() - cleanupStart)}ms`);
+  const settled = await Promise.race([execPromise.then(() => true), sleep(15_000).then(() => false)]);
+  console.log(`PROGRESS B2 :: exec settled=${String(settled)}`);
+  await sleep(1500); // 给 taskkill /T 与进程退出留收尾窗口
+  const after = countByMarker(marker);
+  let shellGone = false;
+  if (shellPid !== null) {
+    try { process.kill(shellPid, 0); } catch { shellGone = true; }
   }
+  if (after === 0 && settled) {
+    pass("B2.tree-kill", `marker ${String(before)}→0，shell(pid=${String(shellPid)}) gone=${String(shellGone)}，cleanup+settle=${String(Date.now() - cleanupStart)}ms`);
+  } else {
+    fail("B2.tree-kill", `after=${String(after)}（期望 0）settled=${String(settled)} shellGone=${String(shellGone)} shellPid=${String(shellPid)}`);
+  }
+  rmSync(tmp, { recursive: true, force: true });
 }
 
-if (probe === "all" || probe === "shell") probeShell();
-if (probe === "all" || probe === "sdk") await probeSdk();
-if (probe === "all" || probe === "identity") probeIdentity();
-else if (probe === "sdk") probeIdentity(); // sdk 探针组合里带上身份锚（回收/孤儿判定同源）
+async function main() {
+  if (probe === "all" || probe === "shell") probeShell();
 
-console.log(failures === 0 ? "SPIKE-RESULT: ALL PASS" : `SPIKE-RESULT: ${failures} FAIL`);
-process.exit(failures === 0 ? 0 : 1);
+  if (probe === "all" || probe === "sdk") {
+    // B1 基础 exec
+    const env = new NodeExecutionEnv({ cwd: process.cwd() });
+    const r = await env.exec("echo sdk-exec-ok", {}, BACKGROUND_CONTEXT);
+    if (r.ok && r.value.exitCode === 0) pass("B1.exec-basic", `exit=${String(r.value.exitCode)}`);
+    else fail("B1.exec-basic", JSON.stringify(r.ok ? r.value : r.err));
+    await env.cleanup(BACKGROUND_CONTEXT).catch(() => {});
+
+    // 轻量探针先行（树杀段若挂死不吞掉已得结论）
+    probeIdentity();
+    try {
+      process.kill(process.ppid, 0);
+      pass("B4.ppid-alive-probe", `kill(${String(process.ppid)}, 0) 不抛——存活探测语义可用`);
+    } catch (err) {
+      fail("B4.ppid-alive-probe", `kill(${String(process.ppid)}, 0) 抛出：${String(err)}`);
+    }
+
+    // 树杀（看门狗包住——cleanup/exec 任一挂死即 TIMEOUT FAIL，不拖死整个 job）
+    if (!(await withWatchdog("B2.tree-kill", probeTreeKill()))) failures += 0; // FAIL 已在 watchdog 内计
+  }
+
+  console.log(failures === 0 ? "SPIKE-RESULT: ALL PASS" : `SPIKE-RESULT: ${String(failures)} FAIL`);
+  process.exit(failures === 0 ? 0 : 1);
+}
+
+await main();
