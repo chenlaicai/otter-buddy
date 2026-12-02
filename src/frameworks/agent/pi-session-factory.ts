@@ -1,5 +1,5 @@
 /**
- * PiSessionFactory：基于 pi-durable 1.5.0 Harness 的 AgentGateway 实现。
+ * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
  *
  * 设计要点：
  * - Session 复用机制：首次 invoke 创建 session 并持久化，后续 invoke 恢复已有 session
@@ -337,7 +337,7 @@ export interface AgentSessionFactoryConfig {
   promptAssetRoot?: string;
 }
 
-/** Durable 1.5.0 是唯一执行 runtime；ResourceLoader 仅用于只读 profile/MCP。 */
+/** Durable 1.6.1 是唯一执行 runtime；ResourceLoader 仅用于只读 profile/MCP。 */
 
 import type { DurableSession } from "./durable-session";
 import { DurableSession as DurableAgentSession } from "./durable-session";

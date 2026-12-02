@@ -8,7 +8,7 @@
  * 记账（actionId 用 hub 下发值——去重协议本体；conversationId/invokeId 归因透传）。
  *
  * 流式输出：SDK onOutput 逐块回调 → action.output 帧实时回传（sendOutput 由会话层
- * 闭包按当前 sid 发帧）。input.window 设置时由本层做窗口化（SDK NodeExecutionEnv 1.5.0
+ * 闭包按当前 sid 发帧）。input.window 设置时由本层做窗口化（SDK NodeExecutionEnv 1.6.1
  * 尚未实现 window——「经慢链路传输输出的环境」正是本层）：只保留尾部
  * maxBytes/maxLines，按 minIntervalMs + bytesPerSecond 节流采样，省略量经
  * action.output.skipped 精确上报；进程结算时 flush 末段（尾部完整 + 省略计数不丢）。
@@ -139,7 +139,7 @@ export class ShellActionExecutor implements ShellExecutorLike {
           }
         },
         ...(input.spill !== undefined ? { spill: input.spill } : {}),
-        // window 由本层实现（SDK 1.5.0 的 NodeExecutionEnv 未实现）——不下传防省略量重复计数
+        // window 由本层实现（SDK 1.6.1 的 NodeExecutionEnv 未实现）——不下传防省略量重复计数
       }, withAbortSignal(controller.signal, BACKGROUND_CONTEXT));
       pump?.flush(); // 末段尾部 + 省略计数必须送达（进程结算后 SDK 不再吐输出）
       return await this.settleOutcome(started, actionId, result);
