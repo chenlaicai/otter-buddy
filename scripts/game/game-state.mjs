@@ -2,7 +2,7 @@
 // game-state.mjs — 状态导出工具（原子工具之三）
 // 调 window.__gameState()，JSON 文本 stdout——agent 不靠读代码猜运行时状态。
 import { chromium } from "playwright";
-import { launchGame, parseCommonArgs, COMMON_HELP } from "./lib/launch.mjs";
+import { launchGame, parseCommonArgs, COMMON_HELP, CHROMIUM_LAUNCH_ARGS } from "./lib/launch.mjs";
 import fs from "node:fs";
 
 function parseViewport(s) {
@@ -31,7 +31,7 @@ ${COMMON_HELP}
   if (args.state) state = JSON.parse(fs.readFileSync(args.state, "utf8"));
   const seed = args.seed !== undefined && args.seed !== true ? args.seed : undefined;
 
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ args: CHROMIUM_LAUNCH_ARGS });
   try {
     const { state: finalState } = await launchGame(browser, { gamePath, seed, ticks, state, viewport });
     console.log(JSON.stringify(finalState, null, 2));

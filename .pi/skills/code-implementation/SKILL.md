@@ -45,6 +45,8 @@ category: technique
 
    **UI 视觉变更的真机自查（三轮修复事故硬规则）**：本次变更涉及布局/弹层/定位/样式（含疑似「UI 不生效」类 bug 修复）时，自检必须包含「真实浏览器亲眼看」：①起 dev server 或等价真实实例；②用无头浏览器（Playwright 或等价工具）**复现搭档的真实 UI 状态**（面板展开/收起、窗口尺寸、浏览器类型——无头验证不覆盖真实状态等于没验，此前右栏关闭验证漏掉右栏 containing block 现场）；③驱动复现路径后截图 + 关键元素 `getBoundingClientRect()` 数值取证，截图存对话工作区并在 PR Verification 节附路径；④弹层「不可见」类问题禁止只用 DOM 存在性断言交付——DOM 存在 ≠ 可见（现场：菜单渲染成功但 left=3130 飞出视口）。**代码推理猜不出渲染结果**：CSS containing block（祖先含 backdrop-filter/transform/filter/perspective 时 fixed 退化）、 stacking context、视口钳位这类问题只在渲染层现形，单测全绿不能替代亲眼看。依据：搭档原话「你有截图能力也有看图能力，为什么要我猜」。
 
+   **macOS 无头浏览器启动参数（钥匙串弹窗）**：执行机 bash 的 HOME 是 connector 沙箱目录（无钥匙串）；Chrome/Chromium/Playwright 直接启动会因找不到钥匙串弹系统「找不到用于储存 Chrome 的钥匙串」对话框（每次启动弹一次，打扰使用者）。一律加 `--use-mock-keychain`——命令行直调 Chrome：`… --use-mock-keychain`；Playwright：`chromium.launch({ args: ['--use-mock-keychain'] })`。仓内 game-shot/game-state/e2e 已内置，临时自查脚本须自带。
+
    **废弃资源清理（教训）**：本次变更若替换/迁移了旧路径、旧文件、旧默认值（DB 路径、配置 fallback、硬编码常量），自检必须核查四件：①旧代码引用清零；②**旧文件本体删除**——只改代码默认值不删文件，会留下“看起来正常”的孤儿文件（现场：孤儿库 otter.db 残留 6 天，schema 完整、有真实数据痕迹，误导数据核查得出「零事件」错误结论，错误数据差点胜过搭档的正确记忆）；③旧配置/环境变量迁移说明写入特性文档；④DB 等运行时副本与 git 真相源同步（update-scheduled-task-body.mjs 类脚本）。
 
    **db 迁移类变更的真启动验证（事故教训硬规则）**：本次变更涉及 migration.ts 新增/修改迁移函数、或 schema.ts 表结构变更时，自检必须包含「生产副本真启动」：①备份生产 DB 副本；②在副本上执行完整启动路径（`cd <worktree> && bash scripts/otter-buddy.sh start` 或等价 bootstrap 调用，cd 前缀必带），确认服务监听成功、日志无 SqliteError；③真启动结果（命令 + 关键日志行）写入自检报告与 PR Verification 节。**「跑迁移函数 + SQL 校验行数」不等于真启动**——现场：演练全绿，但崩溃点在 bootstrap enqueueRetry 的 ON CONFLICT，只有真启动能触达，SQL 校验永远摸不到。依据：同类事故已踩两次（漏迁移致启动 crash / CTAS 丢结构致启动 crash），第三次不可接受——出处见 git 历史与特性文档。

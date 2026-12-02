@@ -11,7 +11,8 @@ const PASSWORD = process.env.E2E_OWNER_PASSWORD ?? 'e2e-owner-password'
 const STORAGE_STATE = 'e2e/.auth/owner.json'
 
 async function globalSetup(): Promise<void> {
-  const browser = await chromium.launch()
+  // 沙箱 HOME 无钥匙串：加 --use-mock-keychain 避免 macOS 弹「找不到钥匙串」对话框（见 F20261202kchns）
+  const browser = await chromium.launch({ args: ['--use-mock-keychain'] })
   const context = await browser.newContext({ baseURL: BASE_URL })
   const page = await context.newPage()
   await page.goto('/')
