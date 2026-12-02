@@ -13,6 +13,7 @@ import type { Model, Api, Provider } from "@earendil-works/pi-ai";
 import type { Logger } from "@usecases/ports/logger";
 import type { ModelPool } from "./model-pool";
 import { buildModelPool } from "./model-pool";
+import { FileCredentialStore } from "./file-credential-store";
 export type { ModelPool } from "./model-pool";
 
 /** 自定义 provider 连接选项（apiBaseUrl 或 apiKey 任一配置即触发自定义构造） */
@@ -200,6 +201,12 @@ async function loadProvider(providerType: string, modelId: string, alias: string
       const mod = await import("@earendil-works/pi-ai/providers/kimi-coding");
       return mod.kimiCodingProvider();
     }
+    case "openai-codex": {
+      // ChatGPT 订阅 OAuth：凭证从注入的 CredentialStore 解析，
+      // 登录走 scripts/codex-login.mjs（设备码/浏览器）
+      const mod = await import("@earendil-works/pi-ai/providers/openai-codex");
+      return mod.openaiCodexProvider();
+    }
     default:
       throw new Error(`Unsupported LLM provider type: ${providerType}`);
   }
@@ -231,7 +238,9 @@ async function initModelPool(
     });
     models.setProvider(providerModule);
 
-    const resolvedModel = models.getModel(mc.alias, mc.model);
+    // provider.id 做 lookup 键：自定义 provider id=alias（行为不变），
+    // 内置 provider（如 openai-codex）id 由 SDK 固定，与 alias 解耦
+    const resolvedModel = models.getModel(providerModule.id, mc.model);
     if (!resolvedModel) {
       const error = new Error(`LLM model not found: alias=${mc.alias}, provider=${mc.provider}, model=${mc.model}`);
       if (logger) {
@@ -266,6 +275,13 @@ async function initModelPool(
   return { model: modelPool.getDefaultModel(), modelPool };
 }
 
+/** initModels 可选参数 */
+export interface InitModelsOptions {
+  /** OAuth 凭证仓文件路径（生产必传，持久化登录态）。
+   *  缺省 = SDK 内存仓，重启丢 token——仅测试场景省略。 */
+  credentialsPath?: string;
+}
+
 /**
  * 初始化 Models 对象。
  * 异步工厂：pi-ai 是 ESM-only，需通过动态 import() 加载。
@@ -273,13 +289,16 @@ async function initModelPool(
 export async function initModels(
   modelConfig: AppConfig["llm"],
   logger?: Logger,
+  options?: InitModelsOptions,
 ): Promise<{ models: Models; model: Model<Api>; modelPool: ModelPool }> {
   if (logger) {
     logger.info('LLM model initialization started', { defaultAlias: modelConfig.default, modelCount: modelConfig.models.length, action: 'model_init_start' });
   }
 
   const piAi = await loadPiAi();
-  const models = piAi.createModels();
+  const models = options?.credentialsPath
+    ? piAi.createModels({ credentials: new FileCredentialStore(options.credentialsPath, logger) })
+    : piAi.createModels();
 
   const result = await initModelPool(piAi, models, modelConfig, logger);
   registerModelSource(result.modelPool, models);

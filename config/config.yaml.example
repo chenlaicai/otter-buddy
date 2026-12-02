@@ -93,6 +93,18 @@ llm:
     #   contextWindow: 200000
       #   handoffThresholdTokens: 60000
 
+    # 示例：OpenAI Codex（ChatGPT Plus/Pro 订阅，OAuth 登录，F20261202codxs）
+    # 前置：先跑 npm run codex:login 完成 OAuth 登录（凭证写 data/llm-credentials.json）
+    # 无需 apiKey/apiBaseUrl——端点与鉴权由 SDK 内置 provider 固定
+    # - alias: "codex"
+    #   provider: openai-codex
+    #   model: gpt-5.6-sol
+    #   description: "OpenAI Codex（ChatGPT 订阅），GPT-5.6 Sol"
+    #   strengths: ["编码能力强", "订阅额度不按 token 计费"]
+    #   contextWindow: 272000
+    #   handoffThresholdTokens: 240000
+    #   input: ["text", "image"]
+
 # === 记忆系统配置 ===
 memory:
   # RRF（Reciprocal Rank Fusion）的 k 参数（默认 60）

@@ -83,7 +83,10 @@ export async function initDatabaseAndModels(
   }
   const { model, modelPool } = modelsOverride
     ? { model: modelsOverride.model, modelPool: modelsOverride.modelPool ?? synthesizePool(modelsOverride.model, appConfig.llm) }
-    : await initModels(appConfig.llm, logger);
+    : await initModels(appConfig.llm, logger, {
+      // OAuth 凭证仓：与 db 同目录，重启后登录态不丢
+      credentialsPath: path.join(path.dirname(dbPath), "llm-credentials.json"),
+    });
   const {
     liveService: liveEmbedding,
     backfillService: backfillEmbedding,
