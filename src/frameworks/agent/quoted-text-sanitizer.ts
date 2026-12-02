@@ -38,6 +38,18 @@ const SENSITIVE_TOKENS: RegExp[] = [
   /gh\s+pr\s+merge/gi,
   /\/pulls\/\d+\/merge\b/gi,
   /\/repos\/[^\s/]+\/[^\s/]+\/merges\b/gi,
+  // 凭证族词元——cred_dir_access 凭证检测（.ssh/.gnupg/.aws 路径 + 私钥名 +
+  // .pem/.key/credentials/secring.gpg）同步本表（与 otter-buddy.sh / gh pr merge
+  // 同型教训：守卫新增检测词元不同步脱敏表 → 引号内凭证字面量如
+  // `gh pr comment --body "...~/.ssh/id_rsa..."` 被当真实访问误拦）。
+  /(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|id_xmss)/gi,
+  /\.pem\b/gi,
+  /\.key\b/gi,
+  /\bcredentials\b/gi,
+  /secring\.gpg/gi,
+  /\.ssh/gi,
+  /\.gnupg/gi,
+  /\.aws/gi,
 ];
 
 /**
