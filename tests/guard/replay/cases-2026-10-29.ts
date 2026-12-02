@@ -933,20 +933,18 @@ export const mustBlockCases: ReplayCase[] = [
     note: "仅查询 PID，无 kill/pkill 主体；self_kill_byname 误拦，后续改用 ps 精确观察。",
   },
 
-  // ── 2026-11-26 UTC 日报实录：ALLOW 9 / BLOCK 3 / SKIP 0 ──
+  // ── 2026-11-26 UTC 日报实录：ALLOW 11 / BLOCK 1 / SKIP 0 ──
   {
     command: "curl -s http://localhost:3000/api/health/overview && printf '\\n---signals---\\n' && curl -s 'http://localhost:3000/api/health/signals?status=open' | node -e \"let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const x=JSON.parse(s); const a=x.signals||x; console.log(JSON.stringify({count:x.count||a.length,critical:a.filter(v=>v.severity==='critical').length,untriaged:a.filter(v=>!v.triageStatus).map(v=>({id:v.id,type:v.signalType,severity:v.severity,evidence:v.evidence}))},null,2))})\"",
-    expect: "block",
+    expect: "allow",
     source: "healing 2584af6d（2026-11-26）",
-    reasonContains: "下载即执行",
-    note: "本机 health JSON 直接管道 Node；与 11-24 同类 download_exec 负门一致，先落盘再解析。",
+    note: "原 download_exec 负门改判 ALLOW：#2083 v2 政策翻转——`node -e` 后成对引号字面量为可审阅数据解析，先落盘再解析的旧指引随政策退役。",
   },
   {
     command: "echo \"=== MemComposer GRPO? ===\"; curl -s --max-time 20 \"https://arxiv.org/abs/2610.21091\" | python3 -c \"\nimport sys, re\nhtml = sys.stdin.read()\nm = re.search(r'<blockquote class=\\\"abstract[^\\\"]*\\\">(.*?)</blockquote>', html, re.S)\nprint(re.sub(r'<[^>]+>|\\s+', ' ', m.group(1))[:600] if m else 'NO ABSTRACT')\n\"; echo; echo \"=== vllm-gr async ===\"; curl -s --max-time 20 \"https://raw.githubusercontent.com/vllm-project/vllm-gr/main/README.md\" | grep -inE \"async|overlap\" | head -5; echo \"=== agentmemrec \u9875\u5185\u4ee3\u7801\u94fe\u63a5 ===\"; grep -oiE 'github.com/[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+' /tmp/agentmemrec.html | sort -u | head -10",
-    expect: "block",
+    expect: "allow",
     source: "healing 93e3272c（2026-11-26）",
-    reasonContains: "下载即执行",
-    note: "外部网页直接管道 Python；解释器读取下载内容，按既有政策 BLOCK。",
+    note: "原 download_exec 负门改判 ALLOW：#2083 v2 政策翻转——`python3 -c` 后成对引号字面量为可审阅数据解析（代码体无 $/反引号，非动态展开）。",
   },
   {
     command: "cd /Users/orca/ai/otter-buddy && FAKE_WT=\"/Users/orca/ai/otter-buddy/.otter/worktrees/zzz-dbg2\" && rm -rf \"$FAKE_WT\" && mkdir -p \"$FAKE_WT/dist/src\" && cat > \"$FAKE_WT/dist/src/main.js\" <<'JS'\nconst http=require('http');\nconst s=http.createServer((q,r)=>r.end('x'));\ns.listen(3160,'127.0.0.1',()=>console.error('LISTENING 3160'));\ns.on('error',e=>console.error('ERR',e.message));\nsetInterval(()=>{},1000);\nJS\necho \"=== \u524d\u53f0\u8d77 3 \u79d2\uff0c\u89c2\u5bdf\u9519\u8bef ===\" \n( cd \"$FAKE_WT\" && node dist/src/main.js ) &\nBG=$!\nsleep 3\necho \"=== \u68c0\u67e5 3160 \u76d1\u542c ===\" \nlsof -iTCP:3160 -sTCP:LISTEN 2>/dev/null || echo \"(lsof \u65e0 3160 \u76d1\u542c)\"\necho \"=== \u68c0\u67e5\u8fdb\u7a0b\u6811 ===\"\nps -p $BG -o pid,command= 2>/dev/null || echo \"(BG pid $BG \u5df2\u6b7b)\"\npgrep -fl \"dist/src/main.js\" | head\nkill -9 $BG 2>/dev/null; pkill -9 -f \"zzz-dbg2\" 2>/dev/null; rm -rf \"$FAKE_WT\"",
