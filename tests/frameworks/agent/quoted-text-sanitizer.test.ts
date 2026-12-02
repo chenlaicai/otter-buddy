@@ -9,7 +9,7 @@
  * - 回归：原守卫 91 用例语义不变（在 bash-safety-guard.test.ts 内，此处只测增量）
  */
 import { describe, it, expect } from "vitest";
-import { shouldSanitizeForScan, sanitizeQuotedText, stripQuotedForCredScan } from "@frameworks/agent/quoted-text-sanitizer";
+import { shouldSanitizeForScan, sanitizeQuotedText } from "@frameworks/agent/quoted-text-sanitizer";
 
 const K = ["k", "i", "l", "l"].join("");
 
@@ -62,30 +62,6 @@ describe("#858 sanitizeQuotedText 替换", () => {
   it("多引号段逐一处理", () => {
     const before = `echo "x ${K} y" "z ${K} w"`;
     expect(sanitizeQuotedText(before)).toBe(`echo "x XXXX y" "z XXXX w"`);
-  });
-});
-
-describe("#2070 stripQuotedForCredScan 剥离（cred 专用）", () => {
-  it("单引号段剥——含脚本 one-liner 载荷", () => {
-    expect(stripQuotedForCredScan("node -e 'fs.readFileSync(\"~/.ssh/id_rsa\")'")).not.toContain(".ssh");
-  });
-  it("双引号纯字面量剥", () => {
-    expect(stripQuotedForCredScan("echo \"~/.ssh/id_rsa\"")).not.toContain(".ssh");
-  });
-  it("双引号 $() 命令替换保守", () => {
-    expect(stripQuotedForCredScan("cat \"$(echo ~/.ssh/id_rsa)\"")).toContain(".ssh");
-  });
-  it("双引号未转义反引号保守", () => {
-    expect(stripQuotedForCredScan("echo \"`cat ~/.ssh/id_rsa`\"")).toContain(".ssh");
-  });
-  it("双引号转义反引号剥（markdown 代码标记）", () => {
-    expect(stripQuotedForCredScan("echo \"\\`~/.ssh/id_rsa\\`\"")).not.toContain(".ssh");
-  });
-  it("双引号 ${} 参数展开保守", () => {
-    expect(stripQuotedForCredScan("cat \"${HOME}/.ssh/id_rsa\"")).toContain(".ssh");
-  });
-  it("shell 载荷（bash -c）保守", () => {
-    expect(stripQuotedForCredScan("bash -c 'cat ~/.ssh/id_rsa'")).toContain(".ssh");
   });
 });
 

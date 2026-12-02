@@ -40,7 +40,7 @@ export interface Segment {
   commentText: string | null;
   /** 本段 heredoc 体（能力 1：`<<`/`<<-` stdin 投递）。脚本投递（解释器段）与数据投递
    * （cat/tee 等）由接收段 argv0 判定、求值层消费；模型层载荷收集口径不变（保持） */
-  heredocs: Array<{ body: string; delimQuoted: boolean }>;
+  heredocs: Array<{ body: string; delimQuoted: boolean; span: { start: number; end: number } }>;
   /** 赋值前缀 W=/path（Ad1：独立段表示——赋值不进 args） */
   assignments: Array<{ name: string; value: string | null }>;
   /** 含展开的赋值词（P=$(lsof …)——词本体含 cmdsub part，供白名单溯源） */
@@ -195,7 +195,11 @@ function buildSegments(tokens: Token[], text: string): { segments: Segment[]; su
       // 能力 1 求值层原料（脚本投递 vs 数据投递的判定事实源）
       const hd = t.heredoc!;
       if (hd.bodySpan) {
-        cur.heredocs.push({ body: text.slice(hd.bodySpan.start, hd.bodySpan.end), delimQuoted: hd.delimQuoted });
+        cur.heredocs.push({
+          body: text.slice(hd.bodySpan.start, hd.bodySpan.end),
+          delimQuoted: hd.delimQuoted,
+          span: { start: hd.bodySpan.start, end: hd.bodySpan.end },
+        });
       }
       i++;
       continue;

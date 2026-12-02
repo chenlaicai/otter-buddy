@@ -23,12 +23,16 @@
  * - PID 文件（.otter-buddy.pid）：主进程号码主源
  */
 
+/* eslint-disable max-lines -- 守卫终端文件：两站判定 + 凭证路径语义角色判定（credScanOn/credentialScan 系列）同文件承载，拆分会把单点判定面切碎（同 command-lexer.ts 单遍状态机豁免先例） */
+
 import fs from "fs";
 import path from "path";
 import { execFileSync } from "node:child_process";
 import type { Logger } from "@usecases/ports/logger";
 import { findKillSegments } from "./kill-segment-finder";
-import { stripHeredocPayloads, stripQuotedForCredScan } from "./quoted-text-sanitizer";
+import { parseOnce, type Segment } from "./command-model";
+import { resolveExecHead, SHELL_INTERPRETERS, SCRIPT_RUNNERS } from "./payload-extract-aux";
+import type { Word } from "./command-lexer";
 import type { GuardRuleLayer } from "./guard-intercept-classify";
 import {
   loadAllowedServicePorts,
@@ -383,17 +387,9 @@ const CRED_WRITE_RE = /\b(?:cp|mv|rm|install|tee|chmod|chown|chattr|truncate|ssh
 const CRED_PRIVATE_READ_RE = /(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|id_xmss)(?![\w.-]*\.pub)|\.pem\b|\.key\b|credentials\b|secring\.gpg\b/;
 
 /** 展开归一：~/x 与 /Users/<who>/.x 双形态都认（不依赖 HOME 求值——路径特征即拦） */
-function credentialPathHit(command: string): boolean {
-  // 剥离非执行文本后再判定：heredoc 载荷（写探针/写文档的正文里嵌凭证
-  // 样本）与引号内数据文本（gh pr comment --body / echo 字符串 / grep pattern / 脚本
-  // one-liner 字符串里的凭证字面量）是「数据」不是「访问」，扫整段 command 会把它们
-  // 误当真实读写凭证。危险通道（bash -c / 管道进 shell 的 shell 代码、双引号内
-  // $() / 未转义反引号 / ${} 展开）由 stripQuotedForCredScan 保守保留原文，真实访问仍在扫描面。
-  const noHeredoc = stripHeredocPayloads(command);
-  const scanBase = stripQuotedForCredScan(noHeredoc);
-  // 命令中出现 ~/.ssh 形态或 <home>/.ssh 形态。家目录绝对路径形态由 HOME 前缀匹配：
+function credScanOn(text: string): boolean {
   const home = process.env.HOME ?? "";
-  const normalized = home ? scanBase.split(home).join("~") : scanBase;
+  const normalized = home ? text.split(home).join("~") : text;
   if (!CREDENTIAL_PATH_PATTERNS.some(p => p.test(normalized))) return false;
   // 搭档拍板（2026-11-17）：明确才拦，不明确一律放通；不叠加判断规则。
   // ① 明确读已知私钥/凭证本体 → 拦
@@ -402,6 +398,197 @@ function credentialPathHit(command: string): boolean {
   if (CRED_WRITE_RE.test(normalized)) return true;
   // ③ 其余（ls / 公钥 / known_hosts / ssh config / 自定义钥匙名等不明确形态）→ 放通
   return false;
+}
+
+/** shell -c 组合旗标：-c / -lc / -ic / -ec 等（bash 的 -c 可与 -l/-i/-e/-s 组合）。
+ *  只收小写 c 结尾——-C 是 noclobber 非命令旗标。 */
+const SHELL_C_FLAG = /^-[A-Za-z]*c$/;
+
+/** 管道进 shell / eval——heredoc 体可能被上游命令（cat）回显给 shell 执行的保守信号 */
+const PIPE_TO_SHELL = /\|\s*(?:sh|bash|zsh|dash|ksh|ash|eval)\b/;
+
+/** 文本过滤器（grep/sed/awk）取值旗标：旗标后一词是「值」不是 pattern/文件 */
+const TEXT_FILTER_VALUE_FLAGS = new Set([
+  "-A", "-B", "-C", "-m", "-e", "-f", "-d", "-D",
+  "--after-context", "--before-context", "--context", "--max-count", "--regexp", "--file",
+  "--include", "--exclude", "--exclude-dir", "--include-dir", "--label", "--group-separator",
+]);
+
+/** 文本过滤器：首个非旗标参数是 pattern/script（数据），不是文件 */
+const TEXT_FILTER_COMMANDS = new Set(["grep", "egrep", "fgrep", "sed", "awk", "gawk"]);
+
+/** 数据专用命令：全部参数都是数据（回显/格式化），不是文件 */
+const DATA_ONLY_COMMANDS = new Set(["echo", "printf"]);
+
+/** 脚本 runner 扩展（TS 执行器，node 系——非 SCRIPT_RUNNERS 内建集） */
+const SCRIPT_RUNNER_EXTRA = new Set(["tsx", "ts-node"]);
+
+/** 包分发器：后随包名可能是脚本 runner（npx tsx -e '...'） */
+const PACKAGE_RUNNERS = new Set(["npx", "bunx", "pnpx", "pnpm", "yarn"]);
+
+/** 段是否脚本 runner 上下文（含 npx/bunx 分发器后随 runner）——决定 -e/-c 载荷字面量是否数据 */
+function isScriptRunnerCtx(seg: Segment, head: ReturnType<typeof resolveExecHead>): boolean {
+  if (!head) return false;
+  if (SCRIPT_RUNNERS.has(head.name) || SCRIPT_RUNNER_EXTRA.has(head.name)) return true;
+  if (!PACKAGE_RUNNERS.has(head.name)) return false;
+  for (let i = head.headIndex + 1; i < seg.words.length; i++) {
+    const ev = seg.words[i].evaluated;
+    if (ev === null) continue;
+    if (ev.startsWith("-")) continue;
+    return SCRIPT_RUNNERS.has(ev) || SCRIPT_RUNNER_EXTRA.has(ev);
+  }
+  return false;
+}
+
+/** 词原始文本（含引号/展开——供 shell 载荷递归：递归侧自己做 parseOnce 剥引号） */
+function rawWord(command: string, word: Word): string {
+  return command.slice(word.span.start, word.span.end);
+}
+
+/**
+ * cred_dir_access 判定——按「词在命令中的语义角色」而非引号语法（大獭 L1 方向）。
+ * 复用 command-model 的 parseOnce 做词法/分段/求值，不新增引号语义：
+ * - 文件参数位置（cat/head/cp/ssh -i/ssh-keygen -f 的操作数、重定向目标）→ 保留在判定面；
+ * - 数据参数位置（echo/printf/grep pattern/sed script/gh --body/脚本 -e/-c 字面量、
+ *   heredoc 写文件正文）→ 等长空格剥除；
+ * - shell 载荷（bash/sh/zsh -c/-lc/-ic/-ec、eval、heredoc 喂 shell、管道进 shell）→ 递归判定。
+ * 默认「保留」（不剥）——真实访问不因未枚举的命令名而漏拦。
+ */
+function credentialPathHit(command: string): boolean {
+  return credentialScan(command, 0);
+}
+
+const MAX_CRED_DEPTH = 4;
+
+function credentialScan(command: string, depth: number): boolean {
+  if (depth > MAX_CRED_DEPTH) return false;
+  const model = parseOnce(command);
+  const blank: Array<[number, number]> = [];
+  const shellPayloads: string[] = [];
+  const hasPipeToShell = PIPE_TO_SHELL.test(command);
+  for (const seg of model.segments) {
+    collectCredScan(seg, command, blank, shellPayloads, hasPipeToShell);
+  }
+  // 反向应用剥除 span（从后往前，防前段剥除改变后段 offset）
+  blank.sort((a, b) => a[0] - b[0]);
+  let scanBase = command;
+  for (let i = blank.length - 1; i >= 0; i--) {
+    const [s, e] = blank[i];
+    scanBase = scanBase.slice(0, s) + " ".repeat(e - s) + scanBase.slice(e);
+  }
+  if (credScanOn(scanBase)) return true;
+  for (const p of shellPayloads) {
+    if (credentialScan(p, depth + 1)) return true;
+  }
+  return false;
+}
+
+function collectCredScan(
+  seg: Segment,
+  command: string,
+  blank: Array<[number, number]>,
+  shellPayloads: string[],
+  hasPipeToShell: boolean,
+): void {
+  const head = resolveExecHead(seg);
+  const name = head?.name ?? null;
+
+  // heredoc 体：喂 shell（直接或经管道）→ 递归；否则数据 → 剥除。
+  collectHeredocs(seg, name, blank, shellPayloads, hasPipeToShell);
+
+  if (name === null) return;
+  // 重定向目标由 scanBase 保留原文（credScanOn 的 CRED_WRITE_RE 判定写/读凭证目标）——
+  // 不在此剥除（redirects 是文件位置不是数据）。
+  if (SHELL_INTERPRETERS.has(name) || name === "eval") {
+    collectShellPayloads(seg, command, name, head!.headIndex, shellPayloads);
+    return; // shell 解释器段：非载荷参数（脚本文件路径）是文件操作数 → 保留
+  }
+  // 管道进 shell：非 shell 段的数据参数可能经管道进 shell 执行（echo 'cat ~/.ssh/id_rsa' | bash）
+  // → 保守不剥（保留），防数据→shell 漏拦。
+  if (hasPipeToShell) return;
+
+  if (isScriptRunnerCtx(seg, head)) { blankScriptLiteral(seg, head!.headIndex, blank); return; }
+  if (DATA_ONLY_COMMANDS.has(name)) { blankAllArgs(seg, head!.headIndex, blank); return; }
+  if (TEXT_FILTER_COMMANDS.has(name)) { blankTextFilterPattern(seg, head!.headIndex, blank); return; }
+  if (name === "gh" || name === "git") { blankGhGitValue(seg, head!.headIndex, blank); return; }
+  // 默认：文件访问器（cat/head/cp/ssh/ssh-keygen/ls/…）→ 参数是文件 → 保留（不剥）
+}
+
+function collectHeredocs(
+  seg: Segment,
+  name: string | null,
+  blank: Array<[number, number]>,
+  shellPayloads: string[],
+  hasPipeToShell: boolean,
+): void {
+  const shellFed = name !== null && (SHELL_INTERPRETERS.has(name) || name === "eval");
+  for (const hd of seg.heredocs) {
+    if (shellFed || hasPipeToShell) shellPayloads.push(hd.body);
+    else blank.push([hd.span.start, hd.span.end]);
+  }
+}
+
+function collectShellPayloads(seg: Segment, command: string, name: string, start: number, shellPayloads: string[]): void {
+  const words = seg.words;
+  for (let i = start + 1; i < words.length; i++) {
+    const ev = words[i].evaluated;
+    if (ev !== null && SHELL_C_FLAG.test(ev)) {
+      const payload = words[i + 1];
+      if (payload) shellPayloads.push(rawWord(command, payload));
+    }
+  }
+  if (name === "eval") {
+    for (let i = start + 1; i < words.length; i++) shellPayloads.push(rawWord(command, words[i]));
+  }
+}
+
+function blankScriptLiteral(seg: Segment, start: number, blank: Array<[number, number]>): void {
+  for (let i = start + 1; i < seg.words.length; i++) {
+    const ev = seg.words[i].evaluated;
+    if (ev === "-e" || ev === "-c" || ev === "--eval") {
+      const literal = seg.words[i + 1];
+      if (literal) { blank.push([literal.span.start, literal.span.end]); i++; }
+    }
+  }
+}
+
+function blankAllArgs(seg: Segment, start: number, blank: Array<[number, number]>): void {
+  for (let i = start + 1; i < seg.words.length; i++) blank.push([seg.words[i].span.start, seg.words[i].span.end]);
+}
+
+function blankTextFilterPattern(seg: Segment, start: number, blank: Array<[number, number]>): void {
+  // 定位 pattern/script 位置（首个非旗标参数）
+  let patternIdx = -1;
+  for (let i = start + 1; i < seg.words.length; i++) {
+    const ev = seg.words[i].evaluated;
+    if (ev === null) { patternIdx = i; break; }
+    if (ev.startsWith("--") && ev.includes("=")) continue;
+    if (TEXT_FILTER_VALUE_FLAGS.has(ev)) { i++; continue; }
+    if (ev.startsWith("-")) continue;
+    patternIdx = i;
+    break;
+  }
+  if (patternIdx < 0) return;
+  // 文件操作数中是否有凭证路径（grep -r id_rsa ~/.ssh/ 的 ~/.ssh/ 是文件位置）——
+  // 有 → 保守保留（不剥 pattern，防读凭证目录漏拦）；无 → pattern 是数据可剥。
+  const fileIsCred = seg.words.slice(patternIdx + 1).some(w => {
+    const ev = w.evaluated;
+    return ev !== null && CREDENTIAL_PATH_PATTERNS.some(p => p.test(ev));
+  });
+  if (fileIsCred) return;
+  blank.push([seg.words[patternIdx].span.start, seg.words[patternIdx].span.end]);
+}
+
+function blankGhGitValue(seg: Segment, start: number, blank: Array<[number, number]>): void {
+  for (let i = start + 1; i < seg.words.length; i++) {
+    const ev = seg.words[i].evaluated;
+    if (ev === "--body" || ev === "--message" || ev === "-m" || ev === "--title" || ev === "-b") {
+      const val = seg.words[i + 1];
+      if (val) { blank.push([val.span.start, val.span.end]); i++; }
+    } else if (ev && /^--(?:body|message|title)=/.test(ev)) {
+      blank.push([seg.words[i].span.start, seg.words[i].span.end]);
+    }
+  }
 }
 
 /** （搭档 2026-11-09 拍板）：B 类外发域名表判定整类退役——
