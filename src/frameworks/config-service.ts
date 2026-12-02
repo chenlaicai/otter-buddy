@@ -414,7 +414,7 @@ interface RawConfig {
 // Why: 配置路径基于代码位置解析，cwd 非项目根（systemd/容器 ENTRYPOINT）也能读到
 const CONFIG_PATH = path.resolve(getRepoRoot(), "config/config.yaml");
 
-const VALID_PROVIDERS = ["openai", "anthropic", "kimi-coding"];
+const VALID_PROVIDERS = ["openai", "anthropic", "kimi-coding", "openai-codex"];
 
 /** 取值或默认值 */
 function d<T>(value: T | undefined, fallback: T): T {

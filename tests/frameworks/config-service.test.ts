@@ -101,6 +101,10 @@ describe("validate", () => {
     expect(() => validate({ llm: { models: [{ alias: "ant", provider: "anthropic", model: "claude-sonnet-4-20250514", handoffThresholdTokens: 40_000 }] } })).not.toThrow();
   });
 
+  it("passes with openai-codex provider（OAuth 订阅，无需 apiKey/apiBaseUrl）", () => {
+    expect(() => validate({ llm: { models: [{ alias: "codex", provider: "openai-codex", model: "gpt-5.6-sol", handoffThresholdTokens: 240_000 }] } })).not.toThrow();
+  });
+
   it("accepts apiFormat=chat for OpenAI-compatible endpoints", () => {
     expect(() => validate({ llm: { models: [{ alias: "apig", provider: "openai", model: "kimi-k3", apiKey: "sk", apiFormat: "chat", handoffThresholdTokens: 40_000 }] } })).not.toThrow();
   });

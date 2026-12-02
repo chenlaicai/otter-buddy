@@ -10,12 +10,13 @@ const CUSTOM_ANTHROPIC_PROVIDER = { id: "anthropic-custom" };
 const mockCreateProvider = vi.fn();
 const mockSetProvider = vi.fn();
 const mockGetModel = vi.fn();
+const mockCreateModels = vi.fn((options?: { credentials?: unknown }) => {
+  void options;
+  return { setProvider: mockSetProvider, getModel: mockGetModel };
+});
 
 vi.mock("@earendil-works/pi-ai", () => ({
-  createModels: () => ({
-    setProvider: mockSetProvider,
-    getModel: mockGetModel,
-  }),
+  createModels: (options?: unknown) => mockCreateModels(options as { credentials?: unknown } | undefined),
   createProvider: mockCreateProvider,
 }));
 
@@ -40,6 +41,11 @@ vi.mock("@earendil-works/pi-ai/providers/openai", () => ({
 }));
 vi.mock("@earendil-works/pi-ai/providers/anthropic", () => ({
   anthropicProvider: () => ({ id: "anthropic-default" }),
+}));
+
+const CODEX_PROVIDER = { id: "openai-codex" };
+vi.mock("@earendil-works/pi-ai/providers/openai-codex", () => ({
+  openaiCodexProvider: () => CODEX_PROVIDER,
 }));
 
 let initModels: typeof import("../../../src/frameworks/llm/models-factory").initModels;
@@ -131,6 +137,33 @@ describe("initModels — custom provider routing", () => {
     await initModels(makeLlm({ alias: "ant", provider: "anthropic", model: "claude-sonnet-4-20250514", apiKey: "sk-ant" }));
 
     expect(mockSetProvider.mock.calls[0][0]).toBe(CUSTOM_ANTHROPIC_PROVIDER);
+  });
+
+  it("openai-codex 走 SDK 内置 OAuth provider，模型按 provider.id 查找", async () => {
+    mockGetModel.mockReturnValue({ id: "gpt-5.6-sol" });
+
+    const result = await initModels(makeLlm({ alias: "codex", provider: "openai-codex", model: "gpt-5.6-sol" }));
+
+    // 内置 provider 直挂（不经 createProvider 自定义构造）
+    expect(mockSetProvider.mock.calls[0][0]).toBe(CODEX_PROVIDER);
+    expect(mockCreateProvider.mock.calls.length).toBe(0);
+    // lookup 键是 provider.id（"openai-codex"）而非 alias（"codex"）
+    expect(mockGetModel.mock.calls[0]).toEqual(["openai-codex", "gpt-5.6-sol"]);
+    expect(result.model).toEqual({ id: "gpt-5.6-sol" });
+  });
+
+  it("credentialsPath 注入时 createModels 收到文件凭证仓", async () => {
+    await initModels(makeLlm(), undefined, { credentialsPath: "/tmp/test-llm-credentials.json" });
+
+    const opts = mockCreateModels.mock.calls[0][0] as { credentials?: unknown } | undefined;
+    expect(opts?.credentials).toBeDefined();
+    expect(typeof (opts?.credentials as { modify?: unknown }).modify).toBe("function");
+  });
+
+  it("缺省 credentialsPath 时 createModels 无参（SDK 内存仓，测试路径）", async () => {
+    await initModels(makeLlm());
+
+    expect(mockCreateModels.mock.calls[0][0]).toBeUndefined();
   });
 
   it("throws for unsupported provider in custom path", async () => {
