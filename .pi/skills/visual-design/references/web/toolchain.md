@@ -15,6 +15,7 @@
 - 语义标签优先（header/main/section/footer），class 命名表意（.hero-copy 而非 .div1）
 - 响应式底线：viewport meta + 基础断点（内容在 375px 宽不失构）
 - 交付前浏览器实际打开过一遍（截图或肉眼），不交付未渲染验证的代码
+- macOS 沙箱 HOME 下用无头 Chrome/Chromium 截图：加 `--use-mock-keychain`（沙箱 HOME 无 `Library/Keychains`，否则每次启动弹系统钥匙串对话框）
 
 ## html-card 约定（海獭对话场景）
 

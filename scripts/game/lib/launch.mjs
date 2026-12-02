@@ -3,6 +3,12 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
+// macOS 下执行机 bash 的 HOME 是 connector 沙箱目录（无钥匙串）。Chrome/Chromium
+// 直接启动时若访问 Keychain 会弹系统「找不到用于储存"Chrome"的钥匙串」对话框
+// （每次启动弹一次，打扰使用者）。--use-mock-keychain 用内存假钥匙串替代，
+// 不触碰系统钥匙串，也不影响页面渲染/截图。
+export const CHROMIUM_LAUNCH_ARGS = ["--use-mock-keychain"];
+
 export function resolveGameUrl(gamePath, seed) {
   const abs = path.resolve(gamePath);
   let url = pathToFileURL(abs).href;

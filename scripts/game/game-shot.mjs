@@ -2,7 +2,7 @@
 // game-shot.mjs — Playwright 截图工具（原子工具之一）
 // 纯文本 stdout：输出截图路径与尺寸；图像只写盘不进 stdout。
 import { chromium } from "playwright";
-import { launchGame, parseCommonArgs, COMMON_HELP } from "./lib/launch.mjs";
+import { launchGame, parseCommonArgs, COMMON_HELP, CHROMIUM_LAUNCH_ARGS } from "./lib/launch.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -36,7 +36,7 @@ ${COMMON_HELP}
   if (args.state) state = JSON.parse(fs.readFileSync(args.state, "utf8"));
   const seed = args.seed !== undefined && args.seed !== true ? args.seed : undefined;
 
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({ args: CHROMIUM_LAUNCH_ARGS });
   try {
     const { page, context, state: finalState } = await launchGame(browser, { gamePath, seed, ticks, state, viewport });
     const suggested = path.resolve(gamePath).replace(/\.html$/i, "") + `.shot${seed !== undefined ? ".s" + seed : ""}.png`;
