@@ -69,10 +69,10 @@ null                <- [1113][余额不足或无可用资源包,请充值。]
 /余额不足/,                       // 智谱 1113 中文文案
 /(无可用资源包|可用资源包[^\n]{0,6}(耗尽|用完))/,  // 同族中文变体
 /\[1113\]/,                       // 智谱余额包耗尽 code 文案前缀（不裸匹配数字：request_id 可能含 1113 片段）
-/"code"\s*:\s*"?1113"?/i,         // JSON code 字段形态兜底
+/"code"\s*:\s*"?1113"?(?![0-9a-zA-Z])/i,  // JSON code 字段形态兜底（右边界：11130 / 1113abc 段位不命中）
 ```
 
-**为何不裸匹配 `1113`**：request_id / 时间戳（如 `20261113…`）可能含该数字片段，裸匹配会把瞬时限流误判成终态。已用对照串验证不误伤。
+**为何不裸匹配 `1113`**：request_id / 时间戳（如 `20261113…`）可能含该数字片段，裸匹配会把瞬时限流误判成终态。两条 `1113` pattern 都带边界：`[1113]` 靠方括号，code 字段形态靠 `(?![0-9a-zA-Z])` 负向前瞻；负向性质已由单测锁定（`request_id` 含 1113 / `11130` / `1113abc` 三输入 → exhausted=false）。
 
 ## 机制判定（修法决策树）
 
@@ -95,7 +95,7 @@ AssertionError: expected false to be true   （第 3 例；前两例分别为 ex
 修复后：
 
 ```
-✓ tests/usecases/conversation/agent-turn-orchestrator/rate-limit-error.test.ts (16 tests)
+✓ tests/usecases/conversation/agent-turn-orchestrator/rate-limit-error.test.ts (18 tests)
 ✓ tests/usecases/conversation/agent-turn-orchestrator/context-overflow-error.test.ts (11 tests)
 ✓ tests/usecases/conversation/agent-turn-orchestrator/first-dumb-detection.test.ts (5 tests)
 ✓ tests/interface-adapters/agent-invoker-first-dumb.test.ts (10 tests)
@@ -116,10 +116,20 @@ normal429                              {"exhausted":false}
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | 1113 实测错误串 | `npx vitest run tests/.../rate-limit-error.test.ts` | 3 条新增用例 PASS，exhausted=true |
-| 不误伤（request_id 含 1113） | 同上既有「裸 429 判瞬时」用例 + 对照串实跑 | exhausted=false |
+| 不误伤（request_id 含 1113 / code 段位 11130、1113abc） | `npx vitest run tests/.../rate-limit-error.test.ts` | 新增负向用例 PASS，exhausted=false |
 | 首哑链路无回归 | `npx vitest run tests/usecases/conversation/agent-turn-orchestrator tests/interface-adapters/agent-invoker-first-dumb.test.ts` | 全绿 |
 | 类型检查 | `npx tsc --noEmit` | 0 error |
 | 全量回归 | `npx vitest run` | 无新增失败（2 文件 5 用例 pre-existing，见下） |
+
+## 检视处置（首轮，检视獭-2098 / codex）
+
+| 发现 | 判定 | 处置 |
+|---|---|---|
+| F1 严重：分支落后 main，CI check 闸失败、其余代码闸全 skipped | 接受 | rebase origin/main（吸收 #2096），CI 重新触发后必须全绿 |
+| F2 严重：`npx tsc --noEmit` 0 error 不可复现（worktree node_modules 1.6.1 vs 分支 pin 1.5.0） | 接受（归因同上） | rebase 后分支 pin 与 node_modules 一致，重新实跑 tsc 并更新 PR 证据 |
+| F3 建议：「不误伤」无测试锁定，验收表映射不成立 | 接受 | 补 2 条负向用例（request_id 含 1113 / code 段位 11130、1113abc），验收表改为映射新用例 |
+| F4 建议：风险段低估调度路径代价（restart 换模型 + 24h 提示） | 接受 | 风险段按 file:line 量化改写（`scheduler-service.ts:2361` / `tool-factory.ts:583`），并写明修复后该路径是期望行为 |
+| F5 建议：`"code":"1113"` 无右边界，11130/1113abc 误命中 | 接受 | pattern 加 `(?![0-9a-zA-Z])` 负向前瞻，负向用例锁定 |
 
 ## 最简实现检查
 
@@ -141,7 +151,10 @@ Test Files  2 failed (2)
 ## 影响面 / 风险 / 回滚
 
 - 影响：仅 1113 余额不足族从「瞬时限流 medium+open」改为「配额耗尽 low+born-resolved」；首哑场景恢复唤醒大獭。
-- 风险：①未来某 provider 文案含「余额不足」但语义是瞬时——低概率，且限流类错误上下文里该词指向资源耗尽；②`/[1113]/` 对非智谱 provider 巧合命中——需同时出现在错误正文，概率极低。
+- 风险（误伤代价已按检视意见量化，不是「多一条文本建议」）：
+  - ①「余额不足」若出现在非配额语义——三条消费路径的实际代价：orchestrator 首哑判定（新建小獭首哑会误唤醒大獭一次）、`scheduler-service.ts:2361` `tryQuotaExhaustedFallback` 会 `restartSession` 重启执行獭并换 fallback 模型（每任务 1 次预算 `MAX_QUOTA_FALLBACK_RETRIES`，不团灭）、`tool-factory.ts:583` create_otter 前置 24h 改派提示。概率低（限流类错误上下文里该词指向资源耗尽），但代价是会话重启+换模型级别。
+  - ②`/\[1113\]/` 与 `"code":"1113"` 对非智谱 provider 巧合命中——需同时出现在错误正文且带数字边界，概率极低。
+  - 反向判断：修复后 1113 真实余额不足走上述路径是**期望行为**（余额不足不可自愈，换模型/重启正是对的），风险仅存在于文案被误用时。
 - 回滚：revert 本 PR（单文件 pattern + 测试），行为回到修复前。
 
 ## 不做
