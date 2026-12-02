@@ -14,7 +14,7 @@ export default defineConfig({
   timeout: 30_000,
   retries: process.env.CI ? 1 : 0,
   use: {
-    // 沙箱 HOME 无钥匙串：--use-mock-keychain 避免 macOS 弹「找不到钥匙串」对话框（见 F20261202kchns）
+    // 沙箱 HOME 无钥匙串：--use-mock-keychain 避免 macOS 弹「找不到钥匙串」对话框
     launchOptions: { args: ['--use-mock-keychain'] },
     baseURL: process.env.E2E_BASE_URL ?? 'http://localhost:3116',
     // 登录后会话 cookie 统一进 storageState（global-setup 写入）

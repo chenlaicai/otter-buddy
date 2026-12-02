@@ -79,7 +79,7 @@ describe("牌局页浏览器真机渲染", () => {
     });
     expect(started.status).toBe(200);
 
-    // 沙箱 HOME 无钥匙串：加 --use-mock-keychain 避免 macOS 弹「找不到钥匙串」对话框（见 F20261202kchns）
+    // 沙箱 HOME 无钥匙串：加 --use-mock-keychain 避免 macOS 弹「找不到钥匙串」对话框
     browser = await chromium.launch({ args: ["--use-mock-keychain"] });
   }, 120_000);
 

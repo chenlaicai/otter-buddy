@@ -1,7 +1,7 @@
 ---
 id: F20261202kchns
 title: "无头 Chrome/Chromium 截图不再弹「找不到钥匙串」：统一加 --use-mock-keychain"
-summary: "2026-12-01/12-02 搭档两次目击 macOS 反复弹「找不到用于储存 Chrome 的钥匙串」。根因不是系统钥匙串故障（12-01 已验证 login 钥匙串完好），而是 agent 从 connector bash 直接 spawn Chrome/Chromium 截图：bash 的 HOME 是沙箱目录 data/hub-connector-home（无 Library/Keychains），浏览器启动存 Safe Storage 时找不到钥匙串，每次启动弹一次。证据：11:11:58 Chrome 调 SecKeychainAddCallback 后 0.2s SecurityAgent 拉起；当日 4 次截图命令与 4 次弹窗时间一一对应。修法：仓内所有 Playwright/Chrome 启动点统一加 --use-mock-keychain，并在 UI 真机自查段写入硬提示。验证：加参数后截图正常产出、系统日志零 SecurityAgent。"
+summary: "2026-12-01/12-02 搭档两次目击 macOS 反复弹「找不到用于储存 Chrome 的钥匙串」。根因不是系统钥匙串故障（12-01 已验证 login 钥匙串完好），而是 agent 从 connector bash 直接 spawn Chrome/Chromium 截图：bash 的 HOME 是沙箱目录 data/hub-connector-home（无 Library/Keychains），浏览器启动存 Safe Storage 时找不到钥匙串，每次启动弹一次。证据：11:11:58 Chrome 调 SecKeychainAddCallback 后 0.2s SecurityAgent 拉起；当日同一时段的 6 条截图命令与 6 次 SecurityAgent 拉起一一对应。修法：仓内所有 Playwright/Chrome 启动点统一加 --use-mock-keychain，并在 UI 真机自查段写入硬提示。验证：加参数后截图正常产出、系统日志零 SecurityAgent。"
 change_type: fix
 intent:
   problem: "connector 沙箱 HOME 无钥匙串，agent 启动的无头 Chrome/Chromium 每次启动都弹 macOS「找不到用于储存 Chrome 的钥匙串」对话框，打扰搭档；12-01 首次目击时只定位到「某个应用在报」，未归因到自家浏览器自动化。"
@@ -39,8 +39,17 @@ causal_links:
    - `2026-12-02 11:11:58.514  Google Chrome[99920] (Security) SecKeychainAddCallback`；
    - `2026-12-02 11:11:58.727  SecurityAgent[99949] …`（弹窗宿主被拉起，间隔 0.2s）。
 3. **弹窗节奏与截图命令一一对应**（当日另一个对话为 cpa #523 画架构图，连续用无头 Chrome 截图验证；命令见 invoke_events）：
-   - 命令 `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless=new … --screenshot=… file:///…` 于 11:05:42 / 11:06:58 / 11:08:43 / 11:11:28 执行；
-   - SecurityAgent 拉起于 11:05:50 / 11:07:05 / 11:08:43 / 11:11:35，四次一一对应。
+
+   | 截图命令时刻 | Chrome 进程启动 | SecurityAgent 拉起 |
+   | --- | --- | --- |
+   | 11:05:42 | 11:05:50 Chrome[96977] | 11:05:50 SecurityAgent[97082] |
+   | 11:06:58 | 11:07:05 Chrome[97548] | 11:07:05 SecurityAgent[97596] |
+   | 11:07:46（改 SVG + 渲染同一条命令） | 11:07:46 Chrome[97821] | 11:07:46 SecurityAgent[97829] |
+   | 11:08:43 | 11:08:43 Chrome[98179] | 11:08:43 SecurityAgent[98187] |
+   | 11:11:28（生成 card.svg + 渲染同一条命令） | 11:11:35 Chrome[99276] | 11:11:35 SecurityAgent[99443] |
+   | 11:11:58 | 11:11:58 Chrome[99920] | 11:11:58 SecurityAgent[99949] |
+
+   6 条命令 → 6 次 Chrome 启动 → 6 个不同 SecurityAgent PID，逐一对应（日志复核命令：`log show --start '2026-12-02 11:04:00' --end '2026-12-02 11:13:30' --predicate 'process == "SecurityAgent"'` 去重 PID 得 6 个）。
 4. 结论：不是系统钥匙串损坏，也不是恶意软件；是 agent 启动的无头浏览器在沙箱 HOME 下找不到钥匙串，每次启动弹一次。
 
 ## 修法
@@ -59,12 +68,13 @@ causal_links:
 | `web/e2e/global-setup.ts` | 登录预置脚本自建的浏览器同样加参数 |
 | `tests/web-mahjong/page-visual.test.ts` | 视觉用例自建浏览器同样加参数 |
 | `.pi/skills/code-implementation/SKILL.md` | UI 真机自查段增加「macOS 无头浏览器启动参数」硬提示：临时脚本直调 Chrome/Playwright 必须自带该参数 |
+| `.pi/skills/visual-design/references/web/toolchain.md` | 「独立 HTML 交付前浏览器实际打开」约定补同款提示 |
 
 ## 验证
 
 ### 失败证据（bugfix，修复前）
 
-自然实验（无需额外造弹窗）：同日 4 次未带参数的截图命令 → 4 次 SecurityAgent 拉起，时间对照见上「根因」第 3 条；11:11:58 的日志序列（Chrome SecKeychainAddCallback → 0.2s 后 SecurityAgent）是单次弹窗的直接因果证据。
+自然实验（无需额外造弹窗）：同日 6 次未带参数的截图命令 → 6 次 SecurityAgent 拉起（6 个不同 PID），时间对照见上「根因」第 3 条；11:11:58 的日志序列（Chrome SecKeychainAddCallback → 0.2s 后 SecurityAgent）是单次弹窗的直接因果证据。
 
 ### 修复后证据
 
@@ -77,7 +87,7 @@ causal_links:
 
 ### 未覆盖边界
 
-任意 otter 在临时 bash 里手写 Chrome/Chromium 命令时，参数仍可能漏带——已在 code-implementation 的 UI 真机自查段写入强制提示；未加机械守卫（bash 守卫的职责边界是破坏性命令，不为 UX 噪音扩权）。
+任意 otter 在临时 bash 里手写 Chrome/Chromium 命令时，参数仍可能漏带——已在 code-implementation 的 UI 真机自查段与 visual-design 的 web 工具链约定写入提示；未加机械守卫（bash 守卫的职责边界是破坏性命令，不为 UX 噪音扩权）。
 
 ## 影响范围与风险
 
