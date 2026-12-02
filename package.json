@@ -53,11 +53,11 @@
   "license": "MIT",
   "type": "module",
   "dependencies": {
-    "@earendil-works/chord": "1.6.1",
-    "@earendil-works/pi-ai": "1.6.1",
-    "@earendil-works/pi-coding-agent": "1.6.1",
-    "@earendil-works/pi-durable": "1.6.1",
-    "@earendil-works/pi-mcp": "1.6.1",
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-mcp": "1.7.0",
     "@hono/node-server": "^2.1.11",
     "@huggingface/transformers": "^4.3.2",
     "@larksuiteoapi/node-sdk": "^1.76.0",
@@ -85,11 +85,11 @@
   },
   "overrides": {
     "@earendil-works/pi-coding-agent": {
-      "@earendil-works/chord": "1.6.1",
-      "@earendil-works/pi-agent-core": "1.6.1",
-      "@earendil-works/pi-codemode": "1.6.1",
-      "@earendil-works/pi-mcp": "1.6.1",
-      "@earendil-works/pi-tui": "1.6.1"
+      "@earendil-works/chord": "1.7.0",
+      "@earendil-works/pi-agent-core": "1.7.0",
+      "@earendil-works/pi-codemode": "1.7.0",
+      "@earendil-works/pi-mcp": "1.7.0",
+      "@earendil-works/pi-tui": "1.7.0"
     },
     "@huggingface/transformers": {
       "onnxruntime-node": "1.23.2"
