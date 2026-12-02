@@ -38,6 +38,18 @@ const SENSITIVE_TOKENS: RegExp[] = [
   /gh\s+pr\s+merge/gi,
   /\/pulls\/\d+\/merge\b/gi,
   /\/repos\/[^\s/]+\/[^\s/]+\/merges\b/gi,
+  // 凭证族词元——cred_dir_access 凭证检测（.ssh/.gnupg/.aws 路径 + 私钥名 +
+  // .pem/.key/credentials/secring.gpg）同步本表（与 otter-buddy.sh / gh pr merge
+  // 同型教训：守卫新增检测词元不同步脱敏表 → 引号内凭证字面量如
+  // `gh pr comment --body "...~/.ssh/id_rsa..."` 被当真实访问误拦）。
+  /(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|id_xmss)/gi,
+  /\.pem\b/gi,
+  /\.key\b/gi,
+  /\bcredentials\b/gi,
+  /secring\.gpg/gi,
+  /\.ssh/gi,
+  /\.gnupg/gi,
+  /\.aws/gi,
 ];
 
 /**
@@ -307,5 +319,53 @@ export function stripQuotedTextSpans(command: string): string {
   const payload = basis.slice(payloadStart, payloadEnd); // 载荷段保留原文
   const after = basis.slice(payloadEnd).replace(SYNTAX_SINGLE_QUOTED, blank).replace(SYNTAX_DOUBLE_QUOTED, blank);
   return before + payload + after;
+}
+
+/** cred_dir_access 专用剥离：抹掉「非执行文本」里的凭证字面量（等长空格，不改变命令结构）。
+ *  与 stripQuotedTextSpans 同分层（脚本 one-liner 载荷是数据可剥、shell 载荷保守），
+ *  额外补双引号展开保守——这是凭证判定与 shell 语法判定的关键差异：
+ *  凭证路径出现在双引号内时（cat "$(echo ~/.ssh/id_rsa)"）是真实展开后的路径，
+ *  不能剥；而评论正文/echo 字符串里的凭证字面量是数据可剥。
+ *
+ *  边界（搭档「明确才拦」）：
+ *  - 剥：单引号段（含 node -e / python -c 脚本载荷——shell 层是数据）、
+ *    双引号段中无「未转义展开特征」的部分（纯字面量/转义反引号 \` 是字面反引号）。
+ *  - 保守：shell 载荷（bash -c / 管道进 shell / heredoc）的单引号是 shell 代码；
+ *    双引号内 $() / 未转义反引号 / ${} 是 shell 真实展开。
+ *  真实负门（cat ~/.ssh/id_rsa、echo x > ~/.ssh/config）引号外，不受剥离影响。 */
+export function stripQuotedForCredScan(command: string): string {
+  const basis = stripEmptyQuotePairs(command);
+  const blank = (m: string): string => " ".repeat(m.length);
+
+  // 双引号段内是否有「未转义展开特征」（$() / 未转义反引号 / ${...}）——
+  // 转义反引号 \` 是字面反引号（markdown 代码标记等），不展开命令替换，可剥。
+  const doubleQuoteExpandable = (seg: string): boolean => {
+    const inner = seg.slice(1, -1);
+    return /(^|[^\\])\$\(/.test(inner) || /(^|[^\\])`/.test(inner) || /\$\{[^}]*\}/.test(inner);
+  };
+  const stripSingle = (s: string): string => {
+    SYNTAX_SINGLE_QUOTED.lastIndex = 0;
+    return s.replace(SYNTAX_SINGLE_QUOTED, blank);
+  };
+  const stripDouble = (s: string): string => {
+    SYNTAX_DOUBLE_QUOTED.lastIndex = 0;
+    return s.replace(SYNTAX_DOUBLE_QUOTED, (m) => (doubleQuoteExpandable(m) ? m : blank(m)));
+  };
+
+  const hasShellPayload = /\b(?:bash|sh|zsh)\s+-c\b|\|\s*(?:sh|bash|zsh)\b|<<</.test(basis);
+  if (!hasShellPayload) {
+    return stripDouble(stripSingle(basis));
+  }
+  // 含 shell 载荷：保留 bash -c 载荷引号段原文，剥其余引号段。
+  const payloadMatch = /\b(?:bash|sh|zsh)\s+-c\s+(?:"([^"\\]*)"|'([^'\\]*)')/s.exec(basis);
+  if (!payloadMatch) {
+    // heredoc / 管道进 shell / 无法定位载荷容器 → 保守整体保留原文
+    return command;
+  }
+  const payloadStart = payloadMatch.index;
+  const payloadEnd = payloadMatch.index + payloadMatch[0].length;
+  return stripDouble(stripSingle(basis.slice(0, payloadStart)))
+    + basis.slice(payloadStart, payloadEnd) // 载荷段保留原文
+    + stripDouble(stripSingle(basis.slice(payloadEnd)));
 }
 

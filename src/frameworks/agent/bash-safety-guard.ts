@@ -28,6 +28,7 @@ import path from "path";
 import { execFileSync } from "node:child_process";
 import type { Logger } from "@usecases/ports/logger";
 import { findKillSegments } from "./kill-segment-finder";
+import { stripHeredocPayloads, stripQuotedForCredScan } from "./quoted-text-sanitizer";
 import type { GuardRuleLayer } from "./guard-intercept-classify";
 import {
   loadAllowedServicePorts,
@@ -383,9 +384,16 @@ const CRED_PRIVATE_READ_RE = /(?:id_rsa|id_ed25519|id_ecdsa|id_dsa|id_xmss)(?![\
 
 /** 展开归一：~/x 与 /Users/<who>/.x 双形态都认（不依赖 HOME 求值——路径特征即拦） */
 function credentialPathHit(command: string): boolean {
+  // 剥离非执行文本后再判定：heredoc 载荷（写探针/写文档的正文里嵌凭证
+  // 样本）与引号内数据文本（gh pr comment --body / echo 字符串 / grep pattern / 脚本
+  // one-liner 字符串里的凭证字面量）是「数据」不是「访问」，扫整段 command 会把它们
+  // 误当真实读写凭证。危险通道（bash -c / 管道进 shell 的 shell 代码、双引号内
+  // $() / 未转义反引号 / ${} 展开）由 stripQuotedForCredScan 保守保留原文，真实访问仍在扫描面。
+  const noHeredoc = stripHeredocPayloads(command);
+  const scanBase = stripQuotedForCredScan(noHeredoc);
   // 命令中出现 ~/.ssh 形态或 <home>/.ssh 形态。家目录绝对路径形态由 HOME 前缀匹配：
   const home = process.env.HOME ?? "";
-  const normalized = home ? command.split(home).join("~") : command;
+  const normalized = home ? scanBase.split(home).join("~") : scanBase;
   if (!CREDENTIAL_PATH_PATTERNS.some(p => p.test(normalized))) return false;
   // 搭档拍板（2026-11-17）：明确才拦，不明确一律放通；不叠加判断规则。
   // ① 明确读已知私钥/凭证本体 → 拦
