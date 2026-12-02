@@ -85,12 +85,15 @@ export class FileCredentialStore implements CredentialStore {
   ): Promise<Credential | undefined> {
     return this.enqueue(providerId, async () => {
       this.ensureLoaded();
-      const next = await fn(this.credentials.get(providerId));
+      const current = this.credentials.get(providerId);
+      const next = await fn(current);
       if (next !== undefined) {
         this.credentials.set(providerId, next);
         this.persist();
       }
-      return next;
+      // 返回「写后凭证」而非 fn 的返回值：fn 返回 undefined = 保持原值（如并发刷新时另一请求已刷新），
+      // SDK 刷新链（auth/resolve.js）以 modify 返回 falsy 判定「已登出」——返回 undefined 会误判登出
+      return next ?? current;
     });
   }
 

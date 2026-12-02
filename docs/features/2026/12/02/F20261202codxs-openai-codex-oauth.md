@@ -51,7 +51,7 @@ intent:
 2. **配置层放行**（config-service.ts）：VALID_PROVIDERS 加 `openai-codex`。codex 条目无需 apiKey/apiBaseUrl（端点与鉴权由 SDK provider 固定），其余校验（alias/model/handoffThresholdTokens 必填）照常。
 3. **models-factory 接线**：`loadProvider` 加 case 走 SDK 内置 `openaiCodexProvider()`（不触发自定义 provider 构造）；模型查找键从 `mc.alias` 改为 `providerModule.id`（自定义 provider id=alias 行为不变；内置 provider id 由 SDK 固定为 "openai-codex"，与 alias 解耦）；`initModels` 新增可选参数 `credentialsPath`，注入时 `createModels({ credentials: FileCredentialStore })`，缺省保持 SDK 内存仓（测试路径）。
 4. **bootstrap 注入**（database.ts）：credentialsPath = db 同目录 `llm-credentials.json`。
-5. **登录脚本**（scripts/codex-login.mjs，`npm run codex:login`）：仿 weixin-login.mjs 模式（build 后跑 mjs，import dist 产物）。走 SDK 公共 API `models.login("openai-codex", "oauth", interaction)`——readline 实现 AuthInteraction（select 选浏览器/设备码、device_code 事件打印链接+码、manual_code 粘贴回调 URL）。登录成功后自动发冒烟请求（gpt-5.6-luna）验证端到端——「登录成功」不等于「订阅可用」。
+5. **登录脚本**（scripts/codex-login.mjs，`npm run codex:login`）：仿 weixin-login.mjs 模式（build 后跑 mjs，import dist 产物）。走 SDK 公共 API `models.login("openai-codex", "oauth", interaction)`——readline 实现 AuthInteraction（select 选浏览器/设备码、device_code 事件打印链接+码、manual_code 粘贴回调 URL）。登录成功后自动发冒烟请求（gpt-5.6-luna）验证端到端——「登录成功」不等于「订阅可用」。凭证路径经 dist 的 loadConfig 解析 `dirname(db.path)/llm-credentials.json`，与服务端同一口径（检视发现修正：手写死 `./data/` 会与默认部署（db 在仓库根）分歧，登录写 A 服务读 B，auth 永远失败）。
 
 ## 设计取舍
 
@@ -90,11 +90,14 @@ intent:
 | 配置放行 | `validate({llm:{models:[{alias:"codex",provider:"openai-codex",model:"gpt-5.6-sol",handoffThresholdTokens:240000}]}})` | 不抛错（无 apiKey 也通过） |
 | 非法 provider 仍拦 | validate 传 provider="openai-codexx" | 抛「provider 必须是」错误 |
 | 凭证持久化 | modify 写入 → 新实例 read | 读回同一 credential（重启不丢） |
+| modify 返回语义 | 有现存凭证时 fn 返回 undefined | modify 返回当前凭证（对齐 SDK InMemory 的 `next ?? current`——SDK 刷新链以 falsy 判登出） |
 | 并发刷新串行 | 两个并发 modify | 第二个 fn 看到第一个的结果（防双刷） |
 | 凭证权限 | modify 后 stat 文件 | mode 0600 |
 | 损坏隔离 | 写入坏 JSON → read | 返回 undefined + 文件改名 .corrupt-* + 不崩 |
+| codex 误配拦截 | codex 条目配 apiKey/apiBaseUrl | 启动校验报错（报错位=根因），不走自定义 provider 构造 |
 | codex 注册 | initModels 含 codex 条目 | setProvider 收到内置 provider，getModel 键为 "openai-codex"，不走 createProvider |
 | 凭证仓注入 | initModels 带 credentialsPath | createModels 收到 credentials 实例 |
+| 路径同口径 | 登录脚本写盘路径 vs 服务端读路径 | 同来自 dirname(db.path)/llm-credentials.json（脚本经 dist loadConfig 解析） |
 | 端到端（人工） | npm run codex:login | 设备码/浏览器登录成功 + 冒烟请求通 |
 
 ## 验证
@@ -105,3 +108,13 @@ intent:
 - 最简实现检查：已过——凭证仓复用 SDK CredentialStore 接口语义（对齐 InMemory 实现），登录走 SDK 公共 models.login 零自研 OAuth 代码，配置层只加白名单一词
 - Golden Gate：n/a（硬代码适配层，无 prompt/skill/协议语义变更）
 - 端到端真机验证（npm run codex:login）依赖搭档账号，合入后由搭档执行
+
+## 审视处置记录（第 1 轮，检视獭-codex / apig-glm-5.3）
+
+重对抗门结论：**确认治本**。3 严重 / 2 建议全部接受并修复（无反驳项）：
+
+1. 🔴 FileCredentialStore.modify 返回值语义偏离 SDK InMemory（fn 返回 undefined 时应回 `next ?? current` 而非 undefined——SDK 刷新链以 falsy 判登出，并发刷新窗口会误抛「Provider is not configured」）→ 已修（file-credential-store.ts + 测试补强）。
+2. 🔴 CI check 红：PR body 缺「测试改动声明」段（models-factory.test.ts 有删除行触发闸）→ 已补 PR body（方向：收紧——mock 增强 + 净增断言）。
+3. 🔴 凭证路径双源分歧：登录脚本手写 `./data/` vs 服务端 `dirname(db.path)`（默认部署 db 在仓库根 → 两方指向不同文件）→ 已修：脚本改经 dist loadConfig 解析，与服务端同一口径；.gitignore 补仓库根形态。
+4. 🟡 codex 条目误配 apiKey/apiBaseUrl 时启动深处报错位与根因不符 → 已修：配置校验直接拦（config-service.ts + 测试）。
+5. 🟡 package-lock 混入 npm install 产生的 better-sqlite3 hasInstallScript 抖动 → 已恢复 origin/main 版本。

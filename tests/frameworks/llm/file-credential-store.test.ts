@@ -39,11 +39,18 @@ describe("FileCredentialStore", () => {
     expect(await reopened.list()).toEqual([{ providerId: "openai-codex", type: "oauth" }]);
   });
 
-  it("modify 的 fn 返回 undefined 时保持原值且不落盘", async () => {
+  it("modify 的 fn 返回 undefined 时保持原值不落盘，且返回当前凭证（对齐 SDK InMemory 语义）", async () => {
     const store = new FileCredentialStore(filePath);
-    const result = await store.modify("openai-codex", async () => undefined);
-    expect(result).toBeUndefined();
+    // 无现存凭证：返回 undefined
+    expect(await store.modify("openai-codex", async () => undefined)).toBeUndefined();
     expect(fs.existsSync(filePath)).toBe(false);
+
+    // 有现存凭证：fn 返回 undefined = 保持原值，modify 须返回当前凭证——
+    // SDK 刷新链以返回 falsy 判定「已登出」，返回 undefined 会把并发刷新窗口误判成登出
+    await store.modify("openai-codex", async () => oauthCred("keep-me"));
+    const result = await store.modify("openai-codex", async () => undefined);
+    if (result?.type !== "oauth") throw new Error("expected oauth credential");
+    expect(result.access).toBe("keep-me");
   });
 
   it("delete 移除凭证并持久化", async () => {

@@ -437,6 +437,11 @@ function validateEnabledModel(m: RawModelConfig): void {
   if (m.apiFormat !== undefined && m.provider !== "openai") {
     throw new Error(`配置校验失败: llm.models["${m.alias}"].apiFormat 仅支持 provider=openai，当前 provider: ${m.provider}`);
   }
+  // openai-codex 是 OAuth 订阅 provider：端点与鉴权由 SDK 内置固定，配了 apiKey/apiBaseUrl 会
+  // 触发自定义 provider 构造路径，在启动深处报 "Unsupported LLM provider type"（报错位与根因不符）
+  if (m.provider === "openai-codex" && (m.apiKey || m.apiBaseUrl)) {
+    throw new Error(`配置校验失败: llm.models["${m.alias}"] 为 openai-codex（ChatGPT 订阅 OAuth）时不支持 apiKey/apiBaseUrl——鉴权由 npm run codex:login 写入的凭证仓提供`);
+  }
   if (m.apiFormat !== undefined && !m.apiBaseUrl && !m.apiKey) {
     throw new Error(`配置校验失败: llm.models["${m.alias}"].apiFormat 仅在配置 apiBaseUrl 或 apiKey 的自定义 OpenAI provider 中生效`);
   }

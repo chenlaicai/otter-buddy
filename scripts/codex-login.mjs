@@ -1,26 +1,35 @@
 #!/usr/bin/env node
 /**
- * OpenAI Codex（ChatGPT 订阅）OAuth 登录 CLI（F20261202codx）。
+ * OpenAI Codex（ChatGPT 订阅）OAuth 登录 CLI（F20261202codxs）。
  *
  * 用法：npm run codex:login
  * 流程：pi-ai openai-codex provider 的 OAuth 流程（浏览器授权 或 设备码）→
- * 凭证写入 data/llm-credentials.json（0600，已 gitignore）→ 冒烟请求验证。
+ * 凭证写入与服务端同一口径的路径（dirname(db.path)/llm-credentials.json，0600，已 gitignore）→ 冒烟请求验证。
  * token 到期由 SDK 在请求时自动刷新并写回同一文件，无需重复登录；
  * 刷新失败（如 refresh token 被吊销）时重跑本脚本即可。
  */
+import path from "node:path";
 import readline from "node:readline";
 
 const PROVIDER_ID = "openai-codex";
-const CREDENTIALS_PATH = "./data/llm-credentials.json";
 /** 冒烟请求用的模型（订阅档可用的中档模型；仅验证凭证可用性） */
 const SMOKE_MODEL = "gpt-5.6-luna";
 
+/** 凭证路径必须与服务端同一来源（database.ts: dirname(db.path)/llm-credentials.json）——
+ *  手写死路径会与默认部署（db 在仓库根）分歧：登录写 A 文件、服务读 B 文件，auth 永远失败 */
+async function resolveCredentialsPath() {
+  const { loadConfig } = await import("../dist/src/frameworks/config-service.js");
+  const config = loadConfig();
+  return path.join(path.dirname(config.db.path), "llm-credentials.json");
+}
+
 async function main() {
+  const credentialsPath = await resolveCredentialsPath();
   const { createModels } = await import("@earendil-works/pi-ai");
   const { openaiCodexProvider } = await import("@earendil-works/pi-ai/providers/openai-codex");
   const { FileCredentialStore } = await import("../dist/src/frameworks/llm/file-credential-store.js");
 
-  const store = new FileCredentialStore(CREDENTIALS_PATH);
+  const store = new FileCredentialStore(credentialsPath);
   const existing = await store.read(PROVIDER_ID);
   if (existing) {
     console.log(`[codex-login] 已存在 ${PROVIDER_ID} 凭证（expires: ${new Date(existing.expires).toLocaleString()}），继续将覆盖。`);
@@ -69,7 +78,7 @@ async function main() {
 
   try {
     const credential = await models.login(PROVIDER_ID, "oauth", interaction, { agentName: "otter-buddy" });
-    console.log(`\n[codex-login] 登录成功，凭证已写入 ${CREDENTIALS_PATH}（expires: ${new Date(credential.expires).toLocaleString()}）`);
+    console.log(`\n[codex-login] 登录成功，凭证已写入 ${credentialsPath}（expires: ${new Date(credential.expires).toLocaleString()}）`);
   } finally {
     rl.close();
   }

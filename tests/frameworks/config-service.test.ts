@@ -105,6 +105,13 @@ describe("validate", () => {
     expect(() => validate({ llm: { models: [{ alias: "codex", provider: "openai-codex", model: "gpt-5.6-sol", handoffThresholdTokens: 240_000 }] } })).not.toThrow();
   });
 
+  it("rejects apiKey/apiBaseUrl on openai-codex（误配会在启动深处报错位不符的错，配置层拦掉）", () => {
+    expect(() => validate({ llm: { models: [{ alias: "codex", provider: "openai-codex", model: "gpt-5.6-sol", apiKey: "sk-x", handoffThresholdTokens: 240_000 }] } }))
+      .toThrow("openai-codex（ChatGPT 订阅 OAuth）时不支持 apiKey/apiBaseUrl");
+    expect(() => validate({ llm: { models: [{ alias: "codex", provider: "openai-codex", model: "gpt-5.6-sol", apiBaseUrl: "https://x.example.com", handoffThresholdTokens: 240_000 }] } }))
+      .toThrow("openai-codex（ChatGPT 订阅 OAuth）时不支持 apiKey/apiBaseUrl");
+  });
+
   it("accepts apiFormat=chat for OpenAI-compatible endpoints", () => {
     expect(() => validate({ llm: { models: [{ alias: "apig", provider: "openai", model: "kimi-k3", apiKey: "sk", apiFormat: "chat", handoffThresholdTokens: 40_000 }] } })).not.toThrow();
   });
