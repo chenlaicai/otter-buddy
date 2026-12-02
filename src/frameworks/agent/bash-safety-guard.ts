@@ -414,8 +414,11 @@ const TEXT_FILTER_VALUE_FLAGS = new Set([
   "--include", "--exclude", "--exclude-dir", "--include-dir", "--label", "--group-separator",
 ]);
 
-/** 文本过滤器：首个非旗标参数是 pattern/script（数据），不是文件 */
-const TEXT_FILTER_COMMANDS = new Set(["grep", "egrep", "fgrep", "sed", "awk", "gawk"]);
+/** 文本过滤器：首个非旗标参数是 pattern（数据），不是文件。
+ *  只收 grep 族——pattern 是纯正则（无执行通道）；sed/awk 排除在外：
+ *  它们的 script 可执行（sed `e` 命令 / awk system()/getline 读外部命令），
+ *  执行形态不是纯数据，默认按「文件参数」保留（宁可多拦不可漏拦，D2）。 */
+const TEXT_FILTER_COMMANDS = new Set(["grep", "egrep", "fgrep"]);
 
 /** 数据专用命令：全部参数都是数据（回显/格式化），不是文件 */
 const DATA_ONLY_COMMANDS = new Set(["echo", "printf"]);
@@ -465,22 +468,45 @@ function credentialScan(command: string, depth: number): boolean {
   const model = parseOnce(command);
   const blank: Array<[number, number]> = [];
   const shellPayloads: string[] = [];
+  const cmdsubs: string[] = [];
+  const procsubs: string[] = [];
   const hasPipeToShell = PIPE_TO_SHELL.test(command);
   for (const seg of model.segments) {
     collectCredScan(seg, command, blank, shellPayloads, hasPipeToShell);
+    collectCmdsubs(seg, cmdsubs);
   }
-  // 反向应用剥除 span（从后往前，防前段剥除改变后段 offset）
-  blank.sort((a, b) => a[0] - b[0]);
-  let scanBase = command;
-  for (let i = blank.length - 1; i >= 0; i--) {
-    const [s, e] = blank[i];
-    scanBase = scanBase.slice(0, s) + " ".repeat(e - s) + scanBase.slice(e);
-  }
-  if (credScanOn(scanBase)) return true;
-  for (const p of shellPayloads) {
+  for (const p of model.payloads) if (p.kind === "procsub") procsubs.push(p.raw);
+  if (credScanOn(applyBlank(command, blank))) return true;
+  // 命令替换 $(…)/反引号、进程替换 <(…)、shell 载荷——内层命令被实际执行，递归判定。
+  // 数据参数位的 $(cat ~/.ssh/id_rsa) 若只按整词剥除就会漏拦（审视 D1）。
+  const recursive = [...cmdsubs, ...procsubs, ...shellPayloads];
+  for (const p of recursive) {
     if (credentialScan(p, depth + 1)) return true;
   }
   return false;
+}
+
+/** 收集词 parts 层的命令替换 $(…)/反引号（cmdsub）——内层命令会被实际执行，
+ *  与「脚本 -e/-c 字面量」区分（后者是 lit part，非 cmdsub，属数据不递归）。 */
+function collectCmdsubs(seg: Segment, cmdsubs: string[]): void {
+  for (const words of [seg.words, seg.assignWords]) {
+    for (const w of words) {
+      for (const part of w.parts) {
+        if (part.type === "cmdsub") cmdsubs.push(part.text);
+      }
+    }
+  }
+}
+
+/** 反向应用剥除 span（从后往前，防前段剥除改变后段 offset） */
+function applyBlank(command: string, blank: Array<[number, number]>): string {
+  blank.sort((a, b) => a[0] - b[0]);
+  let out = command;
+  for (let i = blank.length - 1; i >= 0; i--) {
+    const [s, e] = blank[i];
+    out = out.slice(0, s) + " ".repeat(e - s) + out.slice(e);
+  }
+  return out;
 }
 
 function collectCredScan(
