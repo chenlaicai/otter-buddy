@@ -59,6 +59,43 @@ describe("matchRateLimitError", () => {
     expect(m!.exhausted).toBe(true);
   });
 
+  it("智谱 1113 余额不足（余额包耗尽）判配额耗尽——2026-12-02 GLM 渠道实证文本", () => {
+    // 实证：2026-12-02 04:39 隔离獭首哑，entries 原文（此前被判瞬时限流 → 首哑信号未触发）
+    const msg =
+      'Durable turn unanswered: model_error ("429 {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"rate_limit_error\\",' +
+      '\\"code\\":\\"1113\\",\\"message\\":\\"[1113][余额不足或无可用资源包,请充值。]\\"}}")';
+    const m = matchRateLimitError(msg);
+    expect(m).not.toBeNull();
+    expect(m!.exhausted).toBe(true);
+  });
+
+  it("裸 1113 余额不足正文（无 429 前缀）仍判配额耗尽", () => {
+    const m = matchRateLimitError("[1113][余额不足或无可用资源包,请充值。]");
+    expect(m).not.toBeNull();
+    expect(m!.exhausted).toBe(true);
+  });
+
+  it("无可用资源包字样判配额耗尽", () => {
+    const m = matchRateLimitError('{"error":{"type":"rate_limit_error","message":"无可用资源包，请充值后重试"}}');
+    expect(m).not.toBeNull();
+    expect(m!.exhausted).toBe(true);
+  });
+
+  it("request_id 含 1113 片段的瞬时限流不误判配额耗尽（负向锁定）", () => {
+    // 不裸匹配 1113 数字的守护：request_id / 时间戳（如 20261113…）可能含该片段
+    const m = matchRateLimitError("LLM API error: 429 Too Many Requests request_id=20261113123456abc");
+    expect(m).not.toBeNull();
+    expect(m!.exhausted).toBe(false);
+  });
+
+  it("code 段位前缀（11130 / 1113abc）不判配额耗尽（右边界）", () => {
+    for (const code of ["11130", "1113abc"]) {
+      const m = matchRateLimitError(`LLM API error: 429 {"code":"${code}","message":"rate limit"}`);
+      expect(m).not.toBeNull();
+      expect(m!.exhausted).toBe(false);
+    }
+  });
+
   it("非配额型 403（permission denied / invalid key）不误报", () => {
     expect(matchRateLimitError('LLM API error: OpenAI API error (403): {"message":"permission denied for this resource","type":"forbidden"}')).toBeNull();
     expect(matchRateLimitError("LLM API error: OpenAI API error (403): invalid api key")).toBeNull();
