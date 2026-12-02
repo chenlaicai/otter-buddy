@@ -54,8 +54,15 @@ intent:
 ### 改动 2：`-c/-e` 字面量数据解析正道 `isSafeDataParseSegment`
 
 - 结构条件（掩码文本上检查）：`python`/`python3` + `-c` 或 `node` + `-e` 后紧跟**成对引号** → 排除出 interpreter 判定（放行）
-- 引号不闭合/无引号对 → 不算安全段 → 维持拦截（保守）
-- 零内容扫描——不查代码体内容
+- 字面量判定在**原文**上：双引号体内含 `$`/反引号 → 非字面量（shell 仍求值）；引号对之后尾段含 `$`/反引号 → 非字面量；单引号体恒字面量
+- 引号不闭合/无引号对/尾段拼接 → 不算安全段 → 维持拦截（保守）
+- **代码体内容不扫描**（搭档原则「不允许叠加判断规则」）——见下方「已知洞与取舍」
+
+### 拆链拆段 `collectInterpretationSegments`
+
+- 拆链后拆段：单个 `|` 是管道（跨段配对）；`;` `&` 换行与 OR 运算符 `||` 是链断（已收集段清空，互不配对）
+- 掩码等长替换，段记录原文偏移——字面量判定按同偏移回原文切片
+- 回归修正：delta 首版把 `||` 误当管道配对（`curl … || python3 /tmp/local.py` 被误拦），现已按旧实现 `/&&|\|\||[;&\n]/` 的链断语义对齐，并加 allow 钉
 
 ### 保持拦截（结构性明确面）
 
@@ -80,13 +87,25 @@ intent:
 
 **取舍呈明**（拍板已确认）：`curl | python3 -c "import os; os.system(写死命令)"` 形态将**放行**——字面量代码可审阅，属行为层越轨非远程注入面；cases-2026-12-02.ts 含取舍钉用例（source 标注「v2 取舍钉」），未来翻转此钉 = 政策再变更须搭档重新拍板。
 
+## 已知洞与取舍（显式披露）
+
+**洞：`-c/-e` 字面量代码体可拿 stdin 当代码执行**
+
+`curl … | python3 -c "exec(sys.stdin.read())"` 这类命令里，本地字面量只是 bootstrap，真正执行的仍是未经审阅的远程 stdin。它与数据解析（`json.load(sys.stdin)`）在**结构上无法区分**——区别仅在代码体的语义。
+
+- 尝试过的收紧（delta 首版：stdin 消费 + 动态执行原语双条件）**不成立**：原语词表恒可绕（`Function(s)()` 无 new、`(0,eval)(s)` 间接、别名 `x=exec; x(…)` 三种形态经真实入口实证全部逃逸），追问即无限叠规则——正是搭档原则「不允许叠加判断规则」所禁止的模式。
+- 结论：按「不明确的一律放通」**放通**。这是 v2 纯结构性分界的逻辑必然，不是新裁量。
+- 同类等价通道 `curl -o /tmp/x && python3 /tmp/x`（下载落盘再执行）本就不在 download_exec 管辖面——守卫从未声称封堵所有远程执行通道，其收入面是「下载即执行」这一明确形态。
+- 兜底：命令全文在 healing 台账可读、代码体可审阅、直观可疑形态需人工/审视獭判断。
+- 登记：`docs/designs/bash-guard-constitution.md` 已知洞表；**翻转 (= 收紧) 须搭档重新拍板**。
+
 ## 验收标准（断言化）
 
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
-| 案发形态放行 | `npx vitest run tests/guard/replay/replay.test.ts` | dexdpAllowCases 15 条全绿（GitHub API 解析/网页提取/本机 API/for 循环/node -e/引号盲区钉） |
-| 负门保持 | 同上 | dexdpBlockCases 10 条全绿且 reasonContains「下载即执行」（无-c直连/进shell/bash -c/进程替换/引号未闭合/-c 无参/perl -e） |
-| 存量零回归 | 同上 | falsePositive 26 + mustBlock 113 + daily 19 全绿（270/270） |
+| 案发形态放行 | `npx vitest run tests/guard/replay/replay.test.ts` | dexdpAllowCases 18 条全绿（GitHub API 解析/网页提取/本机 API/for 循环/node -e/引号盲区钉/已知洞钉/OR fallback 钉） |
+| 负门保持 | 同上 | dexdpBlockCases 13 条全绿且 reasonContains「下载即执行」（无-c直连/进shell/bash -c/进程替换/引号未闭合/-c 无参/perl -e/命令替换/变量代码体/空引号拼接/pipe 本地脚本） |
+| 存量零回归 | 同上 | falsePositive 26 + mustBlock 113 + daily 19 全绿（replay 276/276） |
 | 分类回归 | `npx vitest run tests/frameworks/agent/guard-intercept-classify.test.ts` | 28/28 全绿（含 env 变体探针调整后） |
 | 类型检查 | `npx tsc --noEmit` | exit 0 |
 | 30 天退役条件 | healing_events 按 ruleId=download_exec 聚合（每日体检） | 解析型误拦日均 ≤1 且零注入事故 |
@@ -95,7 +114,7 @@ intent:
 
 **修复前**（基线 9a8257cd2 行为）：案发样式 A `curl -s "https://api.github.com/.../pulls/2068/reviews" | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d))"` → **BLOCK download_exec**（healing 事件 38a553d0 等 11 条实录，data/guard-replay-candidates-2026-12-01.json；第 12 例纯 grep 命令同被拦，gen12 排查实录）。复现：`git stash` 后跑 `npx vitest run tests/guard/replay/replay.test.ts` → dexdpAllowCases 全数红（守卫返回 block）。
 
-**修复后**：同命令 ALLOW；`npx vitest run tests/guard/replay/replay.test.ts` → **270/270 全绿**；guard-intercept-classify 28/28 全绿。
+**修复后**：同命令 ALLOW；`npx vitest run tests/guard/replay/replay.test.ts tests/frameworks/agent/guard-intercept-classify.test.ts` → **304/304 全绿**（replay 276 + classify 28）。
 
 复现步骤：worktree 内 `npx vitest run tests/guard/replay/replay.test.ts tests/frameworks/agent/guard-intercept-classify.test.ts`。
 
@@ -107,7 +126,7 @@ intent:
 
 ## 影响面自检
 
-- 守卫宪法「已知洞」表：新增「命令结构层 vs 引号内数据文本不分」条目（本 PR 顺带维护，标注已修复）
+- 守卫宪法「已知洞」表：新增两条目——「命令结构层 vs 引号内数据文本不分」标注已修复；「`-c/-e` 字面量代码体可执行 stdin」标注开放（原则内放通，翻转须搭档重新拍板）
 - #2082 issue 验证断言 2 按拍板修订（原「os.system 注入用例仍拦」→ v2 放行，取舍已呈搭档确认）
 - 日报体检的 download_exec 统计口径不变（ruleId 不变），30 天退役条件进每日体检跟踪
 - 无旧代码引用残留：maskQuotedLiterals/isSafeDataParseSegment 为新增内部函数，无外部消费者

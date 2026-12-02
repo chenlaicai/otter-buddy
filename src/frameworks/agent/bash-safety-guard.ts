@@ -445,9 +445,7 @@ function maskQuotedLiterals(command: string): string {
   return chars.join("");
 }
 
-const SAFE_PARSE_STRUCT_RE = /^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(python3?|node)\s+-[ce]\s*("|')\s*\2/;
-const STDIN_USAGE_RE = /(^|[^\w])stdin/;
-const DYN_EXEC_RE = /(?:^|[^\w])(?:exec|eval|compile|__import__|importlib)\s*\(|new\s+Function\s*\(|require\s*\(\s*["']vm["']/;
+const SAFE_PARSE_STRUCT_RE = /^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(python3?|node)\s+-[ce]\s*("|')\s*\2/;;
 
 /** 从 -c/-e 后原文提取引号体与其后尾段；未闭合/掩码原文错位返回 null（保守拦）。 */
 function extractCodeBody(segRaw: string, quote: string): { body: string; rest: string } | null {
@@ -472,14 +470,13 @@ function extractCodeBody(segRaw: string, quote: string): { body: string; rest: s
  *  字面量**时视为数据解析正道（全文可审阅、healing 台账可审计），非「远程内容
  *  未经审阅进执行流」注入面。字面量判定在**原文**上做（掩码只用于拆段定位）：
  *  - 双引号体：bash 内 $ 与反引号仍活跃（$(命令替换)/$VAR 展开使代码体运行时
- *    才确定、不可审阅）→ 含任一即非字面量，退回拦截（检视第二轮探针三形态）
+ *    才确定、不可审阅）→ 含任一即非字面量，退回拦截
  *  - 引号对之后的尾段（argv 区）不得含 $/反引号（-c ""$CODE 拼接形态）
  *  - 单引号体：bash 完全不求值，直接字面量
- *  - 注入结构判定：stdin 消费 + 动态执行原语（exec/eval/compile/__import__/
- *    importlib/new Function/require vm）双条件同时命中 → 远程字节经 stdin 进
- *    执行流，与裸直连同构，退回拦截（检视首轮探针 bootstrap 形态）。
- *    此为封闭的注入面结构判定（拦「明确注入」），非泛化坏词清单——os.system
- *    等本地命令字面量仍放行（取舍钉）。
+ *  - 代码体**内容不扫描**（搭档原则「不允许叠加判断规则」）——语义级判别（如
+ *    代码体是否拿 stdin 当代码执行）结构性不可能：任何原语词表都能被间接调用/
+ *    别名/构造器绕过，追问即滑向无限叠规则。此残留洞写入守卫宪法已知洞表，
+ *    翻转须搭档重新拍板。
  *  bash/sh 的 -c、perl/ruby -e 不进安全名单；引号不闭合/错位保守拦。 */
 function isSafeDataParseSegment(segMasked: string, segRaw: string): boolean {
   const structM = segMasked.match(SAFE_PARSE_STRUCT_RE);
@@ -488,31 +485,29 @@ function isSafeDataParseSegment(segMasked: string, segRaw: string): boolean {
   if (!extracted) return false;
   if (structM[2] === '"' && /[$`]/.test(extracted.body)) return false;
   if (/[$`]/.test(extracted.rest)) return false;
-  if (STDIN_USAGE_RE.test(extracted.body) && DYN_EXEC_RE.test(extracted.body)) return false;
   return true;
 }
 
-/** 拆链（断点字符集 [;&\n]——&&/|| 由重复字符构成，单字符断链语义等价；链断
- *  清空已收集段 = 互不配对）拆段（单 |，空段丢弃）。掩码等长替换，段记录原文
- *  偏移，供字面量原文级检查切片。 */
+/** 拆链拆段：单个 | 是管道（配对保留）；; & 换行与 OR 运算符 || 是链断（清空已
+ *  收集段 = 互不配对）。掩码等长替换，段记录原文偏移，供字面量原文级检查切片。 */
 function collectInterpretationSegments(masked: string): { text: string; start: number }[] {
   const segments: { text: string; start: number }[] = [];
-  let segStart = -1;
-  const flushSeg = (end: number) => {
+  let segStart = 0;
+  const pushSegment = (end: number) => {
     const slice = masked.slice(segStart, end);
     const text = slice.trim();
-    if (!text) return;
-    segments.push({ text, start: segStart + slice.indexOf(text) });
+    if (text) segments.push({ text, start: segStart + slice.indexOf(text) });
   };
-  for (let i = 0; i <= masked.length; i++) {
-    const ch = i < masked.length ? masked[i] : "\n"; // 末尾哨兵 flush 最后一段
-    if (segStart < 0) segStart = i;
-    if (i === masked.length || ch === "|" || ch === ";" || ch === "&" || ch === "\n") {
-      flushSeg(i);
-      segStart = -1;
-      if (i < masked.length && ch !== "|") segments.length = 0; // 链断：互不配对
-    }
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    const isOrOperator = ch === "|" && masked[i + 1] === "|";
+    if (ch !== "|" && ch !== ";" && ch !== "&" && ch !== "\n") continue;
+    pushSegment(i);
+    segStart = i + (isOrOperator ? 2 : 1);
+    if (isOrOperator) i++; // 跳过 OR 的第二个 |
+    if (ch !== "|" || isOrOperator) segments.length = 0; // 链断：互不配对
   }
+  pushSegment(masked.length); // 末尾哨兵：flush 最后一段
   return segments;
 }
 
