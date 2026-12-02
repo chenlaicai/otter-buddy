@@ -46,7 +46,7 @@ intent:
 | @earendil-works/pi-durable | 1.6.1 → 1.7.0 | minor | Dependabot 信号 2087 |
 | @earendil-works/pi-mcp | 1.6.1 → 1.7.0 | minor | Dependabot 信号 2091 |
 
-家族其余成员（pi-ai / pi-coding-agent 直接依赖，pi-agent-core / pi-codemode / pi-tui / pi-schema / pi-telemetry 经 overrides）同步 1.7.0；`packages/connector` 的 pi-durable / chord pin 同步 1.7.0（设备侧独立安装，与 hub 运行时对齐，沿用 F20261202pbump 的处理口径）。
+家族其余成员同步 1.7.0：`pi-ai` / `pi-coding-agent` 为直接依赖；`pi-agent-core` / `pi-codemode` / `pi-mcp` / `pi-tui` 由 overrides 钉版本；`pi-schema` / `pi-telemetry` 是 chord / pi-durable 的传递依赖（不在 overrides 清单内）。`packages/connector` 的 pi-durable / chord pin 同步 1.7.0（设备侧独立安装，与 hub 运行时对齐，沿用 F20261202pbump 的处理口径）。
 
 **未纳入**：`extensions/colink-agent-app` 的 pi-mcp devDep（独立 lock、vendor 自带、与 hub 运行时无共享代码路径），留待该扩展统一升级。
 
@@ -62,7 +62,15 @@ intent:
 
 ## 实现
 
-- 改 `package.json` / `package-lock.json` / `packages/connector/package.json`，无源码、schema、部署配置或 LLM 行为改动。
+- 改 `package.json` / `package-lock.json` / `packages/connector/package.json`，本仓源码零改动。
+
+### SDK 侧行为面变化（1.7.0 changelog，如实披露）
+
+1. **Breaking**：移除安装 telemetry 上报、`SettingsManager.getEnableInstallTelemetry()/setEnableInstallTelemetry()` 与 `PI_TELEMETRY` 环境变量。
+2. **provider 默认模型更换**：cloudflare-workers-ai / cloudflare-ai-gateway 默认改 `@cf/zai-org/glm-5.3`；ant-ling 换 `Ling-3.1-flash`；Qwen Token Plan 的 `qwen4-max-preview` → `qwen4-max`。
+3. **行为修复（会改变 LLM 交互结果）**：GitHub Copilot 的 prompt cache 在切换 thinking level / tools 时保留；`!!` 命令不再计入上下文估算（不再触发过早 compaction）；Bedrock Kimi 不再把历史 reasoning 回传。
+
+**本仓影响评估（实测核过，非推断）**：`getEnableInstallTelemetry` / `setEnableInstallTelemetry` / `PI_TELEMETRY` 在 src / scripts / config / extensions 全仓零引用；`config.yaml` 未配置 cloudflare / ant-ling / qwen 任一 provider；1.6.1 移除的 `showCacheMissNotices` 亦零引用。故上述 Breaking 面对本仓无作用点；但「行为面有变化」是事实，不以「无 LLM 行为改动」表述。
 - 普通依赖逐包 `npm install <pkg>@<target>`，保持既有 caret 写法；家族按精确版本 + overrides 同步，不做全量 `npm update`。
 - 工作区注意：fresh worktree 里 `npm install` 不会自动执行 `patch-package`（npm allow-scripts 门拦 postinstall），需手工 `npx patch-package`，否则 `npm run build` 在 check-sdk-patch 阶段即失败（本次现场实证，1.6.1 与 1.7.0 均适用）。
 
@@ -71,7 +79,7 @@ intent:
 - `npm run build`：PASS（check-sdk-patch / tsc / tsc-alias / connector closure / connector+app 打包，pi 家族 1.7.0 下实测）
 - `npm run lint`：PASS（eslint 0 error，exit 0）
 - `npm test`：PASS —— **559 文件 / 7242 测试全绿**（1.7.0 下实测，2m32s）
-- `npm run lint:docs`：PASS（1168 docs OK，仅存量 warnings）
+- `npm run lint:docs`：PASS（1169 docs OK，仅存量 warnings）
 - 实装版本核验：eslint 10.16.0、vitest 5.1.2、typescript-eslint 8.74.0、sharp 0.35.6、@types/node 26.6.11、hono 4.13.23、@hono/node-server 2.1.11、croner 11.0.1、chord / pi-durable / pi-mcp / pi-ai / pi-coding-agent 1.7.0
 - 环境注记：`npm test` 退出段有 `libc++abi: mutex lock failed` native crash，属既有环境问题（F20261125expot 记录「基线复跑同样崩溃：pre-existing」），非本批引入。
 
@@ -83,7 +91,7 @@ intent:
 
 ## 风险与回滚
 
-- 风险：eslint / typescript-eslint 次版本带来规则与传递依赖变化（全量 lint + 7242 测试已过）；@earendil-works 家族 minor 升级涉及 SDK 运行时行为面（e2e + guard + golden-selftest 覆盖，合入后建议启动冒烟）。
+- 风险：eslint / typescript-eslint 次版本带来规则与传递依赖变化（全量 lint + 7242 测试已过）；@earendil-works 家族 minor 升级**确实改变 LLM 行为面**（见「SDK 侧行为面变化」：telemetry 移除、三个 provider 默认模型更换、prompt cache / compaction / reasoning 回传行为调整）——本仓对这些面零引用、未配置相关 provider，实测 build + 7242 用例 + e2e 通过；缓解措施是合入后主服务重启冒烟并观察 reasoning/compaction 相关日志。
 - 回滚：revert 合入后的 squash commit，恢复旧 `package.json` / `package-lock.json` / `packages/connector/package.json` 并 `npm ci`；无源码、数据或外部状态迁移。
 
 ## Links
