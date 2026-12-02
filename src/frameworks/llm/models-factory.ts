@@ -202,7 +202,7 @@ async function loadProvider(providerType: string, modelId: string, alias: string
       return mod.kimiCodingProvider();
     }
     case "openai-codex": {
-      // ChatGPT 订阅 OAuth（F20261202codxs）：凭证从注入的 CredentialStore 解析，
+      // ChatGPT 订阅 OAuth：凭证从注入的 CredentialStore 解析，
       // 登录走 scripts/codex-login.mjs（设备码/浏览器）
       const mod = await import("@earendil-works/pi-ai/providers/openai-codex");
       return mod.openaiCodexProvider();

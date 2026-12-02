@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * OpenAI Codex（ChatGPT 订阅）OAuth 登录 CLI（F20261202codxs）。
+ * OpenAI Codex（ChatGPT 订阅）OAuth 登录 CLI。
  *
  * 用法：npm run codex:login
  * 流程：pi-ai openai-codex provider 的 OAuth 流程（浏览器授权 或 设备码）→
