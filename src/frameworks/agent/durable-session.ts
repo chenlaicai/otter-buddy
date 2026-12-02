@@ -1,6 +1,6 @@
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { WatchHandle } from "@earendil-works/chord";
+import type { WatchHandle } from "@earendil-works/chord/watch";
 import type { EntryId } from "@earendil-works/pi-durable";
 import {
   Harness, GenerationTask, LiveDoc, ToolTask, UsageDoc, createRegistry,
