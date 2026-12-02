@@ -25,7 +25,12 @@ const QUOTA_EXHAUSTED_PATTERNS: readonly RegExp[] = [
   /insufficient_quota/i, // OpenAI
   /quota[^\n]{0,20}(exceeded|exhaust)/i, // GLM code 1310「quota exceeded」
   /配额[^\n]{0,8}(耗尽|用尽|超限)/, // 智谱中文文案
-  /(insufficient[^\n]{0,10}balance|balance[^\n]{0,10}insufficient)/i, // 余额不足（智谱 arrearage 族）
+  /(insufficient[^\n]{0,10}balance|balance[^\n]{0,10}insufficient)/i, // 余额不足（智谱 arrearage 族，英文文案形态）
+  /余额不足/, // 智谱 1113 中文文案「余额不足或无可用资源包,请充值」（2026-12-02 GLM 渠道实证：
+  //   旧表只有英文 insufficient balance，中文正文被判瞬时限流 → 首哑 _firstDumb 未挂 → 大獭未唤醒）
+  /(无可用资源包|可用资源包[^\n]{0,6}(耗尽|用完))/, // 同上族中文变体：资源包耗尽
+  /\[1113\]/, // 智谱余额包耗尽 error code 1113 文案前缀「[1113][...]」（不裸匹配数字：request_id 里可能含 1113 片段）
+  /"code"\s*:\s*"?1113"?/i, // 同 code 走 JSON 字段形态（文案变体兜底）
   /arrearage/i,
   /(使用|用量)[^\n]{0,6}上限/, // 智谱「使用上限」文案
   /(每周|每月)[^\n]{0,12}(上限|限额|重置)/, // 智谱每周/每月上限文案
