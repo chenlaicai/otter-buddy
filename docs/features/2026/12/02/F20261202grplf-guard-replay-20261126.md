@@ -1,5 +1,5 @@
 ---
-id: F20261127grplf
+id: F20261202grplf
 title: "固化 2026-11-26 守卫实录回放：11 条放行、1 条负门"
 summary: "逐条回读完整 Durable toolcall，将 11-26 的 12 条 guard_intercept 去重样本固化进 replay；rebase 吸收 #2083/#2084 后按当前 main 真实行为重定期望，2 条 download_exec 负门随 v2 政策改判 ALLOW，回放 288/288 全绿。"
 change_type: fix
@@ -12,10 +12,12 @@ intent:
     type: static_only
 tags: [guard, replay, regression, daily-review]
 modules: [guard, tests]
-created_at: 2026-11-27
+created_at: 2026-12-02
 ---
 
 # 11-26 守卫实录回放固化
+
+> 编号顺延（F20260914prdb 定稿改名）：原 F20261127grplf（2026-11-27 建档），审视闭环后按「定稿改名为合入当天日期」改为 F20261202grplf；分支历史 commit 保留旧编号，双向可搜。
 
 ## 范围
 
