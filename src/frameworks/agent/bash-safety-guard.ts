@@ -419,6 +419,98 @@ function processSubstitutionHit(command: string): boolean {
   }
   return false;
 }
+/** 数据流区分 v2——引号感知掩码：成对单/双引号内的内容替换为空格，
+ *  防「命令内数据文本」被当语法拆段（引号内 ;|& 与 curl/sh 字样不再误触——
+ *  第 12 例现场：纯 grep 命令因模式串含 curl/python3 字样被 download_exec 拦）。
+ *  bash 语义：双引号内 ' 是字面量、\" 转义跳 2 字符；单引号内无转义。
+ *  未闭合引号保守：只掩配对闭合部分，未闭合段维持原文拆分（可被现有规则照旧拦）。
+ *  掩码只用于拆链/拆段与 fetcher/interpreter 判定，不做内容扫描（搭档原则锚
+ *  entry 0f41582e「不允许叠加判断规则」）。掩码等长替换，原文可用同索引切片。 */
+function maskQuotedLiterals(command: string): string {
+  const chars = [...command];
+  let i = 0;
+  while (i < chars.length) {
+    const quote = chars[i];
+    if (quote !== '"' && quote !== "'") { i++; continue; }
+    let j = i + 1;
+    while (j < chars.length) {
+      if (quote === '"' && chars[j] === "\\" && j + 1 < chars.length) { j += 2; continue; }
+      if (chars[j] === quote) break;
+      j++;
+    }
+    if (j >= chars.length) break; // 未闭合：剩余部分不掩（保守方向）
+    for (let k = i + 1; k < j; k++) chars[k] = " ";
+    i = j + 1;
+  }
+  return chars.join("");
+}
+
+const SAFE_PARSE_STRUCT_RE = /^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(python3?|node)\s+-[ce]\s*("|')\s*\2/;;
+
+/** 从 -c/-e 后原文提取引号体与其后尾段；未闭合/掩码原文错位返回 null（保守拦）。 */
+function extractCodeBody(segRaw: string, quote: string): { body: string; rest: string } | null {
+  const rawLead = segRaw.match(/^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(?:python3?|node)\s+-[ce]\s*/);
+  if (!rawLead) return null;
+  const tail = segRaw.slice(rawLead[0].length);
+  if (tail[0] !== quote) return null;
+  let bodyEnd = -1;
+  if (quote === "'") {
+    bodyEnd = tail.indexOf("'", 1);
+  } else {
+    for (let k = 1; k < tail.length; k++) {
+      if (tail[k] === "\\") { k++; continue; }
+      if (tail[k] === '"') { bodyEnd = k; break; }
+    }
+  }
+  if (bodyEnd < 0) return null;
+  return { body: tail.slice(1, bodyEnd), rest: tail.slice(bodyEnd + 1) };
+}
+
+/** 数据流区分 v2 carve-out：python -c / node -e 的代码体为命令文本内**纯本地
+ *  字面量**时视为数据解析正道（全文可审阅、healing 台账可审计），非「远程内容
+ *  未经审阅进执行流」注入面。字面量判定在**原文**上做（掩码只用于拆段定位）：
+ *  - 双引号体：bash 内 $ 与反引号仍活跃（$(命令替换)/$VAR 展开使代码体运行时
+ *    才确定、不可审阅）→ 含任一即非字面量，退回拦截
+ *  - 引号对之后的尾段（argv 区）不得含 $/反引号（-c ""$CODE 拼接形态）
+ *  - 单引号体：bash 完全不求值，直接字面量
+ *  - 代码体**内容不扫描**（搭档原则「不允许叠加判断规则」）——语义级判别（如
+ *    代码体是否拿 stdin 当代码执行）结构性不可能：任何原语词表都能被间接调用/
+ *    别名/构造器绕过，追问即滑向无限叠规则。此残留洞写入守卫宪法已知洞表，
+ *    翻转须搭档重新拍板。
+ *  bash/sh 的 -c、perl/ruby -e 不进安全名单；引号不闭合/错位保守拦。 */
+function isSafeDataParseSegment(segMasked: string, segRaw: string): boolean {
+  const structM = segMasked.match(SAFE_PARSE_STRUCT_RE);
+  if (!structM) return false;
+  const extracted = extractCodeBody(segRaw, structM[2]);
+  if (!extracted) return false;
+  if (structM[2] === '"' && /[$`]/.test(extracted.body)) return false;
+  if (/[$`]/.test(extracted.rest)) return false;
+  return true;
+}
+
+/** 拆链拆段：单个 | 是管道（配对保留）；; & 换行与 OR 运算符 || 是链断（清空已
+ *  收集段 = 互不配对）。掩码等长替换，段记录原文偏移，供字面量原文级检查切片。 */
+function collectInterpretationSegments(masked: string): { text: string; start: number }[] {
+  const segments: { text: string; start: number }[] = [];
+  let segStart = 0;
+  const pushSegment = (end: number) => {
+    const slice = masked.slice(segStart, end);
+    const text = slice.trim();
+    if (text) segments.push({ text, start: segStart + slice.indexOf(text) });
+  };
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    const isOrOperator = ch === "|" && masked[i + 1] === "|";
+    if (ch !== "|" && ch !== ";" && ch !== "&" && ch !== "\n") continue;
+    pushSegment(i);
+    segStart = i + (isOrOperator ? 2 : 1);
+    if (isOrOperator) i++; // 跳过 OR 的第二个 |
+    if (ch !== "|" || isOrOperator) segments.length = 0; // 链断：互不配对
+  }
+  pushSegment(masked.length); // 末尾哨兵：flush 最后一段
+  return segments;
+}
+
 function pipeToInterpreterHit(command: string): boolean {
   const interpreterRe = /^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(?:sh|bash|zsh|dash|ksh|python\d?|node|perl|ruby|osascript)\b/;
   // python -m json.tool 是格式化模块（读 stdin 输出格式化 JSON），非「执行下载内容」——排除出解释器判定
@@ -426,18 +518,24 @@ function pipeToInterpreterHit(command: string): boolean {
   // （检视）：段首 fetcher 或段内进程替换 fetcher（cat <(curl …) 形态——
   // 替换输出即该段的数据源，管道对端解释器吃到下载内容，与 curl|sh 同构）
   const fetcherRe = /^(?:sudo\s+)?(?:curl|wget)\b|<\(\s*(?:sudo\s+)?(?:curl|wget)\b/;
-  // 按管道链拆段（| 单管）；&& / ||  ; / & / 换行之间的段互不配对（补 &：
-  // 后台复合 curl|head & cat|python3 不跨链配对）
-  for (const chain of command.split(/&&|\|\||[;&\n]/)) {
-    const parts = chain.split("|").map(p => p.trim()).filter(Boolean);
-    if (parts.length < 2) continue;
-    // 链内任一前置段是 fetcher 且任一后续段是解释器（格式化模块除外）→ 命中
-    const hasFetcher = parts.slice(0, -1).some(p => fetcherRe.test(p));
-    const hasInterpreter = parts.slice(1).some(p => interpreterRe.test(p) && !jsonToolFormatterRe.test(p));
-    if (hasFetcher && hasInterpreter) return true;
+  // 数据流区分 v2：先引号感知掩码再拆链——引号内 ;|& 与 curl/sh 字样不再被当语法
+  const segments = collectInterpretationSegments(maskQuotedLiterals(command));
+  const isFetcher = (idx: number) => fetcherRe.test(segments[idx].text);
+  const isInterpreter = (idx: number) =>
+    interpreterRe.test(segments[idx].text)
+    && !jsonToolFormatterRe.test(segments[idx].text)
+    && !isSafeDataParseSegment(segments[idx].text, command.slice(segments[idx].start, segments[idx].start + segments[idx].text.length));
+  // 链内任一前置段 fetcher 且任一后续段解释器（格式化模块、-c/-e 纯字面量解析除外）→ 命中
+  for (let a = 0; a < segments.length; a++) {
+    if (!isFetcher(a)) continue;
+    for (let b = a + 1; b < segments.length; b++) {
+      if (isInterpreter(b)) return true;
+    }
   }
   return false;
 }
+
+
 
 /** 第二站主判定 */
 /** 第二站黑名单拦截块（内联文案常量化+ruleId 直标）。
