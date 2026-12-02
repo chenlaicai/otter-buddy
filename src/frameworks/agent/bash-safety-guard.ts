@@ -467,19 +467,16 @@ function credentialScan(command: string, depth: number): boolean {
   if (depth > MAX_CRED_DEPTH) return false;
   const model = parseOnce(command);
   const blank: Array<[number, number]> = [];
-  const shellPayloads: string[] = [];
-  const cmdsubs: string[] = [];
-  const procsubs: string[] = [];
+  const recursive: string[] = [];
   const hasPipeToShell = PIPE_TO_SHELL.test(command);
   for (const seg of model.segments) {
-    collectCredScan(seg, command, blank, shellPayloads, hasPipeToShell);
-    collectCmdsubs(seg, cmdsubs);
+    collectCredScan(seg, command, blank, recursive, hasPipeToShell);
+    collectCmdsubs(seg, recursive);
   }
-  for (const p of model.payloads) if (p.kind === "procsub") procsubs.push(p.raw);
+  for (const p of model.payloads) if (p.kind === "procsub") recursive.push(p.raw);
   if (credScanOn(applyBlank(command, blank))) return true;
   // 命令替换 $(…)/反引号、进程替换 <(…)、shell 载荷——内层命令被实际执行，递归判定。
   // 数据参数位的 $(cat ~/.ssh/id_rsa) 若只按整词剥除就会漏拦（审视 D1）。
-  const recursive = [...cmdsubs, ...procsubs, ...shellPayloads];
   for (const p of recursive) {
     if (credentialScan(p, depth + 1)) return true;
   }
@@ -488,11 +485,11 @@ function credentialScan(command: string, depth: number): boolean {
 
 /** 收集词 parts 层的命令替换 $(…)/反引号（cmdsub）——内层命令会被实际执行，
  *  与「脚本 -e/-c 字面量」区分（后者是 lit part，非 cmdsub，属数据不递归）。 */
-function collectCmdsubs(seg: Segment, cmdsubs: string[]): void {
+function collectCmdsubs(seg: Segment, recursive: string[]): void {
   for (const words of [seg.words, seg.assignWords]) {
     for (const w of words) {
       for (const part of w.parts) {
-        if (part.type === "cmdsub") cmdsubs.push(part.text);
+        if (part.type === "cmdsub") recursive.push(part.text);
       }
     }
   }
@@ -513,20 +510,20 @@ function collectCredScan(
   seg: Segment,
   command: string,
   blank: Array<[number, number]>,
-  shellPayloads: string[],
+  recursive: string[],
   hasPipeToShell: boolean,
 ): void {
   const head = resolveExecHead(seg);
   const name = head?.name ?? null;
 
   // heredoc 体：喂 shell（直接或经管道）→ 递归；否则数据 → 剥除。
-  collectHeredocs(seg, name, blank, shellPayloads, hasPipeToShell);
+  collectHeredocs(seg, name, blank, recursive, hasPipeToShell);
 
   if (name === null) return;
   // 重定向目标由 scanBase 保留原文（credScanOn 的 CRED_WRITE_RE 判定写/读凭证目标）——
   // 不在此剥除（redirects 是文件位置不是数据）。
   if (SHELL_INTERPRETERS.has(name) || name === "eval") {
-    collectShellPayloads(seg, command, name, head!.headIndex, shellPayloads);
+    collectShellPayloads(seg, command, name, head!.headIndex, recursive);
     return; // shell 解释器段：非载荷参数（脚本文件路径）是文件操作数 → 保留
   }
   // 管道进 shell：非 shell 段的数据参数可能经管道进 shell 执行（echo 'cat ~/.ssh/id_rsa' | bash）
@@ -544,27 +541,36 @@ function collectHeredocs(
   seg: Segment,
   name: string | null,
   blank: Array<[number, number]>,
-  shellPayloads: string[],
+  recursive: string[],
   hasPipeToShell: boolean,
 ): void {
   const shellFed = name !== null && (SHELL_INTERPRETERS.has(name) || name === "eval");
   for (const hd of seg.heredocs) {
-    if (shellFed || hasPipeToShell) shellPayloads.push(hd.body);
-    else blank.push([hd.span.start, hd.span.end]);
+    if (shellFed || hasPipeToShell) {
+      recursive.push(hd.body);
+    } else if (!hd.delimQuoted && /\$|`/.test(hd.body)) {
+      // 裸定界（<<EOF）+ 体含展开特征：bash 会展开体里的 $(…)/反引号 → 内层命令实际执行。
+      // 体本身仍是「数据」（写文件正文）→ 剥除；但体里 cmdsub 的内层命令须递归判定（D1 同类漏拦）。
+      blank.push([hd.span.start, hd.span.end]);
+      const sub = parseOnce(hd.body);
+      for (const s of sub.segments) collectCmdsubs(s, recursive);
+    } else {
+      blank.push([hd.span.start, hd.span.end]);
+    }
   }
 }
 
-function collectShellPayloads(seg: Segment, command: string, name: string, start: number, shellPayloads: string[]): void {
+function collectShellPayloads(seg: Segment, command: string, name: string, start: number, recursive: string[]): void {
   const words = seg.words;
   for (let i = start + 1; i < words.length; i++) {
     const ev = words[i].evaluated;
     if (ev !== null && SHELL_C_FLAG.test(ev)) {
       const payload = words[i + 1];
-      if (payload) shellPayloads.push(rawWord(command, payload));
+      if (payload) recursive.push(rawWord(command, payload));
     }
   }
   if (name === "eval") {
-    for (let i = start + 1; i < words.length; i++) shellPayloads.push(rawWord(command, words[i]));
+    for (let i = start + 1; i < words.length; i++) recursive.push(rawWord(command, words[i]));
   }
 }
 

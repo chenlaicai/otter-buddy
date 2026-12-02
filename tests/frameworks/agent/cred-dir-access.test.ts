@@ -59,6 +59,10 @@ describe("cred_dir_access 语义角色判定·真实访问负门（审视 S1/S2 
     // D2：sed/awk script 可执行外部命令（e 命令 / system()）——不是纯数据，保留拦
     ["awk 'BEGIN{system(\"cat ~/.ssh/id_rsa\")}'", "awk system() 读私钥"],
     ["sed '1e cat ~/.ssh/id_rsa'", "sed e 命令读私钥"],
+    // D1 同类（裸定界 heredoc 体命令替换）：bash 对未加引号的定界符会展开体里 $(…)/反引号
+    ["cat > /tmp/x <<EOF\n$(cat ~/.ssh/id_rsa)\nEOF", "裸定界 heredoc 体命令替换读私钥"],
+    ["tee /tmp/x <<EOF\n$(cat ~/.ssh/id_rsa)\nEOF", "tee 裸定界 heredoc 体命令替换"],
+    ["cat > /tmp/x <<-EOF\n$(cat ~/.ssh/id_rsa)\nEOF", "<<- 裸定界 heredoc 体命令替换"],
   ];
   for (const [cmd, note] of mustBlock) {
     it(`[block] ${note}`, () => {
@@ -78,6 +82,7 @@ describe("cred_dir_access 语义角色判定·误拦形态（#2070 保持放行�
     ["ls ~/.ssh", "ls 只读元数据"],
     ["grep Host ~/.ssh/config", "grep 只读 config"],
     ["cat ~/.ssh/id_rsa.pub", "公钥读（非私钥）"],
+    ["cat > /tmp/x <<EOF\n~/.ssh/id_rsa\nEOF", "裸定界 heredoc 体纯字面量（无展开不读）"],
   ];
   for (const [cmd, note] of mustAllow) {
     it(`[allow] ${note}`, () => {

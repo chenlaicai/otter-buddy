@@ -14,9 +14,9 @@ intent:
   verify_by:
     type: behavior_check
     evidence:
-      - "端到端测试 tests/frameworks/agent/cred-dir-access.test.ts 45 条（真实访问负门 29 + 误拦放行 9 + 管道进 shell 2 + 其他），全绿。"
+      - "端到端测试 tests/frameworks/agent/cred-dir-access.test.ts 49 条（真实访问负门 32 + 误拦放行 10 + 管道进 shell 2 + 其他），全绿。"
       - "npx vitest run tests/guard/replay/replay.test.ts：276 全绿。"
-      - "npx vitest run 全量：7209 全绿；npx tsc --noEmit 通过；eslint 通过。"
+      - "npx vitest run 全量：7213 全绿；npx tsc --noEmit 通过；eslint 通过。"
 ---
 
 # cred_dir_access 将测试文本/评论正文/heredoc 正文误判为真实凭证访问的修复
@@ -55,7 +55,7 @@ intent:
    - **剥除（数据）**：echo/printf 全部参数、grep 的 pattern（仅当文件操作数非凭证路径）、gh/git 的 `--body/-m/--message` 值、脚本 runner 的 `-e/-c/--eval` 字面量、heredoc 写文件正文。
    - **sed/awk 不剥（D2）**：它们的 script 可执行外部命令（sed `e`、awk `system()`/`getline` 读 shell 命令），不是纯数据——默认按「文件参数」保留（宁可多拦不可漏拦）。
 2. **补 shell 通道识别**：`-c/-lc/-ic/-ec` 组合旗标、`eval`（全部参数是 shell 代码）、heredoc 喂 shell（`bash <<'EOF'`、`sh -s <<'EOF'`）→ 载荷递归判定；管道进 shell（`| bash`）时上游数据参数保守不剥。
-3. **命令替换/进程替换递归判定（D1）**：`$(…)`/反引号（词 parts 层 cmdsub）与 `<(...)`（模型 payloads 层 procsub）的内层命令被实际执行，无论处于文件参数位还是数据参数位都递归判定——数据参数位的 `echo "$(cat ~/.ssh/id_rsa)"` 不再因整词剥除而漏拦。
+3. **命令替换/进程替换递归判定（D1）**：`$(…)`/反引号（词 parts 层 cmdsub）与 `<(...)`（模型 payloads 层 procsub）的内层命令被实际执行，无论处于文件参数位还是数据参数位都递归判定——数据参数位的 `echo "$(cat ~/.ssh/id_rsa)"` 不再因整词剥除而漏拦。裸定界 heredoc（`<<EOF`）体含 `$(…)`/反引号时同理（bash 对未加引号定界符会展开体里命令替换）：剥除体本身同时递归体里 cmdsub 内层命令；引号定界 `<<'EOF'`/`<<"EOF"` 不展开，仍整段剥。
 4. **`command-model.ts` `Segment.heredocs` 补 `span`**：供判定层定位 heredoc 体剥离范围。
 5. **移除 `stripQuotedForCredScan`**：这是审视指出的「第三套引号语义」，与方向「不复用引号语法」冲突，连同其 7 条仅测函数自身的单测一并移除，改由端到端测试承载（审视建议 3）。
 
@@ -76,11 +76,11 @@ intent:
 
 **端到端判定矩阵（`tests/frameworks/agent/cred-dir-access.test.ts`，走 `checkBashCommandSafety` 入口）**：
 
-- 真实访问负门（应 block）29 条：审视 S1 的 9 条引号包凭证路径 + S2 的 9 条 shell 通道 + 展开形态 + 绝对路径 + 审视负门（$()/反引号/heredoc header/ssh-add/grep 递归目录）+ D1 命令替换 5 条 + D2 sed/awk 执行 2 条。
-- 误拦形态（应 allow）9 条：grep pattern、gh pr comment 正文、heredoc 写探针、echo 字符串、node -e、npx tsx -e、ls 只读元数据、grep 只读 config、公钥读。
+- 真实访问负门（应 block）32 条：审视 S1 的 9 条引号包凭证路径 + S2 的 9 条 shell 通道 + 展开形态 + 绝对路径 + 审视负门（$()/反引号/heredoc header/ssh-add/grep 递归目录）+ D1 命令替换 5 条 + D2 sed/awk 执行 2 条 + 裸定界 heredoc 体命令替换 3 条。
+- 误拦形态（应 allow）10 条：grep pattern、gh pr comment 正文、heredoc 写探针、echo 字符串、node -e、npx tsx -e、ls 只读元数据、grep 只读 config、公钥读、裸定界 heredoc 纯字面量。
 - 管道进 shell（应 block）2 条：heredoc 体经管道进 bash、echo 字符串经管道进 bash。
 
-**回归**：`npx vitest run tests/guard/replay/replay.test.ts` 276 全绿；`npx vitest run` 全量 7209 全绿；`npx tsc --noEmit` / eslint 通过。
+**回归**：`npx vitest run tests/guard/replay/replay.test.ts` 276 全绿；`npx vitest run` 全量 7213 全绿；`npx tsc --noEmit` / eslint 通过。
 
 ## delta 修复记录（审视 2 严重 + 4 建议处置）
 
@@ -94,6 +94,7 @@ intent:
 | 建议 6 三套引号语义无取舍记录 | 接受并修复：补「取舍」节 | 本文档「取舍」节 |
 | D1 数据参数位命令替换漏拦（delta 复核新增） | 接受并修复：命令替换/进程替换内层命令递归判定（词 parts 层 cmdsub + procsub） | `cred-dir-access.test.ts` 5 条 D1 负门 block |
 | D2 sed/awk script 执行漏拦 + 文档不符（delta 复核新增） | 接受并修复：sed/awk 移出 TEXT_FILTER_COMMANDS（默认保留），文档改写 | `cred-dir-access.test.ts` 2 条 D2 负门 block |
+| 裸定界 heredoc 体命令替换漏拦（delta 复核第 3 轮） | 接受并修复：裸定界（<<EOF）体含 $(…)/反引号时内层命令递归判定（接上 command-model 的 heredoc-bare 分类），引号定界仍剥 | `cred-dir-access.test.ts` 3 条负门 block + 1 条纯字面量放行 |
 
 ## 范围外披露（固有边界，非本 PR 引入）
 
