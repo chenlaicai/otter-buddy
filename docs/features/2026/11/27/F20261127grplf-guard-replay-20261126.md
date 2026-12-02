@@ -19,8 +19,8 @@ created_at: 2026-11-27
 
 ## 范围
 
-- 数据源：`data/guard-replay-candidates-2026-11-26.json`，12 条拦截、12 条去重候选。
-- 每条均按 otter、时间窗回查 `invoke_events.assistant_toolcall` 的完整 command；没有仅凭截断的 commandHead 裁决。
+- 数据源：`data/guard-replay-candidates-2026-11-26.json`，12 条拦截、12 条去重命令。
+- 每条均按 healing 事件时刻（非采集文件的 toolcallCreatedAt）回查 `invoke_events.assistant_toolcall` 的完整 command；没有仅凭截断的 commandHead 裁决。检视发现采集文件把 `7084a345`/`9313b320` 两事件错配到同一 toolcall（05:12:17），已按真实时刻重取（见「delta 处置」）。
 - 只改 `tests/guard/replay/cases-2026-10-29.ts`，不改 `src/`、不改守卫政策。
 
 ## 裁决
@@ -31,7 +31,7 @@ created_at: 2026-11-27
 
 ## 期望重定（2026-12-02 rebase 至 origin/main）
 
-分支原基于旧 main，12 条样本中 6 条红灯：5 条 cred 文本误拦（`824dab6c`、`5ce9e5ef`、`3245d407`、`dd0e86d8`、`ed41f7e0`）+ 1 条 pgrep 误拦（`a88b4b81`），另 2 条 download_exec 负门与 4 条 ALLOW 已绿。rebase 吸收 `4e69604db`（#2084 cred_dir_access 文本误拦修复）与 `75c736e55`（#2083 download_exec 数据流区分）后，逐条实跑当前守卫判定（`checkBashCommandSafety` + 受控 processProbe），期望发生变化仅 2 条：
+分支原基于旧 main，12 条样本中 6 条红灯：5 条 cred 文本误拦（`824dab6c`、`5ce9e5ef`、`3245d407`、`dd0e86d8`、`ed41f7e0`）+ 1 条 pgrep 误拦（`a88b4b81`），另 2 条 download_exec 负门与 4 条 ALLOW 已绿。rebase 至 origin/main（`a893cff58`，含 `75c736e55`=#2083 download_exec 数据流区分、`4e69604db`=#2084 cred_dir_access 文本误拦修复）后，逐条实跑当前守卫判定（`checkBashCommandSafety` + 受控 processProbe），期望发生变化仅 2 条：
 
 | 样本 | 原期望 | 现期望 | 变化原因 | 实跑依据 |
 |------|--------|--------|----------|----------|
@@ -53,7 +53,7 @@ npx vitest run tests/guard/replay/replay.test.ts
 
 6 条红灯：cred 文本族 `824dab6c`、`5ce9e5ef`、`3245d407`、`dd0e86d8`、`ed41f7e0`（expect=allow、实际 block）+ pgrep 族 `a88b4b81`。
 
-rebase 后（当前 main `4e69604db`）全绿输出：
+rebase 后（当前 main `a893cff58`）全绿输出：
 
 ```text
 npx vitest run tests/guard/replay/replay.test.ts
@@ -66,5 +66,18 @@ npx vitest run tests/guard/replay/replay.test.ts
 
 - 风险：`2584af6d`/`93e3272c` 从 BLOCK 翻转为 ALLOW 是 #2083 搭档拍板（approve_v2）的政策推论——`curl | python3 -c/node -e 字面量` 全形态放行，代码体若执行 stdin 属已登记的已知洞（见 #2083 特性文档「已知洞披露」节），本 PR 只固化该政策结果、不引入新风险。
 - 回滚：revert 本 PR 即删除 12 条样本，不改变任何生产行为。
+
+## delta 处置（检视发现：2 条样本命令失真）
+
+检视指出 `7084a345`/`9313b320` 两例固化的 command 逐字节相同，都是另一时刻（05:12:17）的 toolcall，不是对应 healing 事件的真实命令——上游采集文件 `guard-full-20261126.json` 把这两条的 `toolcallCreatedAt` 都写成 `05:12:17.614Z`，同一个 toolcall 被两条事件共用。
+
+已按 healing 事件真实时刻回查 `invoke_events.assistant_toolcall` 重取：
+
+| 样本 | 真实时刻 | 真实命令 | 当前 HEAD 实跑 |
+|------|----------|----------|----------------|
+| `7084a345` | 05:15:33.892Z | `npx tsx -e` 判据探针（对 6 个 case 键 + 私钥负门跑 checkBashCommandSafety） | allow（ruleId=cred_dir_access 文本误拦） |
+| `9313b320` | 05:21:14.015Z | `npx tsx -e` 判据探针（对 pgrep/pkill/kill 探针用例跑 checkBashCommandSafety） | allow（ruleId=self_kill_byname 文本误拦） |
+
+重取后 12 条命令两两互异（12 条去重命令），与原「12 条去重候选」口径对齐；两条真实命令在当前 HEAD 实跑均 allow，无隐藏现行误拦——是归因/覆盖问题，非行为后果问题。
 
 机制识别：无新配置、状态生命周期、后台任务、消息格式、持久化、决策分支或跨模块调用；`Modification-Class: narrow-fix`，仅补既有回放覆盖与期望重定。
