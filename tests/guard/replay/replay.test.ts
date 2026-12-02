@@ -18,6 +18,7 @@ import os from "os";
 import path from "path";
 import { checkBashCommandSafety, guardGateCovers } from "../../../src/frameworks/agent/bash-safety-guard";
 import { falsePositiveCases, mustBlockCases, dailyTrafficCases } from "./cases-2026-10-29";
+import { dexdpAllowCases, dexdpBlockCases } from "./cases-2026-12-02";
 
 /** 模拟主进程上下文：测试注入的 PID（与真实系统解耦——判定逻辑同源） */
 const FAKE_MAIN_PID = 29000;
@@ -55,6 +56,21 @@ describe("guard 回放·误拦实录（2026-10-29 healing 台账 + #1710 信封�
   for (const c of falsePositiveCases) {
     it(`[allow] ${c.source}: ${c.command.slice(0, 60)}…`, () => {
       expect(judge(c.command)).toBe("allow");
+    });
+  }
+});
+
+describe("guard 回放·#2082 数据流区分（F20261202dexdp）——解析型字面量放行，远程直连拦", () => {
+  for (const c of dexdpAllowCases) {
+    it(`[allow] ${c.source}: ${c.command.slice(0, 60)}…`, () => {
+      expect(judge(c.command)).toBe("allow");
+    });
+  }
+  for (const c of dexdpBlockCases) {
+    it(`[block] ${c.source}: ${c.command.slice(0, 60)}…`, () => {
+      const reason = judgeReason(c.command);
+      expect(reason).not.toBeNull();
+      if (c.reasonContains) expect(reason).toContain(c.reasonContains);
     });
   }
 });

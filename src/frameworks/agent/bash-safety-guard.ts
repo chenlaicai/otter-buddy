@@ -419,6 +419,41 @@ function processSubstitutionHit(command: string): boolean {
   }
   return false;
 }
+/** #2082 v2 数据流区分——引号感知掩码：成对单/双引号内的内容替换为空格，
+ *  防「命令内数据文本」被当语法拆段（引号内 ;|& 与 curl/sh 字样不再误触——
+ *  第 12 例现场：纯 grep 命令因模式串含 curl/python3 字样被 download_exec 拦）。
+ *  bash 语义：双引号内 ' 是字面量、\" 转义跳 2 字符；单引号内无转义。
+ *  未闭合引号保守：只掩配对闭合部分，未闭合段维持原文拆分（可被现有规则照旧拦）。
+ *  掩码只用于拆链/拆段与 fetcher/interpreter 判定，不做内容扫描（搭档原则锚
+ *  entry 0f41582e「不允许叠加判断规则」）。 */
+function maskQuotedLiterals(command: string): string {
+  const chars = [...command];
+  let i = 0;
+  while (i < chars.length) {
+    const quote = chars[i];
+    if (quote !== '"' && quote !== "'") { i++; continue; }
+    let j = i + 1;
+    while (j < chars.length) {
+      if (quote === '"' && chars[j] === "\\" && j + 1 < chars.length) { j += 2; continue; }
+      if (chars[j] === quote) break;
+      j++;
+    }
+    if (j >= chars.length) break; // 未闭合：剩余部分不掩（保守方向）
+    for (let k = i + 1; k < j; k++) chars[k] = " ";
+    i = j + 1;
+  }
+  return chars.join("");
+}
+
+/** #2082 v2 carve-out：python -c / node -e 的代码体为命令文本内本地字面量——
+ *  獭写命令时全文可见、healing 台账全程可审计，是「数据解析」正道，非「远程内容
+ *  未经审阅进执行流」注入面（搭档拍板 v2，2026-12-02 回执 approve_v2）。
+ *  仅认 -c/-e 后紧跟成对引号的形态（掩码文本上引号间内容已为空格）；bash/sh 的 -c、
+ *  perl/ruby -e 不进安全名单；引号不闭合保守拦。零内容扫描——不查代码体内容。 */
+function isSafeDataParseSegment(seg: string): boolean {
+  return /^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(?:python3?|node)\s+-[ce]\s*(["'])\s*\1/.test(seg);
+}
+
 function pipeToInterpreterHit(command: string): boolean {
   const interpreterRe = /^(?:sudo\s+)?(?:env\s+(?:\S+\s+)*?)?(?:[A-Za-z_]\w*=\S+\s+)*(?:sh|bash|zsh|dash|ksh|python\d?|node|perl|ruby|osascript)\b/;
   // python -m json.tool 是格式化模块（读 stdin 输出格式化 JSON），非「执行下载内容」——排除出解释器判定
@@ -428,12 +463,17 @@ function pipeToInterpreterHit(command: string): boolean {
   const fetcherRe = /^(?:sudo\s+)?(?:curl|wget)\b|<\(\s*(?:sudo\s+)?(?:curl|wget)\b/;
   // 按管道链拆段（| 单管）；&& / ||  ; / & / 换行之间的段互不配对（补 &：
   // 后台复合 curl|head & cat|python3 不跨链配对）
-  for (const chain of command.split(/&&|\|\||[;&\n]/)) {
+  // #2082 v2：先引号感知掩码再拆链——引号内 ;|& 与 curl/sh 字样不再被当语法
+  const masked = maskQuotedLiterals(command);
+  for (const chain of masked.split(/&&|\|\||[;&\n]/)) {
     const parts = chain.split("|").map(p => p.trim()).filter(Boolean);
     if (parts.length < 2) continue;
-    // 链内任一前置段是 fetcher 且任一后续段是解释器（格式化模块除外）→ 命中
+    // 链内任一前置段是 fetcher 且任一后续段是解释器（格式化模块、-c/-e 本地字面量
+    // 数据解析除外）→ 命中
     const hasFetcher = parts.slice(0, -1).some(p => fetcherRe.test(p));
-    const hasInterpreter = parts.slice(1).some(p => interpreterRe.test(p) && !jsonToolFormatterRe.test(p));
+    const hasInterpreter = parts.slice(1).some(p =>
+      interpreterRe.test(p) && !jsonToolFormatterRe.test(p) && !isSafeDataParseSegment(p)
+    );
     if (hasFetcher && hasInterpreter) return true;
   }
   return false;
