@@ -79,7 +79,7 @@ intent:
 - `npm run build`：PASS（check-sdk-patch / tsc / tsc-alias / connector closure / connector+app 打包，pi 家族 1.7.0 下实测）
 - `npm run lint`：PASS（eslint 0 error，exit 0）
 - `npm test`：PASS —— **559 文件 / 7242 测试全绿**（1.7.0 下实测，2m32s）
-- `npm run lint:docs`：PASS（1169 docs OK，仅存量 warnings）
+- `npm run lint:docs`：PASS（1170 docs OK，仅存量 warnings）
 - 实装版本核验：eslint 10.16.0、vitest 5.1.2、typescript-eslint 8.74.0、sharp 0.35.6、@types/node 26.6.11、hono 4.13.23、@hono/node-server 2.1.11、croner 11.0.1、chord / pi-durable / pi-mcp / pi-ai / pi-coding-agent 1.7.0
 - 环境注记：`npm test` 退出段有 `libc++abi: mutex lock failed` native crash，属既有环境问题（F20261125expot 记录「基线复跑同样崩溃：pre-existing」），非本批引入。
 
