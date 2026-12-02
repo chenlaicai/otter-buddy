@@ -417,7 +417,7 @@ const TEXT_FILTER_VALUE_FLAGS = new Set([
 /** 文本过滤器：首个非旗标参数是 pattern（数据），不是文件。
  *  只收 grep 族——pattern 是纯正则（无执行通道）；sed/awk 排除在外：
  *  它们的 script 可执行（sed `e` 命令 / awk system()/getline 读外部命令），
- *  执行形态不是纯数据，默认按「文件参数」保留（宁可多拦不可漏拦，D2）。 */
+ *  执行形态不是纯数据，默认按「文件参数」保留（宁可多拦不可漏拦）。 */
 const TEXT_FILTER_COMMANDS = new Set(["grep", "egrep", "fgrep"]);
 
 /** 数据专用命令：全部参数都是数据（回显/格式化），不是文件 */
@@ -476,7 +476,7 @@ function credentialScan(command: string, depth: number): boolean {
   for (const p of model.payloads) if (p.kind === "procsub") recursive.push(p.raw);
   if (credScanOn(applyBlank(command, blank))) return true;
   // 命令替换 $(…)/反引号、进程替换 <(…)、shell 载荷——内层命令被实际执行，递归判定。
-  // 数据参数位的 $(cat ~/.ssh/id_rsa) 若只按整词剥除就会漏拦（审视 D1）。
+  // 数据参数位的 $(cat ~/.ssh/id_rsa) 若只按整词剥除就会漏拦。
   for (const p of recursive) {
     if (credentialScan(p, depth + 1)) return true;
   }
@@ -550,7 +550,7 @@ function collectHeredocs(
       recursive.push(hd.body);
     } else if (!hd.delimQuoted && /\$|`/.test(hd.body)) {
       // 裸定界（<<EOF）+ 体含展开特征：bash 会展开体里的 $(…)/反引号 → 内层命令实际执行。
-      // 体本身仍是「数据」（写文件正文）→ 剥除；但体里 cmdsub 的内层命令须递归判定（D1 同类漏拦）。
+      // 体本身仍是「数据」（写文件正文）→ 剥除；但体里 cmdsub 的内层命令须递归判定。
       blank.push([hd.span.start, hd.span.end]);
       const sub = parseOnce(hd.body);
       for (const s of sub.segments) collectCmdsubs(s, recursive);
