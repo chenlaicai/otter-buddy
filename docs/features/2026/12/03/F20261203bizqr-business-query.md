@@ -87,3 +87,8 @@ intent:
 - **负面向验收**：本次变更不破坏任何旧契约、不绕过任何既有保护——跨对话写闸（updateResourceStatus 归属闸）与对账归档专用入口行为不变（集成测试钉住）；无删除/替换旧机制，接管表不适用。
 - **同日覆盖口径**：面板 `parseLatestHealthIndex` 对同日同键重复行会重复 push（依赖生产写路径 replaceForDate 保证唯一）；本工具按方案「同日同指标以最近写入为准」。一致性测试用 replaceForDate 播种（生产形态）对照通过。
 - **Golden Gate / 锚点重放 / 真模型冷启动**：mimo 端点 429 quota exhausted（2026-12-03 21:40 左右实测，8/8 锚点请求全部 429）——已试：锚点重放脚本（异体 mimo，直调 anthropic 端点）、capability 基线跑（卡在 SDK 重试）。缺口：真模型轨迹与锚点评审待配额恢复后补跑；不把超时/未跑记成通过。
+
+## 交付状态（2026-12-03 22:30）
+
+- PR #2114（head `9e8eeaf82`，base main `afb1f0e9f` 上方 rebase 后 force-with-lease）。CI run 47125973476：除 review-closure 闸（status=no_review，等异体审视——设计如此）外全绿；证据包闸首轮因缺「## Rollback」「## 证据分层声明」独立段失败，补段后过（本地复跑 check-pr-evidence exit 0）。
+- LLM 侧验收（capability 冷启动 ×3 场景 / golden gate 全量 / 锚点重放 5 坏+3 好）仍阻塞于 mimo 端点 429（最近探测 22:25 仍 quota exhausted）。配额恢复后补跑并回写 PR。
