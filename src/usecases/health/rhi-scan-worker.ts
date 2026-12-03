@@ -35,9 +35,10 @@ import { diffHealthIndex, buildSnapshotShiftEvidence } from "./snapshot-shift";
 import type { HealthIndexSnapshot } from "./snapshot-shift";
 import type { SignalRepository } from "./signal-repository";
 import { aggregateOpenSignalCounts } from "./signal-counts";
-import { collectLlmCalls, collectOtterOutput, collectToolCallCounts, collectPrCounts, collectFdocCounts, collectDispatchTaskCounts } from "./cost-output-collector";
+import { collectLegacySessionActivity, collectOtterOutput, collectPrCounts, collectFdocCounts, collectDispatchTaskCounts, mergeDurableUsage } from "./cost-output-collector";
 import { collectInvokeStats } from "./invoke-stats-collector";
-import type { AgentSessionSource } from "./cost-output-collector";
+import { shanghaiDateKey } from "./session-date-provider";
+import type { AgentSessionSource, DurableUsageSource } from "./cost-output-collector";
 import { buildCostOutputSnapshotRows, buildInvokeStatsRows } from "./cost-output-rows";
 import type { CreateCostOutputRow } from "./cost-output-rows";
 
@@ -82,6 +83,7 @@ export interface RhiScanWorkerOptions {
   signalRepo?: SignalRepository;
   /** session JSONL 目录路径（LLM 成本采集数据源）。未注入时跳过成本采集。 */
   sessionsDir?: string;
+  durableUsageSource?: DurableUsageSource;
   /** agent_sessions → otter 映射数据源。注入后从 session JSONL 关联到 otterId。 */
   agentSessionSource?: AgentSessionSource;
   /** 成本/产出 DB 句柄（OtterOutputCollector 需要查 messages 表）。 */
@@ -111,6 +113,17 @@ export interface RhiScanResult {
   costOutputStored: number;
   /** snapshot_shift 环比骤变信号数（prevDayHealthIndexSource 未注入时恒为 0） */
   snapshotShiftCount: number;
+}
+
+/** Rolling recompute replaces only the cost/output metric, using the source date for backfill. */
+function writeCostOutputByDate(sink: SnapshotSink, rows: CreateCostOutputRow[]): void {
+  const rowsByDate = new Map<string, CreateCostOutputRow[]>();
+  for (const row of rows) {
+    const day = rowsByDate.get(row.snapshotDate) ?? [];
+    day.push(row);
+    rowsByDate.set(row.snapshotDate, day);
+  }
+  for (const [date, day] of rowsByDate) sink(date, day, "cost_output");
 }
 
 export class RhiScanWorker {
@@ -267,8 +280,6 @@ export class RhiScanWorker {
     };
   }
 
-  /** 成本/产出快照写入：解析 session JSONL + 查 messages 表，同日覆盖。
-   *  独立于 overview 快照（metric_type=cost_output），失败不阻断信号管道。 */
   /** 日界换轨失效——旧 UTC 口径行清除后由本轮 60 天重扫全量重建。
    *  失败不阻断重扫（stale rows kept，下轮重试）。 */
   private invalidateStaleCostOutput(): void {
@@ -290,38 +301,30 @@ export class RhiScanWorker {
     const db = this.options.costOutputDb;
     if (!sink || !sessionsDir || !agentSource || !db) return 0;
 
-    this.invalidateStaleCostOutput();
-
     try {
-      const since = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const now = Date.now();
+      const windowStart = now - 60 * 24 * 60 * 60 * 1000;
+      const since = shanghaiDateKey(windowStart);
 
-      const [costRecords, toolCallCounts, prRecords, fdocRecords] = await Promise.all([
-        collectLlmCalls(sessionsDir, agentSource, { since }),
-        collectToolCallCounts(sessionsDir, agentSource, { since }),
+      const [legacy, prRecords, fdocRecords] = await Promise.all([
+        collectLegacySessionActivity(sessionsDir, agentSource, { since }),
         collectPrCounts(this.repoPath),
         collectFdocCounts(this.repoPath),
       ]);
-      const dispatchRecords = collectDispatchTaskCounts(db, { since });
+      const durable = this.options.durableUsageSource;
+      const costRecords = durable
+        ? await mergeDurableUsage(db, durable({ since, today: shanghaiDateKey(now) }), legacy)
+        : legacy.costs;
+      const globalSince = new Date(windowStart).toISOString().slice(0, 10);
+      const dispatchRecords = collectDispatchTaskCounts(db, { since: globalSince });
       // 单次问答均值（invokes 表，按模型 + 全模型合计）
-      const invokeStatsRecords = collectInvokeStats(db, { since });
+      const invokeStatsRecords = collectInvokeStats(db, { since: globalSince });
 
-      const outputRecords = collectOtterOutput(db, toolCallCounts, { since });
+      const outputRecords = collectOtterOutput(db, legacy.tools, { since });
       const rows = buildCostOutputSnapshotRows(costRecords, outputRecords, { prRecords, fdocRecords, dispatchRecords });
       rows.push(...buildInvokeStatsRows(invokeStatsRecords));
-      if (rows.length > 0) {
-        // 按真实日期分批写入，每批用 metricType="cost_output" 限定删除范围
-        // 所有行（per-otter + 全局）均以记录自带日期为 snapshot_date，逐日 replaceForDate 幂等覆盖
-        // ——60 天滚动窗口每次全量重扫，历史日期自动回填，无需独立回填脚本
-        const rowsByDate = new Map<string, CreateCostOutputRow[]>();
-        for (const row of rows) {
-          const dateRows = rowsByDate.get(row.snapshotDate) ?? [];
-          dateRows.push(row);
-          rowsByDate.set(row.snapshotDate, dateRows);
-        }
-        for (const [date, dateRows] of rowsByDate) {
-          sink(date, dateRows, "cost_output");
-        }
-      }
+      this.invalidateStaleCostOutput();
+      writeCostOutputByDate(sink, rows);
       return rows.length;
     } catch (err) {
       // 成本/产出采集失败不阻断信号管道（与 overview 指标相同的传感器分离策略）

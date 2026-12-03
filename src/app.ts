@@ -20,6 +20,7 @@ import type { Model, Api } from "@earendil-works/pi-ai";
 import type { EmbeddingGateway } from "@usecases/memory/embedding-gateway";
 import { readEmbeddingHealth } from "@usecases/memory/embedding-health";
 import { auditMemoryVec } from "@frameworks/db/memory/memory-vec-hygiene";
+import { createDurableUsageSource } from "@frameworks/agent/durable-health-usage-source";
 import type { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
 import type { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
 import type { SchedulerService } from "@usecases/scheduler/scheduler-service";
@@ -172,7 +173,7 @@ function createRhiScanWorker(deps: {
   repos: Repositories;
   embeddingService: EmbeddingGateway;
   logger: LoggerType;
-  rootDir: string;
+  sessionDir: string;
 }): RhiScanWorkerType {
   const pipeline = new SignalPipeline(deps.db, deps.repos.memoryWriter, deps.repos.memoryQueue, deps.embeddingService, deps.logger);
 
@@ -181,8 +182,12 @@ function createRhiScanWorker(deps: {
   // 指标快照落库端口（Fix A）：scanOnce 计算指标写 health_snapshots
   // 改从 Repositories DI 消费（healthSnapshot），不再直实例化
   const snapshotRepo = deps.repos.healthSnapshot;
-  const snapshotSink = (snapshotDate: string, rows: CreateSnapshotRow[]) =>
-    snapshotRepo.replaceForDate(snapshotDate, rows);
+  const snapshotSink = deps.db.transaction((snapshotDate: string, rows: CreateSnapshotRow[]) => {
+    // Overview is independent: an unavailable transcript must not erase today's usable costs.
+    for (const type of ["overview", "distribution", "health_index", "fix_interval", "memory_vec"]) {
+      snapshotRepo.replaceForDate(snapshotDate, rows.filter(row => row.metricType === type), type);
+    }
+  });
 
   // 健康评分 输入：open 信号计数（PR1）。
   // 改从 Repositories DI 消费（rhiSignal，与 signalEvent 獭间语义池区分），不再直实例化
@@ -208,8 +213,6 @@ function createRhiScanWorker(deps: {
     return rows;
   };
 
-  const sessionsDir = path.join(deps.rootDir, "data", "sessions");
-
   // 日界换轨（UTC→Asia/Shanghai）+ provider 元数据入库——旧口径行一次性
   // 失效。幂等判据：仍存在 metadata 无 provider 字段的 cost_output per-model 行即旧口径；
   // 新口径行全带 provider（含 unknown 显式标记），清完后条件永假（零开销直查索引命中）。
@@ -227,9 +230,10 @@ function createRhiScanWorker(deps: {
   // RHI 扫描的 Git 工作目录绑定项目根（getRepoRoot——基于代码位置定位，
   // 与 process.cwd() 无关），不绑定 rootDir/隔离数据根。alpha 隔离实例以数据根为 cwd
   // 启动（非 Git 仓库），此前 repoPath 落到数据根导致 git log 报 `fatal: not a git repository`。
-  // sessionsDir 仍从 rootDir 派生（数据根语义），两者不再混用同一入参。
+  // 会话目录则共享运行时的数据根，不从仓库目录或 cwd 猜测。
   return new RhiScanWorker(getRepoRoot(), pipeline, healingSource, deps.logger, {
-    snapshotSink, signalRepo, costOutputSink, sessionsDir, agentSessionSource, costOutputDb: deps.db,
+    snapshotSink, signalRepo, costOutputSink, sessionsDir: deps.sessionDir, agentSessionSource, costOutputDb: deps.db,
+    durableUsageSource: createDurableUsageSource(deps.sessionDir),
     costOutputInvalidateAll,
     memoryVecAudit: () => auditMemoryVec(deps.db),
   });
@@ -237,6 +241,7 @@ function createRhiScanWorker(deps: {
 // eslint-disable-next-line max-lines-per-function, max-statements, complexity -- Composition Root 集中装配逻辑
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const dataDir = options.dataDir ?? "./data";
+  const sessionDir = options.sessionDir ?? path.join(dataDir, "sessions");
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
 
   /** initConfig 必须先于一切 init：PiSessionFactory 构造时捕获全局 config 单例的 circuitBreaker */
@@ -345,7 +350,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 对齐 startScheduler 开关模式，测试/CI 可关（否则 buildApp 每次起 setInterval + git 采集副作用）
   const rhiScanWorker = createRhiScanWorker({
     db, repos, embeddingService: liveEmbedding, logger,
-    rootDir: options.rootDir ?? process.cwd(),
+    sessionDir,
   });
   // 獭间信号老化扫描——独立于 daily review 调度链（9/10-9/13 断档期唯一消费方停摆的教训），
   // pending objection/blocked 悬置 >24h 落 medium healing。
@@ -433,7 +438,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const toolActionRunner = executionMachines;
   const { agentGateway, resolveOtterToolClient, resolveManageScheduledTask, resolveAttachmentUpload } = await createAgentGateway({
     repos, otterConfigProvider, model, modelPool, db, logger,
-    sessionDir: options.sessionDir ?? path.join(dataDir, "sessions"),
+    sessionDir,
     identityPromptDir: options.identityPromptDir,
     // 执行机池感知数据源：与 /api/execution-machines 同源
     // （connectorRegistry 设备全量含离线），单一投影实现在 usecases 层。

@@ -2,7 +2,7 @@
  * CostOutputCollector: 成本/产出数据采集
  *
  * 三条数据路径：
- * 1. LLMCallCollector: 解析 session JSONL → per-otter per-day token/cost 聚合
+ * 1. LLMCallCollector: 读取旧 JSONL 与 Durable 会话用量 → per-otter per-day token/cost 聚合
  * 2. OtterOutputCollector: 查询 messages 表 → per-otter per-day 发言计数
  * 3. PR/文档计数器: git log → per-date PR 数；docs/features/ → per-date F 文档数
  *
@@ -29,7 +29,7 @@ const execFileAsync = promisify(execFile);
 // ── Types ──
 
 /** 单条 session JSONL assistant message 的 usage 原始结构 */
-interface SessionUsage {
+export interface SessionUsage {
   input: number;
   output: number;
   cacheRead: number;
@@ -43,6 +43,19 @@ interface SessionUsage {
     total: number;
   };
 }
+
+/** Normal-store assistant activity; the adapter never passes transcript or tool arguments. */
+export interface DurableUsageCall {
+  date: string;
+  otterId: string;
+  model: string;
+  provider: string;
+  usage: SessionUsage;
+  isError: boolean;
+  toolCalls: number;
+}
+
+export type DurableUsageSource = (days: { since: string; today: string }) => AsyncIterable<DurableUsageCall>;
 
 /** 单条 session JSONL message 行（部分字段） */
 interface SessionMessageLine {
@@ -76,7 +89,7 @@ export interface OtterCostRecord {
   otterType: string;
   model: string;
   /** 真实 provider（session JSONL model_change.provider / message.model 前缀解析）。
- *  无法可靠解析时为 null——报告层归 unknown 桶，不把 alias 当真模型。 */
+   * 无法可靠解析时为 null——报告层归 unknown 桶，不把 alias 当真模型。 */
   provider: string | null;
   inputTokens: number;
   outputTokens: number;
@@ -150,24 +163,16 @@ function parseOtterIdentityFromContent(
 }
 
 /** 从 session ID 找映射，或从文件内容提取 otter 身份 */
-async function resolveOtterIdentity(
+function resolveOtterIdentity(
   sessionId: string,
   mappingBySession: Map<string, AgentSessionMapping>,
-  filePath: string,
-): Promise<OtterIdentity> {
+  lines: string[],
+): OtterIdentity {
   const mapping = mappingBySession.get(sessionId);
   if (mapping) {
     return { otterId: mapping.otterId, otterName: mapping.otterName, otterType: mapping.otterType };
   }
-  return extractIdentityFromFile(filePath);
-}
-
-/** 从文件第一个 user message 提取 otter 身份 */
-async function extractIdentityFromFile(filePath: string): Promise<OtterIdentity> {
-  const fileContent = await readFile(filePath, "utf-8").catch(() => "");
-  if (!fileContent) return UNKNOWN_IDENTITY;
-
-  for (const line of fileContent.split("\n").filter(Boolean)) {
+  for (const line of lines) {
     const identity = tryExtractIdentityFromLine(line);
     if (identity) return identity;
   }
@@ -203,7 +208,11 @@ function extractFileDate(fileName: string): string {
 interface LineState {
   currentModel: string;
   currentProvider: string | null;
-  toolCallCount: number;
+}
+
+interface SessionActivity {
+  costs: OtterCostRecord[];
+  tools: Map<string, Map<string, number>>;
 }
 
 /** 处理一条已解析的 session JSONL 行（复杂度拆出自 parseSessionFile——守卫 max-statements/complexity） */
@@ -217,7 +226,7 @@ function consumeLine(
   obj: Record<string, unknown>,
   otterIdentity: OtterIdentity,
   sinceDate: string | undefined,
-  costRecords: Array<OtterCostRecord & { _key: string }>,
+  activity: SessionActivity,
 ): void {
   if (obj.type === "model_change") return applyModelChange(state, obj as unknown as SessionModelChangeLine);
   if (obj.type !== "message") return;
@@ -230,13 +239,13 @@ function consumeLine(
   const date = shanghaiDateKey(msg.timestamp);
   if (sinceDate && date < sinceDate) return;
 
-  state.toolCallCount += countToolCalls(msg.message.content);
+  addToolCalls(activity.tools, date, otterIdentity.otterId, countToolCalls(msg.message.content));
   if (!msg.message.usage) return;
 
   // per-message provider（原生字段优先，回退当前 model_change 状态）
   const provider = resolveProvider(msg.message.provider ?? state.currentProvider, msg.message.model ?? state.currentModel);
 
-  costRecords.push(buildCostRecord(
+  activity.costs.push(buildCostRecord(
     date, otterIdentity,
     msg.message.model ?? state.currentModel, msg.message.usage,
     { isError: msg.message.stopReason === "error", provider },
@@ -244,28 +253,17 @@ function consumeLine(
 }
 
 /** 读取 JSONL 文件，按消息 timestamp 过滤，提取 assistant 消息数据 */
-async function parseSessionFile(
-  filePath: string,
-  otterIdentity: OtterIdentity,
-  sinceDate?: string,
-): Promise<{ costRecords: Array<OtterCostRecord & { _key: string }>; toolCallCount: number }> {
-  const content = await readFile(filePath, "utf-8").catch(() => "");
-  if (!content) return { costRecords: [], toolCallCount: 0 };
-
-  const costRecords: Array<OtterCostRecord & { _key: string }> = [];
-  // provider 追踪状态并入跨行 state（model_change.provider 原生字段主源）
-  const state: LineState = { currentModel: "unknown", currentProvider: null, toolCallCount: 0 };
-
-  for (const line of content.split("\n").filter(Boolean)) {
+function collectSessionLines(lines: string[], identity: OtterIdentity, since: string | undefined, activity: SessionActivity): void {
+  const state: LineState = { currentModel: "unknown", currentProvider: null };
+  for (const line of lines) {
     let obj: Record<string, unknown>;
     try {
       obj = JSON.parse(line) as Record<string, unknown>;
     } catch {
       continue;
     }
-    consumeLine(state, obj, otterIdentity, sinceDate, costRecords);
+    consumeLine(state, obj, identity, since, activity);
   }
-  return { costRecords, toolCallCount: state.toolCallCount };
 }
 
 /** 统计 content 中 toolCall block 数 */
@@ -282,10 +280,9 @@ function buildCostRecord(
   model: string,
   usage: SessionUsage,
   context: { isError: boolean; provider?: string | null },
-): OtterCostRecord & { _key: string } {
+): OtterCostRecord {
   const { isError, provider = null } = context;
   return {
-    _key: `${date}|${identity.otterId}|${model}`,
     date,
     otterId: identity.otterId,
     otterName: identity.otterName,
@@ -307,31 +304,45 @@ function buildCostRecord(
   };
 }
 
-/** 按 key 聚合（per-otter per-day per-model）。
- * cacheHitRate 不再计算：消费端统一从 cacheReadTokens+inputTokens 推导。 */
-function aggregateUsageRecords(
-  records: Array<OtterCostRecord & { _key: string }>,
-): OtterCostRecord[] {
-  const aggregate = new Map<string, OtterCostRecord>();
-  for (const rec of records) {
-    const existing = aggregate.get(rec._key);
-    if (existing) {
-      existing.inputTokens += rec.inputTokens;
-      existing.outputTokens += rec.outputTokens;
-      existing.cacheReadTokens += rec.cacheReadTokens;
-      existing.cacheWriteTokens += rec.cacheWriteTokens;
-      existing.totalTokens += rec.totalTokens;
-      existing.costInput += rec.costInput;
-      existing.costOutput += rec.costOutput;
-      existing.costCacheRead += rec.costCacheRead;
-      existing.costCacheWrite += rec.costCacheWrite;
-      existing.costTotal += rec.costTotal;
-      existing.callCount += rec.callCount;
-      existing.errorCalls += rec.errorCalls;
-    } else {
-      const { _key, ...rest } = rec;
-      aggregate.set(_key, rest);
-    }
+function usageKey(rec: Pick<OtterCostRecord, "date" | "otterId" | "provider" | "model">): string {
+  return JSON.stringify([rec.date, rec.otterId, rec.provider, rec.model]);
+}
+
+function accumulateUsage(aggregate: Map<string, OtterCostRecord>, rec: OtterCostRecord): void {
+  const key = usageKey(rec);
+  const existing = aggregate.get(key);
+  if (!existing) {
+    aggregate.set(key, rec);
+    return;
+  }
+  existing.inputTokens += rec.inputTokens;
+  existing.outputTokens += rec.outputTokens;
+  existing.cacheReadTokens += rec.cacheReadTokens;
+  existing.cacheWriteTokens += rec.cacheWriteTokens;
+  existing.totalTokens += rec.totalTokens;
+  existing.costInput += rec.costInput;
+  existing.costOutput += rec.costOutput;
+  existing.costCacheRead += rec.costCacheRead;
+  existing.costCacheWrite += rec.costCacheWrite;
+  existing.costTotal += rec.costTotal;
+  existing.callCount += rec.callCount;
+  existing.errorCalls += rec.errorCalls;
+}
+
+/** Durable files name their owner at creation; use otters (including archived), not the active session ledger. */
+export async function mergeDurableUsage(
+  db: Database.Database,
+  calls: AsyncIterable<DurableUsageCall>,
+  legacy: SessionActivity,
+): Promise<OtterCostRecord[]> {
+  const identities = db.prepare("SELECT id AS otterId, name AS otterName, type AS otterType FROM otters").all() as OtterIdentity[];
+  const byOtter = new Map(identities.map(i => [i.otterId, i]));
+  const aggregate = new Map(legacy.costs.map(r => [usageKey(r), r]));
+  for await (const call of calls) {
+    const identity = byOtter.get(call.otterId) ?? { ...UNKNOWN_IDENTITY, otterId: call.otterId };
+    const record = buildCostRecord(call.date, identity, call.model, call.usage, call);
+    accumulateUsage(aggregate, record);
+    addToolCalls(legacy.tools, call.date, call.otterId, call.toolCalls);
   }
   return [...aggregate.values()];
 }
@@ -341,8 +352,9 @@ async function listSessionFiles(sessionsDir: string, since?: string): Promise<st
   let files: string[];
   try {
     files = (await readdir(sessionsDir)).filter(f => f.endsWith(".jsonl"));
-  } catch {
-    return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
   }
   if (!since) return files;
 
@@ -353,46 +365,47 @@ async function listSessionFiles(sessionsDir: string, since?: string): Promise<st
   return files.filter(f => extractFileDate(f) >= fileFilterDate);
 }
 
-export async function collectLlmCalls(
+export async function collectLegacySessionActivity(
   sessionsDir: string,
   agentSessionSource: AgentSessionSource,
   options?: { since?: string },
-): Promise<OtterCostRecord[]> {
+): Promise<SessionActivity> {
   const mappings = await agentSessionSource();
   const mappingBySession = new Map(mappings.map(m => [m.piSessionId, m]));
   const files = await listSessionFiles(sessionsDir, options?.since);
-  const allCostRecords: Array<OtterCostRecord & { _key: string }> = [];
-
-  const unknownSessions: string[] = [];
+  const since = options?.since?.slice(0, 10);
+  const activity: SessionActivity = { costs: [], tools: new Map() };
+  const aggregate = new Map<string, OtterCostRecord>();
+  let unknown = 0;
   for (const file of files) {
-    const sessionId = extractSessionId(file);
-    const identity = await resolveOtterIdentity(sessionId, mappingBySession, join(sessionsDir, file));
-    if (identity === UNKNOWN_IDENTITY) unknownSessions.push(sessionId);
-    const { costRecords } = await parseSessionFile(
-      join(sessionsDir, file),
-      identity,
-      options?.since?.slice(0, 10),
-    );
-    allCostRecords.push(...costRecords);
+    const content = await readFile(join(sessionsDir, file), "utf-8");
+    const lines = content.split("\n").filter(Boolean);
+    const identity = resolveOtterIdentity(extractSessionId(file), mappingBySession, lines);
+    if (identity === UNKNOWN_IDENTITY) unknown++;
+    collectSessionLines(lines, identity, since, activity);
+    for (const record of activity.costs) accumulateUsage(aggregate, record);
+    activity.costs.length = 0;
   }
-
-  if (unknownSessions.length > 0) {
-    // eslint-disable-next-line no-console -- 采集器无 logger 注入，console.warn 兜底
-    console.warn(
-      `[cost-output] ${unknownSessions.length} session(s) could not be mapped to otter ` +
-      `(not in agent_sessions, no parseable identity in file). ` +
-      `Token usage attributed to 'unknown' bucket. Sample IDs: ${unknownSessions.slice(0, 5).join(", ")}`,
-    );
+  if (unknown) {
+    // eslint-disable-next-line no-console -- legacy collector has no logger port
+    console.warn(`[cost-output] ${unknown} legacy session(s) could not be mapped to otter; usage attributed to 'unknown'`);
   }
-
-  return aggregateUsageRecords(allCostRecords);
+  return { costs: [...aggregate.values()], tools: activity.tools };
 }
 
-// ── OtterOutputCollector: 查询 messages 表 + session JSONL 工具调用 ──
+export async function collectLlmCalls(sessionsDir: string, source: AgentSessionSource, options?: { since?: string }) {
+  return (await collectLegacySessionActivity(sessionsDir, source, options)).costs;
+}
+
+export async function collectToolCallCounts(sessionsDir: string, source: AgentSessionSource, options?: { since?: string }) {
+  return (await collectLegacySessionActivity(sessionsDir, source, options)).tools;
+}
+
+// ── OtterOutputCollector: entries 表发言 + 会话工具调用 ──
 
 /**
- * 从 messages 表采集 per-otter per-day 的发言计数。
- * 同时合并 session JSONL 中的工具调用计数。
+ * 从 entries 表采集 per-otter per-day 的发言计数。
+ * 同时合并会话中的工具调用计数。
  */
 export function collectOtterOutput(
   db: Database.Database,
@@ -402,7 +415,7 @@ export function collectOtterOutput(
   const since = options?.since ?? new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
   // 数据源切 entries（speak = 獭气泡产出；messages 表已 drop）
-  // 日界统一 Asia/Shanghai（与 consumeLine/countToolCallsInFile 同轨）。
+  // 日界统一 Asia/Shanghai（与会话采集同轨）。
   // 改了 toolCallCounts 的日键（shanghaiDateKey）但此处 SQL DATE() 仍是
   // UTC 日界——上海 0-8 点窗口：(a) messageCount 归 UTC 日与 toolCallCounts 的上海日
   // 键错配，toolCallCounts.get(r.date) 查不到、toolCallCount 静默归零；(b) cost 行与
@@ -422,98 +435,38 @@ export function collectOtterOutput(
     ORDER BY date, otterId
   `).all(since) as Array<{ date: string; otterId: string; otterName: string; messageCount: number }>;
 
-  return rows.map(r => ({
+  const result = rows.map(r => ({
     date: r.date,
     otterId: r.otterId,
     otterName: r.otterName,
     messageCount: Number(r.messageCount),
     toolCallCount: toolCallCounts.get(r.date)?.get(r.otterId) ?? 0,
   }));
-}
-
-/** 从单个 JSONL 文件统计 toolCall，返回 per-date per-otter 计数 */
-async function countToolCallsInFile(
-  filePath: string,
-  identity: OtterIdentity,
-  sinceDate?: string,
-): Promise<Map<string, Map<string, number>>> {
-  const content = await readFile(filePath, "utf-8").catch(() => "");
-  if (!content) return new Map();
-
-  const result = new Map<string, Map<string, number>>();
-  for (const line of content.split("\n").filter(Boolean)) {
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (obj.type !== "message") continue;
-
-    const msg = obj as unknown as SessionMessageLine;
-    if (msg.message.role !== "assistant") continue;
-
-    // 复审 工具调用计数日界同步 Asia/Shanghai（与 consumeLine 的 token 记录同轨，
-    // 消灭同采集器内 UTC/Shanghai 口径分裂——北京时间 0-8 点窗口同一调用曾落到不同日期）
-    const date = shanghaiDateKey(msg.timestamp);
-    if (sinceDate && date < sinceDate) continue;
-
-    const tcCount = countToolCalls(msg.message.content);
-    if (tcCount === 0) continue;
-
-    if (!result.has(date)) result.set(date, new Map());
-    const dateMap = result.get(date)!;
-    dateMap.set(identity.otterId, (dateMap.get(identity.otterId) ?? 0) + tcCount);
-  }
+  appendToolOnlyOutput(db, result, toolCallCounts);
   return result;
 }
 
-/** 合并多个文件的 toolCall 计数 */
-function mergeToolCallCounts(
-  target: Map<string, Map<string, number>>,
-  source: Map<string, Map<string, number>>,
+/** A tool request does not require a speak bubble. Preserve those counts with a real zero speak count. */
+function appendToolOnlyOutput(
+  db: Database.Database,
+  rows: OtterOutputRecord[],
+  counts: Map<string, Map<string, number>>,
 ): void {
-  for (const [date, dateMap] of source) {
-    if (!target.has(date)) target.set(date, new Map());
-    const targetDate = target.get(date)!;
-    for (const [otterId, count] of dateMap) {
-      targetDate.set(otterId, (targetDate.get(otterId) ?? 0) + count);
+  const withMessages = new Set(rows.map(r => `${r.date}|${r.otterId}`));
+  const name = db.prepare("SELECT name FROM otters WHERE id = ?").pluck();
+  for (const [date, day] of counts) {
+    for (const [otterId, toolCallCount] of day) {
+      if (withMessages.has(`${date}|${otterId}`)) continue;
+      rows.push({ date, otterId, otterName: (name.get(otterId) as string | undefined) ?? "unknown", messageCount: 0, toolCallCount });
     }
   }
 }
 
-/**
- * 从 session JSONL 目录采集 per-otter per-day 的工具调用计数。
- */
-export async function collectToolCallCounts(
-  sessionsDir: string,
-  agentSessionSource: AgentSessionSource,
-  options?: { since?: string },
-): Promise<Map<string, Map<string, number>>> {
-  const mappings = await agentSessionSource();
-  const mappingBySession = new Map(mappings.map(m => [m.piSessionId, m]));
-  const files = await listSessionFiles(sessionsDir, options?.since);
-  const result = new Map<string, Map<string, number>>();
-  const sinceDate = options?.since?.slice(0, 10);
-
-  const unknownSessions: string[] = [];
-  for (const file of files) {
-    const sessionId = extractSessionId(file);
-    const identity = await resolveOtterIdentity(sessionId, mappingBySession, join(sessionsDir, file));
-    if (identity === UNKNOWN_IDENTITY) unknownSessions.push(sessionId);
-    const fileCounts = await countToolCallsInFile(join(sessionsDir, file), identity, sinceDate);
-    mergeToolCallCounts(result, fileCounts);
-  }
-
-  if (unknownSessions.length > 0) {
-    // eslint-disable-next-line no-console -- 采集器无 logger 注入，console.warn 兜底
-    console.warn(
-      `[cost-output] ${unknownSessions.length} session(s) could not be mapped to otter ` +
-      `(tool call counts attributed to 'unknown' bucket). Sample IDs: ${unknownSessions.slice(0, 5).join(", ")}`,
-    );
-  }
-
-  return result;
+function addToolCalls(target: Map<string, Map<string, number>>, date: string, otterId: string, count: number): void {
+  if (count === 0) return;
+  const day = target.get(date) ?? new Map<string, number>();
+  day.set(otterId, (day.get(otterId) ?? 0) + count);
+  target.set(date, day);
 }
 
 // ── PR 数采集（git log 统计合并提交） ──
