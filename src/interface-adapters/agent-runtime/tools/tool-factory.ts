@@ -397,7 +397,9 @@ function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>): 
   return null;
 }
 
-async function closeYieldTurn(ctx: ToolContext, graceNote?: string): Promise<ToolResponse> {
+async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefined, signal?: AbortSignal, graceNote?: string): Promise<ToolResponse> {
+  if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未收尾。");
+  if (ctx.lastSpeakMessageId !== reviewedSpeakId) return errorResponse("[错误] 复核期间发言已更新，请只调用 yield 重试收尾。");
   let end;
   const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent } = ctx;
   if (!invokeId || !speakEntryId) return errorResponse("[错误] 本轮尚未落账 speak，无法收尾。");
@@ -527,10 +529,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
       const prRemind = await runYieldPrRemindGate(ctx, logger);
       if (prRemind.reject) return errorResponse(prRemind.reject);
-      if (params.outcome === "close") {
-        if (ctx.lastSpeakMessageId !== speakBeforeGate) return errorResponse("[错误] 复核期间发言已更新，请只调用 yield 重试收尾。");
-        return closeYieldTurn(ctx, prRemind.graceNote);
-      }
+      if (params.outcome === "close") return closeYieldTurn(ctx, speakBeforeGate, signal, prRemind.graceNote);
 
       const active = await ctx.client.conversation.participant.getActive(ctx.conversationId);
       const { resolvedIds, error } = validateAndResolve(recipients, active);

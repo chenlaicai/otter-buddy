@@ -50,6 +50,7 @@ interface Scenario {
   holdRecipient?: boolean;
   rejectAfterCommit?: boolean;
   atSelfYieldLimit?: boolean;
+  closeQueuedTurn?: boolean;
 }
 
 function hasDrainingSender({ abortBeforeYield, noYield, ordinaryFailure, restricted, omitPublisher }: Scenario): boolean {
@@ -78,8 +79,10 @@ async function runDrainScenario(scenario: Scenario = {}) {
   const repos = initRepositories(db, logger);
   const now = new Date().toISOString();
   db.prepare("INSERT INTO conversations (id, title, status, created_at, updated_at) VALUES ('conv', '交棒复现', 'active', ?, ?)").run(now, now);
+  const otterType = (id: string) => id === "a" && scenario.closeQueuedTurn ? "big" : "small";
   for (const id of ["a", "c", "p4"]) {
-    db.prepare("INSERT INTO otters (id, name, type, status, created_at) VALUES (?, ?, 'small', 'active', ?)").run(id, id.toUpperCase(), now);
+    db.prepare("INSERT INTO otters (id, name, type, status, created_at) VALUES (?, ?, ?, 'active', ?)")
+      .run(id, id.toUpperCase(), otterType(id), now);
     db.prepare("INSERT INTO conversation_participants (id, conversation_id, otter_id, status, created_at) VALUES (?, 'conv', ?, 'active', ?)").run(`p-${id}`, id, now);
   }
   if (restricted) db.prepare("UPDATE conversations SET kind = 'external' WHERE id = 'conv'").run();
@@ -143,7 +146,8 @@ async function runDrainScenario(scenario: Scenario = {}) {
   function toolsFor(id: string, options: InvokeOptions) {
     const register = createInvokeRegister();
     const tools = buildCustomTools({
-      otterId: id, conversationId: "conv", allowedNames: ["speak", "yield"],
+      otterId: id, otterType: otterType(id),
+      conversationId: "conv", allowedNames: ["speak", "yield"],
       register, otterToolClient: client, createTools, logger, workLedgerBinder, externalRestricted: options.externalProfile === "restricted",
     });
     resetInvokeRegister(register, options.messageId, { ...options, currentConversationId: "conv" });
@@ -159,10 +163,14 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const { tools, toolContext, register } = toolsFor(id, options);
     const speak = tools.find((tool) => tool.name === "speak")!;
     const handoff = tools.find((tool) => tool.name === "yield")!;
-    async function speakAndYield(body: string, target: string, assignmentRole?: "reviewer") {
+    async function speakAndYield(body: string, target: string | null, assignmentRole?: "reviewer") {
       const spoke = await speak.execute(`speak-${body}`, { body });
       if (spoke.details?.__isError) throw new Error(JSON.stringify(spoke.content));
-      const result = await handoff.execute(`yield-${body}`, { to: [target], ...(assignmentRole && { assignmentRole }) });
+      const result = await handoff.execute(`yield-${body}`, {
+        ...(target === null ? { to: [], outcome: "close" } : { to: [target] }),
+        ...(target === "user" && { outcome: "request_user", reason: "请确认是否继续。" }),
+        ...(assignmentRole && { assignmentRole }),
+      });
       results.push({ id, error: result.details?.__isError ?? false });
     }
     function abort() {
@@ -177,23 +185,23 @@ async function runDrainScenario(scenario: Scenario = {}) {
       abort();
     }
     if (id === "a" && starts.filter(target => target === "a").length === 1) {
-      boundary.poolMeta.set(id, { session, toolContext, register, otterType: "small", epoch: invokeEpochStorage.getStore() });
+      boundary.poolMeta.set(id, { session, toolContext, register, otterType: toolContext.otterType, epoch: invokeEpochStorage.getStore() });
       boundary.pool.adopt(id, session);
       if (reviewer) {
         const work = await workLedgerBinder.start({ conversationId: "conv", otterId: "a", traceId: getTraceContext().traceId!, title: "交棒工作", anchoredEntryId: trigger.id });
         workId = work.id;
       }
       if (!await factory.followUp(id, "已接纳的旧任务")) throw new Error("followUp 未接纳");
-      await speakAndYield("A 的第一棒", abortAfterYield ?? (scenario.atSelfYieldLimit ? "A" : "C"), reviewer ? "reviewer" : undefined);
+      await speakAndYield(abortAfterYield === "user" ? "请确认是否继续。" : "A 的第一棒", abortAfterYield ?? (scenario.atSelfYieldLimit ? "A" : "C"), reviewer ? "reviewer" : undefined);
       firstYield.resolve();
       await release.promise;
-      if (!abortAfterYield) await speakAndYield(queue.shift()!, sameTarget ? "C" : "P4");
+      if (!abortAfterYield) await speakAndYield(queue.shift()!, scenario.closeQueuedTurn ? null : sameTarget ? "C" : "P4");
       Object.defineProperty(session, "isStreaming", { value: false });
       if (abortAfterYield) abort();
     } else {
       if (id === "c" && holdRecipient) await releaseRecipient.promise;
       const firstC = id === "c" && starts.filter(target => target === "c").length === 1;
-      await speakAndYield(cycle && firstC ? "C 回交 A" : `${id} 开始后交回搭档`, cycle && firstC ? "A" : "user");
+      await speakAndYield(cycle && firstC ? "C 回交 A" : `${id} 开始后交回搭档，请确认是否继续。`, cycle && firstC ? "A" : "user");
     }
     return { text: "done" };
   };
@@ -253,11 +261,12 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const entries = await repos.entry.getEntries("conv", { entryType: "yield" });
     const sourceInvoke = invokes.filter(row => row.otterId === "a").at(-1);
     const sourceYields = entries.filter(entry => entry.senderName === "A" && !entry.invokeId?.startsWith("historical-a-")).reverse();
+    const sourceEnds = (await repos.entry.getEntries("conv", { entryType: "invoke_end" })).filter(entry => entry.invokeId === sourceInvoke?.id);
     const reviewRounds = workId ? (await repos.workLedger.getWorkById(workId))?.reviewRounds : [];
     const guardEvents = await repos.healingEvent.findByConversation("conv");
     return {
       ...snapshot, abortCalls: abortSession.mock.calls.length, guardEvents, starts, results, sourceInvoke, sourceYields, invokes, reviewRounds, trigger: trigger.id, displayFailures, epochs, profiles, delegated, recipientStillPending, recipientStartDisplayFailures,
-      sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
+      sourceEnds, sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
     };
   } finally {
     release.resolve();
@@ -285,6 +294,17 @@ describe("已提交交棒与旧队列排空独立", () => {
   });
 });
 
+it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被重复唤醒", async () => {
+  const result = await runDrainScenario({ closeQueuedTurn: true });
+  expect(result.oldWorkPending).toBe(true);
+  expect(result.startsBeforeRelease).toEqual(["a", "c"]);
+  expect(result.starts).toEqual(["a", "c"]);
+  expect(result.sourceTargets).toEqual([["c"]]);
+  expect(result.sourceInvoke).toMatchObject({ status: "completed", talkingStonePassedTo: ["c"] });
+  expect(result.speaks).toContain("已接纳的旧任务");
+  expect(result.sourceEnds).toHaveLength(2);
+});
+
 it("第五次自投只停止新自续；旧执行不被取消，仍完成已接纳工作并交给另一位", async () => {
   const result = await runDrainScenario({ atSelfYieldLimit: true });
   expect(result.oldWorkPending).toBe(true);
@@ -305,7 +325,7 @@ it("旧契约探针：无 yield 的取消也会实际唤醒在场的任务属主
   expect(result.sourceTargets).toEqual([]);
   expect(result.sourceInvoke?.talkingStonePassedTo).toEqual(["p4"]);
   expect(result.starts).toEqual(["a", "p4"]);
-  expect(result.speaks).toContain("p4 开始后交回搭档");
+  expect(result.speaks).toContain("p4 开始后交回搭档，请确认是否继续。");
 });
 
 
@@ -369,7 +389,7 @@ it("C 回交 A 时不抢锁、不塞入旧队列；A 排空后重新拿锁接棒
   expect(result.starts.filter(id => id === "a")).toHaveLength(2);
   expect(new Set(result.epochs).size).toBe(4);
   expect(result.speaks).toContain("已接纳的旧任务");
-  expect(result.speaks).toContain("a 开始后交回搭档");
+  expect(result.speaks).toContain("a 开始后交回搭档，请确认是否继续。");
 });
 
 it("展示抛错不撤销提交：重复通知不重派，不同条目即使同目标也各起一次", async () => {
@@ -394,6 +414,6 @@ it("发送者提交后以 rejected 结算也不撤销接棒，链等待接棒者
   const result = await runDrainScenario({ holdRecipient: true, rejectAfterCommit: true });
   expect(result.startsBeforeRelease).toEqual(["a", "c"]);
   expect(result.recipientStillPending).toBe(true);
-  expect(result.speaks).toContain("c 开始后交回搭档");
+  expect(result.speaks).toContain("c 开始后交回搭档，请确认是否继续。");
   expect([...result.starts].sort()).toEqual(["a", "c", "p4"]);
 });

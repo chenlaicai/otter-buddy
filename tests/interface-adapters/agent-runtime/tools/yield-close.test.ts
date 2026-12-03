@@ -61,7 +61,7 @@ describe('yield：仅在需要人类动作时交给用户', () => {
       invokeId: invoke.id,
       ctx, yieldParameters: tools.find(t => t.name === 'yield')!.parameters,
       speak: (body: string) => tools.find(t => t.name === 'speak')!.execute('s', { body }),
-      end: (params: Record<string, unknown>) => tools.find(t => t.name === 'yield')!.execute('y', params),
+      end: (params: Record<string, unknown>, signal?: AbortSignal) => tools.find(t => t.name === 'yield')!.execute('y', params, signal),
     };
   }
 
@@ -156,9 +156,10 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const logger = createTestLogger();
     const engine = new DispatchChainEngine({ conversationRepo: repos.conversation, queryOtter: new QueryOtter(repos.otter), logger, entryRepo: repos.entry, invokeRepo: repos.invoke });
     const hops: string[] = [];
-    await engine.executeChain({ conversationId: 'conv', initialTargets: ['big'], senderId: 'user', userMessageContent: '先把检查派出去。', invokeFn: async ({ otterId }) => {
+    await engine.executeChain({ conversationId: 'conv', initialTargets: ['big'], senderId: 'user', userMessageContent: '先把检查派出去。', invokeFn: async ({ otterId, onYieldCommitted }) => {
       hops.push(otterId);
       const round = await turn(otterId);
+      round.ctx.onYieldCommitted = entryId => onYieldCommitted(entryId, round.invokeId);
       await round.speak('当前步骤已处理。');
       if (otterId === 'big') {
         const oldSpeak = round.ctx.lastSpeakMessageId;
@@ -179,6 +180,15 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     expect((await sendEntry.getEntries('conv', { entryType: 'yield' })).map(e => e.yieldTargets)).toEqual([['small']]);
     expect(events.map(e => (e as { event: string }).event)).toEqual(['entry.yield', 'invoke.end']);
     expect(await status()).toBe('idle');
+  });
+
+  it('SDK 已取消但 SQLite 尚未落中断时，close 不抢写成功终态', async () => {
+    const round = await turn();
+    await round.speak('刚完成一段答复。');
+    expect((await round.end(close, AbortSignal.abort())).isError).toBe(true);
+    expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running' });
+    expect(await sendEntry.getEntries('conv', { entryType: 'invoke_end' })).toEqual([]);
+    expect(events).toEqual([]);
   });
 
   it.each(['failed', 'aborted'] as const)('旧 %s 终态不被 close 覆写', async (status) => {

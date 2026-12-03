@@ -116,3 +116,10 @@ intent:
 有限的路由守卫不能判断某个可执行动作是不是已做，以及在正确位置真正交付没有。行为质量必须看实际工具轨迹和读回，而不是看调用名或工作账本。用户端只显示状态，普通阻塞动作仍写在对应发言中；首次回复只解除该会话提示。部署不在本轮。若合入后需要回滚，revert 此变更；不迁表、不清数据，现有事项及条目保留，旧版本不消费新标记并恢复旧列表口径。
 
 初版 CI 快速 lint 拦下大獭身份 `16644 B > 16350 B`。修正只压缩本变更的身份说明，详细合同仍在每轮工具参数和说明；没有增加预算、删改其他身份规则或跳过守卫。验收：`wc -c prompts/identity/BIG_OTTER.md` → `16291`；`npm run lint:prompt-size` → 0 超预算／协议冲突，`npm run lint:prompt-anchors -- --full` → 通过。
+
+### 已提交交棒合流复验（2026-12-03）
+
+- 以已合入独立派发的 `afb1f0e9fe01284c90ff68c831a42a4f07b038ec` 为基线。Rebase 无文本冲突，但有契约交叉：派发端改为订阅已提交 `yield` 条目，不再从 invoke 的旧目标回退；旧录音/SDK 夹具仍以隐式 `to:['user']` 结束，且录音工具签名不再能传真实接收者。修复测试适配而不放宽新旧保护：真派工转发提交回调，真等人明确请求，接棒小獭实际回传，由普通大獭再收尾。未改派发引擎、合入授权或 SQLite schema。
+- 合流前两例红绿（`eeb113b8a`）仍见上文。无手工冲突的初次合流 `aed6f42a11d3242211bceb2187bc1aecaa151da2`：派发与收尾六文件回归 `11 failed / 98 passed`（旧脚本被拒后额外重试、不发布旧目标等）；随后补齐脚本与回调。同一组（增加两例）`111 passed`。发现无接棒分支在 SDK 已取消、SQLite 尚未写入 `aborted` 的窗口抢写成功，先红：`npx --no-install vitest run tests/interface-adapters/agent-runtime/tools/yield-close.test.ts -t 'SDK 已取消' --silent` → `expected undefined to be true`；把拒绝已取消信号的检查放在复核后、提交前，同命令 `1 passed`。SQLite 本身仍拒绝已落账的 `aborted` 和 `failed`。
+- `npx --no-install vitest run tests/usecases/conversation tests/interface-adapters/agent-runtime/tools tests/frameworks/db/conversation tests/frameworks/agent/durable-model-visible.test.ts tests/interface-adapters/http/dispatch-turn-loop.test.ts tests/interface-adapters/http/matter-controller.test.ts --silent` → **85 文件／1035 项通过**。已提交真派工 17 项，含已接纳排队工作复用同一 invoke 后只收尾、不丢旧目标/不重复派发，并验证冷启和复用经 HTTP/真实 SDK 连续派工、回传、无目标收尾。合入授权 49 项通过。能力配置下录音网关 `model-visible-parity.capability.test.ts` 3 项通过（真实 SSE/SQLite/list/no retry；非真模型），同跑 Golden 离线 selftest 15/15、真实模型场景跳过 15 条。测试进程退出期间有 native mutex 摘要，两个命令均返回 0；来源未做基线归因。
+- `npm run check`（含 build、全新库及存量库启动冒烟）、`npx --no-install tsc --noEmit`、`npm run lint:intent`（0 errors）、提示体积/锚点检查、Web 定向（四文件／30 项）及 `npm --prefix web run build` 通过。草稿保留，独立代码审视和异模型真实行为证据仍是硬门；先前配额 429 仅是未获样本，本轮未请求该模型端点。生产未合入、未部署；若将来回滚只撤收尾变更，不回退独立派发，既有数据不动。
