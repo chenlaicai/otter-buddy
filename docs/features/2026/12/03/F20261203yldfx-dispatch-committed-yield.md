@@ -91,7 +91,7 @@ causal_links:
 
 成功交棒的唯一取源是工具落库后发布的条目 ID。发言链在自己的调度作用域查条目与 invoke，验类型、已完成状态、对话、invoke 和实际发布獭；每个条目只认一次。同链目标仍在执行时，回投挂在该目标自己的待派队列中；它释放后才取新锁，其他空闲目标照常起跑。链同步收齐所有 invoke 结算再汇总；资源仍只观测。上游的 `triggerEntryId` 与后续 `metadata.yieldEntryId` 分开保存。
 
-明确的失败结果仅在原取消／无 yield 耗尽路径落终态后返回；只允许触发者也是当前会话的活跃海獭时回传，每个失败 hop 一次。用户消息携带的 sender 字符串不是海獭身份；已提交给人、自身或别的獭同样阻断后续失败回传。同链换 invoke 不清空已提交标记。回传不构造 yield、不复制 reviewer；普通失败或拒绝不参与。
+明确的失败结果仅在原取消／无 yield 耗尽路径落终态后返回；只允许触发者也是当前会话的活跃海獭时回传，每个失败 hop 一次。用户消息携带的 sender 字符串不是海獭身份；已提交给人、自身或别的獭同样阻断后续失败回传。同链换 invoke 不清空已提交标记。回传不构造 yield、不复制 reviewer；普通失败或拒绝不参与。提交通知查不到、归属不符或查询抛错时均保留条目／invoke 诊断：既不派未经核实的目标，也不把这次通知当作「确无交棒」去触发失败回传；不影响其他独立有效条目。
 
 ### 入口盘点
 
@@ -121,6 +121,12 @@ causal_links:
 - 广回归命令：`npx vitest run tests/usecases/conversation tests/interface-adapters/agent-invoker.test.ts tests/frameworks/agent tests/frameworks/db/conversation tests/usecases/scheduler tests/usecases/recruiting tests/api`，151 文件 / 2009 通过，exit 0。`npx tsc --noEmit`、`npm run lint`、`npm run lint:intent`、`npm run lint:tests` 本地通过。无 prompt/skill/工具 description 行为语义变更，不跑真模型 Golden Gate。
 
 - 本地 macOS 的定向和广回归日志都出现 `libc++abi: … mutex lock failed: Invalid argument`（各两行）。单文件复跑 `npx vitest run tests/frameworks/agent/durable-model-visible.test.ts`，2/2 通过、exit 0，结束后再现同样两行。警示未造成这些测试的断言失败；尚未核实原生组件、退出原因或与本改动的关系。
+
+### 代码审视后的补测
+
+- `npx vitest run tests/usecases/conversation/dispatch-chain-engine.test.ts -t '提交校验'`：修前两红（三对照绿）：条目缺失、invoke 的所属獭不符时，实际启动 `[worker, owner]`，预期只有 `[worker]`。修后 5/5；上述两项和查询抛错都只启动 `[worker]` 且保留诊断；正常提交只到接棒者，确无通知才按原约定回传给属主。
+- 补证第五次自投只阻止新自续、并不取消旧 SDK 工作（真实链、工具、临时 SQLite）；补证委托续轮实际取走队列项并把本次交棒锚传给 C。原护栏覆盖按梯度、同会话、历史降级、透明／介入分类和 healing 逐项接手；实际 SQLite 决定性读取排除跨会话以及错误边界。
+- 同上定向及广回归重跑分别 8 文件 / 135 项、151 文件 / 2018 项通过；两份日志仍出现同样的 native mutex 警示，原因未核。`npx tsc --noEmit` 和 `npm run lint:tests` 通过。
 
 ### 最简检查、风险与回滚
 

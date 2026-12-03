@@ -21,6 +21,7 @@ async function runChain(options: { past?: PastEntry[]; to?: string[]; readFails?
   const healing: HealingEvent[] = [];
   const invoked: Array<{ target: string; steer: boolean }> = [];
   let first: string | undefined;
+  const historyReads: string[] = [];
   const engine = new DispatchChainEngine({
     conversationRepo: { getActiveParticipants: async () => [] } as unknown as ConversationRepository,
     queryOtter: { getById: async () => null } as unknown as QueryOtter,
@@ -30,6 +31,7 @@ async function runChain(options: { past?: PastEntry[]; to?: string[]; readFails?
       getEntryById: commits.entry,
       getUnreadEntries: async () => [],
       getEntries: async (conversationId) => {
+        historyReads.push(conversationId);
         if (options.readFails) throw new Error("timeline unavailable");
         if (conversationId !== "conv-1" || !first) return [];
         return [await commits.entry(first), ...options.past ?? []] as Entry[];
@@ -47,7 +49,7 @@ async function runChain(options: { past?: PastEntry[]; to?: string[]; readFails?
       return { messageId };
     },
   });
-  return { invoked, healing, warnings: logger.captured.warns };
+  return { invoked, healing, first, historyReads, warnings: logger.captured.warns };
 }
 
 describe("self-yield 梯度护栏", () => {
@@ -59,7 +61,12 @@ describe("self-yield 梯度护栏", () => {
   ])("前序 $previous 条，决定是否继续、自续是否带 steer、是否留痕", async ({ previous, steer, count }) => {
     const result = await runChain({ past: selfEntries(previous), to: [sender] });
     expect(result.invoked).toEqual(count === 1 ? [{ target: sender, steer: false }] : [{ target: sender, steer: false }, { target: sender, steer }]);
-    expect(result.healing.map(e => [e.messageId, e.severity, e.context?.["selfYieldCount"]])).toEqual(count === 1 ? [["invoke-1", "medium", 5]] : []);
+    expect(result.historyReads).toEqual(["conv-1"]);
+    expect(result.healing).toEqual(count === 1 ? [expect.objectContaining({
+      messageId: "invoke-1", conversationId: "conv-1", otterId: sender, severity: "medium", errorType: "other",
+      description: expect.stringMatching(/#530.*5 次/),
+      context: expect.objectContaining({ selfYieldCount: 5, yieldEntryId: result.first }),
+    })] : []);
   });
 
   it.each([
@@ -90,6 +97,15 @@ describe("self-yield 梯度护栏", () => {
     expect(result.invoked).toHaveLength(2);
     expect(result.warnings.some(w => w.includes("[self-yield-guard] 计数查询失败"))).toBe(true);
   });
+
+  it.each([{ to: undefined, targets: [sender] }, { to: ["other"], targets: [sender, "other"] }])(
+    "非自投 $to 不查询护栏历史，也不丢独立目标", async ({ to, targets }) => {
+      const result = await runChain({ past: selfEntries(4), to });
+      expect(result.invoked).toEqual(targets.map(target => ({ target, steer: false })));
+      expect(result.historyReads).toEqual([]);
+      expect(result.healing).toEqual([]);
+    },
+  );
 
   it("只抑制达到阈值的自续，同一条目的其他接棒者仍收到", async () => {
     const result = await runChain({ past: selfEntries(4), to: [sender, "other"] });

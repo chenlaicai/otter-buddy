@@ -90,8 +90,9 @@ describe("F20261026ctbg 链观测不替任务判死", () => {
     expect(gapWarnings[0]?.context).toMatchObject({ depth: 2, totalTokens: 50, pendingTargets: ["A"], telemetryGap: true });
   });
 
-  it("所有 fulfilled 结果先计量，即使具体 guard 已决定终链", async () => {
+  it("护栏抑制 A 自续后，A 与兄弟 B 的实际消耗仍一起结算", async () => {
     const f = fixture();
+    const started: string[] = [];
     const previousSelfYields = Array.from({ length: 4 }, (_, i) => ({ id: `yield-${i}`, entryType: "yield", senderType: "otter", senderId: "A", senderName: "A", body: "", sequenceNum: 4 - i, invokeId: `old-${i}`, yieldTargets: ["A"] }));
     const engine = new DispatchChainEngine({
       conversationRepo: { getActiveParticipants: vi.fn().mockResolvedValue([]), getParticipant: vi.fn().mockResolvedValue(null) },
@@ -106,11 +107,13 @@ describe("F20261026ctbg 链观测不替任务判死", () => {
       conversationId: "conv-1", userMessageContent: "fanout", senderId: "user", initialTargets: ["A", "B"],
       invokeFn: async params => {
         const { otterId } = params;
+        started.push(otterId);
         const messageId = `invoke-${otterId}`;
-        if (otterId === "A") f.commits.publish(params, messageId, ["A"]);
+        if (otterId === "A" && started.filter(id => id === "A").length === 1) f.commits.publish(params, messageId, ["A"]);
         return { messageId, tokenUsageDelta: otterId === "A" ? usage(1) : usage(5_000) };
       },
     });
-    expect(f.metrics).toContainEqual({ name: "tokens", value: 5_001 });
+    expect(started.sort()).toEqual(["A", "B"]);
+    expect(f.metrics.filter(m => m.name === "tokens")).toEqual([{ name: "tokens", value: 5_001 }]);
   });
 });

@@ -310,7 +310,11 @@ export class DispatchChainEngine {
     if (seen.has(event.entryId)) return [];
     const { hop, entryId } = event;
     const entry = await this.readCommittedYield(input.conversationId, event);
-    if (!entry) return [];
+    if (!entry) {
+      // An unverified notice is not proof that this hop had no committed yield.
+      hop.yieldVerificationFailed = true;
+      return [];
+    }
     seen.add(entryId);
     hop.committedYield = true; // Includes user; a later failure cannot take back a committed yield.
     if (input.externalProfile) return [];
@@ -334,7 +338,6 @@ export class DispatchChainEngine {
       if (owner && owner.id === invokeId && owner.conversationId === conversationId && owner.otterId === otterId && this.matchesCommittedYield(entry, event, conversationId)) return entry;
       this.deps.logger.error("Committed yield ownership did not match its publishing hop", new Error("Invalid yield ownership"), { conversationId, otterId, entryId, invokeId });
     } catch (error) {
-      event.hop.yieldVerificationFailed = true;
       this.deps.logger.error("Committed yield lookup failed", error instanceof Error ? error : new Error(String(error)), { conversationId, otterId, entryId, invokeId });
     }
     return undefined;

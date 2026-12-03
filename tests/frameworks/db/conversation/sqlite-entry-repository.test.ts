@@ -368,16 +368,16 @@ describe("getSelfYieldDecisionEntries（#530 专用决定性记录查询，F2026
   afterEach(() => { db.close(); });
 
   /** 生产形态 seed：yield 条目 senderId 恒 null（send-entry.ts 写入形态），归属走 invoke 行 */
-  async function seedYield(id: string, seq: number, invokeId: string, yieldTargets: string[], invokeOwner: string): Promise<void> {
+  async function seedYield(id: string, seq: number, invokeId: string, yieldTargets: string[], invokeOwner: string, conversationId = "conv-1"): Promise<void> {
     await invokeRepo.createInvoke({
-      id: invokeId, conversationId: "conv-1", otterId: invokeOwner, status: "completed",
+      id: invokeId, conversationId, otterId: invokeOwner, status: "completed",
       triggerEntryId: null, talkingStonePassedTo: null,
       startedAt: "2026-09-10T00:01:00Z", endedAt: "2026-09-10T00:02:00Z",
       toolCallCount: 0, tokenUsageInput: null, tokenUsageOutput: null, tokenUsageCacheRead: null, tokenUsageCacheWrite: null, ctxWindowUsed: null,
       pid: null, metadata: null,
     });
     await repo.createEntry(entryFixture({
-      id, sequenceNum: seq, entryType: "yield", senderType: null, senderId: null,
+      id, conversationId, sequenceNum: seq, entryType: "yield", senderType: null, senderId: null,
       body: "", invokeId, yieldTargets,
     }));
   }
@@ -424,6 +424,15 @@ describe("getSelfYieldDecisionEntries（#530 专用决定性记录查询，F2026
     await repo.createEntry(entryFixture({ id: "ey-later", sequenceNum: 6, entryType: "yield", senderType: null, senderId: null, invokeId: "inv-current", yieldTargets: ["otter-2"] }));
     const result = await repo.getSelfYieldDecisionEntries("conv-1", "otter-1", "ey-cur", 4);
     expect(result.map(e => e.id)).toEqual(["ey-old", "ey-same"]);
+  });
+
+  it("同一海獭的另一会话自投不计入，另一会话的条目也不能当本会话的扫描边界", async () => {
+    insertConversation(db, "conv-2");
+    await seedYield("ey-own", 1, "inv-own", ["otter-1"], "otter-1");
+    await seedYield("ey-foreign", 2, "inv-foreign", ["otter-1"], "otter-1", "conv-2");
+    await seedYield("ey-cur", 3, "inv-current", ["otter-1"], "otter-1");
+    expect((await repo.getSelfYieldDecisionEntries("conv-1", "otter-1", "ey-cur", 4)).map(e => e.id)).toEqual(["ey-own"]);
+    expect(await repo.getSelfYieldDecisionEntries("conv-1", "otter-1", "ey-foreign", 4)).toEqual([]);
   });
 
   it("超过 100 条透明条目后，4 条旧 self-yield 仍全部命中（窗口盲区修复的核心断言）", async () => {

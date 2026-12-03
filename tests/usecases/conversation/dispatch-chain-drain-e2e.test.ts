@@ -87,6 +87,8 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
         await turn("B 原任务先交回搭档", "user");
         markDrainStarted();
         await drain;
+        const input = followUpQueue.shift();
+        if (!input?.startsWith("## 链式派工\n")) throw new Error("B 未收到已排队的委托");
         await turn("B 消化委托，交给 C", "C");
         Object.defineProperty(session, "isStreaming", { value: false, configurable: true });
       } else if (id === "a") await turn("A 交给 B", "B");
@@ -139,7 +141,11 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
     expect(speaks).toEqual(expect.arrayContaining(["B 原任务先交回搭档", "A 交给 B", "B 消化委托，交给 C", "C 收到 B 的续轮"]));
     const holder = await repos.invoke.getInvokes("conv", { otterId: "b" });
     expect(holder).toHaveLength(1);
-    expect((await repos.invoke.getInvokes("conv", { otterId: "c" }))).toHaveLength(1);
+    expect(followUpQueue).toHaveLength(0);
+    const continuation = (await repos.entry.getEntries("conv", { entryType: "yield" })).find(entry => entry.invokeId === holder[0]!.id && entry.yieldTargets?.includes("c"));
+    expect(continuation).toBeDefined();
+    const recipients = await repos.invoke.getInvokes("conv", { otterId: "c" });
+    expect(recipients.map(row => row.metadata?.yieldEntryId)).toEqual([continuation!.id]);
     const systems = (await repos.entry.getEntries("conv", { entryType: "system" })).map((entry) => entry.body ?? "");
     expect(systems.join("\n")).not.toContain("Lock acquire timeout");
     const delegatedHealing = await repos.healingEvent.findByConversation("conv");

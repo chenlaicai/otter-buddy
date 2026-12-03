@@ -113,18 +113,17 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
   });
 
-  it("混合 idle+running：仅 idle 的 TSP 路由，delegated 无 hop 终态可查", async () => {
-    const { engine, invokeRepo, logger } = makeEngine({ isRunning: (id) => id === "otter-2", followUp: async () => true });
-    const idleInvoke: InvokeFn = async ({ otterId }) => {
-      if (otterId !== "otter-1") throw new Error("running 目标不得 invoke");
-      return { messageId: "idle-invoke" };
-    };
-    vi.mocked(invokeRepo.getInvokeById).mockImplementation(async (id) => {
-      if (id !== "idle-invoke") throw new Error("不得查询空 delegated messageId");
-      return invokeRow(id);
+  it("混合 idle+running：仅已提交的 idle 交棒派发，delegated 不查询 invoke", async () => {
+    const followUp = vi.fn(async () => true);
+    const { engine, invokeRepo, logger, commits } = makeEngine({ isRunning: id => id === "otter-2", followUp });
+    const invokeFn = vi.fn<InvokeFn>(async params => {
+      if (params.otterId === "otter-1") commits.publish(params, "idle-invoke", ["otter-next"]);
+      return { messageId: params.otterId === "otter-1" ? "idle-invoke" : "next-invoke" };
     });
-    await expect(engine.executeChain(chain(idleInvoke, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
-    expect(logger.captured.infos).toContain("发言链调用");
+    await expect(engine.executeChain(chain(invokeFn, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
+    expect(invokeFn.mock.calls.map(([params]) => params.otterId)).toEqual(["otter-1", "otter-next"]);
+    expect(followUp).toHaveBeenCalledExactlyOnceWith("otter-2", expect.stringContaining("## 链式派工"), { delegated: true, conversationId: "conv-1" });
+    expect(invokeRepo.getInvokeById).toHaveBeenCalledExactlyOnceWith("idle-invoke");
     expect(logger.captured.infos).toContain("发言链 hop 已投递（delegated）");
   });
 
@@ -132,8 +131,7 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     // 旧实现：任一目标 DelegationInFlightError 即整批 throw，同批 idle 目标已执行的
     // invoke 结果（发言已落 entries）被整体丢弃——tsp 路由与 token 记账静默丢失，
     // 且 message-controller 误报「发言链调度失败」。
-    // 修复后：被拒目标走 rejected 通道 + 人话通知；idle 兄弟照常 resolveHopOutcomes/
-    // processHopResults，其 tsp 路由（→ otter-next）驱动链续跑。
+    // 被拒目标走 rejected 通道 + 人话通知；idle 兄弟仍以已提交条目派发下一棒。
     const systemBodies: string[] = [];
     const invokedTargets: string[] = [];
     const { engine, commits, logger } = makeEngine({

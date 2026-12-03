@@ -49,10 +49,25 @@ interface Scenario {
   omitPublisher?: boolean;
   holdRecipient?: boolean;
   rejectAfterCommit?: boolean;
+  atSelfYieldLimit?: boolean;
 }
 
 function hasDrainingSender({ abortBeforeYield, noYield, ordinaryFailure, restricted, omitPublisher }: Scenario): boolean {
   return !abortBeforeYield && !noYield && !ordinaryFailure && !restricted && !omitPublisher;
+}
+
+async function seedSelfYieldHistory(enabled: boolean | undefined, repos: ReturnType<typeof initRepositories>, sendEntry: SendEntry, now: string) {
+  if (!enabled) return;
+  for (let n = 1; n <= 4; n++) {
+    const id = `historical-a-${n}`;
+    await repos.invoke.createInvoke({
+      id, conversationId: "conv", otterId: "a", status: "running", triggerEntryId: null, talkingStonePassedTo: null,
+      startedAt: now, endedAt: null, pid: null, metadata: null, toolCallCount: 0, ctxWindowUsed: null,
+      tokenUsageInput: null, tokenUsageOutput: null, tokenUsageCacheRead: null, tokenUsageCacheWrite: null,
+    });
+    await sendEntry.createSpeakEntry({ conversationId: "conv", otterId: "a", invokeId: id, body: `self ${n}` });
+    await sendEntry.createYieldEntry({ conversationId: "conv", otterId: "a", invokeId: id, yieldTargets: ["a"] });
+  }
 }
 
 async function runDrainScenario(scenario: Scenario = {}) {
@@ -71,6 +86,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
   const queryOtter = new QueryOtter(repos.otter);
   const sendEntry = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger });
   const { entry: trigger } = await sendEntry.createSystemEntry({ conversationId: "conv", body: "原触发锚" });
+  await seedSelfYieldHistory(scenario.atSelfYieldLimit, repos, sendEntry, now);
   const workLedgerBinder = new WorkLedgerBinder(repos.workLedger, logger);
   const client = buildOtterToolClient({
     sendEntry, queryOtter,
@@ -94,7 +110,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
   );
   const engine = new DispatchChainEngine({
     conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
-    selfYieldEntryRepo: repos.entry,
+    selfYieldEntryRepo: repos.entry, healingRepo: repos.healingEvent,
     isRunning: (id) => restricted || factory.isRunning(id),
     followUp: async (id, text) => {
       delegated.push(id);
@@ -116,9 +132,10 @@ async function runDrainScenario(scenario: Scenario = {}) {
   let recipientStartDisplayFailures = 0;
   let chainSettled = false;
   const results: Array<{ id: string; error: unknown }> = [];
+  const abortSession = vi.fn(async () => undefined);
   const session = {
     isStreaming: true,
-    abort: async () => undefined,
+    abort: abortSession,
     followUp: async (text: string) => { queue.push(text); return "queued"; },
     getSessionStats: () => ({ tokens: { input: 0, output: 0 } }),
   } as unknown as AgentSession;
@@ -167,7 +184,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
         workId = work.id;
       }
       if (!await factory.followUp(id, "已接纳的旧任务")) throw new Error("followUp 未接纳");
-      await speakAndYield("A 的第一棒", abortAfterYield ?? "C", reviewer ? "reviewer" : undefined);
+      await speakAndYield("A 的第一棒", abortAfterYield ?? (scenario.atSelfYieldLimit ? "A" : "C"), reviewer ? "reviewer" : undefined);
       firstYield.resolve();
       await release.promise;
       if (!abortAfterYield) await speakAndYield(queue.shift()!, sameTarget ? "C" : "P4");
@@ -235,10 +252,11 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const invokes = await repos.invoke.getInvokes("conv", { limit: 30 });
     const entries = await repos.entry.getEntries("conv", { entryType: "yield" });
     const sourceInvoke = invokes.filter(row => row.otterId === "a").at(-1);
-    const sourceYields = entries.filter(entry => entry.senderName === "A").reverse();
+    const sourceYields = entries.filter(entry => entry.senderName === "A" && !entry.invokeId?.startsWith("historical-a-")).reverse();
     const reviewRounds = workId ? (await repos.workLedger.getWorkById(workId))?.reviewRounds : [];
+    const guardEvents = await repos.healingEvent.findByConversation("conv");
     return {
-      ...snapshot, starts, results, sourceInvoke, sourceYields, invokes, reviewRounds, trigger: trigger.id, displayFailures, epochs, profiles, delegated, recipientStillPending, recipientStartDisplayFailures,
+      ...snapshot, abortCalls: abortSession.mock.calls.length, guardEvents, starts, results, sourceInvoke, sourceYields, invokes, reviewRounds, trigger: trigger.id, displayFailures, epochs, profiles, delegated, recipientStillPending, recipientStartDisplayFailures,
       sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
     };
   } finally {
@@ -265,6 +283,19 @@ describe("已提交交棒与旧队列排空独立", () => {
     expect(result.results.filter(({ id }) => id === "a")).toEqual([{ id: "a", error: false }, { id: "a", error: false }]);
     expect([...result.starts].sort()).toEqual(["a", "c", "p4"]);
   });
+});
+
+it("第五次自投只停止新自续；旧执行不被取消，仍完成已接纳工作并交给另一位", async () => {
+  const result = await runDrainScenario({ atSelfYieldLimit: true });
+  expect(result.oldWorkPending).toBe(true);
+  expect(result.abortCalls).toBe(0);
+  expect(result.speaks).toContain("已接纳的旧任务");
+  expect(result.sourceTargets).toEqual([["a"], ["p4"]]);
+  expect(result.starts).toEqual(["a", "p4"]);
+  expect(result.guardEvents).toEqual([expect.objectContaining({
+    messageId: result.sourceYields[0]!.invokeId,
+    context: expect.objectContaining({ selfYieldCount: 5, yieldEntryId: result.sourceYields[0]!.id }),
+  })]);
 });
 
 // Baseline contract probe for the scheduler rollback path with an active otter task owner.

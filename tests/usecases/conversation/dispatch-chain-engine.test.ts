@@ -135,6 +135,38 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
     expect(starts).toEqual(["worker"]);
   });
 
+  it.each([
+    { lookup: "missing", expected: ["worker"], diagnostic: "Committed yield ownership did not match its publishing hop" },
+    { lookup: "wrong-owner", expected: ["worker"], diagnostic: "Committed yield ownership did not match its publishing hop" },
+    { lookup: "query-error", expected: ["worker"], diagnostic: "Committed yield lookup failed" },
+    { lookup: "valid", expected: ["worker", "recipient"], diagnostic: undefined },
+    { lookup: "no-notice", expected: ["worker", "owner"], diagnostic: undefined },
+  ])("提交校验 $lookup 后，替换 invoke 失败不猜测回传目标", async ({ lookup, expected, diagnostic }) => {
+    const m = makeMocks();
+    vi.mocked(m.conversationRepo.getActiveParticipants).mockResolvedValue([{ otterId: "owner" } as never]);
+    vi.mocked(m.queryOtter.getById).mockResolvedValue({ id: "owner", status: "active", name: "owner" } as never);
+    if (lookup === "missing") vi.mocked(m.entryRepo.getEntryById).mockResolvedValue(null);
+    if (lookup === "wrong-owner") m.getInvokeById.mockResolvedValue({
+      id: "before-retry", conversationId: "conv-1", otterId: "different-otter", status: "completed", talkingStonePassedTo: null, endedAt: null,
+    });
+    if (lookup === "query-error") vi.mocked(m.entryRepo.getEntryById).mockRejectedValue(new Error("lookup failed"));
+    const starts: string[] = [];
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner", initialTargets: ["worker"],
+      invokeFn: async params => {
+        starts.push(params.otterId);
+        if (params.otterId !== "worker") return { messageId: params.otterId };
+        if (lookup !== "no-notice") m.commits.publish(params, "before-retry", ["recipient"]);
+        return { messageId: "replacement", failureReturn: { invokeId: "replacement", kind: "no-yield-exhausted" } };
+      },
+    });
+    expect(starts).toEqual(expected);
+    if (diagnostic) expect(m.logger.error).toHaveBeenCalledExactlyOnceWith(diagnostic, expect.any(Error), {
+      conversationId: "conv-1", otterId: "worker", entryId: "yield-fixture-1", invokeId: "before-retry",
+    });
+    else expect(m.logger.error).not.toHaveBeenCalled();
+  });
+
   it("伪造归属的通知和旧最终目标字段都不能派发", async () => {
     const m = makeMocks();
     const invoked: string[] = [];
