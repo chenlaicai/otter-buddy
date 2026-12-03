@@ -1,5 +1,5 @@
 /**
- * buildSettingsConfig 投影测试（F20261203qdbro）：
+ * buildSettingsConfig 投影测试：
  * dbPathAbsolute 必须是服务进程内 path.resolve(dbPath) 的绝对路径——
  * 与服务打开库时 better-sqlite3 的 cwd 解析一致（同名两库场景的身份依据）。
  */

@@ -215,7 +215,7 @@ export function buildSettingsConfig(appConfig: AppConfig): SettingsConfig {
   return {
     port: appConfig.server.port,
     dbPath: appConfig.db.path,
-    // 服务自报的绝对路径（F20261203qdbro）：在服务进程内 resolve，天然携带服务 cwd——
+    // 服务自报的绝对路径：在服务进程内 resolve，天然携带服务 cwd——
     // 与 bootstrap/database.ts 打开库时 better-sqlite3 的解析一致，即服务正在用的那份文件。
     dbPathAbsolute: path.resolve(appConfig.db.path),
     embeddingModelPath: appConfig.embedding.modelPath,
