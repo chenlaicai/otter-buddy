@@ -74,17 +74,17 @@ function buildPlaceholder(image: ImageContent, info: ToolCallInfo | undefined, e
  * 链）属同一 turn：模型在链中还可能回看刚读的图，只有跨 turn 后价值才趋零。
  *
  * @param messages 发给 LLM 的消息数组（user/assistant/toolResult/compactionSummary 等）
- * @param boundary 历史/当轮分界索引（idx < boundary 投影）；缺省用 findTurnBoundary（旧链语义），
- *   durable 发送路径传 findSettledBoundary（活跃 run 内的 steer/system 声明不移过边界）
+ * @param boundary 历史判定：数字索引（idx < boundary 投影）或逐消息判定函数；缺省用 findTurnBoundary（旧链语义）
  * @returns 新数组；无历史图片时原样返回（零拷贝）
  */
-export function externalizeHistoricalImages(messages: any[], boundary?: number): any[] {
+export function externalizeHistoricalImages(messages: any[], boundary?: HistoryBoundary): any[] {
   if (messages.length === 0) return messages;
-  const b = boundary ?? findTurnBoundary(messages);
+  const isHist = toIsHistorical(messages, boundary);
   const toolCallInfo = collectToolCallPaths(messages);
   let changed = false;
   const result = messages.map((msg, idx) => {
-    const projected = projectMessage(msg, idx, b, toolCallInfo, messages);
+    if (!isHist(msg, idx)) return msg;
+    const projected = projectMessage(msg, idx, isHist, toolCallInfo, messages);
     if (projected !== msg) changed = true;
     return projected;
   });
@@ -101,16 +101,15 @@ export function findTurnBoundary(messages: any[]): number {
   return 0;
 }
 
-/** settled 边界：最后一条 assistant 消息的索引；无 assistant（或首条即 assistant）= 0（全部视为活跃区，不投影）。
- * 语义对齐 pi-durable ContextRange 的 settled/open 划分（context.d.ts：settled = 最后一条 assistant
- * 之前的消息，之后的条目不可再变；open = 自最后一条 assistant 起）。同一活跃 run 内 steer 插入的
- * user 消息、tool_search 激活触发的 system 声明都落在 open 区——以 assistant 为界才能保证
- * 「模型第一次看到刚返回的工具结果时不丢内容」。 */
-export function findSettledBoundary(messages: any[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === "assistant") return i;
-  }
-  return 0;
+/** 历史边界两态：数字索引（idx < n 为历史）或逐消息判定函数（返回 true = 可投影的历史消息）。
+ * 判定函数形态供持有运行归属证明的调用方使用（durable 发送路径按 run 归属逐条判定，不用索引近似）。 */
+export type HistoryBoundary = number | ((message: any, index: number) => boolean);
+
+/** 统一成判定函数：数字形态保持旧语义（含缺省 findTurnBoundary），函数形态直传。 */
+export function toIsHistorical(messages: any[], boundary?: HistoryBoundary): (message: any, index: number) => boolean {
+  if (typeof boundary === "function") return boundary;
+  const b = boundary ?? findTurnBoundary(messages);
+  return (_m, i) => i < b;
 }
 
 /** 第一遍：收集 toolCallId → 来源路径（assistant 消息的 toolCall 块，read 类取 file_path/path） */
@@ -136,12 +135,11 @@ function extractPathFromToolCall(c: any): { id: string; path?: string } | null {
   return { id: c.id, path };
 }
 
-/** 投影单条消息：历史区（index < boundary）含 image 块的 toolResult → 占位符；其余原样 */
-function projectMessage(msg: any, idx: number, boundary: number, toolCallInfo: Map<string, ToolCallInfo>, messages: any[]): any {
-  if (idx >= boundary) return msg;
+/** 投影单条消息：历史区（isHistorical 判定为真）含 image 块的 toolResult → 占位符；其余原样 */
+function projectMessage(msg: any, idx: number, isHist: (m: any, i: number) => boolean, toolCallInfo: Map<string, ToolCallInfo>, messages: any[]): any {
   if (msg?.role !== "toolResult" || !Array.isArray(msg.content)) return msg;
   if (!msg.content.some((c: any) => c?.type === "image")) return msg;
-  const excerpt = findExcerpt(messages, idx, boundary);
+  const excerpt = findExcerpt(messages, idx, isHist);
   const info = toolCallInfo.get(msg.toolCallId);
   return {
     ...msg,
@@ -152,11 +150,11 @@ function projectMessage(msg: any, idx: number, boundary: number, toolCallInfo: M
 }
 
 /** 「所见」摘录：该 toolResult 之后（不限紧邻，可能隔着其他工具调用对）首条非空 assistant text 的首句。
- *  不跨越 turn 边界（j > boundary 停扫）——历史图片的摘录若抓到下一 turn 切换话题后的无关 text，
+ *  不跨越历史边界（扫到非历史消息停）——历史图片的摘录若抓到下一 run 切换话题后的无关 text，
  * 会把「所见」张冠李戴（反例：读图 A 无分析 → user 换话题 → 摘录抓到「别的分析」）。 */
-function findExcerpt(messages: any[], toolResultIdx: number, boundary: number): string {
+function findExcerpt(messages: any[], toolResultIdx: number, isHist: (m: any, i: number) => boolean): string {
   for (let j = toolResultIdx + 1; j < messages.length; j++) {
-    if (j > boundary) return "";
+    if (!isHist(messages[j], j)) return "";
     const msg = messages[j];
     if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
     for (const c of msg.content) {

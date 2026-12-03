@@ -15,7 +15,7 @@
  *   `{头 400 字符}…\n\n[工具返回值已投影：原 {N} 字符。…]`
  */
 
-import { findTurnBoundary } from "./image-externalizer";
+import { toIsHistorical, type HistoryBoundary } from "./image-externalizer";
 
 /** 投影门槛：≤此值的文本块不动（短结果信息密度高、体积无害，投影反而丢信息加标记） */
 export const PROJECT_MIN_CHARS = 1_000;
@@ -38,25 +38,24 @@ function buildMarker(originalChars: number): string {
  * 该位置及之后视为当前 turn；无边界消息 = 全部保守保留。
  *
  * @param messages 发给 LLM 的消息数组
- * @param boundary 历史/当轮分界索引（idx < boundary 投影）；缺省用 findTurnBoundary（旧链语义），
- *   durable 发送路径传 findSettledBoundary（活跃 run 内的 steer/system 声明不移过边界）
+ * @param boundary 历史判定：数字索引（idx < boundary 投影）或逐消息判定函数；缺省用 findTurnBoundary（旧链语义）
  * @returns 新数组；无可投影内容时原样返回（zero-copy）
  */
-export function externalizeHistoricalToolResults(messages: any[], boundary?: number): any[] {
+export function externalizeHistoricalToolResults(messages: any[], boundary?: HistoryBoundary): any[] {
   if (messages.length === 0) return messages;
-  const b = boundary ?? findTurnBoundary(messages);
+  const isHist = toIsHistorical(messages, boundary);
   let changed = false;
   const result = messages.map((msg, idx) => {
-    const projected = projectMessage(msg, idx, b);
+    if (!isHist(msg, idx)) return msg;
+    const projected = projectMessage(msg);
     if (projected !== msg) changed = true;
     return projected;
   });
   return changed ? result : messages;
 }
 
-/** 投影单条消息：历史区 toolResult 的超大 text 块收缩；其余原样 */
-function projectMessage(msg: any, idx: number, boundary: number): any {
-  if (idx >= boundary) return msg;
+/** 投影单条消息：历史区 toolResult 的超大 text 块收缩；其余原样（历史判定由外层完成） */
+function projectMessage(msg: any): any {
   if (msg?.role !== "toolResult" || !Array.isArray(msg.content)) return msg;
   if (!msg.content.some((c: any) => isProjectableText(c))) return msg;
   return {

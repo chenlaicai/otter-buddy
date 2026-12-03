@@ -4,7 +4,7 @@ title: durable 发送前历史投影接线（图片外置 + 长文本工具结�
 summary: pi-durable 迁移（F20261109pidrx）遗漏——F20260915iext / F20260922txre 的发送层历史投影（历史图片外置、历史长文本 toolResult 收缩）只挂在旧 coding-agent context hook（model-runtime-registry.ts:112），durable 的 GenerationTask.beforeRequest 只接了 kimi 净化，导致 11/09 起所有 durable 会话历史图片 base64 与超大 toolResult 每轮全量重发。本特性把两个既有纯函数接入 durable beforeRequest（净化后执行），不改存储、不接 thinking 剥离（provider 约束未核实，记录为残余）。
 change_type: bugfix
 tags: [durable, context-projection, migration-gap, token-cost]
-modules: [src/frameworks/agent/durable-session.ts, src/frameworks/agent/toolresult-externalizer.ts, tests/frameworks/agent/durable-history-projection.test.ts, tests/interface-adapters/tool-helpers.test.ts]
+modules: [src/frameworks/agent/durable-session.ts, src/frameworks/agent/durable-history-projection.ts, src/frameworks/agent/image-externalizer.ts, src/frameworks/agent/toolresult-externalizer.ts, tests/frameworks/agent/durable-history-projection.test.ts, tests/interface-adapters/tool-helpers.test.ts]
 created_at: 2026-12-03
 created_in_conversation: cf698fdc-2cfd-46d1-9afa-d6631e8cef31
 from: [F20261109pidrx, F20260915iext, F20260922txre]
@@ -59,7 +59,7 @@ intent:
 | 落库时改写 | 否——只投影发送层 | 落库改写违 F20260915iext「存储不动」原契约，丢审计原文与 UI 回放素材 |
 | thinking 剥离（stripHistoricalThinking） | **本轮不接** | 大獭派工指令：不能盲目移植旧「只保留最后一条 assistant」规则——google thoughtSignature 挂空块的教训（assistant-message-sanitizer.ts 注释）证明各 provider 对 reasoning 块有硬约束，未核实前接入可能断推理链。记录为残余（见下） |
 | marker 文案 | 改为「完整原文留存在本会话历史记录中（未随本轮发送）」 | 原文案「在 session 历史 jsonl，可按 toolCallId 检索回读，或重新执行原工具获取」——11/09 后 jsonl 停写（指引扑空），「重新执行原工具」可能触发副作用工具（大獭禁令）。新文案不指向具体存储、不引导重跑 |
-| 共享 helper 抽取 | 不抽——durable-session.ts 直接 import 同目录两个纯函数 | 抽新文件只为「整齐」会多一个模块无收益；两 externalizer 不 import durable 侧任何文件，无循环风险 |
+| 归属证明落点 | 独立 `durable-history-projection.ts`；会话类只提供公共 Conversation 的 view 读取 | 塞进 DurableSession 会让发送 hook 与持久化归属扫描耦合，且函数复杂度超限；helper 不持状态、不写库，两 externalizer 也不反向 import durable 侧 |
 
 ## 残余（如实交代）
 
@@ -73,13 +73,13 @@ intent:
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | 历史长文本收缩（红/绿主钉） | durable-history-projection.test.ts「历史大文本」用例：round1 产生 5000 字符 toolResult → round2 factory 捕获 messages | 修复前：全文在含 TAIL-MARKER（红）；修复后：收缩为头 400+标记，不含 TAIL-MARKER，toolCallId/role 不变（绿） |
-| 历史图片外置（红/绿主钉） | 「历史图片」用例：round1 产生 image 块 toolResult → round2 捕获 | 修复前：base64 全量在（红）；修复后：变「图片已外置」占位符、含所见摘录与 mimeType/尺寸（绿） |
+| 历史图片外置（红/绿主钉） | 「历史图片」用例：round1 产生 image 块 toolResult → round2 捕获 | 修复前：base64 全量在（红）；修复后：变「图片已外置」占位符、含 mimeType/尺寸；后续 assistant 有 toolCall 归属证据时保留所见摘录，否则安全降级 |
 | 当轮内容不动（负向） | 「当轮不投影」用例：单 prompt 内 tool 链，第二次请求捕获 | 当轮新产生的大文本/图片原样保留 |
 | 存储不动（负向） | 上述用例 round2 后读 rawContext | sqlite 中原文（base64/全文）原样保留 |
 | kimi 净化回归（负向） | 「净化顺序」用例：openai-responses api + 空 text 块历史 | 空块仍被剥除，投影组合不破坏净化 |
 | 零拷贝快路径 | 纯函数既有幂等用例（toolresult-externalizer.test.ts/image-externalizer.test.ts） | 无历史可投影时返回原数组引用 |
 
-最简实现检查：复用既有纯函数 + 既有 hook 点，新增生产代码为 hook 内组合逻辑（<20 行），无新文件/新依赖——已过最简检查。
+最简实现检查：复用既有纯函数、既有 hook 与公共 Conversation/ContextView；新增一个无状态 helper 承担归属证明，无新依赖、持久化或配置。原始历史倒扫方案会重复读取已淘汰条目，未采用——已过最简检查。
 
 **失败用例证据（bugfix）**：见 PR Verification 节（修复前红输出 + 修复后绿输出）。
 
@@ -102,3 +102,29 @@ intent:
 测试改动声明补「方向：收紧」逐文件说明；证据包按闸契约重组为独立 H2（Rollback / 证据分层声明）+ 失败用例证据子块；新增注释的 5 处特性编号锚点移除（技术理由保留，关联归特性文档 causal_links/from）。
 
 **预期 vs 实际对照（第二轮）**：预期「settled 边界可同时守住 steer 与 tool_search 两条路径」——命中：两条 repro 红转绿；tool_search 用例首轮实现即绿（system 声明在 open 区），steer 用例首轮因 toolresult-externalizer 的 boundary 参数未实际接入（编辑遗漏）仍红，补齐后转绿——编辑遗漏被红用例当场抓住，正是固化红测的价值。
+
+## 第二轮审视处置（镜舟 delta，发现 1 修正）
+
+### 发现 1（接受）：settled 语义误用——排序稳定 ≠ run 已结束
+
+镜舟多步反例：同一活跃 run 的第 3、4 次请求仍丢第一次工具结果的图文。根因：`findSettledBoundary`（最后一条 assistant 为界）把同 run 多步工具链的早期结果划入 settled 区——settled 保证的是「之后条目不可再变」（排序稳定），不是「该 run 已结束」。同时发现引用方案不成立：hook 的 messages 来自 generation 的 view（at: cutoff 快照），hook 内另读 `conversation.context()` 是独立装配（storage 重扫 + JSON 反序列化产生新对象），跨快照引用不一致。
+
+**最终方案（可见 entry 的 run 归属证据集）**：
+1. `api.snapshot(LiveDoc)` 取 `run`——`run.taskId !== api.taskId` 或 `run.first` 缺失 → 整体不投影（fail-closed）；
+2. 由会话已有的公共 `Conversation.context()` 读取 `ContextView`，按 SDK 契约将 `entries[i]` 与 `contributions[i]` 配对；长度不一致或读取失败 → 整体不投影；
+3. 对 stage 中每个 toolCallId 收集全部可见归属证据：任一 `owner >= run.first` → 同 key 全部保留；全部 `owner < run.first` → 已结束 run，可投影；无证据 → 保留。ID 跨 run 复用不靠「最新一条」猜归属，新增三轮用例证明当前/历史两份结果先同时保留、全部进入历史后再同时投影；
+4. assistant 经其 toolCall 块 id 归属（供 findExcerpt 摘录判定）；纯文本 assistant/user/system 无证据 → 证不出；
+5. 成本：仅存在投影候选（图片块/超门槛文本）时触发一次 snapshot + 一次当前可见 ContextView 读取；不分页扫描已压缩/重置淘汰的原始历史。投影不写库，所以历史原文在后续请求仍会是候选，不能声称「投影一次后不再是候选」。
+
+**恢复与降级**：新增真实 SQLite close/reopen 用例，上一 run 大文本在重开会话后的下一 run 正常投影（未覆盖独立操作系统进程恢复）。历史图片的「所见」摘录依赖其后 assistant 的归属证明——纯文本 assistant（无 toolCall）证不出 → findExcerpt 保守停扫 → 占位符退化为纯元数据形态；后续 assistant 带 toolCall 时摘录正常恢复。
+
+**基线矩阵（同一份 11 用例夹具实跑；历史提交用 git archive 隔离解压 + 符号链接 node_modules）**：
+
+| 基线 | 失败 | 通过 | 日志 |
+|---|---:|---:|---|
+| `eeb113b8a`（迁移后 main，无投影） | 6 | 5 | `/tmp/otter-2113-author-baselines.DqLwpv/eeb113b8a.log` |
+| `88b54b31f`（首轮，旧 turn 边界） | 4 | 7 | `/tmp/otter-2113-author-baselines.DqLwpv/88b54b31f.log` |
+| `3fb9df591`（settled 边界） | 3：多步第 3/4 次、ID 复用、图片摘录安全降级断言 | 8 | `/tmp/otter-2113-author-baselines.DqLwpv/3fb9df591.log` |
+| 当前归属证明版 | 0 | 11 | `/tmp/otter-2113-author-baselines.DqLwpv/current.log` |
+
+矩阵中「图片摘录安全降级断言」是本轮有意放宽的断言，不把该红计成旧实现丢当轮内容；多步与 ID 复用红则是旧实现真实错投影。

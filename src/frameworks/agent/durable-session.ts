@@ -15,8 +15,9 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { Logger } from "@usecases/ports/logger";
 import { stripEmptyAssistantText, aggregateFragmentedToolCalls } from "./assistant-message-sanitizer";
-import { externalizeHistoricalImages, findSettledBoundary } from "./image-externalizer";
+import { externalizeHistoricalImages } from "./image-externalizer";
 import { externalizeHistoricalToolResults } from "./toolresult-externalizer";
+import { hasProjectionCandidate, resolveHistoricalPredicate } from "./durable-history-projection";
 import type { ExecutionMachineResolver } from "@usecases/ports/execution-machine";
 import { bashGuardGate, haltToolCallGuard, loopBlockGuard, otterInvokeStorage } from "./model-runtime-registry";
 import { DurableWaitSteer } from "./durable-wait-steer";
@@ -119,16 +120,22 @@ export class DurableSession {
         //    ——先聚合恢复参数、剔除碎片与孤儿 error。
         // 2) kimi 会在 toolCall 响应里附带空 text 块，回放时插在
         //    function_call 与其 output 之间触发 kimi /responses 邻接校验 400（session 每轮必死）——再剥空 text 块。
-        beforeRequest: ({ messages }) => {
+        beforeRequest: async ({ messages }, api, context) => {
           const aggregated = aggregateFragmentedToolCalls(messages);
           const cleaned = stripEmptyAssistantText(aggregated ?? messages);
           // 发送层历史投影：净化（kimi 协议邻接）先行，投影（历史图片外置 + 长文本收缩）后置——
-          // 投影只替换块内容，不动角色序列与邻接，顺序安全。边界用 settled 语义（最后一条
-          // assistant 之前）：活跃 run 内 steer 插入的 user、tool_search 激活触发的 system 声明
-          // 都落在活跃区，刚返回的工具结果不会被误当历史。零拷贝保持：三段全未变 → undefined 不替换。
+          // 投影只替换块内容，不动角色序列与邻接，顺序安全。历史边界不用角色索引猜：以 SDK 持久化的
+          // run 归属逐条证明（LiveDoc.run + ContextView 可见 entries/contributions 配对）——
+          // 任一同 key 证据属当前活跃 run 就保留；证据全属已结束 run 才投影；证不出的保留。
+          // 零拷贝保持：三段全未变 → undefined 不替换。
           const stage = cleaned ?? aggregated ?? messages;
-          const boundary = findSettledBoundary(stage as any[]);
-          const projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[], boundary), boundary);
+          let projected: readonly unknown[] = stage;
+          if (hasProjectionCandidate(stage)) {
+            const isHist = await resolveHistoricalPredicate(api, context, stage, () => this.conversation.context(context));
+            if (isHist) {
+              projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[], isHist), isHist);
+            }
+          }
           return projected === messages ? undefined : { messages: projected as typeof messages };
         },
       })],
