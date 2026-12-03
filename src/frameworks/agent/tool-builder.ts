@@ -6,6 +6,7 @@
  * - 构建 toolContext
  */
 
+import type { YieldCommitted } from "@usecases/ports/yield-routing";
 import type { OtterToolClient } from "@usecases/ports/otter-tool-client";
 import type { AgentTool, ToolContext } from "@usecases/ports/agent-tools";
 import { truncateToolResult, type ToolResponse } from "@usecases/ports/agent-tools";
@@ -39,6 +40,7 @@ export interface InvokeRegister {
   currentInvokeId?: string;
   /** SSE 发射通道（工具层发 entry.yield 等事件用；invoke 级注入） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
+  onYieldCommitted?: YieldCommitted;
   /** 当前打开的 speak entry ID（speak/yield 检测「本轮已发言」用；
    *  新 invoke 重置为 undefined） */
   lastSpeakEntryId?: string;
@@ -76,7 +78,7 @@ export function createInvokeRegister(): InvokeRegister {
  * 扩展：currentInvokeId/emitEvent 每次刷新（池命中不刷新则第二次
  *  invoke 复用旧 invoke ID，speak/yield entry 挂错 invoke）；lastSpeakEntryId
  *  重置 undefined（新 invoke 从零开始计发言）。 */
-export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, invokeDeps?: { currentConversationId?: string; currentInvokeId?: string; emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void }): void {
+export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, invokeDeps?: Pick<InvokeRegister, "currentInvokeId" | "emitEvent" | "onYieldCommitted"> & { currentConversationId?: string }): void {
   reg.currentMessageId = messageId ?? "";
   reg.currentConversationId = invokeDeps?.currentConversationId ?? "";
   reg.turnText.text = "";
@@ -86,6 +88,7 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.pendingRestart = undefined;
   reg.currentInvokeId = invokeDeps?.currentInvokeId;
   reg.emitEvent = invokeDeps?.emitEvent;
+  reg.onYieldCommitted = invokeDeps?.onYieldCommitted;
   reg.lastSpeakEntryId = undefined;
   reg.turnPrUrls = undefined;
   reg.turnYieldPrRemindCount = 0;
@@ -196,8 +199,8 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     set pendingRestart(v: { conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined) { register.pendingRestart = v; },
     // invoke 级字段 getter 化（与 模式合流——池命中经 resetInvokeRegister 刷新）
     get currentInvokeId() { return register.currentInvokeId; },
-    set currentInvokeId(v: string | undefined) { register.currentInvokeId = v; },
     get emitEvent() { return register.emitEvent; },
+    get onYieldCommitted() { return register.onYieldCommitted; },
     get lastSpeakMessageId() { return register.lastSpeakEntryId; },
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
     ...prGuardAccessors(register),

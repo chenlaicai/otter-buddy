@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { DispatchChainEngine } from "@usecases/conversation/dispatch-chain-engine";
+import { committedYieldFixture } from "../../helpers/committed-yield";
+import { DispatchChainEngine, type InvokeFn } from "@usecases/conversation/dispatch-chain-engine";
 import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { Logger } from "@usecases/ports/logger";
 import type { ConversationRepository } from "@usecases/conversation/conversation-repository";
@@ -21,6 +22,7 @@ function makeMsg(overrides: Partial<Message> = {}): Message {
 }
 
 function makeMocks() {
+  const commits = committedYieldFixture();
   const updateLastReadSeq = vi.fn();
   // 链引擎改读行级 tsp（getMessageById 的 talkingStonePassedTo），
   // mock 默认按 messageId 返回对应消息行（tsp 默认空）——需 yield 路由的测试自行 override mockImplementation 注册行级 tsp
@@ -42,127 +44,111 @@ function makeMocks() {
   const entryRepo = {
     getUnreadEntries: vi.fn().mockResolvedValue([]),
     getEntries: vi.fn().mockResolvedValue([]),
+    getEntryById: vi.fn(commits.entry),
   } as unknown as EntryRepository;
-  const getInvokeById = vi.fn(async (id: string) => ({ id, status: 'completed' as const, otterId: 'otter-x', talkingStonePassedTo: [] as string[], endedAt: '2026-09-10T00:00:00Z' }));
+  const getInvokeById = vi.fn(commits.owner);
   const invokeRepo = {
     getInvokeById,
   } as unknown as InvokeRepository;
 
-  return { conversationRepo, queryOtter, logger, entryRepo, invokeRepo, getInvokeById, updateLastReadSeq, getMessageById, getLastMessageBySender };
+  return { commits, conversationRepo, queryOtter, logger, entryRepo, invokeRepo, getInvokeById, updateLastReadSeq, getMessageById, getLastMessageBySender };
 }
 
 describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒失效）", () => {
-  /** 复现 8-26 现场：scheduler 路径 senderId=大獭（任务属主），小獭 yield 回属主被旧 filter 吞掉 */
-  function makeChainMocks() {
+  it("scheduler 路径：小獭 yield 回任务属主，属主被唤醒", async () => {
     const m = makeMocks();
     const invoked: string[] = [];
-    return {
-      m,
-      invoked,
-      /** invokeFn：目标 yield 回 owner-otter（模拟小獭交付后交棒） */
-      invokeFn: async ({ otterId }: { otterId: string }) => {
-        invoked.push(otterId);
-        if (otterId === "otter-worker") return { messageId: "m-work", aggregatedTargets: ["owner-otter"] };
-        return { messageId: "m-owner" };
-      },
-    };
-  }
-
-  it("scheduler 路径：小獭 yield 回任务属主 otter，属主应被唤醒（不再被 senderId 过滤吞掉）", async () => {
-    const { m, invoked, invokeFn } = makeChainMocks();
-    // 彻底切换：行级出处 = invoke 行 tsp（生产中 yield 工具落 invokes.talkingStonePassedTo）
-    (m.getInvokeById as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) =>
-      id === "m-work"
-        ? { id, status: "completed", otterId: "otter-worker", talkingStonePassedTo: ["owner-otter"], endedAt: "2026-09-10T00:00:00Z" }
-        : { id, status: "completed", otterId: "owner-otter", talkingStonePassedTo: [], endedAt: "2026-09-10T00:00:00Z" });
-    const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });
-
+    const engine = new DispatchChainEngine(m);
     await engine.executeChain({
-      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter",
-      initialTargets: ["otter-worker"],
-      invokeFn,
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["otter-worker"],
+      invokeFn: async params => {
+        invoked.push(params.otterId);
+        if (params.otterId === "otter-worker") m.commits.publish(params, "m-work", ["owner-otter"]);
+        return { messageId: params.otterId === "otter-worker" ? "m-work" : "m-owner" };
+      },
     });
-
-    /** 链应续跳：小獭 → 属主两跳都被 invoke */
     expect(invoked).toEqual(["otter-worker", "owner-otter"]);
   });
 
-  it("F20261110ryrev：reviewer 角色随 yield 到下一 hop，triggerMessageId 仍保持原始 user entry", async () => {
+  it("reviewer 的实际派工条目与原用户触发锚独立", async () => {
     const m = makeMocks();
-    (m.getInvokeById as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) =>
-      id === "inv-big"
-        ? { id, status: "completed", otterId: "big", talkingStonePassedTo: ["reviewer"], endedAt: "2026-11-10T00:00:00Z", metadata: { yieldAssignmentRole: "reviewer" } }
-        : { id, status: "completed", otterId: "reviewer", talkingStonePassedTo: [], endedAt: "2026-11-10T00:00:00Z", metadata: { assignmentRole: "reviewer" } });
-    const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });
-    const calls: Array<{ otterId: string; assignmentRole?: string; triggerMessageId?: string }> = [];
-
-    await engine.executeChain({
-      conversationId: "conv-1", userMessageContent: "审查", senderId: "user", triggerMessageId: "user-entry-original",
-      initialTargets: ["big"],
+    const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "assignmentRole" | "triggerMessageId" | "yieldEntryId">> = [];
+    let committed: string | undefined;
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "审查", senderId: "user", triggerMessageId: "user-entry-original", initialTargets: ["big"],
       invokeFn: async params => {
-        calls.push({ otterId: params.otterId, assignmentRole: params.assignmentRole, triggerMessageId: params.triggerMessageId });
-        return { messageId: params.otterId === "big" ? "inv-big" : "inv-review" };
+        const { otterId, assignmentRole, triggerMessageId, yieldEntryId } = params;
+        calls.push({ otterId, assignmentRole, triggerMessageId, yieldEntryId });
+        if (otterId === "big") committed = m.commits.publish(params, "inv-big", ["reviewer"], "reviewer");
+        return { messageId: `inv-${otterId}` };
       },
     });
-
     expect(calls).toEqual([
-      { otterId: "big", assignmentRole: undefined, triggerMessageId: "user-entry-original" },
-      { otterId: "reviewer", assignmentRole: "reviewer", triggerMessageId: "user-entry-original" },
+      { otterId: "big", assignmentRole: undefined, triggerMessageId: "user-entry-original", yieldEntryId: undefined },
+      { otterId: "reviewer", assignmentRole: "reviewer", triggerMessageId: "user-entry-original", yieldEntryId: committed },
     ]);
   });
 
-  it("web 路径：senderId=user 时 yield to user 仍被滤除（人类不参与链调度）", async () => {
-    const { m, invoked } = makeChainMocks();
-    (m.getInvokeById as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) =>
-      id === "m-work"
-        ? { id, status: "completed", otterId: "otter-worker", talkingStonePassedTo: ["user"], endedAt: "2026-09-10T00:00:00Z" }
-        : { id, status: "completed", otterId: "owner-otter", talkingStonePassedTo: [], endedAt: "2026-09-10T00:00:00Z" });
-    const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });
-
-    await engine.executeChain({
-      conversationId: "conv-1", userMessageContent: "hi", senderId: "user",
-      initialTargets: ["otter-worker"],
-      invokeFn: async ({ otterId }: { otterId: string }) => {
-        invoked.push(otterId);
-        return { messageId: "m-work", aggregatedTargets: ["user"] };
-      },
-    });
-
-    expect(invoked).toEqual(["otter-worker"]);
-  });
-
-  it("F20260907ylfs ②：yield 回自己 = 任务锚点入箱，护栏放行链续跑（无专用查询时降级通用读取，行为护栏兜底）", async () => {
-    const { m } = makeChainMocks();
-    const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });
+  it("yield to user 不启动模型", async () => {
+    const m = makeMocks();
     const invoked: string[] = [];
-
-    // 彻底切换：self-yield 出处 = invoke 行 tsp（yield 回自己）
-    // 深度硬停已撤——mock 前 12 跳返回 self-tsp，第 12 跳后自然收尾（无资源截断）
-    let selfYieldHops = 0;
-    (m.getInvokeById as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) => {
-      const isSelf = id === "m-work" && selfYieldHops < 11 && ++selfYieldHops;
-      return isSelf
-        ? { id, status: "completed", otterId: "otter-worker", talkingStonePassedTo: ["otter-worker"], endedAt: "2026-09-10T00:00:00Z" }
-        : { id, status: "completed", otterId: "otter-worker", talkingStonePassedTo: [], endedAt: "2026-09-10T00:00:00Z" };
-    });
-
-    await engine.executeChain({
-      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter",
-      initialTargets: ["otter-worker"],
-      /** 小獭持续 yield 回自己：② 合法化后 = 任务锚点入箱，每轮重跑自己（消化），
-       *  护栏（计数）才是终链手段——本测试无专用查询（makeChainMocks 无 getSelfYieldDecisionEntries mock），
-       *  计数降级 0 永放行（真实 5 跳链停见 self-yield-guardrail 集成测试） */
-      invokeFn: async ({ otterId }: { otterId: string }) => {
-        invoked.push(otterId);
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "user", initialTargets: ["otter-worker"],
+      invokeFn: async params => {
+        invoked.push(params.otterId);
+        if (params.otterId === "otter-worker") m.commits.publish(params, "m-work", ["user"]);
         return { messageId: "m-work" };
       },
     });
+    expect(invoked).toEqual(["otter-worker"]);
+  });
 
-    /** 新契约：资源形态（深度）不再终链——self 链无介入证据时永放行，
-     *  12 跳全为 otter-worker 且超过旧 maxChainDepth:10 未被截断，自然收尾；
-     *  终链由 self-yield 行为护栏（steer@3/abort@5）在真实消息表上兜底（见 self-yield-guardrail 集成测试）。
-     * 旧 「自指滤除 → 一轮终止」不变量与 「深度兜底」注释随硬停退役 */
+  it("self-yield 合法；通用历史缺失时不凭空拦截已提交的自续", async () => {
+    const m = makeMocks();
+    const invoked: string[] = [];
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["otter-worker"],
+      invokeFn: async params => {
+        invoked.push(params.otterId);
+        const messageId = `invoke-${invoked.length}`;
+        if (invoked.length < 12) m.commits.publish(params, messageId, ["otter-worker"]);
+        return { messageId };
+      },
+    });
     expect(invoked).toEqual(Array(12).fill("otter-worker"));
+  });
+
+  it("同一 hop 更换 invoke 后的失败回传不会覆盖先前给人的已提交交棒", async () => {
+    const m = makeMocks();
+    vi.mocked(m.conversationRepo.getActiveParticipants).mockResolvedValue([{ otterId: "owner" } as never]);
+    vi.mocked(m.queryOtter.getById).mockResolvedValue({ id: "owner", status: "active", name: "owner" } as never);
+    const starts: string[] = [];
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner", initialTargets: ["worker"],
+      invokeFn: async params => {
+        starts.push(params.otterId);
+        if (params.otterId !== "worker") return { messageId: "owner" };
+        m.commits.publish(params, "pre-retry", ["user"]);
+        return { messageId: "replacement", failureReturn: { invokeId: "replacement", kind: "no-yield-exhausted" } };
+      },
+    });
+    expect(starts).toEqual(["worker"]);
+  });
+
+  it("伪造归属的通知和旧最终目标字段都不能派发", async () => {
+    const m = makeMocks();
+    const invoked: string[] = [];
+    vi.mocked(m.entryRepo.getEntryById).mockResolvedValue({ id: "forged", entryType: "yield", status: "completed", conversationId: "other", invokeId: "expected", yieldTargets: ["bad"] } as never);
+    m.getInvokeById.mockResolvedValue({ id: "expected", conversationId: "conv-1", otterId: "worker", status: "completed", talkingStonePassedTo: null, endedAt: null });
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "user", initialTargets: ["worker"],
+      invokeFn: async params => {
+        invoked.push(params.otterId);
+        if (params.otterId === "worker") params.onYieldCommitted("forged", "expected");
+        return { messageId: "expected", aggregatedTargets: ["bad"] };
+      },
+    });
+    expect(invoked).toEqual(["worker"]);
   });
 });
 
@@ -642,20 +628,18 @@ describe("buildMessageWithContext 触发消息时间戳与重放标记（#1553 /
         ? [{ id: "e-trigger", entryType: "user", senderType: "user", senderId: "user", senderName: "chen", body: "高危这个你拉个新glm", sequenceNum: 5, invokeId: null, yieldTargets: null, createdAt: new Date().toISOString() }]
         : [];
     });
-    (m.entryRepo as unknown as { getEntryById: unknown }).getEntryById = vi.fn().mockResolvedValue({ id: "e-trigger", createdAt: "2026-10-19T01:42:00.000Z" });
-    // 行级 tsp：hop1(otter-worker) yield 回 otter2 → hop2(otter2) 收尾
-    (m.getInvokeById as ReturnType<typeof vi.fn>).mockImplementation(async (id: string) =>
-      id === "m-work"
-        ? { id, status: "completed", otterId: "otter-worker", talkingStonePassedTo: ["otter2"], endedAt: "2026-09-10T00:00:00Z" }
-        : { id, status: "completed", otterId: "otter2", talkingStonePassedTo: [], endedAt: "2026-09-10T00:00:00Z" });
+    vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => id === "e-trigger"
+      ? { id, createdAt: "2026-10-19T01:42:00.000Z" } as never
+      : await m.commits.entry(id) as never);
 
     const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });
     const hopMessages: string[] = [];
     await engine.executeChain({
       conversationId: "conv-1", userMessageContent: "高危这个你拉个新glm", senderId: "user",
       initialTargets: ["otter-worker"], triggerMessageId: "e-trigger",
-      invokeFn: async (params: { otterId: string; userMessageContent: string }) => {
+      invokeFn: async params => {
         hopMessages.push(params.userMessageContent);
+        if (params.otterId === "otter-worker") m.commits.publish(params, "m-work", ["otter2"]);
         return params.otterId === "otter-worker" ? { messageId: "m-work", aggregatedTargets: ["otter2"] } : { messageId: "m2" };
       },
     });

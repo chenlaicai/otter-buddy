@@ -228,13 +228,6 @@ export function createDispatchChainEngine(repos: Repositories, uc: UseCases, app
     // 外置实例（扫码首号运行时写入）；缺省内部构造保持存量行为
     // feishu 静态段移除，feishu 锚一律扫码首号（app.ts 全局 resolver）
     partnerResolver: options?.partnerResolver ?? PartnerResolver.forIdentity(undefined, appConfig.weixin?.partnerUserId),
-    // 派发台账注入——所有入口每次派发都记账（链引擎是必经之路）。
-    // 记账失败仅日志不阻断（硬约束 1）；不注入时链路行为与 sgpv 回滚基线一致。
-    // 梯度护栏：abort 回调注入（可选——不注入时降级为纯日志）。
-    // ②：steer 回调已删（③ steer 注入改走 ChainHopResult.steerText
-    // 进程级传递，回调零调用点成死装配）；steerSession 保留在
-    // pi-session-factory（① URGENT steer 注入的依赖，signal-router 直调不经链引擎 deps）。
-    abort: options?.agentGateway ? (otterId) => options.agentGateway!.abort(otterId) : undefined,
     healingRepo: repos.healingEvent,
     // 彻底切换：未读注入/hop 产出判定/self-yield 护栏数据源（entries + invokes）
     entryRepo: repos.entry,

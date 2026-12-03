@@ -380,6 +380,21 @@ async function finalizeYieldSideEffects(
   return registerMatterOnTaggedYield(ctx, params, resolvedIds, yieldResult.yieldEntry.id);
 }
 
+/** A committed yield cannot be retried just because a projection or auxiliary write failed. */
+async function publishYieldPresentation(
+  ctx: ToolContext,
+  params: Record<string, unknown>,
+  targets: string[],
+  result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
+  logger?: Logger,
+): Promise<string> {
+  const report = (error: unknown) => logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
+  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(ctx, params, targets, result).catch(report);
+  ctx.lastSpeakMessageId = undefined;
+  await emitYieldEvent(ctx, result, targets).catch(report);
+  return note ?? "";
+}
+
 /** PR 呈递三件套守卫（yield 复核拆出，控 execute 行数）：拒绝顶回返回 reject；
  *  零进展放行返回 graceNote（调用方附在交棒回执留声，不静默吞掉仍存缺口）。
  *  复核失败不阻断交棒（best-effort）。 */
@@ -440,7 +455,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
     parameters: restricted ? RESTRICTED_YIELD_PARAMETERS : FULL_YIELD_PARAMETERS,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
-    execute: async (_id: string, params: Record<string, unknown>) => {
+    execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
       // 消息非空校验（有 speak entry 才能交棒）+ PR 卡片闸事故 PR 呈递拍板主闸（拆出控复杂度）
       const msgError = await validateMessageHasContent(ctx);
       if (msgError) return errorResponse(msgError);
@@ -462,6 +477,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       const { resolvedIds, error } = validateAndResolve(recipients, active);
       if (error) return errorResponse(error);
 
+      if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未交棒。");
+      const publishCommit = ctx.onYieldCommitted;
       try {
         // 彻底切换：唯一路径——yield entry + invoke_end entry + invoke 置 completed。
         // speak entry 创建即 completed，无需完结动作。旧 startSpeaking 路径已删除。
@@ -473,9 +490,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
         });
 
-        const matterNote = restricted ? "" : await finalizeYieldSideEffects(ctx, params, resolvedIds, yieldResult);
-
-        await emitYieldEvent(ctx, yieldResult, resolvedIds);
+        publishCommit?.(yieldResult.yieldEntry.id);
+        const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, logger);
 
         return { ...textResponse(`[系统控制信号] 交棒成功，回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
       } catch (err) {

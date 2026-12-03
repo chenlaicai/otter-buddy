@@ -6,6 +6,7 @@
  * - TurnCallbacks 全部 invoke 化（completeMessage/failMessage/... 已删除）
  */
 
+import type { FailureReturn } from "@usecases/ports/yield-routing";
 import type { Logger } from "@usecases/ports/logger";
 import type { AgentMetricsPort } from "@usecases/ports/agent-metrics-port";
 import type { AgentStreamEvent } from "@usecases/ports/sdk-invoke-port";
@@ -102,6 +103,7 @@ export interface FirstDumbInfo {
 
 /** 发言轮结果（invokeId 主体，messageId 退役） */
 export interface TurnResult {
+  failureReturn?: FailureReturn;
   invokeId: string;
   tokenUsageDelta?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   duration: number;

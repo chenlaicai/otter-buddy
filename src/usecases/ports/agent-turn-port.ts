@@ -7,42 +7,49 @@
  * 旧 AgentInvokePort 的 invokeConversation 返回 { messageId, aggregatedTargets? }；
  * 本端口扩展为完整 TurnResult（含 duration、tokenUsage），与 orchestrator 对齐。
  */
+import type { FailureReturn, PublishCommittedYield } from "./yield-routing";
 import type { SSEEvent } from "@contract/sse/events";
 
 /** Agent 发言轮结果（彻底切换：invokeId 主体；messageId 为兼容别名=invokeId） */
 export interface AgentTurnResult {
   invokeId: string;
+  failureReturn?: FailureReturn;
   tokenUsageDelta?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   messageId: string;
   duration: number;
   tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
-  /** @deprecated turn 级并集，链引擎已改读行级 tsp，新代码禁止消费 */
+  /** @deprecated 仅旧调用者兼容，不参与调度。 */
   aggregatedTargets?: string[];
+}
+
+export interface InvokeConversationParams {
+  otterId: string;
+  conversationId: string;
+  userMessageContent: string;
+  senderId: string;
+  /** 持久化外部 entry 投影出的受限档；由调度链显式传递。 */
+  externalProfile?: "restricted";
+  /** 本链触发 entry id；写 invoke.triggerEntryId 供外部适配器精确收敛轮次。 */
+  triggerMessageId?: string;
+  onSSEEvent?: (event: SSEEvent) => void;
+  retryCount?: number;
+  /** Web 手动重试标识（metrics retry label 区分 manual/auto） */
+  manualRetry?: boolean;
+  /** 多模态：当前任务消息携带的图片（ImageContent；≤2 图由服务端硬限制把关） */
+  images?: Array<{ type: "image"; data: string; mimeType: string }>;
+  /** 本批未读消息的最大 sequence_num（启动成功后推进游标用）。
+   * port 声明补齐——实现方早已支持，缺声明让 recruiting 路径无法透传（游标不推进） */
+  batchMaxSeq?: number;
+  /** yield 派工的本次角色（reviewer 自动轮次采集） */
+  assignmentRole?: "reviewer";
+  onYieldCommitted?: PublishCommittedYield;
+  yieldEntryId?: string;
+  requiredExecutionMachineIds?: string[];
 }
 
 export interface AgentTurnPort {
   /** 执行一轮 Agent 对话 */
-  invokeConversation(params: {
-    otterId: string;
-    conversationId: string;
-    userMessageContent: string;
-    senderId: string;
-    /** 持久化外部 entry 投影出的受限档；由调度链显式传递。 */
-    externalProfile?: "restricted";
-    /** 本链触发 entry id；写 invoke.triggerEntryId 供外部适配器精确收敛轮次。 */
-    triggerMessageId?: string;
-    onSSEEvent?: (event: SSEEvent) => void;
-    retryCount?: number;
-    /** Web 手动重试标识（metrics retry label 区分 manual/auto） */
-    manualRetry?: boolean;
-    /** 多模态：当前任务消息携带的图片（ImageContent；≤2 图由服务端硬限制把关） */
-    images?: Array<{ type: "image"; data: string; mimeType: string }>;
-    /** 本批未读消息的最大 sequence_num（启动成功后推进游标用）。
-     * port 声明补齐——实现方早已支持，缺声明让 recruiting 路径无法透传（游标不推进） */
-    batchMaxSeq?: number;
-    /** yield 派工的本次角色（reviewer 自动轮次采集） */
-    assignmentRole?: "reviewer";
-  }): Promise<AgentTurnResult>;
+  invokeConversation(params: InvokeConversationParams): Promise<AgentTurnResult>;
 
   /** 中止 Agent 生成 */
   abort(otterId: string, messageId: string): void;

@@ -7,6 +7,7 @@
  * 该 re-export 仅为兼容保留；类型自有化缓到 pi-coding-agent 退役时收编（见 docs/designs/runtime-contract.md）。
  */
 
+import type { YieldCommitted } from "@usecases/ports/yield-routing";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -108,6 +109,7 @@ export interface InvokeOptions {
   requiredExecutionMachineIds?: string[];
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
+  onYieldCommitted?: YieldCommitted;
 }
 
 /** jsonl entries 读取门面（统一交接原料源——可选，mock 缺省时调用方降级） */

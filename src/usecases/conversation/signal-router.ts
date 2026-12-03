@@ -19,7 +19,7 @@ import type { EntryRepository } from "./entry-repository";
 import type { ConversationRepository } from "./conversation-repository";
 import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
-import type { DispatchChainEngine } from "./dispatch-chain-engine";
+import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
 import type { Logger } from "@usecases/ports/logger";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 import { USER_DISPLAY_NAME_KEY } from "@usecases/settings/settings-keys";
@@ -74,14 +74,7 @@ export async function resolveExternalConversationProfile(
 }
 
 /** invoke 函数签名（与 AgentInvoker.invokeConversation 对齐的最小面；装配处闭包捕获 agentInvoker） */
-export type SignalRouterInvokeFn = (params: {
-  otterId: string;
-  conversationId: string;
-  userMessageContent: string;
-  senderId: string;
-  externalProfile?: "restricted";
-  triggerMessageId?: string;
-}) => Promise<{ messageId: string; aggregatedTargets?: string[] }>;
+export type SignalRouterInvokeFn = InvokeFn;
 
 /** 彻底切换补漏：统一信号视图。
  *  数据源优先级：entries（user 信号，新真相源）→ messages（scheduler 内部系统信号，

@@ -243,15 +243,7 @@ export class ProcessInboundRecruit {
         throw err;
       }
     }
-    const invokeFn: InvokeFn = async ({ otterId, conversationId, userMessageContent, senderId, batchMaxSeq }) =>
-      this.agentInvokePort.invokeConversation({
-        otterId,
-        conversationId,
-        userMessageContent,
-        senderId,
-        // batchMaxSeq 透传（同款漏传修复——解构丢弃致游标不推进）
-        batchMaxSeq,
-      });
+    const invokeFn: InvokeFn = (params) => this.agentInvokePort.invokeConversation(params);
 
     await this.dispatchChainEngine.executeChain({
       conversationId,

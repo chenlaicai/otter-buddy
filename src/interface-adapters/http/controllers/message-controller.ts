@@ -408,18 +408,7 @@ export class MessageController {
       ...(images && { images }),
       invokeFn: async (params) => {
         for (const id of params.otterId ? [params.otterId] : []) allTargets.add(id);
-        return this.agentInvoker.invokeConversation({
-          otterId: params.otterId,
-          conversationId: params.conversationId,
-          userMessageContent: params.userMessageContent,
-          senderId: params.senderId,
-          ...(params.externalProfile && { externalProfile: params.externalProfile }),
-          ...(params.triggerMessageId && { triggerMessageId: params.triggerMessageId }),
-          ...(params.images && { images: params.images }),
-          // batchMaxSeq 透传（同 invoke-controller 修复——闭包重组漏传致游标不推进）
-          batchMaxSeq: params.batchMaxSeq,
-          assignmentRole: params.assignmentRole,
-        });
+        return this.agentInvoker.invokeConversation(params);
       },
     });
   }

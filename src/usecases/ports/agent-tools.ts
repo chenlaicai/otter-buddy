@@ -11,6 +11,7 @@
  * 语义（由 session 工厂消费/维护）。2026-11-09 已切 pi-durable：工厂侧适配已落
  * （durable-session），本 port 形态不再随 SDK 直接变化；完整边界见 docs/designs/runtime-contract.md。
  */
+import type { YieldCommitted } from "./yield-routing";
 import type { OtterToolClient } from "./otter-tool-client";
 import type { SignalEventRepository } from "@usecases/signal/signal-event-repository";
 import type { SignalRepository } from "@usecases/health/signal-repository";
@@ -125,6 +126,7 @@ export interface AgentTool {
  * invoke 间复用；普通 transcript 仍为 otter-global，工具副作用必须读取本轮 B。
  */
 export interface ToolContext {
+  onYieldCommitted?: YieldCommitted;
   client: OtterToolClient;
   otterId: string;
   conversationId: string;
@@ -223,7 +225,7 @@ export interface ToolContext {
    *  补 speak 即重新累计，两闸自洽）。 */
   speakBodiesThisTurn?: string[];
   /** 当前 invoke ID（invoke 级上下文）。合流：getter 化穿透寄存器 */
-  currentInvokeId?: string;
+  readonly currentInvokeId?: string;
   /** SSE 发射通道（工具层发 entry.yield 等事件用）。寄存器穿透 */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   /** 目标獭活跃性查询（halt_otter 打标前检查——不在执行中则拒绝打标，从入口杜绝孤儿指令）。

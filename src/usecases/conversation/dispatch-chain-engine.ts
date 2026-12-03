@@ -1,3 +1,4 @@
+import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield } from "@usecases/ports/yield-routing";
 import { stripHtmlCardsOnly } from "@entities/conversation/message-body-projection";
 import { projectAttachments } from "@entities/conversation/attachment-projection";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -23,33 +24,6 @@ import { scanStopWords } from "@usecases/signal/stop-word-scanner";
 import type { SenderType } from "@entities/conversation/entry";
 import { accumulateTokenUsage, emptyTokenUsage, totalTokenUsage, type TokenUsage } from "./token-usage";
 
-export interface ChainHopResult {
-  otterReply?: string;
-  nextTargets: string[];
-  /** 下一 hop 的本次派工角色（来源为派发方 invoke.metadata.yieldAssignmentRole） */
-  assignmentRoles?: Map<string, "reviewer">;
-  usageDeltas?: TokenUsage[];
-  /** 所有 fulfilled target 都有增量才为 true；rejected target 不纳入 telemetry 完整性。 */
-  usageTelemetryComplete?: boolean;
-  /** 护栏 steer 文案：进程级传递，下一 hop 前置注入（解决 session 已 dispose 无法 steer 的生命周期问题） */
-  steerText?: string;
-}
-
-/** ②（批次 2）：单目标 hop 产出判定——护栏决策单点化的载体。
- *  settle 记账（chainSource 回填）与路由（nextTargets）共享同一实例，两处不再各滤各的。 */
-export interface HopOutcome {
-  /** 彻底切换：行级取数 = invoke 行（含 talkingStonePassedTo 终值）；查库失败/degraded 时 null */
-  producedMsg: { id: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null;
-  /** 取数降级标记：账面补「出处降级」备注用 */
-  degraded: boolean;
-  /** 护栏门控后的下一跳目标（已滤 'user'；self 仅护栏放行时含）——记账与路由的唯一口径 */
-  allowedNext: string[];
-  /** 护栏 abort（≥5 拒入）：路由清空 nextTargets 终链，settle 不得回填 chainSource */
-  aborted: boolean;
-  /** 护栏 steer 警示文案（totalCount=3 生成，仅一次）——进程级传递到下一 hop 前置注入 */
-  steerText?: string;
-}
-
 /** 多模态：每轮真图上限（服务端硬限制，超出拒绝）。
  *  依据：SDK estImageChars 按图 1200 tokens 估算，实测 GLM 2048px 图 ≈5500 input tokens
  *  （差 4.6 倍），图片多时 compaction 触发严重偏晚。 */
@@ -74,6 +48,8 @@ export interface InvokeFnParams {
   triggerMessageId?: string;
   /** 本次 yield 派工角色；由链引擎逐 hop 显式传递 */
   assignmentRole?: "reviewer";
+  yieldEntryId?: string;
+  onYieldCommitted: PublishCommittedYield;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
 }
@@ -81,18 +57,83 @@ export interface InvokeFnParams {
 export interface InvokeFnResult {
   /** 委托 hop 的进程内结算标记；不落库、不路由，由持有者原链消费续轮。 */
   delegated?: boolean;
-  /** 契约（钉扎）：实为 invoke 行 id，非 speak 消息 id——产出判定
-   * （fetchProducedMessage 读行级 tsp）与 getSelfYieldDecisionEntries 的当前
-   *  invoke 边界子查询均以此为前提，改动任一侧需同步。 */
+  /** Persisted invoke ID. */
   messageId: string;
+  failureReturn?: FailureReturn;
   /** 本次 invoke 的四分量 token 增量，绝非 session 累计快照。 */
   tokenUsageDelta?: TokenUsage;
-  /** @deprecated 链引擎已改读行级 tsp（getMessageById 的 talkingStonePassedTo），
-   * 此字段为 turn 级并集（streaming 共栖污染源，），保留仅供观测/过渡期，新代码禁止消费。 */
+  /** @deprecated 仅旧调用者兼容，不参与调度。 */
   aggregatedTargets?: string[];
 }
 
 export type InvokeFn = (params: InvokeFnParams) => Promise<InvokeFnResult>;
+
+interface ChainInput {
+  conversationId: string;
+  userMessageContent: string;
+  senderId: string;
+  externalProfile?: "restricted";
+  initialTargets: string[];
+  invokeFn: InvokeFn;
+  images?: InvokeFnParams["images"];
+  triggerMessageId?: string;
+  triggerSenderType?: SenderType;
+  triggerSequenceNum?: number;
+  triggerSenderName?: string | null;
+  ledgerSource?: "chain" | "router" | "retry";
+  excludeMessageIds?: Set<string>;
+  requiredExecutionMachineIds?: string[];
+}
+
+interface ChainHop {
+  otterId: string;
+  depth: number;
+  yieldEntryId?: string;
+  assignmentRole?: "reviewer";
+  steerText?: string;
+  committedYield?: boolean;
+  yieldVerificationFailed?: boolean;
+  returningFailure?: boolean;
+}
+
+type ChainEvent =
+  | { type: "yield"; hop: ChainHop; entryId: string; invokeId: string }
+  | { type: "settled"; hop: ChainHop; result: PromiseSettledResult<InvokeFnResult> };
+
+/** The publisher only wakes the chain's own await continuation. An SDK callback must
+ * never start a hop in the inherited invoke epoch / reentrant lock scope. */
+class ChainInbox {
+  private readonly queue: ChainEvent[] = [];
+  private wake?: () => void;
+
+  push(event: ChainEvent): void {
+    this.queue.push(event);
+    this.wake?.();
+    this.wake = undefined;
+  }
+
+  async next(): Promise<ChainEvent> {
+    if (!this.queue.length) await new Promise<void>((resolve) => { this.wake = resolve; });
+    return this.queue.shift()!;
+  }
+}
+
+interface HopSettlement {
+  next?: ChainHop;
+  usage?: TokenUsage;
+  telemetryGap?: boolean;
+  wiringError?: MissingYieldPublisherError;
+}
+
+interface CommittedYieldRow {
+  id: string;
+  entryType?: string;
+  status?: string;
+  conversationId?: string;
+  invokeId?: string | null;
+  yieldTargets?: string[] | null;
+  metadata?: Record<string, unknown> | null;
+}
 
 /**
  * 发言链调度引擎。
@@ -123,19 +164,14 @@ export class DispatchChainEngine {
       metrics?: AgentMetricsPort;
       /** 搭档身份静态判定（未注入/未配置时降级动态推断） */
       partnerResolver?: PartnerResolver;
-      /** 梯度护栏：abort 回调（可选——不注入时 abort 降级为纯日志）。
-       *  ⚠️ 生产链路中 session 已在 finally 块 dispose，此回调恒为 no-op。
-       *  链停能力实际由 processHopResults 清空 nextTargets 实现。 */
-      abort?: (otterId: string) => void;
       /** 梯度护栏：healing 事件仓库（可选——不注入时 healing 留痕降级为纯日志）。 */
       healingRepo?: HealingEventRepository;
-      /** 彻底切换：entries/invoke 仓库（未读注入 + hop 产出判定数据源）。
-       *  未注入时（旧装配/测试桩）降级读 messages——生产装配必注入。 */
-      entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<{ id: string; createdAt?: string | null } | null> };
-      invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null> };
+      /** 生产装配必注入：未读上下文及已提交交棒的校验来源。 */
+      entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & { createdAt?: string | null }) | null> };
+      invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; conversationId?: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null> };
       /** 专用决定性记录读取：透明条目不消耗有限证据窗口；旧适配器降级通用读取。 */
       selfYieldEntryRepo?: {
-        getSelfYieldDecisionEntries(conversationId: string, otterId: string, currentInvokeId: string, limit: number): Promise<Array<{ id: string; entryType: string; senderId: string | null; invokeId: string | null; yieldTargets: string[] | null }>>;
+        getSelfYieldDecisionEntries(conversationId: string, otterId: string, beforeYieldEntryId: string, limit: number): Promise<Array<{ id: string; entryType: string; senderId: string | null; invokeId: string | null; yieldTargets: string[] | null }>>;
       };
       /** 链式派工的目标忙碌判定与同 session followUp 注入。
        *  factory 与 session 保持架构边界；旧测试/装配缺省时维持直接 invoke。 */
@@ -160,35 +196,7 @@ export class DispatchChainEngine {
    *
    * 整条链包在 trace scope 内（链级 traceId，所有 hop 共享）。
    */
-  async executeChain(
-    params: {
-      conversationId: string;
-      userMessageContent: string;
-      senderId: string;
-      externalProfile?: "restricted";
-      initialTargets: string[];
-      invokeFn: InvokeFn;
-      /** 多模态：当前任务消息携带的图片（≤2 张，超出在 controller 层已拒绝） */
-      images?: Array<{ type: "image"; data: string; mimeType: string }>;
-      /** 触发消息 ID（首 hop 记账）。缺省时跳过首 hop 记账（链路零变化）。
-       *  hop 2+ 记账用 yield 出处消息 ID，与此参数无关。 */
-      triggerMessageId?: string;
-      /** 触发消息来源（安全词扫描闸 + 证据锚点）。只对 user 来源扫描；
-       *  缺省/非 user 一律不扫描（漏报方向安全，退化纯 L1 prompt 检测）。 */
-      triggerSenderType?: SenderType;
-      /** 触发消息序列号（证据锚点 seq 位，机械透传） */
-      triggerSequenceNum?: number;
-      /** 触发发言人显示名（证据锚点来源细分提示——scheduler: 前缀判定；
-       *  缺省回退 senderId） */
-      triggerSenderName?: string | null;
-      /** 账面来源穿透（路由器点火的记账原点在路由器；不穿透则终态行恒标 'chain'，观察期标签失真）。 */
-      ledgerSource?: "chain" | "router" | "retry";
-      /** 恢复侧 steer 去重——已消化的 msg id 从未读注入剔除 */
-      excludeMessageIds?: Set<string>;
-      /** 恢复链原执行机集合；逐 hop 透传到工具闸。 */
-      requiredExecutionMachineIds?: string[];
-    },
-  ): Promise<{ otterReply?: string }> {
+  async executeChain(params: ChainInput): Promise<{ otterReply?: string }> {
     return runWithTrace({ traceId: newTraceId(), source: "chain" }, () => this.executeChainInner(params));
   }
 
@@ -219,87 +227,153 @@ export class DispatchChainEngine {
     }
   }
 
-  private async executeChainInner(
-    params: {
-      conversationId: string;
-      userMessageContent: string;
-      senderId: string;
-      externalProfile?: "restricted";
-      initialTargets: string[];
-      invokeFn: InvokeFn;
-      images?: Array<{ type: "image"; data: string; mimeType: string }>;
-      /** 触发消息 ID（首 hop 记账） */
-      triggerMessageId?: string;
-      /** 触发消息来源（安全词扫描闸） */
-      triggerSenderType?: SenderType;
-      /** 触发消息序列号（证据锚点 seq 位） */
-      triggerSequenceNum?: number;
-      /** 触发发言人显示名（证据锚点来源细分提示） */
-      triggerSenderName?: string | null;
-      /** 台账账面来源（穿透到首 hop 记账行，缺省 'chain'） */
-      ledgerSource?: "chain" | "router" | "retry";
-      /** 恢复侧 steer 去重 */
-      excludeMessageIds?: Set<string>; requiredExecutionMachineIds?: string[];
-    },
-  ): Promise<{ otterReply?: string }> {
-    const { conversationId, userMessageContent, senderId, externalProfile, initialTargets, invokeFn, images, triggerMessageId, triggerSenderType, triggerSequenceNum, triggerSenderName, ledgerSource, excludeMessageIds, requiredExecutionMachineIds } = params;
-    let targets = initialTargets;
-    let depth = 0;
-    let lastOtterReply: string | undefined;
-    // Why: 资源总量不能证明任务异常。只保留标量观测，不因 token、深度或回路形状终止业务链。
-    const observation = { tokens: emptyTokenUsage(), telemetryGap: false, telemetryGapEmitted: false };
-    /** hop 取源修复：target → 链上所有 yield 出处 messageId（链级生命周期）。
-     *  多源：A、B 同 hop 都 yield C 时 C 各记一条。原 bug：hop 局部 Map 出方法即丢，hop2+ 记账全跳过。 */
-    const chainSourceMessageIds = new Map<string, string[]>();
+  private async executeChainInner(params: ChainInput): Promise<{ otterReply?: string }> {
+    const { conversationId } = params;
+    const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(conversationId) ? "restricted" as const : undefined) };
+    const reminder = this.buildStopWordReminder(input);
+    const inbox = new ChainInbox();
+    const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({ otterId, depth: 1 }));
+    const running = new Set<string>();
+    const seen = new Set<string>();
+    const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as MissingYieldPublisherError | undefined };
 
-    // L2 安全词扫描——用户原始消息命中独立成词「停下」时
-    // 生成 reminder，附在每个 hop 的消息末尾（首 hop 原文扫描；不硬拦，LLM 语境确认）。
-    // 扫描失败不影响主流程（退化纯 L1 prompt 检测，与现状等价）。
-    const stopWordReminder = this.buildStopWordReminder({
-      userMessageContent,
-      senderId,
-      triggerMessageId,
-      triggerSenderType,
-      triggerSequenceNum,
-      triggerSenderName,
-    });
-
-    let pendingSteerText: string | undefined; // 护栏 steer 文案，从上一 hop 传递到下一 hop
-    let assignmentRoles = new Map<string, "reviewer">();
-
-    while (targets.length > 0) {
-      depth++;
-      const result = await this.executeOneHop({
-        conversationId, userMessageContent, senderId, externalProfile, targets, invokeFn, images, stopWordReminder, requiredExecutionMachineIds,
-        // triggerMessageId 透传所有 hop（原先仅首 hop）——后续 hop 反复以
-        // 同一 messageId 点火时，buildMessageWithContext 靠它识别已消费旧消息的重放并打「历史」标记；
-        // executeOneHop 内 excludeIds.add(triggerMessageId) 同步保证 hop≥2 不双份。
-        triggerMessageId,
-        ledgerSource,
-        chainSourceMessageIds,
-        assignmentRoles,
-        steerText: pendingSteerText, // 注入上一 hop 的 steer 文案
-        excludeMessageIds: depth === 1 ? excludeMessageIds : undefined, // 仅首 hop 去重
-      });
-      lastOtterReply = result.otterReply ?? lastOtterReply;
-      pendingSteerText = result.steerText; // 收集本 hop 的 steer 文案，传递到下一 hop
-      targets = result.nextTargets;
-      assignmentRoles = result.assignmentRoles ?? new Map();
-      for (const delta of result.usageDeltas ?? []) accumulateTokenUsage(observation.tokens, delta);
-      // usageTelemetryComplete=false 本身就完备刻画缺口（有 fulfilled 目标但缺 delta，
-      //  含单目标 hop 过滤后数组为空的情形）——旧写法加 ?.length 前置条件会漏掉单目标缺 delta 的 hop。
-      //  缺口告警/指标在检出点即时发（每链最多一次），诊断信息锚定缺口发生的位置而非链尾汇总。
-      if (result.usageTelemetryComplete === false) {
-        observation.telemetryGap = true;
-        if (!observation.telemetryGapEmitted) {
-          observation.telemetryGapEmitted = true;
-          this.emitTelemetryGapWarning(conversationId, depth, observation.tokens, targets);
-        }
+    while (pending.length || running.size) {
+      // Each target has one slot. In-chain returns stay pending without taking the SDK's
+      // external delegation slot or preventing other targets from starting.
+      for (const hop of this.takeRunnableHops(pending, running)) {
+        observation.depth = Math.max(observation.depth, hop.depth);
+        this.startHop(input, hop, reminder, inbox);
       }
+      const event = await inbox.next();
+      if (event.type === "yield") {
+        pending.push(...await this.routeCommittedYield(input, event, seen));
+        continue;
+      }
+      const { hop, result } = event;
+      running.delete(hop.otterId);
+      const settlement = await this.settleHop(input, hop, result);
+      if (settlement.next) pending.push(settlement.next);
+      this.observeSettlement(input, observation, settlement, pending);
     }
 
-    this.recordChainObservation(conversationId, depth, observation.tokens, observation.telemetryGap, targets);
-    return { otterReply: lastOtterReply };
+    const { depth, tokens, telemetryGap, wiringError } = observation;
+    this.recordChainObservation(conversationId, depth, tokens, telemetryGap, []);
+    if (wiringError) throw wiringError;
+    return { otterReply: undefined };
+  }
+
+  private observeSettlement(
+    input: ChainInput,
+    observation: { depth: number; tokens: Required<TokenUsage>; telemetryGap: boolean; wiringError?: MissingYieldPublisherError },
+    settlement: HopSettlement,
+    pending: ChainHop[],
+  ): void {
+    if (settlement.usage) accumulateTokenUsage(observation.tokens, settlement.usage);
+    observation.wiringError ??= settlement.wiringError;
+    if (!settlement.telemetryGap || observation.telemetryGap) return;
+    observation.telemetryGap = true;
+    this.emitTelemetryGapWarning(input.conversationId, observation.depth, observation.tokens, pending.map(item => item.otterId));
+  }
+
+  private takeRunnableHops(pending: ChainHop[], running: Set<string>): ChainHop[] {
+    const batch: ChainHop[] = [];
+    let blocked = 0;
+    for (const hop of pending) {
+      if (running.has(hop.otterId)) {
+        pending[blocked++] = hop;
+        continue;
+      }
+      running.add(hop.otterId);
+      batch.push(hop);
+    }
+    pending.length = blocked;
+    return batch;
+  }
+
+  private startHop(input: ChainInput, hop: ChainHop, reminder: string | null, inbox: ChainInbox): void {
+    let active = true;
+    const publish: PublishCommittedYield = (entryId, invokeId) => {
+      if (active) inbox.push({ type: "yield", hop, entryId, invokeId });
+    };
+    const settle = (result: PromiseSettledResult<InvokeFnResult>) => {
+      active = false;
+      inbox.push({ type: "settled", hop, result });
+    };
+    // Both promise outcomes go through the inbox; the chain cannot exit before settlement.
+    void this.invokeHop(input, hop, reminder, publish).then(
+      value => settle({ status: "fulfilled", value }),
+      (reason: unknown) => settle({ status: "rejected", reason }),
+    );
+  }
+
+  private async routeCommittedYield(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>): Promise<ChainHop[]> {
+    if (seen.has(event.entryId)) return [];
+    const { hop, entryId } = event;
+    const entry = await this.readCommittedYield(input.conversationId, event);
+    if (!entry) return [];
+    seen.add(entryId);
+    hop.committedYield = true; // Includes user; a later failure cannot take back a committed yield.
+    if (input.externalProfile) return [];
+    const targets = [...new Set(entry.yieldTargets)].filter(id => id !== "user");
+    const guard = targets.includes(hop.otterId)
+      ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
+      : { aborted: false };
+    return targets.filter(id => !guard.aborted || id !== hop.otterId).map(otterId => ({
+      otterId, depth: hop.depth + 1, yieldEntryId: entryId,
+      assignmentRole: entry.metadata?.assignmentRole === "reviewer" ? "reviewer" : undefined,
+      steerText: otterId === hop.otterId ? guard.steerText : undefined,
+    }));
+  }
+
+  private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {
+    const { entryId, invokeId, hop: { otterId } } = event;
+    try {
+      const [entry, owner] = await Promise.all([
+        this.deps.entryRepo?.getEntryById?.(entryId), this.deps.invokeRepo?.getInvokeById(invokeId),
+      ]);
+      if (owner && owner.id === invokeId && owner.conversationId === conversationId && owner.otterId === otterId && this.matchesCommittedYield(entry, event, conversationId)) return entry;
+      this.deps.logger.error("Committed yield ownership did not match its publishing hop", new Error("Invalid yield ownership"), { conversationId, otterId, entryId, invokeId });
+    } catch (error) {
+      event.hop.yieldVerificationFailed = true;
+      this.deps.logger.error("Committed yield lookup failed", error instanceof Error ? error : new Error(String(error)), { conversationId, otterId, entryId, invokeId });
+    }
+    return undefined;
+  }
+
+  private matchesCommittedYield(entry: CommittedYieldRow | null | undefined, event: Extract<ChainEvent, { type: "yield" }>, conversationId: string): entry is CommittedYieldRow {
+    return !!entry && entry.id === event.entryId && entry.entryType === "yield" && entry.status === "completed"
+      && entry.conversationId === conversationId && entry.invokeId === event.invokeId;
+  }
+
+  private async settleHop(input: ChainInput, hop: ChainHop, result: PromiseSettledResult<InvokeFnResult>): Promise<HopSettlement> {
+    if (result.status === "rejected") {
+      this.logRejectedTarget(result, hop.otterId, input.conversationId);
+      if (result.reason instanceof DelegationInFlightError) await this.notifyDelegationRejection(hop.otterId, input.conversationId);
+      return { wiringError: result.reason instanceof MissingYieldPublisherError ? result.reason : undefined };
+    }
+    if (result.value.delegated) return {};
+    const usage = result.value.tokenUsageDelta;
+    const canReturn = await this.canReturnFailure(input, hop, result.value);
+    return { usage, telemetryGap: !usage, next: canReturn ? { otterId: input.senderId, depth: hop.depth + 1, returningFailure: true } : undefined };
+  }
+
+  private async canReturnFailure(input: ChainInput, hop: ChainHop, value: InvokeFnResult): Promise<boolean> {
+    const { failureReturn } = value;
+    if (!failureReturn || failureReturn.invokeId !== value.messageId || hop.committedYield || hop.yieldVerificationFailed) return false;
+    if (hop.returningFailure || input.externalProfile || !this.isCandidateFailureRecipient(input)) return false;
+    try {
+      const participants = await this.deps.conversationRepo.getActiveParticipants(input.conversationId);
+      if (!participants.some(p => p.otterId === input.senderId)) return false;
+      return (await this.deps.queryOtter.getById(input.senderId))?.status === "active";
+    } catch (error) {
+      this.deps.logger.warn("Failure return could not verify its conversation participant", { conversationId: input.conversationId, error: String(error) });
+      return false;
+    }
+  }
+
+  private isCandidateFailureRecipient({ senderId, triggerSenderType }: ChainInput): boolean {
+    // A user message can carry an arbitrary sender string; it is not otter ownership.
+    return triggerSenderType !== "user" && !!senderId && senderId !== "user" && senderId !== "system" && !isExternalSenderId(senderId);
   }
 
   /** 链尾标量汇总（info）——深度/已知 token 总量/缺口标记/待派发目标，不判死 */
@@ -320,105 +394,24 @@ export class DispatchChainEngine {
     this.deps.logger.warn("发言链计量缺口：仅观测，不停止", { conversationId, depth, totalTokens: totalTokenUsage(tokens), tokenUsage: tokens, telemetryGap: true, pendingTargets });
   }
 
-  private async executeOneHop(params: {
-    conversationId: string;
-    userMessageContent: string;
-    senderId: string;
-    externalProfile?: "restricted";
-    targets: string[];
-    invokeFn: InvokeFn;
-    images?: Array<{ type: "image"; data: string; mimeType: string }>;
-    /** 「停下」等安全词 reminder（与链上下文同生命周期，随 params 传入） */
-    stopWordReminder?: string | null;
-    /** 触发消息 ID（仅首 hop 传入；hop 2+ 的记账用 yield 出处 messageId） */
-    triggerMessageId?: string;
-    /** 台账账面来源（穿透到记账行；缺省 'chain'——标签失真修复） */
-    ledgerSource?: "chain" | "router" | "retry";
-    /** hop 取源修复：链级 target → yield 出处列表（跨 hop 存活，修复局部 Map 回填即丢的 bug） */
-    chainSourceMessageIds?: Map<string, string[]>;
-    assignmentRoles?: Map<string, "reviewer">;
-    /** 护栏 steer 文案：从上一 hop 传递，前置注入到本 hop 消息上下文（解决 session 已 dispose 的生命周期问题） */
-    steerText?: string;
-    /** 恢复侧 steer 去重——已消化的 msg id 从未读注入剔除 */
-    excludeMessageIds?: Set<string>; requiredExecutionMachineIds?: string[];
-  }): Promise<ChainHopResult> {
-    const { conversationId, userMessageContent, senderId, externalProfile, targets, invokeFn, images, stopWordReminder, triggerMessageId, requiredExecutionMachineIds, ledgerSource: _ledgerSource, chainSourceMessageIds: _chainSourceMessageIds, assignmentRoles, steerText } = params;
+  private async invokeHop(input: ChainInput, hop: ChainHop, reminder: string | null, onYieldCommitted: PublishCommittedYield): Promise<InvokeFnResult> {
+    const { conversationId, senderId, userMessageContent, externalProfile, images, triggerMessageId, requiredExecutionMachineIds } = input;
+    const { otterId, assignmentRole, yieldEntryId, steerText } = hop;
     const roster = await this.buildRoster(conversationId, senderId);
-
-    // 触发消息去重——触发 entry 以 userMessageContent 形态追加发言流末尾，
-    // 从未读批剔除防双份（实测同一消息 269+257 字符双份）。幂等：triggerMessageId 若非 entry id
-    // （如 retry / resume 路径传的 invokeId）不会命中未读 entry 集合，自然不过滤。
-    const excludeIds = new Set(params.excludeMessageIds ?? []);
+    const excludeIds = new Set(hop.depth === 1 ? input.excludeMessageIds : undefined);
     if (triggerMessageId) excludeIds.add(triggerMessageId);
-
-    const promises = targets.map(async otterId => {
-      // 台账退役——起跑记账删除
-      const messageWithContext = await this.buildMessageWithContext(
-        conversationId, otterId, userMessageContent, senderId, roster, excludeIds.size > 0 ? excludeIds : undefined, triggerMessageId
-      );
-      // 护栏 steer 文案前置注入：位置在消息开头，靠近生成点，注意力权重最高。
-      // 解决 session 已 dispose 无法通过 session.steer 注入的生命周期问题。
-      let fullMessage = messageWithContext.message;
-      if (steerText) {
-        fullMessage = `${steerText}\n\n${fullMessage}`;
-        this.deps.logger.info('[self-yield-guard] steer 文案已注入下一 hop 消息', { otterId, steerTextPreview: steerText.substring(0, 100) });
-      }
-      // 安全词 reminder 附在消息末尾——链上每个 hop 都能看到，
-      // 防注意力稀释漏判（母方案）。位置在末尾：靠近生成点，注意力权重最高。
-      if (stopWordReminder) {
-        fullMessage += `\n\n${stopWordReminder}`;
-      }
-
-      // 受限外部消息绝不能借忙碌委托进入普通池 Session；必须继续走独立 restricted invoke。
-      const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, requiredExecutionMachineIds);
-      if (delegatedHop) return delegatedHop;
-
-      this.deps.logger.info('发言链调用', {
-        otterId,
-        messageLength: fullMessage.length,
-        messagePreview: fullMessage.substring(0, 200),
-        ...(images && { imageCount: images.length }),
-      });
-
-      return invokeFn({
-        otterId, conversationId,
-        userMessageContent: fullMessage,
-        senderId,
-        ...(externalProfile && { externalProfile }),
-        ...(images && { images }),
-        batchMaxSeq: messageWithContext.batchMaxSeq,
-        triggerMessageId,
-        assignmentRole: assignmentRoles?.get(otterId),
-        ...(requiredExecutionMachineIds && { requiredExecutionMachineIds }),
-      });
+    const context = await this.buildMessageWithContext(conversationId, otterId, userMessageContent, senderId, roster, excludeIds.size > 0 ? excludeIds : undefined, triggerMessageId);
+    let fullMessage = context.message;
+    if (steerText) fullMessage = `${steerText}\n\n${fullMessage}`;
+    if (reminder) fullMessage += `\n\n${reminder}`;
+    // Restricted input must never be delegated into the ordinary session pool.
+    const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, requiredExecutionMachineIds);
+    if (delegatedHop) return delegatedHop;
+    this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
+    return input.invokeFn({
+      otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
+      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds,
     });
-
-    const results = await Promise.allSettled(promises);
-    // 单飞行拒绝按目标粒度处理——不再整批 throw。
-    // 旧序（fastFailure find→throw）会把 per-hop 拒绝放大为 per-batch + per-chain abort：
-    // Promise.allSettled 已收齐的同批其他目标 fulfilled 结果（invoke 已真实执行、发言已落
-    // entries）被整体丢弃，resolveHopOutcomes/processHopResults 不执行，tsp 路由与 token
-    // 记账静默丢失；错误炸出 executeChain 在 message-controller 变成用户可见的「整轮调度失败」。
-    // 新语义对齐 定稿「新 hop 快速失败（人话）＋显式拒绝而非静默丢」：被拒目标走既有
-    // rejected 结果通道（logRejectedTarget + 不进 outcomes + 不 fallback 重投，单飞行
-    // 语义保留）+ 人话系统通知；兄弟目标照常 resolveHopOutcomes/processHopResults。
-    await this.notifyDelegationRejections(results, targets, conversationId);
-    // ②（批次 2）：护栏决策单点化——settle 记账与路由共享同一门控结果。
-    // 旧序：recordAttemptSettle（:314 filter 滤 self）先执行、processHopResults（:417 filter 滤 self）
-    // 后执行——两处各滤各的，自→自记账通道被 :314 无条件关死（顺序依赖）。
-    // 新序：resolveHopOutcomes 先一次完成「行级取数 + 护栏门控」，产 allowedNext per target；
-    // settle（chainSource 回填）与路由（nextTargets）消费同一结果，两处 filter 分叉在结构上不可能。
-    // 副产品：旧实现两处各查一次 getMessageById，合一后每 hop 少一次查库。
-    const outcomes = await this.resolveHopOutcomes(conversationId, targets, results);
-    // 保留：降级槽位（fetchProducedMessage 查库失败）补账面备注——
-    // 追加「出处降级」标记，只改 note 不改 status（反连接不变量完好）。槽位键 = 记账键。
-    // ②：degraded 随 resolveHopOutcomes 预判产出，此处批量收集（拆出控行数）。
-    // 台账退役——settle 记账和降级备注删除
-    try {
-      return await this.processHopResults(results, senderId, outcomes, conversationId, targets);
-    } finally {
-      // no-op
-    }
   }
 
   /** 忙碌目标转 SDK 队列；仅真实 queued 才返回 delegated 进程内结果。 */
@@ -440,107 +433,16 @@ export class DispatchChainEngine {
     return delegated ? { messageId: '', delegated: true } : null;
   }
 
-  /** 单飞行拒绝的人话系统通知——被拒目标
-   * 显式告知（对齐 「人话错误 + 不伪造事件流」口径），兄弟目标不受影响。
-   *  healing 落账已在 factory 单飞行拒绝点完成（recordLockDegradation），此处不重复。
-   *  通知失败不阻断链路（结果通道已承载拒绝，系统条目是增强可见性）。 */
-  private async notifyDelegationRejections(
-    results: PromiseSettledResult<InvokeFnResult>[],
-    targets: string[],
-    conversationId: string,
-  ): Promise<void> {
-    for (let i = 0; i < results.length; i++) {
-      const r = results[i];
-      if (r.status !== 'rejected' || !(r.reason instanceof DelegationInFlightError) || !targets[i]) continue;
-      const target = targets[i];
-      try {
-        await this.deps.systemEntryRepo?.createSystemEntry({
-          conversationId,
-          body: `目标海獭（${target}）已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。`,
-        });
-      } catch (err) {
-        this.deps.logger.warn('单飞行拒绝的系统通知写入失败（不阻断链路）', { conversationId, otterId: target, error: err instanceof Error ? err.message : String(err) });
-      }
+  private async notifyDelegationRejection(otterId: string, conversationId: string): Promise<void> {
+    try {
+      await this.deps.systemEntryRepo?.createSystemEntry({
+        conversationId,
+        body: `目标海獭（${otterId}）已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。`,
+      });
+    } catch (error) {
+      this.deps.logger.warn('单飞行拒绝的系统通知写入失败（不阻断链路）', { conversationId, otterId, error: String(error) });
     }
   }
-
-  /** ②：降级槽位批量收集（自 executeOneHop 拆出，控 max-lines/complexity）。
-   * 语义不变：fetchProducedMessage 查库失败的目标 → 账面补「出处降级」备注。 */
-  private collectDegradedSlots(outcomes: Map<number, HopOutcome>, targets: string[]): Array<{ target: string }> {
-    const slots: Array<{ target: string }> = [];
-    for (const [i, oc] of outcomes) {
-      if (oc.degraded && targets[i]) slots.push({ target: targets[i] });
-    }
-    return slots;
-  }
-
-  /** ②：降级槽位补账面备注（自 executeOneHop 的 finally 拆出，控 max-lines）。
-   * dispatchAttemptRepo 退役——appendNote 已废弃，方法保留为空壳。 */
-  private appendDegradedNotes(
-    _degradedSlots: Array<{ target: string }>,
-    _triggerMessageId: string | undefined,
-    _chainSourceMessageIds: Map<string, string[]> | undefined,
-  ): void {
-    // dispatchAttemptRepo 退役——appendNote 已废弃
-  }
-
-  /** ②（批次 2）：护栏决策单点化——本 hop 全部 fulfilled 目标的产出判定。
- *  一次完成「行级取数（fetchProducedMessage）+ 护栏门控（checkSelfYieldGuardrail）」，
- *  产出 per-target 的 allowedNext（已滤 'user'；self 仅护栏放行时含）。
- *  消费方：recordAttemptSettle（chainSource 回填）与 processHopResults（nextTargets）——
- *  记账与路由共享同一结果，旧版两处独立 filter（:314/:417 各滤 self）的顺序依赖在结构上消灭。
- * 保留：行级取数不变式（读产出消息自身 talkingStonePassedTo 终值，不读 turn 级并集）。
- *  查库/护栏异常降级（无出处不路由 + degraded 备注账面），不阻断链路（硬约束 1 同款纪律）。 */
-  private async resolveHopOutcomes(
-    conversationId: string,
-    targets: string[],
-    results: PromiseSettledResult<InvokeFnResult>[],
-  ): Promise<Map<number, HopOutcome>> {
-    const outcomes = new Map<number, HopOutcome>();
-    for (let i = 0; i < results.length; i++) {
-      const r = results[i]!;
-      const target = targets[i];
-      if (r.status !== "fulfilled" || !target || r.value.delegated) continue; // rejected/delegated 无本 hop 产出可判，不进 outcomes
-      const [producedMsg, degraded] = await this.fetchProducedMessage(r.value.messageId, conversationId);
-      const tsp = producedMsg?.talkingStonePassedTo ?? [];
-      // ②：护栏门控（取代旧「静默滤 self → 链终止」）——门控分支下沉
-      // checkSelfYieldGuardrail / filterChainTargets（各分支独立计复杂度，拆后均 < 12）。
-      // self-yield = 任务锚点入箱（「任务未完，下轮继续」），消化路径唯一 = 本门控的链续跑。
-      const guard = this.isSelfYield(target, conversationId, tsp)
-        ? await this.checkSelfYieldGuardrail(conversationId, target, r.value.messageId)
-        : { aborted: false as const, steerText: undefined };
-      const allowedNext = guard.aborted ? [] : this.filterChainTargets(tsp);
-      outcomes.set(i, { producedMsg, degraded, allowedNext, aborted: guard.aborted, ...(guard.steerText ? { steerText: guard.steerText } : {}) });
-    }
-    return outcomes;
-  }
-
-  /** ②：链调度目标过滤——'user' 恒滤（人类不参与链调度）。
-   *  self 不滤（护栏门控在 resolveHopOutcomes 的 guard 分支已处理）；旧版「滤 senderId」
-   * 禁令见 processHopResults 的 注释（scheduler 回属主交棒是设计内，不得误伤）。 */
-  private filterChainTargets(tsp: string[]): string[] {
-    const out: string[] = [];
-    for (const id of tsp) {
-      if (id !== "user") out.push(id);
-    }
-    return out;
-  }
-
-  /** ②：self-yield 判据单点——产出消息的行级 tsp 含
-   *  hop 目标自身 = 自指 yield（任务锚点入箱）。护栏门控唯一入口判据（① URGENT 注入
-   *  的类似判据后续复用此处出处），conversationId 缺失（理论降级路径）时不判 self。 */
-  private isSelfYield(target: string | undefined, conversationId: string | undefined, tsp: string[]): boolean {
-    return !!(target && conversationId && tsp.includes(target));
-  }
-
-  /** 起跑记账——退役（dispatchAttemptRepo 已退役） */
-
-  /** settle 记账——退役（dispatchAttemptRepo 已退役） */
-
-  /** settle 记账——终态回写 + 产出消息追加进链级出处列表（hop 记账取源）。
-   * 出处回填改读行级 tsp（aggregatedTargets turn 级并集是共栖污染源，
-   *  chainSource[自己]=自己消息 → 自链循环）。行级事实依据：completeMessage 先落库后关 turn，
-  /** settle 记账——退役（dispatchAttemptRepo 已退役） */
 
   /** rejected 结果日志（自 processHopResults 拆出控复杂度） */
   private logRejectedTarget(
@@ -561,92 +463,28 @@ export class DispatchChainEngine {
     });
   }
 
-  /** ②：turn 共栖污染 warn 判定（自 recordAttemptSettle 拆出，控 max-statements）。
-   * 语义保留：行级出处为空（且非护栏拒入——tsp 本就无目标）但聚合目标非空
-   *  → turn 级并集污染被行级化拦截，warn 观测。 */
-  private warnIfCoexistPollution(
-    outcome: HopOutcome,
-    value: InvokeFnResult,
-    conversationId: string,
-    produced: string,
-  ): void {
-    if (outcome.allowedNext.length > 0) return;
-    const aggregatedNonUser = (value.aggregatedTargets?.filter(id => id !== "user").length ?? 0) > 0;
-    const tspNonUser = (outcome.producedMsg?.talkingStonePassedTo ?? []).filter(id => id !== "user").length > 0;
-    if (aggregatedNonUser && !tspNonUser) {
-      this.deps.logger.warn('[signal-ledger] 行级出处为空但聚合目标非空（turn 共栖污染被行级化拦截）', { conv: conversationId, msg: produced, aggregated: value.aggregatedTargets });
-    }
-  }
-
-  /** 链级出处追加 + 截尾观测。
-   *  多源追加不去重（A、B 都 yield C 时 C 名下两条触发消息各记一次）；
-   *  同目标重复 yield 只留最新产出（去重 + 截尾防膨胀）。截尾丢弃更早记账源时
-   *  warn（极端多源下被丢源将永远缺失消费义务销账，假 pending 风险）。
-   * 截尾上限 8→16——用例支撑：单目标在途
-   *  消费义务 = 并行 fan-in 上限（@提及多选，实际规模 <16）∨ 并行 invoke 池深度
-   *  ∨ scheduler 群发点名数，三者取最大；16 倍于当前观测到的最大 fan-in，且仍能
-   *  防无界膨胀（恶意超长 yield 链按最新 16 源保留，更早的已有 hop 记账自然消亡）。 */
-  private appendChainSource(
-    chainSourceMessageIds: Map<string, string[]>,
-    next: string,
-    produced: string,
-    conversationId: string,
-  ): void {
-    const list = (chainSourceMessageIds.get(next) ?? []).filter(id => id !== produced);
-    list.push(produced);
-    const trimmed = list.slice(-16);
-    if (trimmed.length < list.length) {
-      this.deps.logger.warn('[signal-ledger] 链级出处列表截尾，丢弃更早记账源', { conv: conversationId, next, kept: trimmed.length, dropped: list.length - trimmed.length });
-    }
-    chainSourceMessageIds.set(next, trimmed);
-  }
-
-  /** 读产出消息行级数据（otterReply 提取 + 行级出处共用的查库点）。
-   *  查库失败降级为 null（无出处不路由、无回复），不阻断链路（硬约束 1 同款纪律）；
-   *  Promise.resolve 包装使 mock 返回 undefined 等非 Promise 值时仍安全。
-   * 返回 [data, degraded]——degraded 时账面补降级备注。 */
-  private async fetchProducedMessage(
-    invokeId: string,
-    conversationId?: string,
-  ): Promise<[{ id: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null } | null, boolean]> {
-    // 彻底切换：产出判定读 invokes 行（messages 停写后旧数据源只见历史）
-    if (!this.deps.invokeRepo) return [null, true];
-    try {
-      const data = await Promise.resolve(this.deps.invokeRepo.getInvokeById(invokeId));
-      return [data, false];
-    } catch (e) {
-      this.deps.logger.warn('行级出处查库失败，降级为无出处（不阻断链路）', { conversationId, invokeId, error: e instanceof Error ? e.message : String(e) });
-      return [null, true];
-    }
-  }
-
   // 梯度护栏阈值
   private static readonly SELF_YIELD_STEER_THRESHOLD = 3;
   private static readonly SELF_YIELD_ABORT_THRESHOLD = 5;
   /** 旧适配器的通用读取降级；生产 SQLite 只取 4 条决定性 user/yield，不受透明噪声影响。 */
   private static readonly SELF_YIELD_SCAN_LIMIT = 100;
 
-  /** 梯度护栏：从消息表倒序数连续 self-yield。
-   *  给定 otterId + conversationId + currentMessageId，从当前消息之前倒序扫描，遇介入即停。
-   *  介入三类：①该獭自己的 to≠self yield ②user 消息 ③外部(sender≠该獭) tsp 含该獭的信号消息。
-   *  不相关消息(非指向该獭的 system 消息等)透明——跳过不重置。
-   * 真相源=entry/invoke 表，重启不归零；同会话计数(跨会话留)。
-   *  生产查询只读取决定性 user/yield，透明条目不会挤掉既有证据。 */
-  private async countConsecutiveSelfYields(conversationId: string, otterId: string, currentInvokeId: string): Promise<number> {
-    // 判定口径保持：从当前 invoke 之前倒序扫描，遇介入即停。
-    // 介入三类：①该獭自己的 to≠self yield ②user entry ③外部 invoke（otter≠该獭）的 tsp 含该獭。
+  /** Count decision records strictly before this yield, including queued successors
+   * of the same invoke. User turns and relevant outside handoffs reset the streak. */
+  private async countConsecutiveSelfYields(conversationId: string, otterId: string, beforeYieldEntryId: string): Promise<number> {
     try {
       const recent = this.deps.selfYieldEntryRepo
-        ? await this.deps.selfYieldEntryRepo.getSelfYieldDecisionEntries(conversationId, otterId, currentInvokeId, DispatchChainEngine.SELF_YIELD_ABORT_THRESHOLD - 1)
+        ? await this.deps.selfYieldEntryRepo.getSelfYieldDecisionEntries(conversationId, otterId, beforeYieldEntryId, DispatchChainEngine.SELF_YIELD_ABORT_THRESHOLD - 1)
         : await this.deps.entryRepo?.getEntries(conversationId, { limit: DispatchChainEngine.SELF_YIELD_SCAN_LIMIT });
       if (!recent) return 0;
-      // getEntries 返回 DESC（最新在前）；跳过当前 invoke 自己的条目再倒序数
+      // The dedicated reader has already cut the sequence window; the generic adapter
+      // must locate this yield, not skip the entire invoke (successors share its ID).
+      let passedCurrent = Boolean(this.deps.selfYieldEntryRepo);
       let count = 0;
-      let passedCurrent = false;
       for (const e of recent) {
         if (!passedCurrent) {
-          if (e.invokeId === currentInvokeId || e.id === currentInvokeId) continue;
-          passedCurrent = true; // 首个非当前 invoke 的条目开始计数窗口
+          passedCurrent = e.id === beforeYieldEntryId;
+          continue;
         }
         const verdict = await this.classifyEntryForSelfYield(e, otterId);
         if (verdict === "intervene") break;
@@ -687,20 +525,18 @@ export class DispatchChainEngine {
     return invoke?.otterId === otterId;
   }
 
-  /** 梯度护栏：自 yield 检查 + 梯度响应。
-   *  检出 processHopResults 中产出消息的 tsp 含 hop 自身目标(= self-yield)时，计数并响应。
-   *  返回 { aborted: true } 时 processHopResults 应清空 nextTargets 终链。
-   *  返回 { steerText } 时由调用方进程级传递到下一 hop 前置注入（解决 session 已 dispose 的生命周期问题）。 */
+  /** Stops a self continuation without preempting admitted SDK work. */
   private async checkSelfYieldGuardrail(
     conversationId: string,
     otterId: string,
-    currentMessageId: string,
+    yieldEntryId: string,
+    invokeId: string,
   ): Promise<{ aborted: boolean; steerText?: string }> {
-    const count = await this.countConsecutiveSelfYields(conversationId, otterId, currentMessageId);
-    // 修复：before=currentMessageId 排除当前消息，count = 前序 self-yield 数，
+    const count = await this.countConsecutiveSelfYields(conversationId, otterId, yieldEntryId);
+    // 修复：before=yieldEntryId 排除当前消息，count = 前序 self-yield 数，
     // +1 计入当前 hop（当前消息已在 invoke 返回前落库，但 before 参数将其排除在扫描之外）
     const totalCount = count + 1;
-    this.deps.logger.info('[self-yield-guard] 计数结果', { conversationId, otterId, messageId: currentMessageId, previousCount: count, totalCount });
+    this.deps.logger.info('[self-yield-guard] 计数结果', { conversationId, otterId, messageId: yieldEntryId, previousCount: count, totalCount });
     if (totalCount < DispatchChainEngine.SELF_YIELD_STEER_THRESHOLD) return { aborted: false };
 
     if (totalCount === DispatchChainEngine.SELF_YIELD_STEER_THRESHOLD) {
@@ -712,19 +548,19 @@ export class DispatchChainEngine {
 
     if (totalCount >= DispatchChainEngine.SELF_YIELD_ABORT_THRESHOLD) {
       // 第 5 次：abort + healing 留痕
-      this.deps.logger.warn('[self-yield-guard] 达到 abort 阈值，强制中断链', { otterId, totalCount, conversationId });
+      this.deps.logger.warn('[self-yield-guard] 达到 abort 阈值，阻止本次自续', { otterId, totalCount, conversationId });
       // healing 留痕
       try {
         await this.deps.healingRepo?.create({
           id: randomUUID(),
-          messageId: currentMessageId,
+          messageId: invokeId,
           conversationId,
           otterId,
           errorType: "other",
           severity: "medium",
           description: `#530 self-yield guardrail: 连续 ${totalCount} 次 self-yield 触发 abort（链停非惩罚，可被外部重新 invoke）`,
           suggestion: "检查 otter 是否陷入自 yield 循环；任务确实较长时建议拆分或交棒",
-          context: { layer: "chain-engine", selfYieldCount: totalCount },
+          context: { layer: "chain-engine", selfYieldCount: totalCount, yieldEntryId },
           status: "open",
           resolution: null,
           createdAt: new Date().toISOString(),
@@ -733,88 +569,14 @@ export class DispatchChainEngine {
       } catch (e) {
         this.deps.logger.warn('[self-yield-guard] healing 事件写入失败（不阻断 abort）', { otterId, error: e instanceof Error ? e.message : String(e) });
       }
-      // abort 链
-      try {
-        this.deps.abort?.(otterId);
-      } catch (e) {
-        this.deps.logger.warn('[self-yield-guard] abort 调用异常', { otterId, error: e instanceof Error ? e.message : String(e) });
-      }
+      // Do not abort the live sender: it still owns already admitted work. Suppress
+      // the self-continuation instead; independent committed recipients keep their routes.
       return { aborted: true };
     }
 
     // 4 次：只日志，不 steer（steer 只在 3 次时触发一次）
     this.deps.logger.info('[self-yield-guard] 连续 self-yield 介于 steer 和 abort 之间', { otterId, totalCount });
     return { aborted: false };
-  }
-
-  // ②：complexity 抑制随旧版自指守卫/护栏挂载逻辑投递 outcomes 而退役——现仅消费预判结果
-  private async processHopResults(
-    results: PromiseSettledResult<InvokeFnResult>[],
-    senderId: string,
-    /** ②（批次 2）：护栏门控后的产出判定（resolveHopOutcomes 预算）——
- *    本方法降为纯消费：otterReply 提取 + nextTargets 汇总 + abort/steer 聚合，不再自取数/自滤。 */
-    outcomes: Map<number, HopOutcome>,
-    conversationId?: string,
-    targets?: string[],
-  ): Promise<ChainHopResult> {
-    const nextTargets = new Set<string>();
-    const assignmentRoles = new Map<string, "reviewer">();
-    let shouldAbort = false;
-    let steerText: string | undefined; // 护栏 steer 文案，进程级传递到下一 hop
-    const usageDeltas: Array<TokenUsage | undefined> = [];
-    // 资源计量先遍历全部 settled 结果，与下方路由 abort 解耦；并发目标即使终链也已真实消耗。
-    for (const result of results) {
-      if (result.status === "fulfilled" && !result.value.delegated) usageDeltas.push(result.value.tokenUsageDelta);
-    }
-
-    for (let i = 0; i < results.length; i++) {
-      const r = results[i];
-      if (r.status !== "fulfilled") {
-        this.logRejectedTarget(r, targets?.[i], conversationId);
-        continue;
-      }
-
-      const outcome = outcomes.get(i);
-      if (!outcome) continue; // resolveHopOutcomes 跳过（无 target 等降级）——无产出可路由
-      const { allowedNext, aborted, steerText: hopSteerText } = outcome;
-      // 彻底切换：otterReply/producedMsg 从 invoke 行不可得（内容在 speak entries）——
-      // 回复预览已无消费方依赖 segments；otterReply 字段退役
-
-      // ②（批次 2）：旧版「自指守卫（行级 tsp 不含 sender 自己，滤 self → 链终止）」
-      // 的领域不变量随 ② 合法化退役——self-yield 不再滤除，由 resolveHopOutcomes 护栏门控
-      // （<5 放行进 nextTargets = 链续跑即消化；≥5 拒入 + abort + healing，③ 梯度护栏）接管。
-      // 任一目标 abort 即终链（abort 后立即退出循环，不处理后续 targets）。
-      if (aborted) {
-        shouldAbort = true;
-        break;
-      }
-      if (hopSteerText) {
-        steerText = hopSteerText; // 收集 steer 文案，传递到下一 hop 注入
-      }
-      allowedNext.forEach(id => {
-        nextTargets.add(id);
-        if (outcome.producedMsg?.metadata?.yieldAssignmentRole === "reviewer") assignmentRoles.set(id, "reviewer");
-      });
-    }
-
-    /** 只滤 'user'——人类不参与链调度（web 路径 senderId 恒为 'user'，等价回声，照旧滤除）。
-     *  禁止再滤 senderId：scheduler 路径（AgentDispatchService / SchedulerService / resume）的 sender
-     *  是任务属主 otter，小獭 yield 回属主是设计内交棒，被滤掉即行动权悬空（石砧 8-26 实证：链在
-     *  yield 大獭后正常结束，大獭永不唤醒，需用户手动接棒）。
-     * ②：'user' 过滤已在 resolveHopOutcomes → filterChainTargets
-     *  单点执行（allowedNext 入队前），此处不再重复 filter（每目标已过一遍，再滤是冗余动作）；
-     *  self 目标不滤——护栏放行即链续跑（合法消化路径），allowedNext 已含门控结果。 */
-    // 梯度护栏：abort 后清空 nextTargets 终链（链停非惩罚，可被外部重新 invoke）
-    // 全 rejected hop（无任何 fulfilled 目标）不是计量缺口——
-    // usageDeltas.length=0 在该场景语义是「无 fulfilled 可计量」，非「fulfilled 但缺报」
-    const hasFulfilled = results.some(r => r.status === "fulfilled" && !r.value.delegated);
-    return {
-      nextTargets: shouldAbort ? [] : [...nextTargets],
-      assignmentRoles,
-      steerText, // 进程级传递，下一 hop 前置注入
-      usageDeltas: usageDeltas.filter((usage): usage is TokenUsage => usage !== undefined),
-      usageTelemetryComplete: !hasFulfilled || usageDeltas.every(usage => usage !== undefined),
-    };
   }
 
   /**

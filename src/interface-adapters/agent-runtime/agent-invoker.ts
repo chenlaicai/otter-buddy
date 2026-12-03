@@ -10,6 +10,7 @@
  * - invoker 负责：SDK 调用、SSE 事件映射、消息生命周期、上下文构建
  */
 
+import { MissingYieldPublisherError, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
 import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries } from "@frameworks/agent/session-slicer";
 import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
@@ -166,7 +167,7 @@ import type { TurnInput, TurnResult, AttemptDriver, TurnCallbacks, InvokeResultS
 import type { ModelInfo, ModelPoolLike } from "@usecases/ports/model-pool-like";
 import { buildContentFilterRetryMsg, buildContentFilterTerminalMsg } from "@usecases/conversation/agent-turn-orchestrator/content-filter-error";
 import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
-import type { AgentTurnPort, AgentTurnResult } from "@usecases/ports/agent-turn-port";
+import type { AgentTurnPort, AgentTurnResult, InvokeConversationParams } from "@usecases/ports/agent-turn-port";
 import type { AgentDispatchService } from "@usecases/conversation/agent-dispatch-service";
 import { externalTokenBudgetExceeded, shanghaiDayRange } from "@usecases/conversation/external-token-budget";
 
@@ -309,27 +310,11 @@ export class AgentInvoker implements AgentTurnPort {
    * trace 兜底——已有链级 trace（DispatchChainEngine 注入）则直接执行；
    * 直连路径（scheduler/手动重试）生成新 traceId 并标记 source="direct"。
    */
-  async invokeConversation(params: {
-    otterId: string;
-    conversationId: string;
-    userMessageContent: string;
-    senderId: string;
-    /** 来自持久化触发 entry.source 的安全档；senderId 前缀不是激活凭据。 */
-    externalProfile?: 'restricted';
-    onSSEEvent?: (event: SSEEvent) => void;
-    retryCount?: number;
-    /** Web 手动重试标识（retry label 区分 manual/auto） */
-    manualRetry?: boolean;
-    /** 多模态：当前任务消息携带的图片（≤2 张，dispatch-chain 透传） */
-    images?: Array<{ type: "image"; data: string; mimeType: string }>;
-    /** 本批未读消息的最大 sequence_num（启动成功后推进游标用） */
-    batchMaxSeq?: number;
-    /** 链触发 entry id（写 invokes.trigger_entry_id + metadata.traceId 同源） */
-    triggerMessageId?: string;
-    assignmentRole?: "reviewer";
-    /** 恢复链已有动作的原执行机；仅恢复服务注入。 */
-    requiredExecutionMachineIds?: string[];
-  }): Promise<AgentTurnResult> {
+  async invokeConversation(params: InvokeConversationParams): Promise<AgentTurnResult> {
+    // A chain wrapper that drops the publisher must fail before creating an invoke.
+    if (getTraceContext().source === "chain" && !params.onYieldCommitted) {
+      throw new MissingYieldPublisherError();
+    }
     // 牌局中对话侧防护：入座獺不进 LLM 推理（局中水位换世会打穿牌局上下文）——
     // 自动应答「打牌中」。判据 = RoomService.isSeated 精确谓词（非通用 isRunning——定时任务里的
     // 獺不误伤，大獭 10/16 裁决）。安全词例外：消息命中「停下」→ 放行走 LLM（L2 急停不能被牌局
@@ -435,22 +420,7 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   // eslint-disable-next-line max-lines-per-function, max-statements, complexity -- 双路径迁移期；轮边界水位触发器 +3 语句（时机权回收应用层）；+invoke.start 身份透传 1 分支；水位写回 +2 语句（max-statements 覆盖已与 main 对齐）
-  private async invokeConversationInner(params: {
-    otterId: string;
-    conversationId: string;
-    userMessageContent: string;
-    senderId: string;
-    externalProfile?: 'restricted';
-    onSSEEvent?: (event: SSEEvent) => void;
-    retryCount?: number;
-    manualRetry?: boolean;
-    images?: Array<{ type: "image"; data: string; mimeType: string }>;
-    batchMaxSeq?: number;
-    triggerMessageId?: string;
-    assignmentRole?: "reviewer";
-    /** 恢复链已有动作的原执行机；仅恢复服务注入。 */
-    requiredExecutionMachineIds?: string[];
-  }): Promise<AgentTurnResult> {
+  private async invokeConversationInner(params: InvokeConversationParams): Promise<AgentTurnResult> {
     const { otterId, conversationId, userMessageContent, onSSEEvent, retryCount = 0, images, batchMaxSeq, triggerMessageId, externalProfile: requestedProfile } = params;
     // （口径①）：对话级档位高于消息级——外部接入对话（kind=external）的
     // 任何 invoke 一律 restricted，不得被单条消息的 source（如搭档从 web UI 发言的 web 档）抬升。
@@ -463,12 +433,7 @@ export class AgentInvoker implements AgentTurnPort {
     if (externalProfile) await this.assertExternalTokenBudget(conversationId);
     const startTime = Date.now();
 
-    // 统一事件推送：优先用 onSSEEvent 覆盖（测试），默认走 broadcastEvent
-    const emitEvent = onSSEEvent ?? ((event: SSEEvent): void => {
-      if (this.messageBroadcaster) {
-        this.messageBroadcaster.broadcastEvent(conversationId, event);
-      }
-    });
+    const emitEvent = this.createPresentationEmitter(conversationId, onSSEEvent);
 
     // 记录 Agent 调用开始日志
     this.logger.info('Agent invocation started', {
@@ -575,11 +540,13 @@ export class AgentInvoker implements AgentTurnPort {
       triggerEntryId: triggerMessageId ?? undefined,
       metadata: {
         ...buildInvokeCreationMetadata(params.assignmentRole),
+        ...(params.yieldEntryId && { yieldEntryId: params.yieldEntryId }),
         ...(externalProfile ? { externalProfile } : {}),
         ...(params.requiredExecutionMachineIds?.length ? { requiredExecutionMachineIds: params.requiredExecutionMachineIds } : {}),
       },
     });
     const currentInvokeId = invoke.id;
+    const publish = params.onYieldCommitted;
     const resolvedOtterName = resolveSpeakerName("otter", otterId, otter?.name) ?? otterId;
     // SSE: invoke.start（triggerEntryId = invoke_start entry id——时间线居中条目与 invoke 关联）
     // otter 实体在手则透传出生色（闭包透传，零额外查询；otter 为 null（已解散等）时缺省，前端展示回退）
@@ -594,7 +561,9 @@ export class AgentInvoker implements AgentTurnPort {
       let pendingSelfRestart: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined;
 
       // 创建 AttemptDriver 和 TurnCallbacks
-      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds });
+      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds,
+        onYieldCommitted: publish && ((entryId) => publish(entryId, currentInvokeId)),
+      });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
 
@@ -656,6 +625,18 @@ export class AgentInvoker implements AgentTurnPort {
     });
   }
 
+  private createPresentationEmitter(conversationId: string, onSSEEvent?: (event: SSEEvent) => void): (event: SSEEvent) => void {
+    // Broken subscribers must not prevent a committed recipient from reaching its SDK invoke.
+    return (event) => {
+      try {
+        if (onSSEEvent) onSSEEvent(event);
+        else this.messageBroadcaster?.broadcastEvent(conversationId, event);
+      } catch (error) {
+        this.logger.warn("[invoke] presentation event failed", { conversationId, event: event.event, error: String(error) });
+      }
+    };
+  }
+
   private withAdditionalDelta(result: AgentTurnResult, delta: AgentTurnResult["tokenUsageDelta"]): AgentTurnResult {
     result.tokenUsageDelta = addTokenUsage(delta, result.tokenUsageDelta);
     return result;
@@ -667,7 +648,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[] },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; onYieldCommitted?: YieldCommitted },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -688,6 +669,7 @@ export class AgentInvoker implements AgentTurnPort {
           externalProfile: opts.externalProfile,
           requiredExecutionMachineIds: opts.requiredExecutionMachineIds,
           emitEvent,
+          onYieldCommitted: opts.onYieldCommitted,
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,
           onEvent: (e: AgentStreamEvent) => this.handleStreamEvent(e, input, otterId, emitEvent, opts, toolStarts, countBox, onEvent, conversationId),

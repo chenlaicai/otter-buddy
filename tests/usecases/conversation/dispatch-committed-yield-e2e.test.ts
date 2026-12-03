@@ -1,0 +1,368 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { createTestExecutionMachineRegistry } from "../../helpers/execution-machine";
+import { createTestDb } from "../../helpers/db";
+import { createTestLogger } from "../../helpers/logger";
+import { buildOtterToolClient } from "../../../src/bootstrap/clients";
+import { initRepositories } from "../../../src/bootstrap/repositories";
+import type { UseCases } from "../../../src/bootstrap/types";
+import { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
+import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
+import { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
+import { buildCustomTools, createInvokeRegister, resetInvokeRegister } from "@frameworks/agent/tool-builder";
+import { invokeEpochStorage } from "@frameworks/agent/invoke-epoch";
+import { SqliteOtterConfigProvider } from "@frameworks/db/otter/sqlite-otter-config-provider";
+import { DispatchChainEngine } from "@usecases/conversation/dispatch-chain-engine";
+import { ManageParticipant } from "@usecases/conversation/manage-participant";
+import { QueryMessage } from "@usecases/conversation/query-message";
+import { SendEntry } from "@usecases/conversation/send-entry";
+import { QueryOtter } from "@usecases/otter/query-otter";
+import type { ManageSession } from "@usecases/otter/manage-session";
+import { WorkLedgerBinder } from "@usecases/health/work-ledger-binder";
+import { getTraceContext } from "@usecases/ports/trace-context";
+import type { SdkInvokePort } from "@usecases/ports/sdk-invoke-port";
+
+vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {} }) }));
+vi.setConfig({ testTimeout: 20_000 });
+
+type InvokeOptions = NonNullable<Parameters<SdkInvokePort["invoke"]>[2]>;
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+interface Scenario {
+  abortBeforeYield?: boolean;
+  abortAfterYield?: "C" | "user";
+  noYield?: boolean;
+  ordinaryFailure?: boolean;
+  senderId?: string;
+  userOrigin?: boolean;
+  restricted?: boolean;
+  sameTarget?: boolean;
+  displayFailure?: boolean;
+  duplicateNotice?: boolean;
+  cycle?: boolean;
+  reviewer?: boolean;
+  omitPublisher?: boolean;
+  holdRecipient?: boolean;
+  rejectAfterCommit?: boolean;
+}
+
+function hasDrainingSender({ abortBeforeYield, noYield, ordinaryFailure, restricted, omitPublisher }: Scenario): boolean {
+  return !abortBeforeYield && !noYield && !ordinaryFailure && !restricted && !omitPublisher;
+}
+
+async function runDrainScenario(scenario: Scenario = {}) {
+  const { abortBeforeYield, abortAfterYield, noYield, ordinaryFailure, senderId, restricted, sameTarget, displayFailure, duplicateNotice, cycle, reviewer, omitPublisher, holdRecipient, rejectAfterCommit } = scenario;
+  const drain = hasDrainingSender(scenario);
+  const db = createTestDb();
+  const logger = createTestLogger();
+  const repos = initRepositories(db, logger);
+  const now = new Date().toISOString();
+  db.prepare("INSERT INTO conversations (id, title, status, created_at, updated_at) VALUES ('conv', '交棒复现', 'active', ?, ?)").run(now, now);
+  for (const id of ["a", "c", "p4"]) {
+    db.prepare("INSERT INTO otters (id, name, type, status, created_at) VALUES (?, ?, 'small', 'active', ?)").run(id, id.toUpperCase(), now);
+    db.prepare("INSERT INTO conversation_participants (id, conversation_id, otter_id, status, created_at) VALUES (?, 'conv', ?, 'active', ?)").run(`p-${id}`, id, now);
+  }
+  if (restricted) db.prepare("UPDATE conversations SET kind = 'external' WHERE id = 'conv'").run();
+  const queryOtter = new QueryOtter(repos.otter);
+  const sendEntry = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger });
+  const { entry: trigger } = await sendEntry.createSystemEntry({ conversationId: "conv", body: "原触发锚" });
+  const workLedgerBinder = new WorkLedgerBinder(repos.workLedger, logger);
+  const client = buildOtterToolClient({
+    sendEntry, queryOtter,
+    manageParticipant: new ManageParticipant(repos.conversation, repos.otter, { entryRepo: repos.entry, invokeRepo: repos.invoke }),
+  } as UseCases);
+  const factory = new PiSessionFactory({
+    executionMachines: createTestExecutionMachineRegistry(), db, sessionDir: ":memory:",
+    otterToolClient: client, model: null as never, createTools,
+    otterConfigProvider: new SqliteOtterConfigProvider(db), otterRepo: repos.otter, healingRepo: repos.healingEvent,
+  }, logger);
+  const boundary = factory as unknown as {
+    poolMeta: Map<string, unknown>;
+    pool: { adopt: (id: string, session: AgentSession) => void; stop: () => void };
+    _invokeInternal: SdkInvokePort["invoke"];
+  };
+  const invoker = new AgentInvoker(
+    factory, new QueryMessage(repos.conversation, repos.entry),
+    { getActiveSession: async () => null } as unknown as ManageSession, queryOtter, logger,
+    undefined, undefined, undefined, undefined, undefined, repos.conversation, undefined, undefined,
+    undefined, undefined, undefined, sendEntry, repos.invoke,
+  );
+  const engine = new DispatchChainEngine({
+    conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
+    selfYieldEntryRepo: repos.entry,
+    isRunning: (id) => restricted || factory.isRunning(id),
+    followUp: async (id, text) => {
+      delegated.push(id);
+      return factory.followUp(id, text, { delegated: true });
+    },
+  });
+
+  const delegated: string[] = [];
+  const release = gate();
+  const firstYield = gate();
+  const releaseRecipient = gate();
+  const senderFinished = gate();
+  const queue: string[] = [];
+  const starts: string[] = [];
+  const epochs: Array<ReturnType<typeof invokeEpochStorage.getStore>> = [];
+  const profiles: Array<InvokeOptions["externalProfile"]> = [];
+  let workId: string | undefined;
+  let displayFailures = 0;
+  let recipientStartDisplayFailures = 0;
+  let chainSettled = false;
+  const results: Array<{ id: string; error: unknown }> = [];
+  const session = {
+    isStreaming: true,
+    abort: async () => undefined,
+    followUp: async (text: string) => { queue.push(text); return "queued"; },
+    getSessionStats: () => ({ tokens: { input: 0, output: 0 } }),
+  } as unknown as AgentSession;
+
+  function toolsFor(id: string, options: InvokeOptions) {
+    const register = createInvokeRegister();
+    const tools = buildCustomTools({
+      otterId: id, conversationId: "conv", allowedNames: ["speak", "yield"],
+      register, otterToolClient: client, createTools, logger, workLedgerBinder, externalRestricted: options.externalProfile === "restricted",
+    });
+    resetInvokeRegister(register, options.messageId, { ...options, currentConversationId: "conv" });
+    return { ...tools, register };
+  }
+
+  // eslint-disable-next-line complexity -- scripted SDK protocol: each branch models a distinct terminal outcome
+  boundary._invokeInternal = async (id, _text, options) => {
+    if (!options) throw new Error("没有 invoke options");
+    starts.push(id);
+    epochs.push(invokeEpochStorage.getStore());
+    profiles.push(options.externalProfile);
+    const { tools, toolContext, register } = toolsFor(id, options);
+    const speak = tools.find((tool) => tool.name === "speak")!;
+    const handoff = tools.find((tool) => tool.name === "yield")!;
+    async function speakAndYield(body: string, target: string, assignmentRole?: "reviewer") {
+      const spoke = await speak.execute(`speak-${body}`, { body });
+      if (spoke.details?.__isError) throw new Error(JSON.stringify(spoke.content));
+      const result = await handoff.execute(`yield-${body}`, { to: [target], ...(assignmentRole && { assignmentRole }) });
+      results.push({ id, error: result.details?.__isError ?? false });
+    }
+    function abort() {
+      invoker.abort(id, options!.currentInvokeId!);
+      throw new Error("Request was aborted");
+    }
+    if (id === "a" && abortBeforeYield) abort();
+    if (id === "a" && noYield) return { text: "没有调用工具" };
+    if (id === "a" && ordinaryFailure) throw new Error("fixture SDK failure");
+    if (restricted) {
+      await speakAndYield("受限档拒绝内部派工", "C");
+      abort();
+    }
+    if (id === "a" && starts.filter(target => target === "a").length === 1) {
+      boundary.poolMeta.set(id, { session, toolContext, register, otterType: "small", epoch: invokeEpochStorage.getStore() });
+      boundary.pool.adopt(id, session);
+      if (reviewer) {
+        const work = await workLedgerBinder.start({ conversationId: "conv", otterId: "a", traceId: getTraceContext().traceId!, title: "交棒工作", anchoredEntryId: trigger.id });
+        workId = work.id;
+      }
+      if (!await factory.followUp(id, "已接纳的旧任务")) throw new Error("followUp 未接纳");
+      await speakAndYield("A 的第一棒", abortAfterYield ?? "C", reviewer ? "reviewer" : undefined);
+      firstYield.resolve();
+      await release.promise;
+      if (!abortAfterYield) await speakAndYield(queue.shift()!, sameTarget ? "C" : "P4");
+      Object.defineProperty(session, "isStreaming", { value: false });
+      if (abortAfterYield) abort();
+    } else {
+      if (id === "c" && holdRecipient) await releaseRecipient.promise;
+      const firstC = id === "c" && starts.filter(target => target === "c").length === 1;
+      await speakAndYield(cycle && firstC ? "C 回交 A" : `${id} 开始后交回搭档`, cycle && firstC ? "A" : "user");
+    }
+    return { text: "done" };
+  };
+
+  const chain = engine.executeChain({
+    conversationId: "conv", userMessageContent: "同一条链", senderId: senderId ?? (abortBeforeYield || abortAfterYield || noYield || ordinaryFailure || restricted ? "p4" : "user"),
+    initialTargets: ["a"], triggerMessageId: trigger.id, triggerSenderType: scenario.userOrigin ? "user" : "system", requiredExecutionMachineIds: ["original-machine"],
+    invokeFn: async (params) => {
+      const result = await invoker.invokeConversation({
+        ...params,
+        onYieldCommitted: omitPublisher ? undefined : (entryId, invokeId) => {
+          params.onYieldCommitted(entryId, invokeId);
+          if (duplicateNotice) params.onYieldCommitted(entryId, invokeId);
+        },
+        ...(displayFailure && { onSSEEvent: (event) => {
+          if (event.event === "invoke.start" && event.data.otterId === "c") {
+            recipientStartDisplayFailures++;
+            throw new Error("SSE collector unavailable at recipient start");
+          }
+          if (event.event === "entry.yield") {
+            displayFailures++;
+            throw new Error("SSE unavailable");
+          }
+        } }),
+      });
+      if (params.otterId === "a") {
+        senderFinished.resolve();
+        if (rejectAfterCommit) throw new Error("sender rejected after committing handoffs");
+      }
+      return result;
+    },
+  }).finally(() => { chainSettled = true; });
+  try {
+    if (omitPublisher) await expect(chain).rejects.toThrow("missing its committed-yield publisher");
+    else if (!drain) await chain;
+    else await Promise.race([firstYield.promise, chain.then(() => { throw new Error("A 未执行到第一次交棒"); })]);
+    const committedBeforeRelease = await repos.entry.getEntries("conv", { entryType: "yield" });
+    // Give independently dispatched work a turn before opening the old queue gate.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const snapshot = {
+      startsBeforeRelease: [...starts],
+      targetsBeforeRelease: committedBeforeRelease.map((entry) => entry.yieldTargets),
+      oldWorkPending: factory.isRunning("a") && queue.length === 1,
+      peerReturnedBeforeRelease: (await repos.entry.getEntries("conv", { entryType: "yield" })).some(e => e.senderName === "C" && e.yieldTargets?.includes("a")),
+    };
+    release.resolve();
+    let recipientStillPending = false;
+    if (holdRecipient) {
+      await Promise.race([senderFinished.promise, chain]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      recipientStillPending = !chainSettled && starts.includes("c");
+      releaseRecipient.resolve();
+    }
+    if (!omitPublisher) await chain;
+    const speaks = await repos.entry.getEntries("conv", { entryType: "speak" });
+    const invokes = await repos.invoke.getInvokes("conv", { limit: 30 });
+    const entries = await repos.entry.getEntries("conv", { entryType: "yield" });
+    const sourceInvoke = invokes.filter(row => row.otterId === "a").at(-1);
+    const sourceYields = entries.filter(entry => entry.senderName === "A").reverse();
+    const reviewRounds = workId ? (await repos.workLedger.getWorkById(workId))?.reviewRounds : [];
+    return {
+      ...snapshot, starts, results, sourceInvoke, sourceYields, invokes, reviewRounds, trigger: trigger.id, displayFailures, epochs, profiles, delegated, recipientStillPending, recipientStartDisplayFailures,
+      sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
+    };
+  } finally {
+    release.resolve();
+    releaseRecipient.resolve();
+    await chain.catch(() => undefined);
+    boundary.pool.stop();
+    db.close();
+  }
+}
+
+describe("已提交交棒与旧队列排空独立", () => {
+  it("第一棒已落账且旧任务尚未释放时，C 实际开始", async () => {
+    const result = await runDrainScenario();
+    expect(result.targetsBeforeRelease).toContainEqual(["c"]);
+    expect(result.oldWorkPending).toBe(true);
+    expect(result.startsBeforeRelease).toEqual(["a", "c"]);
+  });
+
+  it("旧任务确实完成并发出第二棒，两条已落账交棒各实际派发一次", async () => {
+    const result = await runDrainScenario();
+    expect(result.speaks).toContain("已接纳的旧任务");
+    expect(result.sourceTargets).toEqual([["c"], ["p4"]]);
+    expect(result.results.filter(({ id }) => id === "a")).toEqual([{ id: "a", error: false }, { id: "a", error: false }]);
+    expect([...result.starts].sort()).toEqual(["a", "c", "p4"]);
+  });
+});
+
+// Baseline contract probe for the scheduler rollback path with an active otter task owner.
+it("旧契约探针：无 yield 的取消也会实际唤醒在场的任务属主", async () => {
+  const result = await runDrainScenario({ abortBeforeYield: true });
+  expect(result.sourceInvoke?.status).toBe("aborted");
+  expect(result.sourceTargets).toEqual([]);
+  expect(result.sourceInvoke?.talkingStonePassedTo).toEqual(["p4"]);
+  expect(result.starts).toEqual(["a", "p4"]);
+  expect(result.speaks).toContain("p4 开始后交回搭档");
+});
+
+
+it("无 yield 重试耗尽只回传给真实属主一次，且不继承 reviewer", async () => {
+  const result = await runDrainScenario({ noYield: true });
+  expect(result.sourceInvoke?.status).toBe("failed");
+  expect(result.sourceTargets).toEqual([]);
+  expect(result.starts).toEqual(["a", "a", "p4"]);
+  expect(result.invokes.find(row => row.otterId === "p4")?.metadata?.assignmentRole).toBeUndefined();
+});
+
+it.each([
+  { abortAfterYield: "C", expected: ["a", "c"] },
+  { abortAfterYield: "user", expected: ["a"] },
+] as const)("已交给 $abortAfterYield 后取消不再额外唤醒属主", async ({ abortAfterYield, expected }) => {
+  const result = await runDrainScenario({ abortAfterYield });
+  expect(result.sourceInvoke?.status).toBe("completed"); // 已成功交棒的原 invoke 保留完成态
+  expect(result.sourceTargets).toEqual([[abortAfterYield.toLowerCase()]]);
+  expect(result.speaks).not.toContain("已接纳的旧任务");
+  expect(result.starts).toEqual(expected);
+});
+
+it.each(["user", "system", "not-in-conversation"])("发前取消不会派给 %s", async (senderId) => {
+  const result = await runDrainScenario({ abortBeforeYield: true, senderId });
+  expect(result.sourceInvoke?.status).toBe("aborted");
+  expect(result.sourceTargets).toEqual([]);
+  expect(result.starts).toEqual(["a"]);
+});
+
+it("用户消息携带与活跃海獭相同的 sender 字符串，也不会收到失败回传", async () => {
+  const result = await runDrainScenario({ abortBeforeYield: true, senderId: "p4", userOrigin: true });
+  expect(result.sourceInvoke?.status).toBe("aborted");
+  expect(result.starts).toEqual(["a"]);
+});
+
+it("受限对话档由对话本身触发：不委托普通池、不向属主失败回传，也不能交棒给海獭", async () => {
+  const result = await runDrainScenario({ restricted: true });
+  expect(result.profiles).toEqual(["restricted"]);
+  expect(result.delegated).toEqual([]);
+  expect(result.sourceInvoke?.status).toBe("aborted");
+  expect(result.results).toEqual([{ id: "a", error: true }]);
+  expect(result.sourceTargets).toEqual([]);
+  expect(result.starts).toEqual(["a"]);
+});
+
+it("普通失败不回传，链式包装器漏接也不运行模型", async () => {
+  const failure = await runDrainScenario({ ordinaryFailure: true });
+  expect(failure.sourceInvoke?.status).toBe("failed");
+  expect(failure.starts).toEqual(["a"]);
+  const droppedPublisher = await runDrainScenario({ omitPublisher: true });
+  expect(droppedPublisher.invokes).toEqual([]);
+  expect(droppedPublisher.starts).toEqual([]);
+});
+
+it("C 回交 A 时不抢锁、不塞入旧队列；A 排空后重新拿锁接棒", async () => {
+  const result = await runDrainScenario({ cycle: true });
+  expect(result.peerReturnedBeforeRelease).toBe(true);
+  expect(result.startsBeforeRelease).toEqual(["a", "c"]);
+  expect(result.oldWorkPending).toBe(true);
+  expect(result.delegated).toEqual([]);
+  expect(result.starts.filter(id => id === "a")).toHaveLength(2);
+  expect(new Set(result.epochs).size).toBe(4);
+  expect(result.speaks).toContain("已接纳的旧任务");
+  expect(result.speaks).toContain("a 开始后交回搭档");
+});
+
+it("展示抛错不撤销提交：重复通知不重派，不同条目即使同目标也各起一次", async () => {
+  const result = await runDrainScenario({ duplicateNotice: true, displayFailure: true, sameTarget: true, reviewer: true });
+  expect(result.sourceTargets).toEqual([["c"], ["c"]]);
+  expect(result.startsBeforeRelease).toEqual(["a", "c"]);
+  expect(result.starts).toEqual(["a", "c", "c"]);
+  expect(result.displayFailures).toBe(4);
+  expect(result.recipientStartDisplayFailures).toBe(2);
+  expect(result.results.every(({ error }) => !error)).toBe(true);
+  const targets = result.invokes.filter(row => row.otterId === "c").reverse();
+  expect(targets.map(row => row.triggerEntryId)).toEqual([result.trigger, result.trigger]);
+  expect(targets.map(row => row.metadata?.yieldEntryId)).toEqual(result.sourceYields.map(entry => entry.id));
+  expect(targets.map(row => row.metadata?.assignmentRole)).toEqual(["reviewer", undefined]);
+  expect(targets.map(row => row.metadata?.requiredExecutionMachineIds)).toEqual([["original-machine"], ["original-machine"]]);
+  expect(new Set(result.invokes.map(row => row.metadata?.traceId)).size).toBe(1);
+  expect(result.reviewRounds?.map(row => [row.reviewerOtterId, row.completedInvokeId])).toEqual([["c", targets[0]!.id]]);
+});
+
+
+it("发送者提交后以 rejected 结算也不撤销接棒，链等待接棒者实际结算", async () => {
+  const result = await runDrainScenario({ holdRecipient: true, rejectAfterCommit: true });
+  expect(result.startsBeforeRelease).toEqual(["a", "c"]);
+  expect(result.recipientStillPending).toBe(true);
+  expect(result.speaks).toContain("c 开始后交回搭档");
+  expect([...result.starts].sort()).toEqual(["a", "c", "p4"]);
+});

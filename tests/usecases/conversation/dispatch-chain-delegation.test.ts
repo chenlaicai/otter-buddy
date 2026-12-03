@@ -6,6 +6,7 @@ import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { EntryRepository } from "@usecases/conversation/entry-repository";
 import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
 import type { Invoke } from "@entities/conversation/invoke";
+import { committedYieldFixture } from "../../helpers/committed-yield";
 import { createCapturingLogger } from "../../helpers/logger";
 
 function invokeRow(id: string, otterId = "otter-1", tsp: string[] = []): Invoke {
@@ -17,15 +18,16 @@ function makeEngine(overrides?: {
   followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string }) => Promise<boolean>;
   systemEntryRepo?: { createSystemEntry: (input: { conversationId: string; body: string }) => Promise<unknown> };
 }) {
+  const commits = committedYieldFixture();
   const logger = createCapturingLogger();
   const conversationRepo = {
     getById: async () => ({ id: "conv-1", title: "并发语义" }),
     getActiveParticipants: async () => [{ otterId: "otter-1" }, { otterId: "otter-2" }],
   } as unknown as ConversationRepository;
   const queryOtter = { getById: async (id: string) => ({ id, name: id, type: "small", status: "active" }) } as unknown as QueryOtter;
-  const entryRepo = { getUnreadEntries: async () => [], getEntries: async () => [], getMaxSeq: async () => 0 } as unknown as EntryRepository;
-  const invokeRepo = { getInvokeById: vi.fn() } as unknown as InvokeRepository;
-  return { engine: new DispatchChainEngine({ conversationRepo, queryOtter, logger, entryRepo, invokeRepo, ...overrides }), logger, invokeRepo };
+  const entryRepo = { getUnreadEntries: async () => [], getEntries: async () => [], getMaxSeq: async () => 0, getEntryById: commits.entry } as unknown as EntryRepository;
+  const invokeRepo = { getInvokeById: vi.fn(commits.owner) } as unknown as InvokeRepository;
+  return { commits, engine: new DispatchChainEngine({ conversationRepo, queryOtter, logger, entryRepo, invokeRepo, ...overrides }), logger, invokeRepo };
 }
 
 const chain = (invokeFn: InvokeFn, targets = ["otter-1"]) => ({
@@ -134,7 +136,7 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     // processHopResults，其 tsp 路由（→ otter-next）驱动链续跑。
     const systemBodies: string[] = [];
     const invokedTargets: string[] = [];
-    const { engine, invokeRepo, logger } = makeEngine({
+    const { engine, commits, logger } = makeEngine({
       isRunning: (id) => id === "otter-2", // otter-2 忙且已有 in-flight 委托
       followUp: async (id) => {
         if (id === "otter-2") throw new DelegationInFlightError();
@@ -147,21 +149,12 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
       invokedTargets.push(otterId);
       return { messageId: "next-invoke" };
     };
-    const firstHopInvoke: InvokeFn = async ({ otterId }) => {
-      if (otterId !== "otter-1") throw new Error("被拒目标不得 invoke");
-      invokedTargets.push(otterId);
+    const invokeFn: InvokeFn = async params => {
+      if (params.otterId !== "otter-1") return nextHopInvoke(params);
+      invokedTargets.push(params.otterId);
+      commits.publish(params, "idle-invoke", ["otter-next"]);
       return { messageId: "idle-invoke" };
     };
-    let hop = 0;
-    const invokeFn: InvokeFn = async (params) => {
-      hop++;
-      return hop === 1 ? firstHopInvoke(params) : nextHopInvoke(params);
-    };
-    vi.mocked(invokeRepo.getInvokeById).mockImplementation(async (id) => {
-      if (id === "idle-invoke") return invokeRow(id, "otter-1", ["otter-next"]);
-      if (id === "next-invoke") return invokeRow(id, "otter-next", []);
-      throw new Error(`意外查询: ${id}`);
-    });
     await expect(engine.executeChain(chain(invokeFn, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
     // 被拒目标：显式拒绝（rejected 日志）+ 人话通知，无 invoke
     expect(logger.captured.warns.some((w) => w.includes("单飞行拒绝"))).toBe(true);
