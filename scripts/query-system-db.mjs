@@ -34,20 +34,40 @@ const IDENTITY_HEADERS = { "X-Otter-User-Id": "otter-db-inspect", "X-Otter-User-
 
 export class QueryDbError extends Error {}
 
-/** 定位服务端口（仅寻址用，不构成实例身份）：config.yaml server.port，缺省 3000 */
+/** 定位服务端口（仅寻址用，不构成实例身份）：config.yaml server.port。
+ *  缺文件/非法 YAML/显式非法端口 → 抛错不发请求（认不准就停，不猜缺省）；
+ *  有效配置显式省略端口 → 沿用服务同款缺省 3000（config-service.ts 同值）。 */
 export function readServerPort(repoRoot = REPO_ROOT) {
   const configPath = path.join(repoRoot, "config", "config.yaml");
-  if (!fs.existsSync(configPath)) return DEFAULT_PORT;
-  const doc = parseDocument(fs.readFileSync(configPath, "utf-8"));
+  if (!fs.existsSync(configPath)) {
+    throw new QueryDbError(`配置文件不存在：${configPath}——无法定位服务端口，不猜缺省、不发请求`);
+  }
+  let doc;
+  try {
+    doc = parseDocument(fs.readFileSync(configPath, "utf-8"));
+  } catch (e) {
+    throw new QueryDbError(`配置 YAML 解析失败（${e instanceof Error ? e.message : String(e)}），不猜缺省、不发请求`);
+  }
+  // yaml parseDocument 默认不抛错，语法错误收在 doc.errors——必须显式检查
+  if (doc.errors.length > 0) {
+    throw new QueryDbError(`配置 YAML 解析失败（${doc.errors[0].message}），不猜缺省、不发请求`);
+  }
   const port = doc.getIn(["server", "port"]);
-  return typeof port === "number" && Number.isInteger(port) && port > 0 ? port : DEFAULT_PORT;
+  if (port === undefined || port === null) return DEFAULT_PORT;
+  if (typeof port === "number" && Number.isInteger(port) && port > 0) return port;
+  throw new QueryDbError(`配置 server.port 非法（${String(port)}），不猜缺省、不发请求`);
 }
 
-/** 裸 node:http GET：不读代理环境变量、不自动跟随重定向（3xx 由调用方当失败） */
+/** 独立回环 agent（N1 修复）：Node ≥24.5 起 globalAgent 在启用环境代理支持时会读取代理配置
+ *  （NODE_USE_ENV_PROXY 等，doc/api/http.md），裸 http.request 缺省走 globalAgent。
+ *  显式传自建 agent 不继承代理——身份头永不出本站。不随 globalAgent 语义漂移。 */
+const LOOPBACK_AGENT = new http.Agent();
+
+/** 裸 node:http GET：显式独立 agent（不读代理环境变量）、不自动跟随重定向（3xx 由调用方当失败） */
 export function httpGetLoopback(port, urlPath, timeoutMs = FETCH_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { host: "127.0.0.1", port, path: urlPath, method: "GET", headers: IDENTITY_HEADERS, timeout: timeoutMs },
+      { host: "127.0.0.1", port, path: urlPath, method: "GET", headers: IDENTITY_HEADERS, timeout: timeoutMs, agent: LOOPBACK_AGENT },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));

@@ -130,6 +130,31 @@ describe("权威路径链（fetchAuthoritativeDbPath）", () => {
     }
   });
 
+  it("哨兵：请求不触碰 globalAgent（显式独立 agent，Node ≥24.5 环境代理支持也不继承）", async () => {
+    // addRequest 不在 Agent 公共类型上（内部方法）——哨兵正是要拦内部调用
+    const globalAgent = http.globalAgent as unknown as { addRequest: (...args: unknown[]) => void };
+    const spy = vi.spyOn(globalAgent, "addRequest").mockImplementation(() => {
+      throw new Error("globalAgent 被调用——代理继承风险");
+    });
+    try {
+      const p = await fetchAuthoritativeDbPath(port);
+      expect(p).toBe(path.join(tmpRoot, "main.db"));
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("2xx 但非 JSON → 报错且不回显响应正文", async () => {
+    const MARKER = "sensitive-body-marker-7f3a";
+    handler = (_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(MARKER);
+    };
+    await expect(fetchAuthoritativeDbPath(port)).rejects.toThrow("不是合法 JSON");
+    await expect(fetchAuthoritativeDbPath(port)).rejects.not.toThrow(MARKER);
+  });
+
   it("httpGetLoopback 超时 → 报错", async () => {
     handler = () => { /* 永不响应 */ };
     await expect(httpGetLoopback(port, "/api/settings", 200)).rejects.toThrow("超时");
@@ -207,12 +232,20 @@ describe("只读打开与查询（openReadonly / runReadonlyQuery）", () => {
 });
 
 describe("端口定位与 CLI 面", () => {
-  it("readServerPort：config 有 server.port 用之，缺文件/缺字段回缺省 3000", () => {
+  it("readServerPort：显式端口用之；省略回缺省 3000；缺文件/非法 YAML/非法端口报错", () => {
     const fake = path.join(tmpRoot, "repo");
     fs.mkdirSync(path.join(fake, "config"), { recursive: true });
     fs.writeFileSync(path.join(fake, "config", "config.yaml"), "server:\n  port: 3456\n");
     expect(readServerPort(fake)).toBe(3456);
-    expect(readServerPort(path.join(tmpRoot, "no-such-repo"))).toBe(3000);
+    // 有效配置显式省略端口 → 服务同款缺省
+    fs.writeFileSync(path.join(fake, "config", "config.yaml"), "database:\n  path: ./x.db\n");
+    expect(readServerPort(fake)).toBe(3000);
+    // 缺文件 / 非法 YAML / 显式非法端口 → 抛错不发请求
+    expect(() => readServerPort(path.join(tmpRoot, "no-such-repo"))).toThrow("配置文件不存在");
+    fs.writeFileSync(path.join(fake, "config", "config.yaml"), "server: [unclosed");
+    expect(() => readServerPort(fake)).toThrow("解析失败");
+    fs.writeFileSync(path.join(fake, "config", "config.yaml"), "server:\n  port: abc\n");
+    expect(() => readServerPort(fake)).toThrow("非法");
   });
 
   it("CLI：未知覆盖参数 / 无参数 → 非零退出（在任何网络访问之前）", () => {
