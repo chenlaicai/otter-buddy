@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 系统 SQLite 只读查询入口（F20261203qdbro）。
+ * 系统 SQLite 只读查询入口。
  *
  * 用途：海獭在 hub 本机查系统库（连带资源/表结构/计数核对等诊断场景）。
  *   node scripts/query-system-db.mjs "SELECT sql FROM sqlite_master WHERE name = 'entries'"
@@ -58,8 +58,8 @@ export function readServerPort(repoRoot = REPO_ROOT) {
   throw new QueryDbError(`配置 server.port 非法（${String(port)}），不猜缺省、不发请求`);
 }
 
-/** 独立回环 agent（N1 修复）：Node ≥24.5 起 globalAgent 在启用环境代理支持时会读取代理配置
- *  （NODE_USE_ENV_PROXY 等，doc/api/http.md），裸 http.request 缺省走 globalAgent。
+/** 独立回环 agent：Node 24.5 起 globalAgent 在启用环境代理支持时会读取代理配置
+ *  （doc/api/http.md），裸 http.request 缺省走 globalAgent。
  *  显式传自建 agent 不继承代理——身份头永不出本站。不随 globalAgent 语义漂移。 */
 const LOOPBACK_AGENT = new http.Agent();
 
