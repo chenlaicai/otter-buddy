@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { WatchHandle } from "@earendil-works/chord/watch";
 import type { EntryId } from "@earendil-works/pi-durable";
 import {
-  Harness, GenerationTask, LiveDoc, ToolTask, UsageDoc, createRegistry,
+  Harness, GenerationTask, InboxDoc, LiveDoc, ToolTask, UsageDoc, createRegistry,
   defineExtension, hook, section, type AgentChange, type Conversation, type ConversationView,
   type Registry, type ToolHooks, type ToolRegistration,
 } from "@earendil-works/pi-durable";
@@ -17,6 +17,7 @@ import type { Logger } from "@usecases/ports/logger";
 import { stripEmptyAssistantText, aggregateFragmentedToolCalls } from "./assistant-message-sanitizer";
 import type { ExecutionMachineResolver } from "@usecases/ports/execution-machine";
 import { bashGuardGate, haltToolCallGuard, loopBlockGuard, otterInvokeStorage } from "./model-runtime-registry";
+import { DurableWaitSteer } from "./durable-wait-steer";
 import { toDurableTool } from "./durable-tool-registry";
 import { DurableEventStream } from "./durable-event-stream";
 import { contextTokensFromUsage } from "./durable-event-stream";
@@ -65,6 +66,7 @@ export class DurableSession {
   private _state: DurableSessionState = "idle";
   private closeRequested = false;
   private promptWatch?: DurableEventStream;
+  private waitSteer?: DurableWaitSteer;
   private watcherStarted = false;
   /** pi.live compactions 状态的边沿检测（false→true 发 compaction_start，true→false 发 end） */
   private wasCompacting = false;
@@ -237,7 +239,13 @@ export class DurableSession {
   }
 
   private customToolRegistrations(): ToolRegistration[] {
-    return this.options.tools.customTools.map(toDurableTool);
+    return this.options.tools.customTools.map(tool => toDurableTool(tool.name !== "wait" ? tool : {
+      ...tool,
+      execute: (id, args, signal) => {
+        const scope = this.waitSteer;
+        return scope ? scope.run(waitSignal => tool.execute(id, args, waitSignal), signal) : tool.execute(id, args, signal);
+      },
+    }));
   }
 
   /** tool_search 检索候选：deferred customTools + deferred MCP extraTools（与 SDK candidates=agent.deferred 对齐）。 */
@@ -389,6 +397,9 @@ export class DurableSession {
       });
     }
     this._state = "running";
+    const readInbox = () => this.harness.snapshot(InboxDoc, this.conversation.id, BACKGROUND_CONTEXT);
+    const waitSteer = new DurableWaitSteer(readInbox, this.options.logger);
+    this.waitSteer = waitSteer;
     // 异常生命周期（同一边界）：submit/wait/waitForIdle/usage 任一阶段抛错，
     // running 状态与当前工具调用 id 都必须在 finally 清回——残留的 running
     // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
@@ -418,6 +429,8 @@ export class DurableSession {
     }
     if (settled.status === "unanswered") throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
     } finally {
+      waitSteer.clear();
+      if (this.waitSteer === waitSteer) this.waitSteer = undefined;
       // 幂等收口：正常路径已在上方清理，异常路径在此兑付；重复清理无副作用。
       this._state = "idle";
       if (scope) scope.currentToolCallId = undefined;
@@ -429,8 +442,10 @@ export class DurableSession {
     return { content: [{ type: "text", text }, ...options.images] };
   }
 
-  async steer(text: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    await this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context);
+  async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean }): Promise<void> {
+    const scope = options?.wakeWait ? this.waitSteer : undefined;
+    const admission = await this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context);
+    if (scope && scope === this.waitSteer) scope.accepted(admission.id);
   }
 
   async followUp(text: string, context: Context): Promise<"queued"> {
@@ -440,6 +455,9 @@ export class DurableSession {
 
   async abort(context: Context = BACKGROUND_CONTEXT): Promise<void> {
     this.closeRequested = false;
+    // Stop optional wakes before the SDK withdraws inputs and propagates the real abort.
+    this.waitSteer?.clear();
+    this.waitSteer = undefined;
     await this.conversation.abort(context);
     this._state = "idle";
   }

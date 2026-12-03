@@ -542,7 +542,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     factory: {
       isRunning: (otterId: string) => agentGateway.isRunning(otterId),
       followUp: (otterId: string, text: string) => agentGateway.followUp(otterId, text),
-      steerSession: (otterId: string, text: string) => agentGateway.steerSession(otterId, text),
+      steerSession: (otterId, text, options) => agentGateway.steerSession(otterId, text, options),
     } satisfies SignalRouterSessionFactory,
   });
   // scheduler 换轨接线——路由器晚于 scheduler 诞生（initAgentAndScheduler

@@ -11,6 +11,8 @@ vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {} })
 import { ConversationIdle } from "@earendil-works/pi-durable";
 import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
+import type { DurableSession } from "@frameworks/agent/durable-session";
+import { invokeEpochStorage, mintEpoch } from "@frameworks/agent/invoke-epoch";
 import { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
 import { SqliteOtterRepository } from "@frameworks/db/otter/sqlite-otter-repository";
 
@@ -31,6 +33,7 @@ function makeFactory() {
     otterRepo: new SqliteOtterRepository(db),
   }, createTestLogger());
   return { factory, internals: factory as unknown as {
+    _registerActiveSession(key: string, session: DurableSession, conversationId?: string): void;
     activeSessions: Map<string, { abort: () => Promise<void>; steer?: (text: string) => Promise<void>; toolCallCount: number }>;
   }, db };
 }
@@ -47,6 +50,19 @@ describe("steerSession（#1788 真实 admission 后才算成功）", () => {
 
     await expect(factory.steerSession("o1", "URGENT 急讯")).resolves.toBe(true);
     expect(steered).toEqual(["URGENT 急讯"]);
+    db.close();
+  });
+
+  it("authorizes wake only for the active invoke's conversation without changing Steer admission", async () => {
+    const { factory, internals, db } = makeFactory();
+    const steer = vi.fn(async () => {});
+    invokeEpochStorage.run(mintEpoch("o1", "invoke-1"), () => {
+      internals._registerActiveSession("o1:invoke-1", { steer } as unknown as DurableSession, "conv-1");
+    });
+    await expect(factory.steerSession("o1", "foreign", { wakeWaitInConversationId: "conv-2" })).resolves.toBe(true);
+    await expect(factory.steerSession("o1", "same", { wakeWaitInConversationId: "conv-1" })).resolves.toBe(true);
+    expect(steer).toHaveBeenNthCalledWith(1, "foreign", expect.anything(), { wakeWait: false });
+    expect(steer).toHaveBeenNthCalledWith(2, "same", expect.anything(), { wakeWait: true });
     db.close();
   });
 
