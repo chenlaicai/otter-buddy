@@ -25,6 +25,16 @@ describe('每日健康检查模板纪律锁（#791 P1）', () => {
     expect(tpl).toContain('服务自报路径');
   });
 
+  it('查库入口命令引号闭合（引号错位=照抄即 bash 语法错，纪律不可实操）', () => {
+    const tpl = readTemplate();
+    const spans = tpl.match(/`[^`\n]*query-system-db\.mjs[^`\n]*`/g) ?? [];
+    expect(spans.length).toBeGreaterThanOrEqual(2);
+    for (const span of spans) {
+      const inner = span.slice(1, -1);
+      expect((inner.match(/"/g) ?? []).length % 2).toBe(0);
+    }
+  });
+
   it('关键数字双源验证纪律存在（#791 口径混排教训）', () => {
     const tpl = readTemplate();
     expect(tpl).toContain('关键数字双源验证');

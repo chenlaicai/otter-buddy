@@ -221,7 +221,8 @@ better-sqlite3@^13：missing+fileMustExist 抛 `SQLITE_CANTOPEN` 且不建文件
 | tsc / eslint | `npx tsc --noEmit` 0 error；改动文件 eslint 0 error |
 | lint 套件 | lint:skills OK / lint:prompt-anchors 通过 / lint:prompt-size 0 超预算 / lint:capability OK（81≤81）/ lint:tests OK（allow-ddl 上限 20→21，理由入 lint 注释）/ lint:intent 1/1 |
 | 真机只读核对 | worktree 脚本对 hub 活实例跑一次：旧版服务缺 `dbPathAbsolute` → 正确拒绝「服务版本过旧」exit 1（同时实证授权链可达 200、拒绝对旧服务回退猜相对路径）；data/ 目录核对零新增文件 |
-| Golden Gate | `test:capability` 环境未配置 LLM 端点，50 用例全跳过（SKIP REPORT 留证）——本特性软代码改动为发现层指针增量，行为门禁由锚点重放评审承担（材料包：工作区 `anchor-replay-pack-F20261203qdbro.md`，坏 5 + 好 3） |
+| Golden Gate | **环境阻塞，如实不报成功**：专用测试配置隔离已核实（base=config.test.yaml：__TMPDIR__ 库/port 0/本地 embedding/收紧熔断；local overlay 仅 llm 段指向测试提供方端点；不指回活数据；工作副本副本 gitignored）。但 a1 场景在 **worktree（17:43/17:49 两次）与主仓基线 deb78a7bd（17:54 对照）均**「等待獭消息终态超时（300000ms）」——pre-existing 环境问题（harness 等终态超时，与 LLM 端点响应有关），非本特性引入。全量 15 场景首轮 30 分钟仅推进 2 个场景（r4 同样三连超时）。结论：Golden Gate 本环境不可用，阻塞证据如上；软代码行为门禁由已通过的锚点重放评审（8/8 YES）承担 |
+| 锚点重放评审（异体） | 检视獭-查库只读 17:09：8/8 VERDICT YES（坏 5 含 A1 实质相关锚点通过——权威路径自报杜绝错库、缺口必报、双源纪律原样保留）；附带发现 1 条（引号错位）已修复并加断言 |
 
 ### 最简实现检查
 
@@ -234,6 +235,12 @@ better-sqlite3@^13：missing+fileMustExist 抛 `SQLITE_CANTOPEN` 且不建文件
 - 不绕过任何既有保护：鉴权复用既有声明式通道（未放宽），守卫零改动。
 
 ## 独立审视处置记录
+
+### 重放后修复（17:10 大獭批）
+
+- 引号错位修复：`daily-health-check.md` pending 滞留命令补闭合引号（`'-24 hours')"`）；四条迁移命令逐一静态核对引号/反引号平衡（grep 提取全部 code span 验证）。
+- 新增断言：纪律锁测试补「查库入口命令引号闭合」用例（code span 内双引号数为偶），同类错位可被机械拦截；8/8 绿。
+- A1 双源核验纪律原样保留（重放评审确认项）。
 
 ### 第 1 轮（大獭方案审查 15:38，四点）
 撤销初稿「机制未命中」自判 → 命中「新增跨模块调用路径」，补四问+准入三问、重对抗门；撤销 config 解析+锁文件三证设计初稿；CLI 撤 `--db/--config`；发现层按实际触发 skill 核实。处置见 r2 版 diff。
