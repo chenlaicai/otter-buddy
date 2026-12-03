@@ -21,6 +21,7 @@ import type {
   AgentConfig,
   AgentContext,
   AgentGateway,
+  SteerSessionOptions,
 } from "@usecases/otter/agent-gateway";
 import type { OtterType } from "@entities/otter/otter";
 // 以下四项自 interface-adapters 上移 @usecases/ports——消除 frameworks→interface-adapters 倒穿
@@ -356,12 +357,10 @@ export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
 
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;
-  // pi 1.x steer()/followUp() 返回 QueuedInputDisposition（"handled"|"queued"，未从包根导出）。
-  // 消费端 steerSession 只 catch 不读值 → 放宽为 Promise<unknown>（结构兼容 + 免硬编码 SDK 内部联合类型）。
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
   // 匹配时执行（stale steal 后旧 invoke 苏醒不得删新 invoke 的条目）。epoch 缺失 = 铸造点
   // 未执行（真 bug），set 侧拒绝注册 + warn（fail-loud）。
-  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string) => Promise<unknown>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch }>();
+  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch }>();
   private readonly circuitBreakerConfig: CircuitBreakerConfig;
   private readonly lockManager: SimpleLockManager;
 
@@ -1113,7 +1112,7 @@ export class PiSessionFactory implements AgentGateway {
         await this._resetSessionCwd(existing.session, options?.conversationId ?? "");
         existing.session.updateOptions({ currentInvokeId: options?.currentInvokeId });
         this._transferPoolOwnership(existing, otterId);
-        this._registerActiveSession(sessionKey, existing.session);
+        this._registerActiveSession(sessionKey, existing.session, options?.conversationId);
         return { session: existing.session, sessionKey, toolContext: existing.toolContext, turnText, isPooled: true, createdNew: false };
       }
     }
@@ -1486,7 +1485,7 @@ export class PiSessionFactory implements AgentGateway {
    *  有意取舍：拒绝注册意味着该 invoke 运行期 abort/steer 入口缺失（行为不同于
    *  旧代码的无条件 set）——「双轨并存 = 根因复制」的优先级高于降级面完全等价
    * （方案），降级发生 = epoch 关键路径失效信号，不允许静默。 */
-  private _registerActiveSession(sessionKey: string, session: DurableSession): void {
+  private _registerActiveSession(sessionKey: string, session: DurableSession, conversationId?: string): void {
     const epoch = invokeEpochStorage.getStore();
     if (!epoch) {
       this._warnEpochMissing('active-sessions-register', sessionKey);
@@ -1494,7 +1493,9 @@ export class PiSessionFactory implements AgentGateway {
     }
     this.activeSessions.set(sessionKey, {
       abort: () => session.abort(),
-      steer: (text: string) => session.steer(text, BACKGROUND_CONTEXT),
+      steer: (text, options) => session.steer(text, BACKGROUND_CONTEXT, {
+        wakeWait: conversationId !== undefined && options?.wakeWaitInConversationId === conversationId,
+      }),
       toolCallCount: 0,
       epoch,
     });
@@ -1651,7 +1652,7 @@ export class PiSessionFactory implements AgentGateway {
     this.logger.info('Durable session opened', { otterId, modelAlias: resolvedAlias, sessionFile: this.durableFile(otterId, options?.externalProfile, conversationId) });
 
     const sessionKey = options?.messageId ? `${otterId}:${options.messageId}` : otterId;
-    this._registerActiveSession(sessionKey, session);
+    this._registerActiveSession(sessionKey, session, options?.conversationId);
 
     return { session, sessionKey, toolContext };
   }
@@ -1782,11 +1783,11 @@ export class PiSessionFactory implements AgentGateway {
   /**  只有 durable 原子 admission 成功才允许路由销账。
    *  activeSessions 可能短暂保留已 idle 的 entry；whenIdle=reject 让该竞态回退新 invoke，
    *  不再把 fire-and-forget 请求误记为 steered。 */
-  async steerSession(otterId: string, text: string): Promise<boolean> {
+  async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean> {
     for (const [key, entry] of this.activeSessions) {
       if ((key === otterId || key.startsWith(`${otterId}:`)) && entry.steer) {
         try {
-          await entry.steer(text);
+          await entry.steer(text, options);
           return true;
         } catch (err) {
           if (err instanceof ConversationIdle) return false;

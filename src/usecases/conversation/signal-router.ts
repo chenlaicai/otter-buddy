@@ -17,6 +17,7 @@
 import type { Entry, SenderType } from "@entities/conversation/entry";
 import type { EntryRepository } from "./entry-repository";
 import type { ConversationRepository } from "./conversation-repository";
+import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { DispatchChainEngine } from "./dispatch-chain-engine";
 import type { Logger } from "@usecases/ports/logger";
@@ -96,6 +97,8 @@ export interface SignalView {
   signalMeta: string | null;
   status: string;
   senderType: string;
+  /** Only a persisted user entry can authorize a wait wake in its own conversation. */
+  userConversationId?: string;
   /** 安全档唯一事实源 = 持久化 entry.source；路由器不得按 senderId 前缀推断。 */
   externalProfile?: "restricted";
   /** 触发 entry 序号（安全词证据锚点 seq 位，机械透传） */
@@ -124,7 +127,7 @@ export interface SignalRouterSessionFactory {
   /** 向运行中的 session 队列追加 steer（急讯）消息。
    *  方法名 steerSession（对齐 pi-session-factory 实现——原名 steer 与实现不一致，
    *  test14 实测 factory.steer is not a function 崩进程） */
-  steerSession(otterId: string, text: string): Promise<boolean>;
+  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean>;
 }
 
 /** routeDirectSignal 无法进行执行时抛出——携带不可路由原因 */
@@ -222,9 +225,10 @@ export class SignalRouter {
     if (!msg || msg.status !== "completed" || msg.senderType === "otter") return [];
     const targets = (msg.talkingStonePassedTo ?? []).filter(t => t !== "user");
     const results: Array<{ signal: SignalView; action: RouteAction }> = [];
+    const wake = msg.userConversationId === conversationId ? { wakeWaitInConversationId: conversationId } : undefined;
     for (const targetId of targets) {
       if (otterIdFilter && targetId !== otterIdFilter) continue;
-      results.push({ signal: msg, action: await this.routeSignalForTarget(conversationId, targetId, msg) });
+      results.push({ signal: msg, action: await this.routeSignalForTarget(conversationId, targetId, msg, wake) });
     }
     // 销账：注入成功（followed_up/steered）的信号打 consumed 标记，防重燃
     for (const r of results) {
@@ -247,6 +251,7 @@ export class SignalRouter {
     conversationId: string,
     targetId: string,
     signal: SignalView,
+    steerOptions?: SteerSessionOptions,
   ): Promise<RouteAction> {
     // 1. dissolved/inactive 目标过滤
     const otter = await this.deps.queryOtter.getById(targetId).catch(() => null);
@@ -278,7 +283,7 @@ export class SignalRouter {
         }
         this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
       } else {
-        const steered = await this.deps.factory.steerSession(targetId, await this.buildSteerText(signal, externalLabel));
+        const steered = await this.deps.factory.steerSession(targetId, await this.buildSteerText(signal, externalLabel), steerOptions);
         if (steered) {
           this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
           return "steered";
@@ -329,6 +334,7 @@ export class SignalRouter {
       signalMeta: entry.metadata?.signalMeta ?? null,
       status: entry.status ?? "completed",
       senderType: entry.senderType ?? "",
+      userConversationId: entry.entryType === "user" && entry.senderType === "user" ? entry.conversationId : undefined,
       externalProfile: entry.source === "external" ? "restricted" : undefined,
       sequenceNum: entry.sequenceNum,
       injectionMode: entry.metadata?.injectionMode,

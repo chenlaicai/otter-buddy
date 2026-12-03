@@ -19,6 +19,11 @@ export interface AgentContext {
  *  handoff=交接冻结锁已由调用方持有，走 resetForHandoff 锁旁路变体。 */
 export type AgentResetChannel = 'normal' | 'handoff';
 
+export interface SteerSessionOptions {
+  /** Only trusted user Steer may end an executing wait, and only in the originating conversation. */
+  wakeWaitInConversationId?: string;
+}
+
 /** Agent 生命周期网关接口（由 frameworks/agent/ 实现） */
 export interface AgentGateway {
   create(otterId: string, config: AgentConfig): Promise<void>;
@@ -33,5 +38,5 @@ export interface AgentGateway {
   /** ① URGENT steer 注入：向活跃 session 注入打断询问文案。
    *  返回 true=durable 已实际接纳，false=不可达/已 idle（路由回退新 invoke）。
    *  可选方法——未实现时路由器跳过 steer 路径（行为等同 false）。 */
-  steerSession?(otterId: string, text: string): Promise<boolean>;
+  steerSession?(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean>;
 }
