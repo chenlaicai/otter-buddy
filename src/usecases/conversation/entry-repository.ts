@@ -32,6 +32,8 @@ export interface EntryRepository {
   createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry>;
   /** 原子序号批量插入（事务内逐条 MAX+1，天然连续递增）；返回携带真实序号的 Entry 列表 */
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
+  /** 有本轮发言且仍可结束时，原子完成 invoke 并插入结束条目。不改变旧派工去向。 */
+  closeInvokeAtomic(endEntry: Entry, otterId: string, speakEntryId: string): Promise<Entry | null>;
   /** 信号销账：consumed 标记写 metadata */
   updateEntryMetadata(entryId: string, metadata: EntryMetadata): Promise<void>;
   updateEntryStatus(

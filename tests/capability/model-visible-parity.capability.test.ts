@@ -14,6 +14,7 @@
  * 注：本用例走录音网关而非真 LLM 端点（确定性要求），与 llmAvailable skip 逻辑无关。
  */
 import { describe, it, beforeAll, afterAll, expect } from "vitest";
+import { readSSEEvents } from "../helpers/sse";
 import { bootCapabilityApp, type CapabilityContext } from "./helpers/boot";
 import {
   createConversation,
@@ -56,9 +57,24 @@ describe("A3: 模型可见内容重建比对（录音网关确定性场景）", 
     await gateway?.stop();
   });
 
-  it("两轮对话捕获 2 次模型请求，输入结构健全", async () => {
+  it("两轮对话各完成两次模型请求，收尾事件与历史对齐且无接棒", async () => {
     const convId = await createConversation(ctx, "A3 比对场景");
-    await sendUserMessage(ctx, convId, "A3-第一轮：请直接收尾，不需要工具。");
+    const sent = await ctx.built.app.request(`/api/conversations/${convId}/messages`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ senderId: "capability-tester", body: "A3-第一轮：请直接收尾，不需要工具。" }),
+    });
+    expect(sent.status).toBe(200);
+    const events = await readSSEEvents(sent);
+    const detailed = events.filter(e => e.event === "invoke.end" && e.data.invokeEndEntryId);
+    expect(detailed).toHaveLength(1);
+    expect(detailed[0]!.data.status).toBe("completed");
+    expect(events.filter(e => e.event === "entry.yield" || e.event === "entry.retry")).toEqual([]);
+    const history = await (await ctx.built.app.request(`/api/conversations/${convId}/entries?limit=20`)).json() as { entries: unknown[] };
+    expect(history.entries).toContainEqual(expect.objectContaining({
+      id: detailed[0]!.data.invokeEndEntryId, entryType: "invoke_end", createdAt: detailed[0]!.data.endedAt,
+    }));
+    const listed = await (await ctx.built.app.request("/api/conversations")).json() as { items: unknown[] };
+    expect(listed.items).toContainEqual(expect.objectContaining({ id: convId, activityStatus: "idle" }));
     const first = await waitForOtterMessage(ctx, convId, { timeoutMs: 120_000 });
     expect(first.status).toBe("completed");
 

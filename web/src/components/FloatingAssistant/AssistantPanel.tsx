@@ -124,13 +124,15 @@ export const AssistantPanel = forwardRef<HTMLDivElement, AssistantPanelProps>(fu
         //  DS1：invokeId 记入收尾 Set——entry.failed/aborted（yield 重试耗尽路径同帧双发）
         //  凭此跳过，防双收尾条；保留 finalize 吞异常时 entry 事件的兑底路径
         'invoke.end': data => {
-          const d = data as { invokeId: string; otterName?: string; status: string; invokeEndEntryId?: string; endBody?: string }
+          const d = data as { invokeId: string; otterName?: string; status: string; invokeEndEntryId?: string; endBody?: string; endedAt?: string }
+          // 详细事件已给出真实条目；后续仅补统计的事件不能再造一条占位收尾。
+          if (!d.invokeEndEntryId && finishedInvokeIdsRef.current.has(d.invokeId)) return
           finishedInvokeIdsRef.current.add(d.invokeId)
           setMessages(prev => {
             const key = d.invokeEndEntryId ?? 'invoke-end-' + d.invokeId
             if (prev.some(m => m.id === key)) return prev
             const tail = d.status === 'completed' ? '先休息一下' : d.status === 'aborted' ? '被叫停了' : '遇到了问题'
-            return [...prev, { id: key, st: 'system' as const, content: d.endBody || `🦦 ${d.otterName || '大獭'}${tail}～`, ts: nowTs() }]
+            return [...prev, { id: key, st: 'system' as const, content: d.endBody || `🦦 ${d.otterName || '大獭'}${tail}～`, ts: d.endedAt || nowTs() }]
           })
         },
         // invoke_end entry 投影（失败/中止的 entry 面）——与 invoke.end 同形态居中条。

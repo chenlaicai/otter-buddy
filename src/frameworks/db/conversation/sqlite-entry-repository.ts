@@ -131,9 +131,9 @@ export class SqliteEntryRepository implements EntryRepository {
     })();
   }
 
-  /** 彻底切换：原子序号插入（INSERT ... SELECT MAX+1，消灭读后写竞态） */
-  async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
-    const insertSql = `
+  /** INSERT ... SELECT MAX+1 消灭序号的读后写竞态；调用者须在事务内更新投影。 */
+  private insertWithSequence(entry: Entry, options?: CreateEntryOptions): void {
+    const inserted = this.db.prepare(`
       INSERT INTO entries (
         id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
         body, invoke_id, yield_targets, status, source, metadata,
@@ -141,8 +141,7 @@ export class SqliteEntryRepository implements EntryRepository {
       )
       SELECT ?, ?, COALESCE(MAX(sequence_num), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM entries WHERE conversation_id = ?
-    `;
-    const params = [
+    `).run(
       entry.id, entry.conversationId, entry.entryType,
       entry.senderType, entry.senderId, entry.body, entry.invokeId,
       entry.yieldTargets ? JSON.stringify(entry.yieldTargets) : null,
@@ -151,48 +150,51 @@ export class SqliteEntryRepository implements EntryRepository {
       entry.senderName, entry.contextTokens, entry.contextTokensMax,
       entry.createdAt, entry.completedAt,
       entry.conversationId,
-    ];
-    this.db.transaction(() => {
-      this.db.prepare(insertSql).run(...params);
-      this.upsertEntryFts(entry.id, entry.body ?? "", options?.attachmentIntentIds);
-    })();
-    const created = await this.getEntryById(entry.id);
-    return created ?? entry;
+    );
+    if (!inserted.changes) throw new Error("条目未插入，拒绝提交事务");
+    this.upsertEntryFts(entry.id, entry.body ?? "", options?.attachmentIntentIds);
   }
 
-  /** 彻底切换：原子序号批量插入（事务内逐条 MAX+1） */
+  async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
+    this.db.transaction(() => this.insertWithSequence(entry, options))();
+    return (await this.getEntryById(entry.id)) ?? entry;
+  }
+
   async createEntriesAtomic(entries: Entry[]): Promise<Entry[]> {
     if (entries.length === 0) return [];
-    const insertSql = `
-      INSERT INTO entries (
-        id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
-        body, invoke_id, yield_targets, status, source, metadata,
-        sender_name, context_tokens, context_tokens_max, created_at, completed_at
-      )
-      SELECT ?, ?, COALESCE(MAX(sequence_num), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      FROM entries WHERE conversation_id = ?
-    `;
     this.db.transaction(() => {
-      for (const entry of entries) {
-        this.db.prepare(insertSql).run(
-          entry.id, entry.conversationId, entry.entryType,
-          entry.senderType, entry.senderId, entry.body, entry.invokeId,
-          entry.yieldTargets ? JSON.stringify(entry.yieldTargets) : null,
-          entry.status, entry.source,
-          entry.metadata ? JSON.stringify(entry.metadata) : null,
-          entry.senderName, entry.contextTokens, entry.contextTokensMax,
-          entry.createdAt, entry.completedAt,
-          entry.conversationId,
-        );
-        this.upsertEntryFts(entry.id, entry.body ?? "");
-      }
+      for (const entry of entries) this.insertWithSequence(entry);
     })();
-    const result: Entry[] = [];
-    for (const entry of entries) {
-      const created = await this.getEntryById(entry.id);
-      result.push(created ?? entry);
-    }
-    return result;
+    return Promise.all(entries.map(async entry => (await this.getEntryById(entry.id)) ?? entry));
+  }
+
+  async closeInvokeAtomic(endEntry: Entry, otterId: string, speakEntryId: string): Promise<Entry | null> {
+    const inserted = this.db.transaction(() => {
+      // 队列接受后仍可能复用已 completed 的 invoke；以末条发言之后的结束条目防重，也不接受未经本轮复核的更新发言；
+      // 不清掉旧 yield 目标（已经提交的派工还可能在另一条执行链上派发）。
+      const result = this.db.prepare(`
+        UPDATE invokes AS i SET status = 'completed', ended_at = @now
+        WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
+          AND i.status IN ('running', 'completed')
+          AND COALESCE(json_extract(i.metadata, '$.assignmentRole'), '') <> 'reviewer'
+          AND COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted'
+          AND EXISTS (SELECT 1 FROM otters o WHERE o.id = i.otter_id AND o.type = 'big')
+          AND EXISTS (
+            SELECT 1 FROM entries s
+            WHERE s.id = @speakEntryId AND s.conversation_id = i.conversation_id AND s.invoke_id = i.id
+              AND s.entry_type = 'speak' AND s.sender_type = 'otter' AND s.sender_id = i.otter_id
+              AND s.status = 'completed' AND LENGTH(TRIM(s.body)) > 0
+              AND NOT EXISTS (
+                SELECT 1 FROM entries e WHERE e.conversation_id = i.conversation_id AND e.invoke_id = i.id
+                  AND e.entry_type IN ('invoke_end', 'speak') AND e.sequence_num > s.sequence_num
+              )
+          )
+      `).run({ now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId, otterId, speakEntryId });
+      if (!result.changes) return false;
+      this.insertWithSequence(endEntry);
+      return true;
+    })();
+    return inserted ? this.getEntryById(endEntry.id) : null;
   }
 
   async updateEntryStatus(

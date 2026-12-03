@@ -30,8 +30,8 @@ export function speakScript(body: string): ScriptedReply {
 }
 
 /** yield 工具调用回复（交棒收尾，终结回合）。必须与 speak 分开两轮脚本（yield 与其他工具同批时 terminate 不生效） */
-export function yieldScript(to: string[] = ["user"]): ScriptedReply {
-  return { toolCalls: [{ name: "yield", input: { to } }] };
+export function yieldScript(): ScriptedReply {
+  return { toolCalls: [{ name: "yield", input: { to: [], outcome: "close" } }] };
 }
 
 /** 录音网关：记录 anthropic wire 请求体，回放脚本化 SSE 响应 */

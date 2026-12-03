@@ -47,11 +47,11 @@ export function buildRetryFailBody(reason: string): string {
 export function buildYieldRetryMsg(toolCallCount?: number, hasOrphanText?: boolean): string {
   const isThinkingOnly = (toolCallCount ?? 0) === 0;
   if (hasOrphanText) {
-    return "[系统提醒] 你刚才输出了一段文本，但那是**只有你自己能看到的草稿**，搭档和其他海獭都看不到。请把那段内容通过 speak(body) 重新输出，然后 yield 交棒。";
+    return "[系统提醒] 你刚才输出了一段文本，但那是**只有你自己能看到的草稿**，搭档和其他海獭都看不到。请把那段内容通过 speak(body) 重新输出，还有本轮可做的步骤先做完，再按当前 yield 工具说明结束回合。";
   }
   return isThinkingOnly
-    ? "[系统提醒] 你上一轮没有调用任何工具。请先用 speak 输出结论，再调用 yield 交回行动权。"
-    : "[系统提醒] 你上一次行动没有调用 yield 交棒就结束了。请调用 yield(to) 把行动权交给下一位。";
+    ? "[系统提醒] 你上一轮没有调用任何工具。请先执行仍可做的步骤，再用 speak 输出结果，按当前 yield 工具说明结束回合。"
+    : "[系统提醒] 你上一次行动未用 yield 结束。仍可执行的步骤请继续完成，然后按当前 yield 工具说明结束；不要为了结束而指定不需要接手的人。";
 }
 
 /** 构建自动重试的系统提醒消息（streaming_timeout / first_byte_timeout / circuit_break / bash_safety 重试时注入） */
@@ -93,7 +93,7 @@ export function buildRestartResumeMsg(actionLedgerSummary?: string | null, requi
   const machineBlock = requiredMachineIds.length > 0
     ? `\n本恢复链已有动作的原执行机：${requiredMachineIds.join("、")}。需要延续这些动作时只能使用原 machine，不得换机重放；执行工具闸会拒绝其他机器。\n`
     : "";
-  return `[系统提醒] 服务重启导致你的执行中断，系统已自动恢复。${summaryBlock}${machineBlock}你之前 speak 的内容已保留在对话中，请基于已有进度继续完成发言，然后 yield 交棒。如果对任务上下文记忆不完整，先查阅消息历史再继续。`;
+  return `[系统提醒] 服务重启导致你的执行中断，系统已自动恢复。${summaryBlock}${machineBlock}你之前 speak 的内容已保留在对话中，请基于已有进度继续完成发言，还有本轮可做的步骤先做完，再按当前 yield 工具说明结束回合。如果对任务上下文记忆不完整，先查阅消息历史再继续。`;
 }
 
 /** 恢复失败/跳过的用户可见提示（成功路径静默——沿用搭档 9/6 裁决）。 */

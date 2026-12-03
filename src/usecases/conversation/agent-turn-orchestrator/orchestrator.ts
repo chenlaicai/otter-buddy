@@ -185,7 +185,7 @@ export class AgentTurnOrchestrator {
   /**
    * invoke 成功检测（取代 tryCompleteSpeaking 的 messages speaking 判据）。
    *
-   * 判据：invoke.status 离开 running——yield 工具调 createYieldEntry 时置 completed。
+   * 判据：yield 终结（有目标交棒或仅收尾）持久化 invoke.status=completed。
    * user abort 时不抢先完成（让 abort 路径收尾）。
    */
    
@@ -234,8 +234,7 @@ export class AgentTurnOrchestrator {
         status: 'success',
       });
 
-      // 发送 invoke.end + turn.complete 事件（yield 已发 entry.yield/invoke_end 由 tool-factory 负责；
-      // 此处补发 invoke.end 终态事件保证前端右栏状态收敛——emitInvokeEnd 幂等安全）
+      // 终结工具先发送带条目 ID 的事件；此处仍发统计终态与 turn.complete。
       // completed 路径补 otter 身份（前端气泡终态收敛时 upsert 占位用）
       {
         const otter = await ctx.callbacks.getOtterById(input.otterId);

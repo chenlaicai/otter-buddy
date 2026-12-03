@@ -6,7 +6,7 @@ describe("buildYieldRetryMsg", () => {
     const msg = buildYieldRetryMsg(3, true);
     expect(msg).toContain("只有你自己能看到的草稿");
     expect(msg).toContain("speak(body)");
-    expect(msg).toContain("yield 交棒");
+    expect(msg).toContain("按当前 yield 工具说明结束回合");
   });
 
   it("hasOrphanText=false + toolCallCount=0 时返回思考型文案", () => {

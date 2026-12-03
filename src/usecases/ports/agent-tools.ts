@@ -208,6 +208,8 @@ export interface ToolContext {
   /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;
+  /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
+  otterType?: string;
 
   /** PR 呈递三件套守卫（回合寄存器）：本回合 speak 中出现过的 GitHub PR URL，
    *  分强信号（独占段，unfurl 口径）/弱信号（句中等形态）——yield 边界复核台账，

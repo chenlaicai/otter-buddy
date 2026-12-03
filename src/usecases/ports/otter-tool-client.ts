@@ -68,6 +68,8 @@ export interface OtterToolClient {
         body: string;
         metadata?: Record<string, unknown>;
       }): Promise<{ id: string; entryType: string; body: string; sequenceNum: number; createdAt: string }>;
+      closeInvoke(params: { conversationId: string; invokeId: string; otterId: string; speakEntryId: string }):
+        Promise<{ id: string; body: string | null; senderName: string; createdAt: string }>;
       /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录 */
       createYieldEntry(params: {
         conversationId: string;
@@ -75,6 +77,7 @@ export interface OtterToolClient {
         otterId: string;
         yieldTargets: string[];
         assignmentRole?: "reviewer";
+        userActionRequired?: boolean;
       }): Promise<{
         yieldEntry: { id: string; entryType: string; yieldTargets: string[] };
         invokeEndEntry: { id: string; entryType: string };

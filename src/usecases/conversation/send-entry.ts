@@ -75,6 +75,7 @@ export interface CreateYieldEntryInput {
   invokeId: string;
   otterId: string;
   yieldTargets: string[];
+  userActionRequired?: boolean;
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
 }
 
@@ -113,6 +114,19 @@ export interface YieldEntryResult {
   yieldEntry: Entry;
   invokeEndEntry: Entry;
   invoke: Invoke;
+}
+
+function makeInvokeEndEntry(input: CreateInvokeEndEntryInput, otterName: string, now: string): Entry {
+  const { conversationId, invokeId, status } = input;
+  const verb = status === "failed" ? "行动失败" : status === "aborted" ? "被中断" : "先休息一下～";
+  return {
+    id: crypto.randomUUID(), conversationId, sequenceNum: 0, entryType: "invoke_end",
+    senderType: null, senderId: null, body: input.body || `🦦 ${otterName}${verb}`, invokeId,
+    yieldTargets: null, status: "completed", source: null,
+    // entries.status 不是 invoke 终态；从 metadata 恢复失败/中断条目的重试按钮。
+    metadata: status !== "completed" ? { invokeStatus: status } : null,
+    senderName: otterName, contextTokens: null, contextTokensMax: null, createdAt: now, completedAt: now,
+  };
 }
 
 export class SendEntry {
@@ -375,7 +389,10 @@ export class SendEntry {
       yieldTargets: input.yieldTargets,
       status: "completed",
       source: null,
-      metadata: input.assignmentRole ? { assignmentRole: input.assignmentRole } : null,
+      metadata: input.assignmentRole || input.userActionRequired ? {
+        ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
+        ...(input.userActionRequired && { userActionRequired: true }),
+      } : null,
       senderName: otter.name,
       contextTokens: null,
       contextTokensMax: null,
@@ -383,25 +400,7 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const invokeEndEntry: Entry = {
-      id: crypto.randomUUID(),
-      conversationId: input.conversationId,
-      sequenceNum: 0,
-      entryType: "invoke_end",
-      senderType: null,
-      senderId: null,
-      body: `🦦 ${otter.name}先休息一下～`,
-      invokeId: input.invokeId,
-      yieldTargets: null,
-      status: "completed",
-      source: null,
-      metadata: null,
-      senderName: otter.name,
-      contextTokens: null,
-      contextTokensMax: null,
-      createdAt: now,
-      completedAt: now,
-    };
+    const invokeEndEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
 
     const created = await this.entryRepo.createEntriesAtomic([yieldEntry, invokeEndEntry]);
 
@@ -412,6 +411,15 @@ export class SendEntry {
     });
 
     return { yieldEntry: created[0]!, invokeEndEntry: created[1]!, invoke };
+  }
+
+  async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }): Promise<Entry> {
+    const otter = await this.otterRepo.getById(input.otterId);
+    if (otter?.type !== "big") throw new DomainError("仅全权大獭可无接棒收尾；请交回召唤者或下一位。", "validation");
+    const entry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
+    const closed = await this.entryRepo.closeInvokeAtomic(entry, input.otterId, input.speakEntryId);
+    if (!closed) throw new DomainError("当前回合不能收尾：不属于本轮、已结束/中断或需要交回检视。", "validation");
+    return closed;
   }
 
   /** 创建 invoke_end 条目（fail/abort 时） */
@@ -432,45 +440,7 @@ export class SendEntry {
       throw new DomainError(`createInvokeEndEntry: invoke 不存在: ${input.invokeId}`, "not_found");
     }
 
-    // 构造 invoke_end 条目 body
-    let body: string;
-    if (input.body) {
-      body = input.body;
-    } else {
-      switch (input.status) {
-        case "failed":
-          body = `🦦 ${otter.name}行动失败`;
-          break;
-        case "aborted":
-          body = `🦦 ${otter.name}被中断`;
-          break;
-        default:
-          body = `🦦 ${otter.name}先休息一下～`;
-      }
-    }
-
-    const invokeEndEntry: Entry = {
-      id: crypto.randomUUID(),
-      conversationId: input.conversationId,
-      sequenceNum: 0,
-      entryType: "invoke_end",
-      senderType: null,
-      senderId: null,
-      body,
-      invokeId: input.invokeId,
-      yieldTargets: null,
-      status: "completed",
-      source: null,
-      /** test17：invoke 真实终态记 metadata.invokeStatus——entries.status
-       *  是死字段（全部 completed），历史渲染靠它识别可重试条目（重试按钮数据源） */
-      metadata: input.status !== "completed" ? { invokeStatus: input.status } : null,
-      senderName: otter.name,
-      contextTokens: null,
-      contextTokensMax: null,
-      createdAt: now,
-      completedAt: now,
-    };
-
+    const invokeEndEntry = makeInvokeEndEntry(input, otter.name, now);
     const created = await this.entryRepo.createEntryAtomic(invokeEndEntry);
 
     this.logger.info('Invoke end entry created', {

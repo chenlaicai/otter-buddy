@@ -31,6 +31,7 @@ function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>
             speakCalls.push(params);
             return { id: `e${speakCalls.length}`, entryType: "speak", body: params.body, sequenceNum: speakCalls.length, createdAt: new Date().toISOString() };
           }),
+          closeInvoke: async () => ({ id: "end", body: null, senderName: "大獭", createdAt: "" }),
           createYieldEntry: async (params: unknown) => {
             yieldCalls.push(params);
             return {
@@ -107,7 +108,7 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
 
     await speak.execute("c1", { body: "#1960 检视完成，CI 四 job 绿，29/29 测试过" });
     await speak.execute("c2", { body: "证据齐了，可以合入了，等你" });
-    const res = await yieldTool.execute("c3", { to: ["user"], reason: "PR #1960 待拍板" });
+    const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "PR #1960 待拍板" });
 
     expect(res.isError).toBe(true);
     expect(res.content[0].text).toContain("决策卡");
@@ -122,7 +123,7 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
 
     await speak.execute("c1", { body: "#1960 可以合入了" });
     await speak.execute("c2", { body: DECISION_CARD.replace("残留与后续：无残留", "验证：CI 全绿") });
-    const res = await yieldTool.execute("c3", { to: ["user"], reason: "PR #1960 待拍板" });
+    const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "PR #1960 待拍板" });
 
     expect(res.isError).toBe(true);
     expect(JSON.stringify(res.content)).toContain("残留");
@@ -137,7 +138,7 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
 
     await speak.execute("c1", { body: "#1960 可以合入了" });
     await speak.execute("c2", { body: DECISION_CARD });
-    const res = await yieldTool.execute("c3", { to: ["user"], reason: "PR #1960 待拍板" });
+    const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "PR #1960 待拍板" });
 
     expect(res.isError).toBeUndefined();
     expect(yieldCalls).toHaveLength(1);
@@ -156,17 +157,17 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
     expect(yieldCalls).toHaveLength(1);
   });
 
-  it("已合入通报 yield to user → 过去式剔除放行", async () => {
+  it("已合入通报 close → 过去式剔除放行", async () => {
     const { ctx, yieldCalls } = makeCtx();
     const tools = createTools(ctx);
     const speak = findTool(tools, "speak");
     const yieldTool = findTool(tools, "yield");
 
     await speak.execute("c1", { body: "PR #1954 已合入 main（4ffcb5ab），收尾完毕" });
-    const res = await yieldTool.execute("c2", { to: ["user"], reason: "#1954 已交付，转下一个" });
+    const res = await yieldTool.execute("c2", { to: [], outcome: "close", reason: "#1954 已交付，转下一个" });
 
-    expect(res.isError).toBeUndefined();
-    expect(yieldCalls).toHaveLength(1);
+    expect(res.terminate).toBe(true);
+    expect(yieldCalls).toEqual([]);
   });
 
   it("speakBodiesThisTurn 未注入（旧装配）→ fail-open 放行不抛异常", async () => {
@@ -177,7 +178,7 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
     const yieldTool = findTool(tools, "yield");
 
     await speak.execute("c1", { body: "#1960 可以合入了" });
-    const res = await yieldTool.execute("c2", { to: ["user"], reason: "待拍板" });
+    const res = await yieldTool.execute("c2", { to: ["user"], outcome: "request_user", reason: "待拍板" });
 
     expect(res.isError).toBeUndefined();
     expect(yieldCalls).toHaveLength(1);
