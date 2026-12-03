@@ -104,16 +104,7 @@ export class AgentDispatchService {
       triggerSenderType,
       ...(injection?.images && { images: injection.images }),
       invokeFn: async (params) => {
-        const invokeResult = await this.deps.agentInvokePort.invokeConversation({
-          otterId: params.otterId,
-          conversationId: params.conversationId,
-          userMessageContent: params.userMessageContent,
-          senderId: params.senderId,
-          ...(params.images && { images: params.images }),
-          // 检视修复：batchMaxSeq 透传（同款漏传——游标不推进致未读重复注入）
-          batchMaxSeq: params.batchMaxSeq,
-          assignmentRole: params.assignmentRole,
-        });
+        const invokeResult = await this.deps.agentInvokePort.invokeConversation(params);
         lastMessageId = invokeResult.messageId;
         return invokeResult;
       },
@@ -151,16 +142,7 @@ export class AgentDispatchService {
           // 来源由 dispatch() 调用方声明透传
           triggerSenderType,
           ...(injection?.images && { images: injection.images }),
-          invokeFn: (params) => this.deps.agentInvokePort.invokeConversation({
-            otterId: params.otterId,
-            conversationId: params.conversationId,
-            userMessageContent: params.userMessageContent,
-            senderId: params.senderId,
-            ...(params.images && { images: params.images }),
-            // 检视修复：batchMaxSeq 透传（IM direct 路径同款漏传）
-            batchMaxSeq: params.batchMaxSeq,
-            assignmentRole: params.assignmentRole,
-          }).then(r => ({ messageId: r.messageId })),
+          invokeFn: (params) => this.deps.agentInvokePort.invokeConversation(params),
         });
       } catch (err) {
         this.deps.logger.error("IM direct dispatch failed", err instanceof Error ? err : new Error(String(err)), {

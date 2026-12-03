@@ -212,22 +212,7 @@ export class InvokeController {
         triggerMessageId: triggerAnchor,
         // 重试续跑指令是合成文本非用户消息——不进安全词扫描
         triggerSenderType: "system",
-        invokeFn: async (params) => {
-          const r = await this.agentInvoker!.invokeConversation({
-            otterId: params.otterId,
-            conversationId: params.conversationId,
-            userMessageContent: params.userMessageContent,
-            senderId: params.senderId,
-            retryCount: 1,
-            manualRetry: true,
-            ...(params.images && { images: params.images }),
-            // batchMaxSeq 透传——闭包重组字段时漏传会让 pushCursorOnStartup
-            // 拿不到批次游标（永不推进），重试 invoke 已注入的未读下轮重复注入。
-            batchMaxSeq: params.batchMaxSeq,
-            assignmentRole: params.assignmentRole,
-          });
-          return { messageId: r.invokeId };
-        },
+        invokeFn: (params) => this.agentInvoker!.invokeConversation({ ...params, retryCount: 1, manualRetry: true }),
       })
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);

@@ -6,6 +6,7 @@ import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { EntryRepository } from "@usecases/conversation/entry-repository";
 import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
 import type { Invoke } from "@entities/conversation/invoke";
+import { committedYieldFixture } from "../../helpers/committed-yield";
 import { createCapturingLogger } from "../../helpers/logger";
 
 function invokeRow(id: string, otterId = "otter-1", tsp: string[] = []): Invoke {
@@ -17,15 +18,16 @@ function makeEngine(overrides?: {
   followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string }) => Promise<boolean>;
   systemEntryRepo?: { createSystemEntry: (input: { conversationId: string; body: string }) => Promise<unknown> };
 }) {
+  const commits = committedYieldFixture();
   const logger = createCapturingLogger();
   const conversationRepo = {
     getById: async () => ({ id: "conv-1", title: "并发语义" }),
     getActiveParticipants: async () => [{ otterId: "otter-1" }, { otterId: "otter-2" }],
   } as unknown as ConversationRepository;
   const queryOtter = { getById: async (id: string) => ({ id, name: id, type: "small", status: "active" }) } as unknown as QueryOtter;
-  const entryRepo = { getUnreadEntries: async () => [], getEntries: async () => [], getMaxSeq: async () => 0 } as unknown as EntryRepository;
-  const invokeRepo = { getInvokeById: vi.fn() } as unknown as InvokeRepository;
-  return { engine: new DispatchChainEngine({ conversationRepo, queryOtter, logger, entryRepo, invokeRepo, ...overrides }), logger, invokeRepo };
+  const entryRepo = { getUnreadEntries: async () => [], getEntries: async () => [], getMaxSeq: async () => 0, getEntryById: commits.entry } as unknown as EntryRepository;
+  const invokeRepo = { getInvokeById: vi.fn(commits.owner) } as unknown as InvokeRepository;
+  return { commits, engine: new DispatchChainEngine({ conversationRepo, queryOtter, logger, entryRepo, invokeRepo, ...overrides }), logger, invokeRepo };
 }
 
 const chain = (invokeFn: InvokeFn, targets = ["otter-1"]) => ({
@@ -111,18 +113,17 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
   });
 
-  it("混合 idle+running：仅 idle 的 TSP 路由，delegated 无 hop 终态可查", async () => {
-    const { engine, invokeRepo, logger } = makeEngine({ isRunning: (id) => id === "otter-2", followUp: async () => true });
-    const idleInvoke: InvokeFn = async ({ otterId }) => {
-      if (otterId !== "otter-1") throw new Error("running 目标不得 invoke");
-      return { messageId: "idle-invoke" };
-    };
-    vi.mocked(invokeRepo.getInvokeById).mockImplementation(async (id) => {
-      if (id !== "idle-invoke") throw new Error("不得查询空 delegated messageId");
-      return invokeRow(id);
+  it("混合 idle+running：仅已提交的 idle 交棒派发，delegated 不查询 invoke", async () => {
+    const followUp = vi.fn(async () => true);
+    const { engine, invokeRepo, logger, commits } = makeEngine({ isRunning: id => id === "otter-2", followUp });
+    const invokeFn = vi.fn<InvokeFn>(async params => {
+      if (params.otterId === "otter-1") commits.publish(params, "idle-invoke", ["otter-next"]);
+      return { messageId: params.otterId === "otter-1" ? "idle-invoke" : "next-invoke" };
     });
-    await expect(engine.executeChain(chain(idleInvoke, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
-    expect(logger.captured.infos).toContain("发言链调用");
+    await expect(engine.executeChain(chain(invokeFn, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
+    expect(invokeFn.mock.calls.map(([params]) => params.otterId)).toEqual(["otter-1", "otter-next"]);
+    expect(followUp).toHaveBeenCalledExactlyOnceWith("otter-2", expect.stringContaining("## 链式派工"), { delegated: true, conversationId: "conv-1" });
+    expect(invokeRepo.getInvokeById).toHaveBeenCalledExactlyOnceWith("idle-invoke");
     expect(logger.captured.infos).toContain("发言链 hop 已投递（delegated）");
   });
 
@@ -130,11 +131,10 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     // 旧实现：任一目标 DelegationInFlightError 即整批 throw，同批 idle 目标已执行的
     // invoke 结果（发言已落 entries）被整体丢弃——tsp 路由与 token 记账静默丢失，
     // 且 message-controller 误报「发言链调度失败」。
-    // 修复后：被拒目标走 rejected 通道 + 人话通知；idle 兄弟照常 resolveHopOutcomes/
-    // processHopResults，其 tsp 路由（→ otter-next）驱动链续跑。
+    // 被拒目标走 rejected 通道 + 人话通知；idle 兄弟仍以已提交条目派发下一棒。
     const systemBodies: string[] = [];
     const invokedTargets: string[] = [];
-    const { engine, invokeRepo, logger } = makeEngine({
+    const { engine, commits, logger } = makeEngine({
       isRunning: (id) => id === "otter-2", // otter-2 忙且已有 in-flight 委托
       followUp: async (id) => {
         if (id === "otter-2") throw new DelegationInFlightError();
@@ -147,21 +147,12 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
       invokedTargets.push(otterId);
       return { messageId: "next-invoke" };
     };
-    const firstHopInvoke: InvokeFn = async ({ otterId }) => {
-      if (otterId !== "otter-1") throw new Error("被拒目标不得 invoke");
-      invokedTargets.push(otterId);
+    const invokeFn: InvokeFn = async params => {
+      if (params.otterId !== "otter-1") return nextHopInvoke(params);
+      invokedTargets.push(params.otterId);
+      commits.publish(params, "idle-invoke", ["otter-next"]);
       return { messageId: "idle-invoke" };
     };
-    let hop = 0;
-    const invokeFn: InvokeFn = async (params) => {
-      hop++;
-      return hop === 1 ? firstHopInvoke(params) : nextHopInvoke(params);
-    };
-    vi.mocked(invokeRepo.getInvokeById).mockImplementation(async (id) => {
-      if (id === "idle-invoke") return invokeRow(id, "otter-1", ["otter-next"]);
-      if (id === "next-invoke") return invokeRow(id, "otter-next", []);
-      throw new Error(`意外查询: ${id}`);
-    });
     await expect(engine.executeChain(chain(invokeFn, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
     // 被拒目标：显式拒绝（rejected 日志）+ 人话通知，无 invoke
     expect(logger.captured.warns.some((w) => w.includes("单飞行拒绝"))).toBe(true);

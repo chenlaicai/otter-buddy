@@ -2,7 +2,7 @@
  * durable 模型可见输入回归：本地录音网关捕获真实 wire，零外部 LLM。
  * 不只检查 options/装配参数，而是断言身份与 skills 最终确实进入 system 面。
  */
-import { describe, it, beforeAll, afterAll, expect } from "vitest";
+import { describe, it, beforeAll, afterAll, expect, vi } from "vitest";
 import { bootCapabilityApp, type CapabilityContext } from "../../capability/helpers/boot";
 import {
   createConversation,
@@ -54,4 +54,27 @@ describe("durable 模型可见身份与 skills（录音网关）", () => {
     expect(firstSystem).toContain("<available_skills>");
     expect(firstSystem).toContain("requirement-analysis");
   }, 300_000);
+
+  it("HTTP 双轮通过真实 SDK 的冷启动和池复用交棒给另一位海獭", { timeout: 20_000 }, async () => {
+    const convId = await createConversation(ctx, "冷启动与复用交棒");
+    const peer = await ctx.built.usecases.createOtter.execute({ name: "接棒测试獭", type: "small", conversationId: convId });
+    await ctx.built.usecases.manageParticipant.join(convId, peer.id, "接棒测试獭加入");
+    const host = (await ctx.built.repos.conversation.getActiveParticipants(convId)).find(p => p.otterId !== peer.id)!;
+
+    for (const text of ["冷启动", "复用"]) {
+      gateway.queue([speakScript(`${text}发给同伴`), yieldScript([peer.name]), speakScript(`${text}接到棒`), yieldScript()]);
+      await sendUserMessage(ctx, convId, `${text}任务`, { talkingStonePassedTo: [host.otterId] });
+      await vi.waitFor(async () => {
+        const entries = await ctx.built.repos.entry.getEntries(convId, { entryType: "speak" });
+        expect(entries.some(e => e.senderId === peer.id && e.body === `${text}接到棒`)).toBe(true);
+        expect(ctx.built.agentInvoker.isRunning(host.otterId)).toBe(false);
+        expect(ctx.built.agentInvoker.isRunning(peer.id)).toBe(false);
+      }, { timeout: 8000 });
+    }
+
+    const yields = (await ctx.built.repos.entry.getEntries(convId, { entryType: "yield" })).filter(e => e.yieldTargets?.includes(peer.id));
+    const hops = await ctx.built.repos.invoke.getInvokes(convId, { otterId: peer.id });
+    expect(hops).toHaveLength(2);
+    expect(hops.map(hop => hop.metadata?.yieldEntryId)).toEqual(yields.map(entry => entry.id));
+  });
 });

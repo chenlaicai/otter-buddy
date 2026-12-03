@@ -446,7 +446,10 @@ export class ResumeInterruptedService {
       // 5. 链引擎续跑：invokeFn 包装捕获首 hop invokeId + 终态（链 allSettled 吞错语义，
       //    executeChain 正常返回 ≠ invoke 成功——invoke 行终态直读是准确判据，F4 移植）。
       const capture: { invokeId?: string; rejected?: unknown } = {};
+      let capturedInitialHop = false;
       const captureInvokeFn: InvokeFn = async params => {
+        if (capturedInitialHop) return this.deps.invokeFn(params);
+        capturedInitialHop = true;
         try {
           const result = await this.deps.invokeFn(params);
           capture.invokeId = result.messageId;

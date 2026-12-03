@@ -13,6 +13,7 @@
  */
 /* eslint-disable max-lines -- 护栏 +11 行（steerSession 方法 + activeSessions steer 字段）；拆工厂会切断 session 生命周期与 steer/abort 的闭包内聚 */
 
+import type { YieldCommitted } from "@usecases/ports/yield-routing";
 import fs from 'fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -281,6 +282,7 @@ export interface InvokeOptions {
   externalTaskConfig?: ExternalTaskConfig;
   /** SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
+  onYieldCommitted?: YieldCommitted;
   /** 本对话搭档（用户）id——belief preference 来源身份校验用。
    *  Web 缺省走 tool-builder "user"；IM 平台由装配层经 PartnerResolver 解析后注入。
    * 注：IM 注入（agent-invoker 填充本字段）为 已知未接线项。 */
@@ -1018,6 +1020,8 @@ export class PiSessionFactory implements AgentGateway {
       } finally {
         // 原始 prompt promise 包含 SDK followUp drain；至此才可清理委托与放锁。
         this.clearDelegation(otterId, epoch);
+        const pooled = this.poolMeta.get(otterId);
+        if (pooled?.epoch === epoch) pooled.register.onYieldCommitted = undefined;
         release();
       }
     });
@@ -1075,7 +1079,7 @@ export class PiSessionFactory implements AgentGateway {
       }
       if (createdNew) this.pendingIdentity.add(otterId);
       const register = createInvokeRegister();
-      resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent });
+      resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted });
       const { session, sessionKey, toolContext } = await this._createSessionWithTools(
         otterId, otterConfig.otterType, options, register, options?.readOnly,
       );
@@ -1105,7 +1109,7 @@ export class PiSessionFactory implements AgentGateway {
       } else {
         // 整合移植：池命中时刷新 invoke 级 ctlv 字段——currentInvokeId 不刷新
         // 则第二次 invoke 复用旧 ID，speak/yield entry 挂错 invoke（时间线结错链）
-        resetInvokeRegister(existing.register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent });
+        resetInvokeRegister(existing.register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted });
         const turnText = existing.register.turnText;
         const sessionKey = options?.messageId ? `${otterId}:${options.messageId}` : otterId;
         // 池命中时重置 cwd 到当前对话工作区（U1：invoke 入口重置，不动池结构）
@@ -1125,7 +1129,7 @@ export class PiSessionFactory implements AgentGateway {
     }
     if (createdNew) this.pendingIdentity.add(otterId);
     const register = createInvokeRegister();
-    resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent });
+    resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted });
     const { session, sessionKey, toolContext } = await this._createSessionWithTools(
       otterId, otterConfig.otterType, options, register, options?.readOnly,
     );
@@ -1713,6 +1717,7 @@ export class PiSessionFactory implements AgentGateway {
   private async enqueueDelegatedFollowUp(otterId: string, text: string, options: { reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
     const pooled = this.poolMeta.get(otterId);
     if (!pooled || !pooled.session.isStreaming) return false;
+    if (!this.canDelegateInput(pooled.toolContext, options.delegatedOptions)) return false;
     if (pooled.delegatedFollowUpInFlight) {
       await this.recordLockDegradation(otterId, options.delegatedOptions, 'delegation-in-flight', false, '目标海獭已有排队任务在消化，拒绝第二个链委托。');
       throw new DelegationInFlightError();
@@ -1735,6 +1740,13 @@ export class PiSessionFactory implements AgentGateway {
       this.logger.warn('delegated followUp failed', { otterId, error: err instanceof Error ? err.message : String(err) });
       return false;
     }
+  }
+
+  private canDelegateInput(holder: ToolContext, requested?: InvokeOptions): boolean {
+    // A queued turn inherits its holder's conversation and machine gate. If those
+    // constraints cannot be preserved, fall back to the normal locked invoke.
+    if (requested?.conversationId && holder.conversationId !== requested.conversationId) return false;
+    return !requested?.requiredExecutionMachineIds?.length;
   }
 
   /** 归 holder、归等待 invoke；healing 只在 SDK queued 后写入。 */
