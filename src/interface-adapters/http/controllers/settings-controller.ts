@@ -11,6 +11,8 @@ import type { SettingsDTO, UpdateSettingsRequestDTO } from "@contract/api/settin
 export interface SettingsConfig {
   port: number;
   dbPath: string;
+  /** 服务进程内 path.resolve(dbPath) 的绝对路径（F20261203qdbro）——本机只读诊断入口据此打开服务正在用的那份库 */
+  dbPathAbsolute: string;
   embeddingModelPath: string;
   /** 本地模型根目录。设置后走本地加载，未设置走远程下载 */
   embeddingLocalModelPath?: string;
