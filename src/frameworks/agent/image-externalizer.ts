@@ -74,15 +74,17 @@ function buildPlaceholder(image: ImageContent, info: ToolCallInfo | undefined, e
  * 链）属同一 turn：模型在链中还可能回看刚读的图，只有跨 turn 后价值才趋零。
  *
  * @param messages 发给 LLM 的消息数组（user/assistant/toolResult/compactionSummary 等）
+ * @param boundary 历史/当轮分界索引（idx < boundary 投影）；缺省用 findTurnBoundary（旧链语义），
+ *   durable 发送路径传 findSettledBoundary（活跃 run 内的 steer/system 声明不移过边界）
  * @returns 新数组；无历史图片时原样返回（零拷贝）
  */
-export function externalizeHistoricalImages(messages: any[]): any[] {
+export function externalizeHistoricalImages(messages: any[], boundary?: number): any[] {
   if (messages.length === 0) return messages;
-  const boundary = findTurnBoundary(messages);
+  const b = boundary ?? findTurnBoundary(messages);
   const toolCallInfo = collectToolCallPaths(messages);
   let changed = false;
   const result = messages.map((msg, idx) => {
-    const projected = projectMessage(msg, idx, boundary, toolCallInfo, messages);
+    const projected = projectMessage(msg, idx, b, toolCallInfo, messages);
     if (projected !== msg) changed = true;
     return projected;
   });
@@ -95,6 +97,18 @@ export function findTurnBoundary(messages: any[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
     const role = messages[i]?.role;
     if (role !== "assistant" && role !== "toolResult") return i;
+  }
+  return 0;
+}
+
+/** settled 边界：最后一条 assistant 消息的索引；无 assistant（或首条即 assistant）= 0（全部视为活跃区，不投影）。
+ * 语义对齐 pi-durable ContextRange 的 settled/open 划分（context.d.ts：settled = 最后一条 assistant
+ * 之前的消息，之后的条目不可再变；open = 自最后一条 assistant 起）。同一活跃 run 内 steer 插入的
+ * user 消息、tool_search 激活触发的 system 声明都落在 open 区——以 assistant 为界才能保证
+ * 「模型第一次看到刚返回的工具结果时不丢内容」。 */
+export function findSettledBoundary(messages: any[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") return i;
   }
   return 0;
 }

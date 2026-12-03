@@ -88,3 +88,17 @@ intent:
 - 旧链 model-runtime-registry.ts:112 的调用**保留不动**（旧 runtime 代码路径仍存在，行为不变）。
 - marker 文案变更同步影响旧链投影产物（纯提示文本，无协议影响）。
 - 本次改动使以下既有描述失效并当场处理：toolresult-externalizer.ts:28 marker 文案与 :11 注释（jsonl 措辞 → 中性「会话历史记录」）；image-externalizer.ts:10 注释同改。已合入历史文档（F20260915iext/F20260922txre）不回改，本新文档承接。
+
+## 第一轮审视处置（镜舟首审，4 严重发现）
+
+### 发现 1（运行正确性，真问题）：活跃 run 内边界被 steer/tool_search 移过
+
+旧 findTurnBoundary 以「最后一条非 assistant/toolResult 消息」为界。pi-durable 活跃 run 内会在刚返回的 toolResult 之后新增这类消息：steer 在 postTools 放入 user（pi-durable generation.js:1049-1063、inbox.js:39-46）；tool_search addTools 触发 system 声明（generation.js:88-105,1007-1016、prompt.js:65-72）。边界后移 → 模型第一次看到刚返回的工具结果时已丢图片/文本尾。
+
+**修复**：边界改用 pi-durable 公共契约 ContextRange 的 settled/open 语义（context.d.ts：settled = 最后一条 assistant 之前的消息，之后的条目不可再变）——新增 `findSettledBoundary`（最后一条 assistant 的 index），两个 externalize 函数加可选 boundary 参数（缺省保持旧 findTurnBoundary 语义，旧链零行为变化），durable beforeRequest 传 settled 边界。降级方向安全：边界误判只会少投影（多费 token），不会错投影当轮内容。steer/tool_search 两条 repro 先固化为红用例（修复前红、修复后绿），原 4 用例保持绿。
+
+### 发现 2/3/4（PR 契约）
+
+测试改动声明补「方向：收紧」逐文件说明；证据包按闸契约重组为独立 H2（Rollback / 证据分层声明）+ 失败用例证据子块；新增注释的 5 处特性编号锚点移除（技术理由保留，关联归特性文档 causal_links/from）。
+
+**预期 vs 实际对照（第二轮）**：预期「settled 边界可同时守住 steer 与 tool_search 两条路径」——命中：两条 repro 红转绿；tool_search 用例首轮实现即绿（system 声明在 open 区），steer 用例首轮因 toolresult-externalizer 的 boundary 参数未实际接入（编辑遗漏）仍红，补齐后转绿——编辑遗漏被红用例当场抓住，正是固化红测的价值。

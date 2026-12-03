@@ -15,7 +15,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { Logger } from "@usecases/ports/logger";
 import { stripEmptyAssistantText, aggregateFragmentedToolCalls } from "./assistant-message-sanitizer";
-import { externalizeHistoricalImages } from "./image-externalizer";
+import { externalizeHistoricalImages, findSettledBoundary } from "./image-externalizer";
 import { externalizeHistoricalToolResults } from "./toolresult-externalizer";
 import type { ExecutionMachineResolver } from "@usecases/ports/execution-machine";
 import { bashGuardGate, haltToolCallGuard, loopBlockGuard, otterInvokeStorage } from "./model-runtime-registry";
@@ -122,12 +122,13 @@ export class DurableSession {
         beforeRequest: ({ messages }) => {
           const aggregated = aggregateFragmentedToolCalls(messages);
           const cleaned = stripEmptyAssistantText(aggregated ?? messages);
-          // 发送层历史投影（F20261203ductx 接线；机制本体 F20260915iext/F20260922txre，
-          // 迁移 F20261109pidrx 时漏接）：净化（kimi 协议邻接）先行，投影（历史图片外置
-          // + 长文本收缩）后置——投影只替换块内容，不动角色序列与邻接，顺序安全。
-          // 零拷贝保持：externalize 无变化时返回原数组引用，三段全未变 → undefined 不替换。
+          // 发送层历史投影：净化（kimi 协议邻接）先行，投影（历史图片外置 + 长文本收缩）后置——
+          // 投影只替换块内容，不动角色序列与邻接，顺序安全。边界用 settled 语义（最后一条
+          // assistant 之前）：活跃 run 内 steer 插入的 user、tool_search 激活触发的 system 声明
+          // 都落在活跃区，刚返回的工具结果不会被误当历史。零拷贝保持：三段全未变 → undefined 不替换。
           const stage = cleaned ?? aggregated ?? messages;
-          const projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[]));
+          const boundary = findSettledBoundary(stage as any[]);
+          const projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[], boundary), boundary);
           return projected === messages ? undefined : { messages: projected as typeof messages };
         },
       })],

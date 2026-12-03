@@ -33,19 +33,21 @@ function buildMarker(originalChars: number): string {
  * 「头 KEEP_HEAD_CHARS 字符 + … + 收缩标记」；其余（当前 turn、小文本、非 text 块、
  * 非 toolResult 消息）原样不动。
  *
- * Turn 边界语义与 externalizeHistoricalImages 完全一致（复用 findTurnBoundary）：
+ * Turn 边界语义与 externalizeHistoricalImages 完全一致（缺省复用 findTurnBoundary）：
  * 以最后一条「非 assistant/toolResult」的消息（user / compactionSummary 等）为界，
  * 该位置及之后视为当前 turn；无边界消息 = 全部保守保留。
  *
  * @param messages 发给 LLM 的消息数组
+ * @param boundary 历史/当轮分界索引（idx < boundary 投影）；缺省用 findTurnBoundary（旧链语义），
+ *   durable 发送路径传 findSettledBoundary（活跃 run 内的 steer/system 声明不移过边界）
  * @returns 新数组；无可投影内容时原样返回（zero-copy）
  */
-export function externalizeHistoricalToolResults(messages: any[]): any[] {
+export function externalizeHistoricalToolResults(messages: any[], boundary?: number): any[] {
   if (messages.length === 0) return messages;
-  const boundary = findTurnBoundary(messages);
+  const b = boundary ?? findTurnBoundary(messages);
   let changed = false;
   const result = messages.map((msg, idx) => {
-    const projected = projectMessage(msg, idx, boundary);
+    const projected = projectMessage(msg, idx, b);
     if (projected !== msg) changed = true;
     return projected;
   });
