@@ -243,7 +243,7 @@ export class DurableSession {
       ...tool,
       execute: (id, args, signal) => {
         const scope = this.waitSteer;
-        return scope ? scope.run(waitSignal => tool.execute(id, args, waitSignal), signal) : tool.execute(id, args, signal);
+        return scope ? scope.run(waitSignal => tool.execute(id, args, waitSignal), signal, args.until) : tool.execute(id, args, signal);
       },
     }));
   }

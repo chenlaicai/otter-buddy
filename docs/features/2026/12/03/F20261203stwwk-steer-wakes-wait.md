@@ -43,14 +43,14 @@ intent:
 
 - 信号路由只从同一对话已落库的 user entry 生成 `wakeWaitInConversationId`，且只沿既有热 Steer 路径发送。工厂按被选中的活跃 invoke 的对话校验，范围不匹配仍沿用既有 Steer 受理行为，但不授予唤醒能力。外部受限档不走热旁路，系统直投和守卫不携带唤醒权限，FollowUp 仍使用原队列路径。
 - `DurableSession` 仅在 SDK `submit` 成功后、仍属于原 `prompt` 时，记下允许唤醒的 Submission ID；没有内容副本、配置、定时器或重放队列。检查由 wait 注册或新用户 Steer 受理触发；读取 SDK 公共 `InboxDoc` 快照，只有当 ID 仍是 `steer` 项才唤醒。快照前截取仍在执行的 wait，返回时再检查该 wait 还在场；后一次 wait 必须自行核对 SDK，不复用上一次检查。已出队的 ID 清理，结束/Abort 丢弃整轮本地关联。
-- 只包装受现有权限门控制的 `wait`；组合本调用的 AbortSignal 和 SDK 上游 AbortSignal。只转换精确的局部唤醒原因，若已有真实 Abort 则由真实 Abort 优先。固定等待、探活命令及轮询间隔复用原工具取消流程。探活子进程可被中断，CI 任务本身不被取消。早到插话能打断已排定的 wait，但在其查询 inbox 时，首个本地探测可能已开始；不新增任何探测。
+- 只包装受现有权限门控制的 `wait`；组合本调用的 AbortSignal 和 SDK 上游 AbortSignal。只转换精确的局部唤醒原因，若已有真实 Abort 则由真实 Abort 优先。固定等待、探活命令及轮询间隔复用原工具取消流程。探活子进程可被中断，CI 任务本身不被取消。纯计时（无 `until` 或只有空白）回「因插话提前结束等待。」；带检查才回「因插话提前结束等待，还没确认检查结果。」。早到插话能打断已排定的 wait，但在其查询 inbox 时，首个本地探测可能已开始；不新增任何探测。
 - SDK 仍按其顺序一次放置一条 Steer；同批其它阻塞工具或已有更早入队的消息均可能延迟目标插话被模型看到。唤醒失败只记运行日志；已受理消息保留原顺序按自然边界交给 SDK，不触发额外 invoke。绑定范围失效时保守回到自然边界，不跨轮结束不相干的等待。
 
 ## 验收标准
 
 | 场景 | 操作 | 预期 |
 |---|---|---|
-| 固定长等待 / 条件轮询 | 运行 `npx vitest run tests/frameworks/agent/durable-wait-steer.test.ts`：真实 SDK、实际 `wait`、脚本化模型；把 Steer 投给活动目标 | 无需推进到等待截止，原轮下一次生成得到 Steer，可发出回复；工具结果标明提前结束，不虚报就绪。 |
+| 固定长等待 / 条件轮询 | 运行 `npx vitest run tests/frameworks/agent/durable-wait-steer.test.ts`：真实 SDK、实际 `wait`、脚本化模型；把 Steer 投给活动目标 | 无需推进到等待截止，原轮下一次生成得到 Steer，可发出回复；纯计时回执只说提前结束；带检查另说明没有确认结果，不虚报就绪。 |
 | 入队早于等待执行 / 连续 Steer | 在工具交接窗口投递，绕过墙钟猜测 | pending Steer 不漏醒、不重复唤醒被新模型了解后的等待；不重放输入。 |
 | FollowUp / 无插话 / 显式 Abort / 另一目标或其他工具 | 同一集成测试加 `steer-session.test.ts`、`signal-router-entries.test.ts`、`wait-tool.test.ts` 和 `external-restricted-surface.test.ts` | 不触发局部唤醒，原状态和工具取消语义维持；轮询无孤儿后续探测。 |
 
@@ -62,10 +62,14 @@ intent:
 2. 规则加入业务代码前运行 `npx vitest run tests/frameworks/agent/durable-wait-steer.test.ts`：`1 failed (1)`，`AssertionError: expected 'still blocked in wait' to be true`。已受理但没有下一模型请求，不是导入/类型失败。
 3. 同断言修后首次执行：`1 passed (1)`，该文件 90ms。后续补上早到、重复、自然结束、新轮、探活执行中和间隔、真 Abort、非 wait、拒绝受理及可选 inbox 读故障。脚本模型证明请求的顺序和内容，不证明真实模型回复措辞。
 
+### 回执文案复验
+
+纯计时之前也提示「条件未确认」，容易让人以为还在等一项检查。只区分局部唤醒成功时的回执文案，判断依据是 `wait` 是否传入非空检查命令，不改插话、整轮取消、探活或 CI 语义。`npx vitest run tests/frameworks/agent/durable-wait-steer.test.ts` 先加返回值断言再改实现：改前 `3 failed | 5 passed`，固定计时和两个条件探活场景都返回同一句旧文案；改后原断言 `8 passed`，随后增测只有空白的 `until` 仍用纯计时回执。
+
 ### 本地复验
 
 - `node scripts/check-sdk-patch.mjs` 验证真实 `pi-durable@1.7.0`；`npx tsc && npx tsc-alias -f` 在工作副本生成测试需要的 dist，`npx tsc --noEmit` 也通过。
-- `npx vitest run tests/frameworks/agent/durable-*.test.ts tests/frameworks/agent/steer-session.test.ts tests/usecases/conversation/signal-router-*.test.ts tests/interface-adapters/agent-runtime/tools/{wait-tool*,external-restricted-surface}.test.ts` → `Test Files 14 passed (14)`、`Tests 129 passed (129)`。未运行全仓测试或完整打包。
+- `npx vitest run tests/frameworks/agent/durable-*.test.ts tests/frameworks/agent/steer-session.test.ts tests/usecases/conversation/signal-router-*.test.ts tests/interface-adapters/agent-runtime/tools/{wait-tool*,external-restricted-surface}.test.ts` → `Test Files 14 passed (14)`、初轮 `Tests 129 passed (129)`，文案修订后 `Tests 130 passed (130)`。未运行全仓测试。
 - 修改文件 ESLint、`git diff --check`、`npm run lint:intent` 均通过；intent 当期 `1/1 = 100%`，存量 638 条非阻断 warning。
 
 ### 最简检查

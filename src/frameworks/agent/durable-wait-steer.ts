@@ -16,7 +16,7 @@ export class DurableWaitSteer {
     void this.checkPending();
   }
 
-  async run(execute: (signal: AbortSignal) => Promise<ToolResponse>, upstream?: AbortSignal): Promise<ToolResponse> {
+  async run(execute: (signal: AbortSignal) => Promise<ToolResponse>, upstream: AbortSignal | undefined, until: unknown): Promise<ToolResponse> {
     const wake = new AbortController();
     const signal = upstream ? AbortSignal.any([upstream, wake.signal]) : wake.signal;
     this.waits.add(wake);
@@ -28,7 +28,9 @@ export class DurableWaitSteer {
     } catch (error) {
       if (error !== STEER_WAKE) throw error;
       upstream?.throwIfAborted();
-      return textResponse("等待因搭档插话提前结束；条件未确认。");
+      // A blank until is a plain timer; there is no check result to report.
+      const checking = typeof until === "string" && until.trim() !== "";
+      return textResponse(checking ? "因插话提前结束等待，还没确认检查结果。" : "因插话提前结束等待。");
     } finally {
       this.waits.delete(wake);
     }

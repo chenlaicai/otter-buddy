@@ -39,11 +39,11 @@ async function open(responses: Responses, customTools: DurableSessionOptions["to
   });
 }
 
-it("lets accepted user Steer end a running wait and reach the original run", async () => {
+it.each([undefined, "  "])("lets accepted user Steer end a timer wait and reach the original run (until=%j)", async (until) => {
   const started = deferred<void>();
   const reply = deferred<boolean>();
   const session = await open([
-    fauxAssistantMessage(fauxToolCall("wait", { seconds: 300 }, { id: "wait-1" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("wait", { seconds: 300, ...(until === undefined ? {} : { until }) }, { id: "wait-1" }), { stopReason: "toolUse" }),
     ({ messages }) => {
       const current = JSON.stringify(messages);
       reply.resolve(current.includes("STEER-MARKER") && !current.includes("FOLLOWUP-MARKER"));
@@ -68,7 +68,7 @@ it("lets accepted user Steer end a running wait and reach the original run", asy
     await turn;
     const entries = (await session.rawContext(ctx)).entries;
     const toolResult = entries.flatMap(entry => entry.model ?? []).find(message => message.role === "toolResult");
-    expect(toolResult).toMatchObject({ isError: false, content: [{ type: "text", text: expect.stringContaining("条件未确认") }] });
+    expect(toolResult).toMatchObject({ isError: false, content: [{ type: "text", text: "因插话提前结束等待。" }] });
     expect(JSON.stringify(entries)).toContain("reply to FollowUp");
   } finally {
     await session.close(ctx);
@@ -154,7 +154,7 @@ it("stops the in-flight wait probe, not a CI job, and reports the condition unco
     await turn;
     await vi.waitFor(() => access(cancelled));
     const entries = await transcript(session);
-    expect(entries).toContain("条件未确认");
+    expect(entries).toContain('"text":"因插话提前结束等待，还没确认检查结果。"');
     expect(entries).not.toContain("until 条件通过");
     expect(entries).toContain("handled the interruption");
   } finally {
@@ -178,7 +178,7 @@ it("preserves real Abort even with user Steer admission in flight", async () => 
     await Promise.all([session.steer("ABORT-RACE", ctx, { wakeWait: true }), session.abort(ctx)]);
     await rejected;
     expect(upstream?.aborted).toBe(true);
-    expect(await transcript(session)).not.toContain("条件未确认");
+    expect(await transcript(session)).not.toContain("因插话提前结束等待");
   } finally {
     await session.close(ctx);
     await turn.catch(() => {});
@@ -230,7 +230,7 @@ it("ends a condition wait when Steer arrives between probes", async () => {
     });
     await session.steer("POLL-GAP", ctx, { wakeWait: true });
     await turn;
-    expect(await transcript(session)).toContain("条件未确认");
+    expect(await transcript(session)).toContain('"text":"因插话提前结束等待，还没确认检查结果。"');
   } finally {
     schedule.mockRestore();
     await session.close(ctx);
