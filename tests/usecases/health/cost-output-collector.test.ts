@@ -1,5 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { resolve } from "node:path";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { createTestDb } from "../../helpers/db";
 import {
@@ -82,6 +84,28 @@ describe("collectLlmCalls", () => {
     expect(records[0]!.date).toBe("2026-08-29");
     expect(records[0]!.otterId).toBe("otter-aaa");
     expect(records[0]!.inputTokens).toBe(8000);
+  });
+
+  it("未归属的旧会话只记录至多五个可追查 ID，不记录路径或正文", async () => {
+    const dir = mkdtempSync(resolve(tmpdir(), "otter-cost-samples-"));
+    const ids = Array.from({ length: 7 }, (_, i) => `legacy-sample-${i}`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const id of ids) {
+        writeFileSync(resolve(dir, `2026-08-28_${id}.jsonl`), JSON.stringify({ type: "custom", content: "synthetic-private-text" }));
+      }
+      await collectLlmCalls(dir, agentSource);
+      const message = warn.mock.calls.flat().join("\n");
+      expect(message).toContain("7 legacy session(s)");
+      const sampled = message.match(/legacy-sample-\d/g) ?? [];
+      expect(new Set(sampled).size).toBe(5);
+      expect(sampled.every(id => ids.includes(id))).toBe(true);
+      expect(message).not.toContain(dir);
+      expect(message).not.toContain("synthetic-private-text");
+    } finally {
+      warn.mockRestore();
+      rmSync(dir, { force: true, recursive: true });
+    }
   });
 
   it("空目录返回空数组", async () => {

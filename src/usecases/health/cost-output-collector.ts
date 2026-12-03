@@ -377,18 +377,23 @@ export async function collectLegacySessionActivity(
   const activity: SessionActivity = { costs: [], tools: new Map() };
   const aggregate = new Map<string, OtterCostRecord>();
   let unknown = 0;
+  const unknownSamples: string[] = [];
   for (const file of files) {
     const content = await readFile(join(sessionsDir, file), "utf-8");
     const lines = content.split("\n").filter(Boolean);
-    const identity = resolveOtterIdentity(extractSessionId(file), mappingBySession, lines);
-    if (identity === UNKNOWN_IDENTITY) unknown++;
+    const sessionId = extractSessionId(file);
+    const identity = resolveOtterIdentity(sessionId, mappingBySession, lines);
+    if (identity === UNKNOWN_IDENTITY) {
+      unknown++;
+      if (unknownSamples.length < 5) unknownSamples.push(sessionId);
+    }
     collectSessionLines(lines, identity, since, activity);
     for (const record of activity.costs) accumulateUsage(aggregate, record);
     activity.costs.length = 0;
   }
   if (unknown) {
     // eslint-disable-next-line no-console -- legacy collector has no logger port
-    console.warn(`[cost-output] ${unknown} legacy session(s) could not be mapped to otter; usage attributed to 'unknown'`);
+    console.warn(`[cost-output] ${unknown} legacy session(s) could not be mapped to otter; usage attributed to 'unknown'; Sample IDs: ${JSON.stringify(unknownSamples)}`);
   }
   return { costs: [...aggregate.values()], tools: activity.tools };
 }
