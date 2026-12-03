@@ -204,7 +204,7 @@ export function buildOtterToolClient(
           // 消费方（已读游标/排序）不再依赖发射点各自手拼
           return { id: entry.entry.id, entryType: entry.entry.entryType, body: entry.entry.body ?? '', sequenceNum: entry.entry.sequenceNum, createdAt: entry.entry.createdAt };
         },
-        closeInvoke: (params) => uc.sendEntry.closeInvoke(params),
+        closeInvoke: (params, signal) => uc.sendEntry.closeInvoke(params, signal),
         createYieldEntry: async (params) => {
           // 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录
           const result = await uc.sendEntry.createYieldEntry({

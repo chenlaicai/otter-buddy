@@ -413,43 +413,27 @@ export class SendEntry {
     return { yieldEntry: created[0]!, invokeEndEntry: created[1]!, invoke };
   }
 
-  async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }): Promise<Entry> {
+  async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal): Promise<Entry> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (otter?.type !== "big") throw new DomainError("仅全权大獭可无接棒收尾；请交回召唤者或下一位。", "validation");
     const entry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
+    // 查询身份期间仍可取消；下面到 SQLite 条件事务执行之间没有异步让出。
+    if (signal?.aborted) throw new DomainError("本轮已中断，未收尾。", "validation");
     const closed = await this.entryRepo.closeInvokeAtomic(entry, input.otterId, input.speakEntryId);
     if (!closed) throw new DomainError("当前回合不能收尾：不属于本轮、已结束/中断或需要交回检视。", "validation");
     return closed;
   }
 
-  /** 创建 invoke_end 条目（fail/abort 时） */
-  async createInvokeEndEntry(input: CreateInvokeEndEntryInput): Promise<{ invokeEndEntry: Entry; invoke: Invoke }> {
+  async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
+    return this.entryRepo.hasUnterminatedSpeak(invokeId);
+  }
+
+  /** 终态和结束条目同一事务；null 表示已结束，没有新的异常可发布。 */
+  async createInvokeEndEntry(input: Omit<CreateInvokeEndEntryInput, "status"> & { status: "aborted" | "failed" }, returnTargets?: string[]): Promise<Entry | null> {
     const otter = await this.otterRepo.getById(input.otterId);
-    if (!otter) {
-      throw new DomainError(`createInvokeEndEntry: otterId 不存在: ${input.otterId}`, "not_found");
-    }
-
-    const now = new Date().toISOString();
-
-    // 更新 invoke 记录状态
-    await this.invokeRepo.updateInvokeStatus(input.invokeId, input.status, now);
-
-    // 获取更新后的 invoke
-    const invoke = await this.invokeRepo.getInvokeById(input.invokeId);
-    if (!invoke) {
-      throw new DomainError(`createInvokeEndEntry: invoke 不存在: ${input.invokeId}`, "not_found");
-    }
-
-    const invokeEndEntry = makeInvokeEndEntry(input, otter.name, now);
-    const created = await this.entryRepo.createEntryAtomic(invokeEndEntry);
-
-    this.logger.info('Invoke end entry created', {
-      invokeId: input.invokeId,
-      status: input.status,
-      otterId: input.otterId,
-    });
-
-    return { invokeEndEntry: created, invoke };
+    if (!otter) throw new DomainError(`createInvokeEndEntry: otterId 不存在: ${input.otterId}`, "not_found");
+    const end = makeInvokeEndEntry(input, otter.name, new Date().toISOString());
+    return this.entryRepo.endInvokeAbnormallyAtomic(end, input.otterId, input.status, returnTargets);
   }
 
   /** 创建系统条目 */

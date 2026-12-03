@@ -33,6 +33,30 @@ function gate() {
   return { promise, resolve };
 }
 
+function pauseCloseAtOtterLookup(client: ReturnType<typeof buildOtterToolClient>, otterRepo: ReturnType<typeof initRepositories>["otter"]) {
+  const entered = gate();
+  const resume = gate();
+  const original = client.conversation.entry.closeInvoke;
+  const lookup = otterRepo.getById.bind(otterRepo);
+  client.conversation.entry.closeInvoke = (...args) => {
+    client.conversation.entry.closeInvoke = original;
+    vi.spyOn(otterRepo, "getById").mockImplementationOnce(async (otterId) => {
+      entered.resolve();
+      await resume.promise;
+      return lookup(otterId);
+    });
+    return original(...args);
+  };
+  return { entered, resume };
+}
+
+function recordPresentedEnd(event: { event: string; data: Record<string, unknown> }, ends: Array<{ id: string; status: string }>) {
+  const id = event.data.invokeEndEntryId;
+  if (typeof id !== "string") return;
+  if (event.event === "entry.yield") ends.push({ id, status: "completed" });
+  else if (event.event === "invoke.end" && typeof event.data.status === "string") ends.push({ id, status: event.data.status });
+}
+
 interface Scenario {
   abortBeforeYield?: boolean;
   abortAfterYield?: "C" | "user";
@@ -51,6 +75,7 @@ interface Scenario {
   rejectAfterCommit?: boolean;
   atSelfYieldLimit?: boolean;
   closeQueuedTurn?: boolean;
+  closeRace?: "abort-before-commit" | "abort-after-commit" | "failure-before-close";
 }
 
 function hasDrainingSender({ abortBeforeYield, noYield, ordinaryFailure, restricted, omitPublisher }: Scenario): boolean {
@@ -134,7 +159,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
   let displayFailures = 0;
   let recipientStartDisplayFailures = 0;
   let chainSettled = false;
-  const results: Array<{ id: string; error: unknown }> = [];
+  const results: Array<{ id: string; error: unknown }> = [], presentedEnds: Array<{ id: string; status: string }> = [];
   const abortSession = vi.fn(async () => undefined);
   const session = {
     isStreaming: true,
@@ -163,19 +188,35 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const { tools, toolContext, register } = toolsFor(id, options);
     const speak = tools.find((tool) => tool.name === "speak")!;
     const handoff = tools.find((tool) => tool.name === "yield")!;
-    async function speakAndYield(body: string, target: string | null, assignmentRole?: "reviewer") {
+    async function speakAndYield(body: string, target: string | null, assignmentRole?: "reviewer", signal?: AbortSignal) {
       const spoke = await speak.execute(`speak-${body}`, { body });
       if (spoke.details?.__isError) throw new Error(JSON.stringify(spoke.content));
+      if (target === null && scenario.closeRace === "failure-before-close") throw new Error("fixture queue failure after speak");
       const result = await handoff.execute(`yield-${body}`, {
         ...(target === null ? { to: [], outcome: "close" } : { to: [target] }),
         ...(target === "user" && { outcome: "request_user", reason: "请确认是否继续。" }),
         ...(assignmentRole && { assignmentRole }),
-      });
+      }, signal);
       results.push({ id, error: result.details?.__isError ?? false });
     }
     function abort() {
       invoker.abort(id, options!.currentInvokeId!);
       throw new Error("Request was aborted");
+    }
+    async function closeQueuedWork(body: string) {
+      const controller = new AbortController();
+      const cancel = () => { invoker.abort(id, options!.currentInvokeId!); controller.abort(); };
+      if (scenario.closeRace === "abort-before-commit") {
+        const { entered, resume } = pauseCloseAtOtterLookup(client, repos.otter);
+        const ending = speakAndYield(body, null, undefined, controller.signal);
+        await Promise.race([entered.promise, ending]);
+        cancel();
+        resume.resolve();
+        await ending;
+        throw new Error("Request was aborted");
+      }
+      await speakAndYield(body, null, undefined, controller.signal);
+      if (scenario.closeRace === "abort-after-commit") abort();
     }
     if (id === "a" && abortBeforeYield) abort();
     if (id === "a" && noYield) return { text: "没有调用工具" };
@@ -195,7 +236,10 @@ async function runDrainScenario(scenario: Scenario = {}) {
       await speakAndYield(abortAfterYield === "user" ? "请确认是否继续。" : "A 的第一棒", abortAfterYield ?? (scenario.atSelfYieldLimit ? "A" : "C"), reviewer ? "reviewer" : undefined);
       firstYield.resolve();
       await release.promise;
-      if (!abortAfterYield) await speakAndYield(queue.shift()!, scenario.closeQueuedTurn ? null : sameTarget ? "C" : "P4");
+      if (!abortAfterYield) {
+        if (scenario.closeQueuedTurn) await closeQueuedWork(queue.shift()!);
+        else await speakAndYield(queue.shift()!, sameTarget ? "C" : "P4");
+      }
       Object.defineProperty(session, "isStreaming", { value: false });
       if (abortAfterYield) abort();
     } else {
@@ -216,7 +260,9 @@ async function runDrainScenario(scenario: Scenario = {}) {
           params.onYieldCommitted(entryId, invokeId);
           if (duplicateNotice) params.onYieldCommitted(entryId, invokeId);
         },
-        ...(displayFailure && { onSSEEvent: (event) => {
+        onSSEEvent: (event) => {
+          recordPresentedEnd(event, presentedEnds);
+          if (!displayFailure) return;
           if (event.event === "invoke.start" && event.data.otterId === "c") {
             recipientStartDisplayFailures++;
             throw new Error("SSE collector unavailable at recipient start");
@@ -225,7 +271,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
             displayFailures++;
             throw new Error("SSE unavailable");
           }
-        } }),
+        },
       });
       if (params.otterId === "a") {
         senderFinished.resolve();
@@ -266,7 +312,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const guardEvents = await repos.healingEvent.findByConversation("conv");
     return {
       ...snapshot, abortCalls: abortSession.mock.calls.length, guardEvents, starts, results, sourceInvoke, sourceYields, invokes, reviewRounds, trigger: trigger.id, displayFailures, epochs, profiles, delegated, recipientStillPending, recipientStartDisplayFailures,
-      sourceEnds, sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
+      presentedEnds, sourceEnds, sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
     };
   } finally {
     release.resolve();
@@ -303,6 +349,22 @@ it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被�
   expect(result.sourceInvoke).toMatchObject({ status: "completed", talkingStonePassedTo: ["c"] });
   expect(result.speaks).toContain("已接纳的旧任务");
   expect(result.sourceEnds).toHaveLength(2);
+});
+
+it.each([
+  { closeRace: "abort-before-commit", status: "aborted" },
+  { closeRace: "abort-after-commit", status: "completed" },
+  { closeRace: "failure-before-close", status: "failed" },
+] as const)("复用同一 invoke 的 $closeRace 只记录一个续轮终态", async ({ closeRace, status }) => {
+  const result = await runDrainScenario({ closeQueuedTurn: true, closeRace });
+  expect(result.starts).toEqual(["a", "c"]);
+  expect(result.sourceTargets).toEqual([["c"]]);
+  expect(result.sourceInvoke).toMatchObject({ status, talkingStonePassedTo: ["c"] });
+  expect(result.sourceEnds).toHaveLength(2);
+  const terminal = result.sourceEnds[0]!;
+  expect(terminal.metadata?.invokeStatus ?? "completed").toBe(status);
+  expect(result.presentedEnds.filter(e => e.id === terminal.id)).toEqual([{ id: terminal.id, status }]);
+  expect(result.presentedEnds.filter(e => result.sourceEnds.some(end => end.id === e.id))).toHaveLength(2);
 });
 
 it("第五次自投只停止新自续；旧执行不被取消，仍完成已接纳工作并交给另一位", async () => {

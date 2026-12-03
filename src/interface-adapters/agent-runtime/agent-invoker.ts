@@ -715,22 +715,20 @@ export class AgentInvoker implements AgentTurnPort {
   /** 彻底切换：系统消息唯一落点 = entries（system entry），messages 停写 */
   /** invoke 持久化回调集（createTurnCallbacks 拆分）：直透 send-entry 用例层 */
   private makeInvokePersistenceCallbacks(): Pick<TurnCallbacks,
-    'getInvokeById' | 'updateInvokeStatus' | 'updateInvokeTalkingStonePassedTo'
+    'getInvokeById' | 'updateInvokeStatus'
     | 'updateInvokeTokenUsage' | 'updateInvokeModel' | 'createInvokeEndEntry'
   > {
     const sendEntry = this.sendEntry!;
     return {
       getInvokeById: async (invokeId: string) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
-        return invoke ? { status: invoke.status, toolCallCount: invoke.toolCallCount, talkingStonePassedTo: invoke.talkingStonePassedTo } : null;
+        if (!invoke) return null;
+        const hasUnterminatedSpeak = invoke.status === 'completed' && await sendEntry.hasUnterminatedSpeak(invokeId);
+        return { status: invoke.status, toolCallCount: invoke.toolCallCount, talkingStonePassedTo: invoke.talkingStonePassedTo, hasUnterminatedSpeak };
       },
 
       updateInvokeStatus: async (invokeId: string, status: 'completed' | 'failed' | 'aborted') => {
         await sendEntry.updateInvokeStatus(invokeId, status);
-      },
-
-      updateInvokeTalkingStonePassedTo: async (invokeId: string, targets: string[]) => {
-        await sendEntry.updateInvokeTalkingStonePassedTo(invokeId, targets);
       },
 
       updateInvokeTokenUsage: async (invokeId: string, input: number, output: number, cacheRead?: number, cacheWrite?: number) => {
@@ -741,17 +739,17 @@ export class AgentInvoker implements AgentTurnPort {
         await sendEntry.updateInvokeModel(invokeId, model);
       },
 
-      createInvokeEndEntry: async (invokeId: string, status: 'failed' | 'aborted', body?: string): Promise<{ entryId: string; body: string } | undefined> => {
+      createInvokeEndEntry: async (invokeId: string, status: 'failed' | 'aborted', body?: string, returnTargets?: string[]) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
         if (!invoke) return undefined;
-        const { invokeEndEntry } = await sendEntry.createInvokeEndEntry({
+        const end = await sendEntry.createInvokeEndEntry({
           conversationId: invoke.conversationId,
           invokeId,
           otterId: invoke.otterId,
           status,
           body,
-        });
-        return { entryId: invokeEndEntry.id, body: invokeEndEntry.body ?? '' };
+        }, returnTargets);
+        return end ? { entryId: end.id, body: end.body ?? '' } : null;
       },
     };
   }

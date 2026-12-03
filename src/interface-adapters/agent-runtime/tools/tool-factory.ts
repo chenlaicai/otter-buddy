@@ -404,7 +404,7 @@ async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefi
   const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent } = ctx;
   if (!invokeId || !speakEntryId) return errorResponse("[错误] 本轮尚未落账 speak，无法收尾。");
   try {
-    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId });
+    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId }, signal);
   } catch (err) {
     return errorResponse(`[错误] 无法收尾：${err instanceof Error ? err.message : String(err)}`);
   }
@@ -503,16 +503,30 @@ const FULL_YIELD_PARAMETERS = {
   required: ["to"],
 };
 
+const ROUTED_YIELD_PARAMETERS = {
+  ...FULL_YIELD_PARAMETERS,
+  properties: {
+    ...FULL_YIELD_PARAMETERS.properties,
+    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。子任务交回召唤者，检视按流程回传。" },
+    outcome: { type: "string", enum: ["request_user"], description: "真需搭档答复或批准才用 request_user，to 含 user，reason 非空；獭间交棒不填 outcome。" },
+  },
+};
+
 function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话——只能把行动权交回 user，不得登记 matter/计检视轮次/刷派工台账 */
   const restricted = ctx.externalRestricted === true;
   const legacyUserReturn = restricted || ctx.otterType === "night-reviewer";
+  // 稳定身份决定展示面；审视角色随 invoke 更换，仍由落账层按当前 invoke 校验。
+  const routedOnly = !!ctx.otterType && ctx.otterType !== "big";
+  const parameters = legacyUserReturn ? RESTRICTED_YIELD_PARAMETERS : routedOnly ? ROUTED_YIELD_PARAMETERS : FULL_YIELD_PARAMETERS;
   return {
     name: "yield",
     description: legacyUserReturn
       ? "交棒工具——先 speak 再单独 yield；本受限档只能交回 to: ['user']。"
-      : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，大獭可用 {to: [], outcome: 'close'}，不唤醒任何人。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
-    parameters: legacyUserReturn ? RESTRICTED_YIELD_PARAMETERS : FULL_YIELD_PARAMETERS,
+      : routedOnly
+        ? "交棒工具——先 speak 再单独 yield。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时用 outcome: request_user，to 含 user，reason 非空，正文说清具体动作；L2 保持原审批流程。獭间交棒只填实际收件人。"
+        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭可用 {to: [], outcome: 'close'}，不唤醒任何人。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
+    parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
     execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {

@@ -34,6 +34,9 @@ export interface EntryRepository {
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
   /** 有本轮发言且仍可结束时，原子完成 invoke 并插入结束条目。不改变旧派工去向。 */
   closeInvokeAtomic(endEntry: Entry, otterId: string, speakEntryId: string): Promise<Entry | null>;
+  /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
+  endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;
+  hasUnterminatedSpeak(invokeId: string): Promise<boolean>;
   /** 信号销账：consumed 标记写 metadata */
   updateEntryMetadata(entryId: string, metadata: EntryMetadata): Promise<void>;
   updateEntryStatus(

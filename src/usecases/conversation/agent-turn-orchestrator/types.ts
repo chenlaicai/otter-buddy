@@ -157,17 +157,15 @@ export interface HealingEventInput {
 /** TurnCallbacks - orchestrator 回调 adapter 的接口（全部 invoke 化） */
 export interface TurnCallbacks {
   /** 查询 invoke 状态（成功检测判据：status 离开 running = 已 yield） */
-  getInvokeById(invokeId: string): Promise<{ status: string; toolCallCount: number; talkingStonePassedTo?: string[] | null } | null>;
+  getInvokeById(invokeId: string): Promise<{ status: string; toolCallCount: number; talkingStonePassedTo?: string[] | null; hasUnterminatedSpeak?: boolean } | null>;
   /** 更新 invoke 状态（终态化） */
   updateInvokeStatus(invokeId: string, status: 'completed' | 'failed' | 'aborted'): Promise<void>;
-  /** 更新 invoke 发言石去向（abort/no_yield 耗尽时回传触发者） */
-  updateInvokeTalkingStonePassedTo?(invokeId: string, targets: string[]): Promise<void>;
   /** 更新 invoke token 用量（成功路径终态快照） */
   updateInvokeTokenUsage?(invokeId: string, input: number, output: number, cacheRead?: number, cacheWrite?: number): Promise<void>;
   /** 更新 invoke model 归属（usage 面板按模型统计单次问答均值的数据源） */
   updateInvokeModel?(invokeId: string, model: string): Promise<void>;
-  /** 创建 invoke_end entry（fail/abort 终态条目）。返回 entry id + body（供前端实时居中条目同源渲染） */
-  createInvokeEndEntry(invokeId: string, status: 'failed' | 'aborted', body?: string): Promise<{ entryId: string; body: string } | undefined>;
+  /** 原子落异常终态及回传目标；null 表示无新终态，不得发布终态事件。 */
+  createInvokeEndEntry(invokeId: string, status: 'failed' | 'aborted', body?: string, returnTargets?: string[]): Promise<{ entryId: string; body: string } | null | undefined>;
   /** 发送 invoke.end SSE 事件 */
   emitInvokeEnd(invokeId: string, status: 'completed' | 'failed' | 'aborted', duration: number, stats?: { toolCallCount?: number; tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number }; invokeEndEntryId?: string; endBody?: string; otterName?: string; otterType?: string; otterColor?: string | null }): void;
   /** 写 healing 事件（degenerate guard 触发点数据源） */

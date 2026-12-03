@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { claimAbnormalInvokeEnd, claimSuccessfulClose, hasUnterminatedSpeak } from "./invoke-terminal-writes";
 import { attachEntryAttachment, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
@@ -170,27 +171,20 @@ export class SqliteEntryRepository implements EntryRepository {
 
   async closeInvokeAtomic(endEntry: Entry, otterId: string, speakEntryId: string): Promise<Entry | null> {
     const inserted = this.db.transaction(() => {
-      // 队列接受后仍可能复用已 completed 的 invoke；以末条发言之后的结束条目防重，也不接受未经本轮复核的更新发言；
-      // 不清掉旧 yield 目标（已经提交的派工还可能在另一条执行链上派发）。
-      const result = this.db.prepare(`
-        UPDATE invokes AS i SET status = 'completed', ended_at = @now
-        WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
-          AND i.status IN ('running', 'completed')
-          AND COALESCE(json_extract(i.metadata, '$.assignmentRole'), '') <> 'reviewer'
-          AND COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted'
-          AND EXISTS (SELECT 1 FROM otters o WHERE o.id = i.otter_id AND o.type = 'big')
-          AND EXISTS (
-            SELECT 1 FROM entries s
-            WHERE s.id = @speakEntryId AND s.conversation_id = i.conversation_id AND s.invoke_id = i.id
-              AND s.entry_type = 'speak' AND s.sender_type = 'otter' AND s.sender_id = i.otter_id
-              AND s.status = 'completed' AND LENGTH(TRIM(s.body)) > 0
-              AND NOT EXISTS (
-                SELECT 1 FROM entries e WHERE e.conversation_id = i.conversation_id AND e.invoke_id = i.id
-                  AND e.entry_type IN ('invoke_end', 'speak') AND e.sequence_num > s.sequence_num
-              )
-          )
-      `).run({ now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId, otterId, speakEntryId });
-      if (!result.changes) return false;
+      if (!claimSuccessfulClose(this.db, endEntry, otterId, speakEntryId)) return false;
+      this.insertWithSequence(endEntry);
+      return true;
+    })();
+    return inserted ? this.getEntryById(endEntry.id) : null;
+  }
+
+  async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
+    return hasUnterminatedSpeak(this.db, invokeId);
+  }
+
+  async endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null> {
+    const inserted = this.db.transaction(() => {
+      if (!claimAbnormalInvokeEnd(this.db, endEntry, otterId, status, returnTargets)) return false;
       this.insertWithSequence(endEntry);
       return true;
     })();

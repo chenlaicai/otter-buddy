@@ -197,13 +197,9 @@ export class AgentTurnOrchestrator {
     tokenUsageDelta: TurnResult["tokenUsageDelta"],
   ): Promise<TurnResult | undefined> {
     const invoke = await ctx.callbacks.getInvokeById(input.invokeId);
-    if (!invoke || invoke.status === "running") return undefined;
-
-    // If user has aborted, don't complete - let abort path handle it
+    // 已结束的旧交棒不代表随后接纳的新发言已经终结。
+    if (invoke?.status !== "completed" || invoke.hasUnterminatedSpeak) return undefined;
     if (driver.isUserAborted(input.invokeId)) return undefined;
-
-    // invoke 已终态但非 completed（failed/aborted）：跳过成功收尾，让路由分支处理
-    if (invoke.status !== "completed") return undefined;
 
     try {
       // token usage 落 invoke 行（整 turn 聚合，预算/账本唯一口径）：多 attempt
@@ -556,14 +552,6 @@ export class AgentTurnOrchestrator {
 
   /** Handle user abort: 成功检测 → abort terminal */
   private async handleUserAbort(ctx: RouteContext, reason?: ExitReason & { kind: 'user_abort' }): Promise<TurnResult> {
-    const invoke = await ctx.callbacks.getInvokeById(ctx.input.invokeId);
-    /** invoke 已 completed（yield 后用户才点中断，或中断信号晚到）：按成功收尾 */
-    if (invoke?.status === 'completed') {
-      const duration = Date.now() - ctx.startTime;
-      this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
-      return { invokeId: ctx.input.invokeId, duration };
-    }
-
     return this.abortTerminal({ input: ctx.input, toolCallCount: ctx.toolCallCount, callbacks: ctx.callbacks, startTime: ctx.startTime, kind: 'user', underlyingError: reason?.underlyingError });
   }
 
@@ -802,8 +790,8 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return;
     this.terminalInvokes.add(input.invokeId);
     try {
-      await callbacks.updateInvokeStatus(input.invokeId, 'failed');
       const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody);
+      if (endEntry === null) return;
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId);
       callbacks.emitInvokeEnd(input.invokeId, 'failed', Date.now() - startTime, { toolCallCount: 0, invokeEndEntryId: endEntry?.entryId, endBody: endEntry?.body, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
@@ -1076,6 +1064,7 @@ export class AgentTurnOrchestrator {
 
     // 发言石回传触发者（终态时无 yield 目标）
     const recorded = await this.finalizeInvokeFailedWithTsp(ctx.input, failBody, [ctx.input.senderId], ctx.callbacks, ctx.startTime);
+    if (recorded === null) return { invokeId: ctx.input.invokeId, duration: Date.now() - ctx.startTime };
     // entry.failed 补 otter 身份（前端 failed 气泡 upsert 占位用）
     const failOtter = await ctx.callbacks.getOtterById(ctx.input.otterId).catch(() => null);
     this.safeEmitEvent(ctx.callbacks, {
@@ -1099,13 +1088,12 @@ export class AgentTurnOrchestrator {
     talkingStonePassedTo: string[],
     callbacks: TurnCallbacks,
     startTime: number,
-  ): Promise<boolean> {
+  ): Promise<boolean | null> {
     if (this.terminalInvokes.has(input.invokeId)) return false;
     this.terminalInvokes.add(input.invokeId);
     try {
-      await callbacks.updateInvokeStatus(input.invokeId, 'failed');
-      await callbacks.updateInvokeTalkingStonePassedTo?.(input.invokeId, talkingStonePassedTo);
-      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody);
+      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody, talkingStonePassedTo);
+      if (endEntry === null) return null;
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
       try {
@@ -1154,9 +1142,13 @@ export class AgentTurnOrchestrator {
     let invokeEndEntryId: string | undefined;
     let endBody: string | undefined;
     try {
-      await ctx.callbacks.updateInvokeStatus(invokeId, 'aborted');
-      await ctx.callbacks.updateInvokeTalkingStonePassedTo?.(invokeId, ctx.input.senderId ? [ctx.input.senderId] : []);
-      const endEntry = await ctx.callbacks.createInvokeEndEntry(invokeId, 'aborted', body);
+      const endEntry = await ctx.callbacks.createInvokeEndEntry(invokeId, 'aborted', body, ctx.input.senderId ? [ctx.input.senderId] : []);
+      if (endEntry === null) {
+        if (ctx.kind === 'user' && (await ctx.callbacks.getInvokeById(invokeId))?.status === 'completed') {
+          this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
+        }
+        return { invokeId, duration: Date.now() - ctx.startTime };
+      }
       invokeEndEntryId = endEntry?.entryId;
       endBody = endEntry?.body;
     } catch { /* ignore */ }
@@ -1263,8 +1255,8 @@ export class AgentTurnOrchestrator {
     let invokeEndEntryId: string | undefined;
     let endBody: string | undefined;
     try {
-      await callbacks.updateInvokeStatus(invokeId, 'failed');
       const endEntry = await callbacks.createInvokeEndEntry(invokeId, 'failed', `[错误] ${errorMessage}`);
+      if (endEntry === null) return { invokeId, duration: Date.now() - startTime };
       invokeEndEntryId = endEntry?.entryId;
       endBody = endEntry?.body;
     } catch { /* ignore */ }

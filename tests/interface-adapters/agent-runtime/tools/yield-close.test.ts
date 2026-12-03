@@ -59,7 +59,8 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const tools = createTools(ctx);
     return {
       invokeId: invoke.id,
-      ctx, yieldParameters: tools.find(t => t.name === 'yield')!.parameters,
+      ctx, yieldParameters: tools.find(t => t.name === 'yield')!.parameters as { properties?: Record<string, unknown> },
+      description: tools.find(t => t.name === 'yield')!.description,
       speak: (body: string) => tools.find(t => t.name === 'speak')!.execute('s', { body }),
       end: (params: Record<string, unknown>, signal?: AbortSignal) => tools.find(t => t.name === 'yield')!.execute('y', params, signal),
     };
@@ -158,21 +159,18 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const hops: string[] = [];
     await engine.executeChain({ conversationId: 'conv', initialTargets: ['big'], senderId: 'user', userMessageContent: '先把检查派出去。', invokeFn: async ({ otterId, onYieldCommitted }) => {
       hops.push(otterId);
+      if (otterId !== 'big') return { messageId: 'fixture-recipient' };
       const round = await turn(otterId);
       round.ctx.onYieldCommitted = entryId => onYieldCommitted(entryId, round.invokeId);
       await round.speak('当前步骤已处理。');
-      if (otterId === 'big') {
-        const oldSpeak = round.ctx.lastSpeakMessageId;
-        expect((await round.end({ to: ['小獭'], assignmentRole: 'reviewer' })).terminate).toBe(true);
-        round.ctx.lastSpeakMessageId = oldSpeak;
-        expect((await round.end(close)).isError).toBe(true);
-        await round.speak('续轮答疑已结束。');
-        const results = await Promise.all([round.end(close), round.end(close)]);
-        expect(results.filter(r => r.terminate)).toHaveLength(1);
-        expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ talkingStonePassedTo: ['small'] });
-      } else {
-        await sendEntry.createInvokeEndEntry({ conversationId: 'conv', invokeId: round.invokeId, otterId, status: 'completed' });
-      }
+      const oldSpeak = round.ctx.lastSpeakMessageId;
+      expect((await round.end({ to: ['小獭'], assignmentRole: 'reviewer' })).terminate).toBe(true);
+      round.ctx.lastSpeakMessageId = oldSpeak;
+      expect((await round.end(close)).isError).toBe(true);
+      await round.speak('续轮答疑已结束。');
+      const results = await Promise.all([round.end(close), round.end(close)]);
+      expect(results.filter(r => r.terminate)).toHaveLength(1);
+      expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ talkingStonePassedTo: ['small'] });
       return { messageId: round.invokeId };
     } });
     expect(hops).toEqual(['big', 'small']);
@@ -189,6 +187,17 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running' });
     expect(await sendEntry.getEntries('conv', { entryType: 'invoke_end' })).toEqual([]);
     expect(events).toEqual([]);
+  });
+
+  it.each(['failed', 'aborted'] as const)('已提交 close 后迟到的 %s 不新写也不改终态', async (status) => {
+    const round = await turn();
+    await round.speak('答复已经交付。');
+    expect((await round.end(close)).terminate).toBe(true);
+    const before = await sendEntry.getEntries('conv', { entryType: 'invoke_end' });
+    expect(await sendEntry.createInvokeEndEntry({ conversationId: 'conv', invokeId: round.invokeId, otterId: 'big', status }, ['small'])).toBeNull();
+    const after = await sendEntry.getEntries('conv', { entryType: 'invoke_end' });
+    expect(after.map(e => e.id)).toEqual(before.map(e => e.id));
+    expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'completed', talkingStonePassedTo: null });
   });
 
   it.each(['failed', 'aborted'] as const)('旧 %s 终态不被 close 覆写', async (status) => {
@@ -221,6 +230,13 @@ describe('yield：仅在需要人类动作时交给用户', () => {
 
   it('小獭、已分配检视者仍须回传；受限档不暴露、不接受新协议', async () => {
     const small = await turn('small');
+    const big = await turn();
+    expect(big.yieldParameters.properties?.outcome).toMatchObject({ enum: ['close', 'request_user'] });
+    expect(small.yieldParameters.properties?.outcome).toMatchObject({ enum: ['request_user'] });
+    expect(small.yieldParameters.properties?.to).toMatchObject({ minItems: 1 });
+    expect(small.description).not.toContain('close');
+    await big.speak('普通问题已答。');
+    expect((await big.end(close)).terminate).toBe(true);
     const reviewer = await turn('big', { assignmentRole: 'reviewer' });
     for (const round of [small, reviewer]) {
       await round.speak('检视或子任务结果。');
