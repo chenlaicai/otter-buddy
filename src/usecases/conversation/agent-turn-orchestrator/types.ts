@@ -165,7 +165,7 @@ export interface TurnCallbacks {
   /** 更新 invoke model 归属（usage 面板按模型统计单次问答均值的数据源） */
   updateInvokeModel?(invokeId: string, model: string): Promise<void>;
   /** 原子落异常终态及回传目标；null 表示无新终态，不得发布终态事件。 */
-  createInvokeEndEntry(invokeId: string, status: 'failed' | 'aborted', body?: string, returnTargets?: string[]): Promise<{ entryId: string; body: string } | null | undefined>;
+  createInvokeEndEntry(invokeId: string, status: 'failed' | 'aborted', body?: string, returnTargets?: string[]): Promise<{ entryId: string; body: string } | null>;
   /** 发送 invoke.end SSE 事件 */
   emitInvokeEnd(invokeId: string, status: 'completed' | 'failed' | 'aborted', duration: number, stats?: { toolCallCount?: number; tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number }; invokeEndEntryId?: string; endBody?: string; otterName?: string; otterType?: string; otterColor?: string | null }): void;
   /** 写 healing 事件（degenerate guard 触发点数据源） */

@@ -64,7 +64,7 @@ export class InvokeController {
     }
   }
 
-  /** POST /api/invokes/:id/abort——中止运行中 invoke（彻底切换：停止按钮唯一后端） */
+  /** POST /api/invokes/:id/abort——中止运行中 invoke（包括符合条件的续轮） */
   async abort(c: Context): Promise<Response> {
     try {
       const invokeId = param(c, "id");
@@ -75,6 +75,9 @@ export class InvokeController {
       // 显式 409 + 可机读 code + 真实终态，前端据此提示「并非真实运行」
       // 并收敛气泡（delta：invoke_status 让前端等效补发错失的 invoke.end，见特性文档处置记录）
       if (invoke.status !== "running") {
+        if (invoke.status === "completed" && this.agentInvoker?.abortCompletedContinuation(invoke)) {
+          return c.json({ status: "aborted" }, 202);
+        }
         return c.json(
           {
             error: `invoke already in terminal status: ${invoke.status}`,

@@ -228,6 +228,7 @@ export interface ToolContext {
   speakBodiesThisTurn?: string[];
   /** 当前 invoke ID（invoke 级上下文）。合流：getter 化穿透寄存器 */
   readonly currentInvokeId?: string;
+  readonly isHostAborted?: () => boolean;
   /** SSE 发射通道（工具层发 entry.yield 等事件用）。寄存器穿透 */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   /** 目标獭活跃性查询（halt_otter 打标前检查——不在执行中则拒绝打标，从入口杜绝孤儿指令）。

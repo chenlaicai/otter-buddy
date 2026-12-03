@@ -114,7 +114,7 @@ describe("Invoke API（F20260913ctlv）", () => {
 
     it("running invoke → 202 且调用 agentInvoker.abort", async () => {
       deps.invokeRepo = makeRepoFor(runningInvoke);
-      deps.agentInvoker = { invokeConversation: vi.fn(), abort: vi.fn() };
+      deps.agentInvoker = { invokeConversation: vi.fn(), abort: vi.fn(), abortCompletedContinuation: () => false };
       app = createTestApp(deps);
 
       const res = await app.request("/api/invokes/inv-target/abort", {
@@ -128,7 +128,7 @@ describe("Invoke API（F20260913ctlv）", () => {
 
     it("invoke 不存在 → 404", async () => {
       deps.invokeRepo = makeRepoFor(null);
-      deps.agentInvoker = { invokeConversation: vi.fn(), abort: vi.fn() };
+      deps.agentInvoker = { invokeConversation: vi.fn(), abort: vi.fn(), abortCompletedContinuation: () => false };
       app = createTestApp(deps);
 
       const res = await app.request("/api/invokes/inv-missing/abort", {
@@ -145,7 +145,7 @@ describe("Invoke API（F20260913ctlv）", () => {
       "非 running invoke（%s，含假行动中的孤儿）→ 409 + code=invoke_not_running，且不调 agentInvoker.abort",
       async (status) => {
         deps.invokeRepo = makeRepoFor({ ...invokeFixture, id: "inv-target", status });
-        deps.agentInvoker = { invokeConversation: vi.fn(), abort: vi.fn() };
+        deps.agentInvoker = { invokeConversation: vi.fn(), abort: vi.fn(), abortCompletedContinuation: () => false };
         app = createTestApp(deps);
 
         const res = await app.request("/api/invokes/inv-target/abort", {

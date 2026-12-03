@@ -41,6 +41,7 @@ export interface InvokeRegister {
   /** SSE 发射通道（工具层发 entry.yield 等事件用；invoke 级注入） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
+  isHostAborted?: () => boolean;
   /** 当前打开的 speak entry ID（speak/yield 检测「本轮已发言」用；
    *  新 invoke 重置为 undefined） */
   lastSpeakEntryId?: string;
@@ -78,7 +79,7 @@ export function createInvokeRegister(): InvokeRegister {
  * 扩展：currentInvokeId/emitEvent 每次刷新（池命中不刷新则第二次
  *  invoke 复用旧 invoke ID，speak/yield entry 挂错 invoke）；lastSpeakEntryId
  *  重置 undefined（新 invoke 从零开始计发言）。 */
-export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, invokeDeps?: Pick<InvokeRegister, "currentInvokeId" | "emitEvent" | "onYieldCommitted"> & { currentConversationId?: string }): void {
+export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, invokeDeps?: Pick<InvokeRegister, "currentInvokeId" | "emitEvent" | "onYieldCommitted" | "isHostAborted"> & { currentConversationId?: string }): void {
   reg.currentMessageId = messageId ?? "";
   reg.currentConversationId = invokeDeps?.currentConversationId ?? "";
   reg.turnText.text = "";
@@ -89,6 +90,7 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.currentInvokeId = invokeDeps?.currentInvokeId;
   reg.emitEvent = invokeDeps?.emitEvent;
   reg.onYieldCommitted = invokeDeps?.onYieldCommitted;
+  reg.isHostAborted = invokeDeps?.isHostAborted;
   reg.lastSpeakEntryId = undefined;
   reg.turnPrUrls = undefined;
   reg.turnYieldPrRemindCount = 0;
@@ -181,8 +183,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     get conversationId() { return register.currentConversationId; },
     partnerUserId: partnerUserId ?? "user",
     ...(externalRestricted ? { externalRestricted: true } : {}),
-    modelPool,
-    otterConfigProvider,
+    modelPool, otterConfigProvider,
     signalRepo,
     rhiSignalRepo,
     matterRepo,
@@ -200,6 +201,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     get currentInvokeId() { return register.currentInvokeId; },
     get emitEvent() { return register.emitEvent; },
     get onYieldCommitted() { return register.onYieldCommitted; },
+    get isHostAborted() { return register.isHostAborted; },
     get lastSpeakMessageId() { return register.lastSpeakEntryId; },
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
     ...prGuardAccessors(register),

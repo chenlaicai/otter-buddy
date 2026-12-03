@@ -110,6 +110,8 @@ export interface InvokeOptions {
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
+  /** 宿主按本 invoke 记录的取消；SDK signal 可能尚未同步。 */
+  isHostAborted?: () => boolean;
 }
 
 /** jsonl entries 读取门面（统一交接原料源——可选，mock 缺省时调用方降级） */
@@ -135,6 +137,8 @@ export interface SdkInvokePort {
   getCurrentSessionFile?(otterId: string): Promise<string | undefined>;
   /** 查询 otter 是否有进行中的 invoke（忙碌判定——手动重启 409 / UI 置灰数据源）。可选 */
   isRunning?(otterId: string): boolean;
+  /** 精确活跃的普通池 invoke，不回退到仅按 otter 判断。 */
+  isActivePooledInvoke?(otterId: string, invokeId: string): boolean;
   /** 中断指定 Otter 的 Agent 生成（messageId 用于定位并发 session） */
   abort(otterId: string, messageId?: string): void;
   /** 查询内部 abort 原因（OutputGuard 触发等），返回 undefined 表示非内部 abort */

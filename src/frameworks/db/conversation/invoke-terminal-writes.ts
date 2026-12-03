@@ -5,6 +5,7 @@ import type { Entry } from "@entities/conversation/entry";
 const HAS_UNTERMINATED_SPEAK = `EXISTS (
   SELECT 1 FROM entries s WHERE s.invoke_id = i.id AND s.conversation_id = i.conversation_id
     AND s.entry_type = 'speak' AND s.sender_type = 'otter' AND s.sender_id = i.otter_id AND s.status = 'completed'
+    AND LENGTH(TRIM(s.body)) > 0
     AND NOT EXISTS (
       SELECT 1 FROM entries e WHERE e.invoke_id = i.id AND e.conversation_id = i.conversation_id
         AND e.entry_type = 'invoke_end' AND e.sequence_num > s.sequence_num
@@ -13,6 +14,14 @@ const HAS_UNTERMINATED_SPEAK = `EXISTS (
 
 export function hasUnterminatedSpeak(db: Database.Database, invokeId: string): boolean {
   return !!db.prepare(`SELECT 1 FROM invokes i WHERE i.id = ? AND ${HAS_UNTERMINATED_SPEAK}`).get(invokeId);
+}
+
+/** 仅有历史终态和之后真实未结束的发言时，才算可中断的 completed 续轮。 */
+export function hasOpenCompletedContinuation(db: Database.Database, invokeId: string): boolean {
+  return !!db.prepare(`SELECT 1 FROM invokes i WHERE i.id = ? AND i.status = 'completed'
+    AND EXISTS (SELECT 1 FROM entries e WHERE e.invoke_id = i.id AND e.conversation_id = i.conversation_id
+      AND e.entry_type = 'invoke_end')
+    AND ${HAS_UNTERMINATED_SPEAK}`).get(invokeId);
 }
 
 /** 调用方在同一事务内插入结束条目；旧派工由提交条目独立处理，不能被回传覆盖。 */

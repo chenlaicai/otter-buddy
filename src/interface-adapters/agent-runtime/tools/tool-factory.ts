@@ -401,10 +401,10 @@ async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefi
   if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未收尾。");
   if (ctx.lastSpeakMessageId !== reviewedSpeakId) return errorResponse("[错误] 复核期间发言已更新，请只调用 yield 重试收尾。");
   let end;
-  const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent } = ctx;
+  const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent, isHostAborted } = ctx;
   if (!invokeId || !speakEntryId) return errorResponse("[错误] 本轮尚未落账 speak，无法收尾。");
   try {
-    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId }, signal);
+    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId }, signal, isHostAborted);
   } catch (err) {
     return errorResponse(`[错误] 无法收尾：${err instanceof Error ? err.message : String(err)}`);
   }

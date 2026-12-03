@@ -37,6 +37,8 @@ export interface EntryRepository {
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
   endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;
   hasUnterminatedSpeak(invokeId: string): Promise<boolean>;
+  /** 停止入口最后一次查证；调用者必须同步接着记录取消，不能跨 await。 */
+  hasOpenCompletedContinuation(invokeId: string): boolean;
   /** 信号销账：consumed 标记写 metadata */
   updateEntryMetadata(entryId: string, metadata: EntryMetadata): Promise<void>;
   updateEntryStatus(

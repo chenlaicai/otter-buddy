@@ -413,12 +413,12 @@ export class SendEntry {
     return { yieldEntry: created[0]!, invokeEndEntry: created[1]!, invoke };
   }
 
-  async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal): Promise<Entry> {
+  async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<Entry> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (otter?.type !== "big") throw new DomainError("仅全权大獭可无接棒收尾；请交回召唤者或下一位。", "validation");
     const entry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
-    // 查询身份期间仍可取消；下面到 SQLite 条件事务执行之间没有异步让出。
-    if (signal?.aborted) throw new DomainError("本轮已中断，未收尾。", "validation");
+    // 身份查询期间宿主可先收到取消，SDK signal 可能还未送达。检查后不可异步让出再写账。
+    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未收尾。", "validation");
     const closed = await this.entryRepo.closeInvokeAtomic(entry, input.otterId, input.speakEntryId);
     if (!closed) throw new DomainError("当前回合不能收尾：不属于本轮、已结束/中断或需要交回检视。", "validation");
     return closed;
@@ -426,6 +426,10 @@ export class SendEntry {
 
   async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
     return this.entryRepo.hasUnterminatedSpeak(invokeId);
+  }
+
+  hasOpenCompletedContinuation(invokeId: string): boolean {
+    return this.entryRepo.hasOpenCompletedContinuation(invokeId);
   }
 
   /** 终态和结束条目同一事务；null 表示已结束，没有新的异常可发布。 */

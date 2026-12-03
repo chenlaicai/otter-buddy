@@ -42,6 +42,7 @@ import type { ManageContext } from "@usecases/otter/manage-context";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import type { ScheduledTaskPendingItemRepository } from "@usecases/scheduler/pending-item-repository";
 import { renderScheduledTaskAlerts } from "@usecases/scheduler/scheduled-task-alerts";
+import type { Invoke } from "@entities/conversation/invoke";
 import type { LinkedResource } from "@entities/conversation/conversation";
 import type { OtterSession } from "@entities/otter/otter-session";
  
@@ -675,6 +676,7 @@ export class AgentInvoker implements AgentTurnPort {
           requiredExecutionMachineIds: opts.requiredExecutionMachineIds,
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
+          isHostAborted: () => this.userAbortedMessages.has(input.invokeId),
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,
           onEvent: (e: AgentStreamEvent) => this.handleStreamEvent(e, input, otterId, emitEvent, opts, toolStarts, countBox, onEvent, conversationId),
@@ -741,7 +743,7 @@ export class AgentInvoker implements AgentTurnPort {
 
       createInvokeEndEntry: async (invokeId: string, status: 'failed' | 'aborted', body?: string, returnTargets?: string[]) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
-        if (!invoke) return undefined;
+        if (!invoke) return null;
         const end = await sendEntry.createInvokeEndEntry({
           conversationId: invoke.conversationId,
           invokeId,
@@ -1048,6 +1050,17 @@ export class AgentInvoker implements AgentTurnPort {
   abort(otterId: string, invokeId: string): void {
     this.userAbortedMessages.add(invokeId);
     this.agentInvoke.abort(otterId, invokeId);
+  }
+
+  /** 已有 completed 账的续轮只有同时具备当前 SDK 归属与未结束的续轮发言，才接受停止。 */
+  abortCompletedContinuation(invoke: Invoke): boolean {
+    const { id, otterId, status, metadata } = invoke;
+    if (status !== 'completed' || metadata?.externalProfile === 'restricted'
+      || !this.agentInvoke.isActivePooledInvoke?.(otterId, id)
+      || !this.sendEntry?.hasOpenCompletedContinuation(id)) return false;
+    // 读 SQLite 与标记取消必须在同一同步段，避免成功已经抢先落账还回 202。
+    this.abort(otterId, id);
+    return true;
   }
 
   /** 目标獭是否有存活执行现场——委托 SdkInvokePort.isRunning

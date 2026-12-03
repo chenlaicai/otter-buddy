@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulClose, hasUnterminatedSpeak } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimSuccessfulClose, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
 import { attachEntryAttachment, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
@@ -180,6 +180,10 @@ export class SqliteEntryRepository implements EntryRepository {
 
   async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
     return hasUnterminatedSpeak(this.db, invokeId);
+  }
+
+  hasOpenCompletedContinuation(invokeId: string): boolean {
+    return hasOpenCompletedContinuation(this.db, invokeId);
   }
 
   async endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null> {

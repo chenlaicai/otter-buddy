@@ -131,3 +131,11 @@ intent:
 - 建议二（更好，接受）：已知非大獭稳定身份的参数面仅列真实接收者与 `request_user`，不列 `close`；大獭角色随 invoke 变动，描述指出审视回传限制，实际有 reviewer 的回合继续由 SQLite/服务端拒绝；外部受限、夜审及审批都不扩权。
 - 候选本地定向 99 文件／1132 项；`npm run check`、tsc、intent、提示体积和锚点 gate 通过。真实 HTTP/SSE/SQLite 录音网关 3 项通过；Golden 离线 selftest 15/15，模型采样 15 条 skip，没有使用测试端点。录音及定向测试均返回 0；退出期间 native mutex 摘要未做基线归因。
 - 仍待核定：SDK 真正传播取消之前，宿主已经同步收到取消，录制边界把 SDK signal 延迟后仍复现过早成功；另外公开 HTTP stop 入口目前以 `status !== running` 拒绝，复用已有新发言的轮次不能从该入口有效到达宿主。两者不能以现有 4 项老用例的绿替代。拟复用宿主已有的按 invoke 取消事实，工具提交前同时读它与 SDK signal；入口仅把有新发言且能确认是同一活动 invoke 的续轮视作可中断，仍拒真正结束或孤儿，不增持久化状态。这两处须经编排确认并验实际入口，当前仍是本地候选。
+
+### 首审处置：宿主取消与 HTTP 停止边界（2026-12-03）
+
+- 采用大獭确认的窄边界：`AgentInvoker` 持有原按 invoke ID 的取消标记，将绑定本 invoke 的只读谓词经 `InvokeOptions`/池内轮次寄存器交给收尾工具。`SendEntry.closeInvoke` 在最后一次异步身份查询之后，同时读取宿主取消事实和 SDK `AbortSignal`，接着同步进入 SQLite 条件事务。拒绝「只查 signal / 在工具入口提前查一次」：宿主可以已经收到停止，但 SDK 尚未同步。取消先到只写 aborted；正常收尾先提交，迟到取消不覆写、不另发终态和不重复派发。
+- `InvokeController` 仍按原鉴权和 `running` 协议。`completed` 仅当 `AgentInvoker.abortCompletedContinuation` 同步确认两点才回 202：`PiSessionFactory` 的活跃精确键和当前普通池属于同一 epoch，且 SQLite 仍有旧结束条目后、属于该 invoke/会话/獭的有效新发言，无后续结束条目。读到此证据后同步标记取消，不再 `await`，无新存储。不选「只看 status」（会漏合法续轮）或「只看 otter 忙」（会误停同獭其他执行）。历史 completed、真正已结束、受限档及失败/已中断均不进入例外；尚无新发言的续轮刻意仍 409。
+- 异常终态的行与条目仍只在同一事务提交后发布。若 SQLite 拒绝条目插入，记录写入失败而不发虚假 `invoke.end`、`entry.failed` 或失败回传；该次事务保留写前状态。持续存储异常仍可能留下待既有恢复路径收敛的执行，不能用假 SSE 修饰。已过最简检查：复用原取消标记、池 epoch 和 SQLite 谓词，不引入注册表、迁移、跨进程取消或独立巡检。
+- 先红后绿（真实 Hono HTTP 控制器、invoke/工具、SQLite 和 SSE；SDK 使用可控脚本，刻意不人工同步 signal）。`496c73634` 仅带回归，`npx --no-install vitest run tests/usecases/conversation/dispatch-committed-yield-e2e.test.ts -t 'host-abort-delay|http-abort-continuation|abort-after-commit|真实 HTTP'` → `2 failed / 2 passed`：宿主取消后仍 `completed`；真实入口 HTTP `[409,409,409]` 应为 `[409,409,202]`（未发续轮发言、同獭不同旧 invoke、当前续轮）。修后同命令 `4 passed`，含真正结束后的 409、普通 running 202；DB/SSE 保留首棒和唯一相应续轮终态。另一组同文件 `-t 'SQLite 拒绝异常'` → `3 failed`（取消和普通失败伪发 `invoke.end`、no_yield 耗尽伪发 `entry.failed`）→ `3 passed`；测试用真实 SQLite 触发器回滚而非 mock repo。
+- 后端本轮定向 **88 文件／1069 项通过**；`tsc --noEmit`、`npm run check`（含两类 SQLite 启动冒烟）、intent（0 error）、prompt-size/anchors 均通过。真实 SDK 的录音网关比对 **3 项通过**，Golden **15 条离线 selftest**，**真实端点 15 个样本均未采**；部分进程曾输出 native mutex/临时目录 git 元数据警告，所列测试返回 0，未做基线归因。匿名重放输入在对话工作区 `F20261203yldcl-replay-inputs.md`；必须按最终 head 真跑并异模型独立判定后才过 B7。代码 delta 和当前 CI 也不能由本节自报代替。
