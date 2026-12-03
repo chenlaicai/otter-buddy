@@ -1,0 +1,90 @@
+---
+id: F20261203ductx
+title: durable 发送前历史投影接线（图片外置 + 长文本工具结果收缩恢复）
+summary: pi-durable 迁移（F20261109pidrx）遗漏——F20260915iext / F20260922txre 的发送层历史投影（历史图片外置、历史长文本 toolResult 收缩）只挂在旧 coding-agent context hook（model-runtime-registry.ts:112），durable 的 GenerationTask.beforeRequest 只接了 kimi 净化，导致 11/09 起所有 durable 会话历史图片 base64 与超大 toolResult 每轮全量重发。本特性把两个既有纯函数接入 durable beforeRequest（净化后执行），不改存储、不接 thinking 剥离（provider 约束未核实，记录为残余）。
+change_type: bugfix
+tags: [durable, context-projection, migration-gap, token-cost]
+modules: [src/frameworks/agent/durable-session.ts, src/frameworks/agent/toolresult-externalizer.ts, tests/frameworks/agent/durable-history-projection.test.ts, tests/interface-adapters/tool-helpers.test.ts]
+created_at: 2026-12-03
+created_in_conversation: cf698fdc-2cfd-46d1-9afa-d6631e8cef31
+from: [F20261109pidrx, F20260915iext, F20260922txre]
+intent:
+  problem: "durable runtime 未接发送前历史投影，历史图片 base64 与超千字符 toolResult 文本每轮全量重发给 LLM（旧链 F20260915iext/F20260922txre 已解决，迁移时未接管），token 成本系统性偏高、更快撞 contextWindow 触发 compaction。"
+  expected_effect: "durable 第二轮及以后请求中，历史图片块投影为文本占位符、历史超门槛 toolResult 文本块收缩为头 400 字符+标记；当轮内容、消息角色/toolCallId/邻接关系不变；sqlite 原文不动；kimi 净化（碎片聚合/空块剥离）继续工作。"
+  verify_by:
+    type: behavior_check
+    evidence:
+      - "红绿钉 tests/frameworks/agent/durable-history-projection.test.ts：faux provider factory 捕获第二轮请求 messages，修复前历史大文本/图片全量在（红），修复后投影（绿）；当轮内容不投影；rawContext 原文未改。"
+---
+
+# durable 发送前历史投影接线
+
+## 预注册（troubleshooting 步骤 1）
+
+- **预期根因**：durable 第二轮请求的 messages 中，上一轮 toolResult 的 image 块（base64）与超门槛文本块原样全量存在——因为投影函数唯一调用点是旧链 `model-runtime-registry.ts:112` 的 `pi.on("context")`，durable 侧从未接入（`git log --all -S externalizeHistoricalImages -- durable-session.ts pi-session-factory.ts` 零命中）。
+- **验证标准**：用 pi-ai `fauxProvider` 的 response factory（签名含 `TranscriptContext`）捕获 durable 第二轮实际送出的 `context.messages`，直接观测历史块形态。
+- **放弃条件**：若捕获显示历史块已被投影/压缩（pi-durable 内置机制已履约），则不修。
+
+**预期 vs 实际对照**：预期命中——faux factory 捕获证实第二轮请求中历史大文本全文（含 TAIL-MARKER）与历史 image 块原样在（红）；接线后同断言转绿，当轮内容、存储原文、kimi 净化均不受影响。放弃条件未触发。
+
+## 案发现场与证据
+
+| 断言 | 锚点 |
+|---|---|
+| 投影三函数唯一生产调用点是旧链 context hook | `src/frameworks/agent/model-runtime-registry.ts:112`（`pi.on("context")` → `externalizeHistoricalToolResults(externalizeHistoricalImages(stripHistoricalThinking(...)))`） |
+| durable beforeRequest 只挂 kimi 净化 | `src/frameworks/agent/durable-session.ts:119-127`（aggregateFragmentedToolCalls + stripEmptyAssistantText） |
+| 迁移文档无接管/退役记录 | `docs/features/2026/11/09/F20261109pidrx-*.md` 全文 130 行无 externalize/投影/图片外置字样 |
+| durable 时代图片 toolResult 仍真实存在 | pi-durable read 工具含 image-processor（`node_modules/@earendil-works/pi-durable/dist/tools/image-processor.d.ts:33`「read uses one」） |
+| 消息形状兼容 | 两个 externalizer 均 import `@earendil-works/pi-ai` 类型、按 `role/content` 块处理，与 beforeRequest 的 `readonly Message[]` 同形；`toolresult-externalizer.test.ts` 构造的即为该形状 |
+| 问题量级 | `toolresult-externalizer.ts` 文件头实测：单条 8.9K/12.9K/16.8K 字符、「长任务下上下文第一大头」；`image-externalizer.ts` 文件头：某 session 29.6MB 中 97% 为 9 张截图 |
+
+## 机制识别检查点（troubleshooting 修法决策树前置）
+
+- □ 新增配置字段/枚举/开关——无
+- □ 新增状态生命周期——无
+- □ 新增定时任务/后台进程——无
+- □ 新增信号类型/消息格式——无（marker 文案修改是既有模板文本订正，非新格式）
+- □ 新增持久化存储——无（存储不动是原契约）
+- □ 新增决策分支（结果被记住影响后续）——无（beforeRequest 投影是纯运行时发送层变换，不写库、不记忆）
+- □ 新增跨模块调用路径——严格说命中：durable-session.ts 新增 import 两个同目录既有纯函数。**论证为何不涉净新增机制**：投影机制本体（F20260915iext/F20260922txre）已存在并验证两个月，本变更只把既有纯函数接到新 runtime 的既有 hook 点，机制语义、状态面、持久化面零新增——属修法决策树①（既有机制语义内修，缺啥补啥：缺的是接线）。
+
+**Modification-Class: narrow-fix**
+
+## 设计取舍
+
+| 决策点 | 选择 | 被否路线与理由 |
+|---|---|---|
+| 接入位置 | 既有 `GenerationTask.beforeRequest` hook 内组合 | 新建 worker/持久化/配置（决策树④）——投影是纯函数实时计算，无状态可管，新机制是纯浪费 |
+| 执行顺序 | kimi 净化（聚合碎片→剥空块）→ 图片外置 → 长文本收缩 | 投影先于净化——净化保证 kimi 协议邻接（fc 紧邻 output，400 防线），必须先做；投影只替换块内容不动角色序列，后置安全。两个投影间顺序与旧链 `externalizeHistoricalToolResults(externalizeHistoricalImages(...))` 一致 |
+| 落库时改写 | 否——只投影发送层 | 落库改写违 F20260915iext「存储不动」原契约，丢审计原文与 UI 回放素材 |
+| thinking 剥离（stripHistoricalThinking） | **本轮不接** | 大獭派工指令：不能盲目移植旧「只保留最后一条 assistant」规则——google thoughtSignature 挂空块的教训（assistant-message-sanitizer.ts 注释）证明各 provider 对 reasoning 块有硬约束，未核实前接入可能断推理链。记录为残余（见下） |
+| marker 文案 | 改为「完整原文留存在本会话历史记录中（未随本轮发送）」 | 原文案「在 session 历史 jsonl，可按 toolCallId 检索回读，或重新执行原工具获取」——11/09 后 jsonl 停写（指引扑空），「重新执行原工具」可能触发副作用工具（大獭禁令）。新文案不指向具体存储、不引导重跑 |
+| 共享 helper 抽取 | 不抽——durable-session.ts 直接 import 同目录两个纯函数 | 抽新文件只为「整齐」会多一个模块无收益；两 externalizer 不 import durable 侧任何文件，无循环风险 |
+
+## 残余（如实交代）
+
+1. **历史 thinking 块仍全量重发**：旧链 stripHistoricalThinking 未接，需先核实各 provider 对 reasoning/signature 块的约束（anthropic redacted_thinking、google thoughtSignature、kimi 等）再决策，另行立项。
+2. **marker 文案变更的前缀缓存一次性成本**：投影模板文本是前缀缓存稳定性面（toolresult-externalizer.ts:23-25 注释），文案变更使首轮请求前缀变化、缓存一次性失效，之后重归稳定。知情接受。
+3. **user 消息中的图片不投影**：DurablePromptOptions.images 附加的用户图片在旧契约中同样不属外置范围（外置只针对 toolResult 图片），维持原契约不扩。
+4. 真实生产 token 降幅未测量（本轮无外网/付费模型验证）——只有 faux 捕获的行为证据。
+
+## 验证
+
+| 场景 | 操作 | 预期结果 |
+|---|---|---|
+| 历史长文本收缩（红/绿主钉） | durable-history-projection.test.ts「历史大文本」用例：round1 产生 5000 字符 toolResult → round2 factory 捕获 messages | 修复前：全文在含 TAIL-MARKER（红）；修复后：收缩为头 400+标记，不含 TAIL-MARKER，toolCallId/role 不变（绿） |
+| 历史图片外置（红/绿主钉） | 「历史图片」用例：round1 产生 image 块 toolResult → round2 捕获 | 修复前：base64 全量在（红）；修复后：变「图片已外置」占位符、含所见摘录与 mimeType/尺寸（绿） |
+| 当轮内容不动（负向） | 「当轮不投影」用例：单 prompt 内 tool 链，第二次请求捕获 | 当轮新产生的大文本/图片原样保留 |
+| 存储不动（负向） | 上述用例 round2 后读 rawContext | sqlite 中原文（base64/全文）原样保留 |
+| kimi 净化回归（负向） | 「净化顺序」用例：openai-responses api + 空 text 块历史 | 空块仍被剥除，投影组合不破坏净化 |
+| 零拷贝快路径 | 纯函数既有幂等用例（toolresult-externalizer.test.ts/image-externalizer.test.ts） | 无历史可投影时返回原数组引用 |
+
+最简实现检查：复用既有纯函数 + 既有 hook 点，新增生产代码为 hook 内组合逻辑（<20 行），无新文件/新依赖——已过最简检查。
+
+**失败用例证据（bugfix）**：见 PR Verification 节（修复前红输出 + 修复后绿输出）。
+
+## 影响面自检
+
+- 旧链 model-runtime-registry.ts:112 的调用**保留不动**（旧 runtime 代码路径仍存在，行为不变）。
+- marker 文案变更同步影响旧链投影产物（纯提示文本，无协议影响）。
+- 本次改动使以下既有描述失效并当场处理：toolresult-externalizer.ts:28 marker 文案与 :11 注释（jsonl 措辞 → 中性「会话历史记录」）；image-externalizer.ts:10 注释同改。已合入历史文档（F20260915iext/F20260922txre）不回改，本新文档承接。

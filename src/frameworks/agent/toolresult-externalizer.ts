@@ -8,7 +8,7 @@
  * 设计（对齐 image-externalizer 的投影语义，取舍见特性文档）：
  * - 当前 turn 的 toolResult 原样保留（invoke 内多步工具链中模型还要回看刚拿到的结果）
  * - 上一 turn 及更早、超过 PROJECT_MIN_CHARS 的文本块投影为「头 400 字符 + 收缩标记」
- * - 存储不动：session jsonl 原文保留（回读按 toolCallId 检索），只有发给 LLM 的消息数组被投影
+ * - 存储不动：会话历史记录原文保留，只有发给 LLM 的消息数组被投影
  * - 纯函数无状态、每次请求实时计算；投影产物 < 门槛，天然幂等；zero-copy 快路径
  *
  * 收缩标记模板（稳定不变，幂等与前缀缓存稳定性依赖它）：
@@ -25,7 +25,7 @@ export const KEEP_HEAD_CHARS = 400;
 
 /** 构造收缩标记（模板稳定不变） */
 function buildMarker(originalChars: number): string {
-  return `[工具返回值已投影：原 ${originalChars} 字符。历史层收缩仅保留开头；完整原文在 session 历史 jsonl，可按本条 toolCallId 检索回读，或重新执行原工具获取]`;
+  return `[工具返回值已投影：原 ${originalChars} 字符。历史层收缩仅保留开头；完整原文留存在本会话历史记录中（未随本轮发送）]`;
 }
 
 /**

@@ -15,6 +15,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { Logger } from "@usecases/ports/logger";
 import { stripEmptyAssistantText, aggregateFragmentedToolCalls } from "./assistant-message-sanitizer";
+import { externalizeHistoricalImages } from "./image-externalizer";
+import { externalizeHistoricalToolResults } from "./toolresult-externalizer";
 import type { ExecutionMachineResolver } from "@usecases/ports/execution-machine";
 import { bashGuardGate, haltToolCallGuard, loopBlockGuard, otterInvokeStorage } from "./model-runtime-registry";
 import { DurableWaitSteer } from "./durable-wait-steer";
@@ -120,9 +122,13 @@ export class DurableSession {
         beforeRequest: ({ messages }) => {
           const aggregated = aggregateFragmentedToolCalls(messages);
           const cleaned = stripEmptyAssistantText(aggregated ?? messages);
-          return cleaned === undefined && aggregated === undefined
-            ? undefined
-            : { messages: cleaned ?? aggregated! };
+          // 发送层历史投影（F20261203ductx 接线；机制本体 F20260915iext/F20260922txre，
+          // 迁移 F20261109pidrx 时漏接）：净化（kimi 协议邻接）先行，投影（历史图片外置
+          // + 长文本收缩）后置——投影只替换块内容，不动角色序列与邻接，顺序安全。
+          // 零拷贝保持：externalize 无变化时返回原数组引用，三段全未变 → undefined 不替换。
+          const stage = cleaned ?? aggregated ?? messages;
+          const projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[]));
+          return projected === messages ? undefined : { messages: projected as typeof messages };
         },
       })],
     });
