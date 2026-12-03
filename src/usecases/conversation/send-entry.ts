@@ -21,8 +21,8 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository } from "./entry-repository";
-import { markYieldAssignment } from "./yield-assignment";
+import type { EntryRepository, SuccessfulInvokeEnd } from "./entry-repository";
+import { assertExternalYieldAllowed } from "./yield-assignment";
 import type { InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
 import type { ConversationRepository } from "./conversation-repository";
@@ -74,6 +74,7 @@ export interface CreateYieldEntryInput {
   conversationId: string;
   invokeId: string;
   otterId: string;
+  speakEntryId: string;
   yieldTargets: string[];
   userActionRequired?: boolean;
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
@@ -362,21 +363,17 @@ export class SendEntry {
 
   /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录（yield 工具调用时）
    *  彻底切换：yield = invoke 正常完成的唯一信号（成功检测判据） */
-  async createYieldEntry(input: CreateYieldEntryInput): Promise<YieldEntryResult> {
+  async createYieldEntry(input: CreateYieldEntryInput, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<YieldEntryResult> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (!otter) {
       throw new DomainError(`createYieldEntry: otterId 不存在: ${input.otterId}`, "not_found");
     }
 
-    const now = new Date().toISOString();
-
     const invoke = await this.invokeRepo.getInvokeById(input.invokeId);
     if (!invoke) throw new DomainError(`createYieldEntry: invoke 不存在: ${input.invokeId}`, "not_found");
-    await markYieldAssignment(this.invokeRepo, invoke, input.assignmentRole, input.yieldTargets);
-    await this.invokeRepo.updateInvokeTalkingStonePassedTo(input.invokeId, input.yieldTargets);
-    await this.invokeRepo.updateInvokeStatus(input.invokeId, "completed", now);
+    assertExternalYieldAllowed(invoke, input.yieldTargets, input.assignmentRole, input.userActionRequired);
+    const now = new Date().toISOString();
 
-    // 创建 yield 条目 + invoke_end 条目（原子序号批量插入，天然连续递增）
     const yieldEntry: Entry = {
       id: crypto.randomUUID(),
       conversationId: input.conversationId,
@@ -400,28 +397,24 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const invokeEndEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
-
-    const created = await this.entryRepo.createEntriesAtomic([yieldEntry, invokeEndEntry]);
-
-    this.logger.info('Yield entry created', {
-      invokeId: input.invokeId,
-      yieldTargets: input.yieldTargets,
-      otterId: input.otterId,
-    });
-
-    return { yieldEntry: created[0]!, invokeEndEntry: created[1]!, invoke };
+    const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
+    const committed = await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
+    return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke };
   }
 
   async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<Entry> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (otter?.type !== "big") throw new DomainError("仅全权大獭可无接棒收尾；请交回召唤者或下一位。", "validation");
-    const entry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
-    // 身份查询期间宿主可先收到取消，SDK signal 可能还未送达。检查后不可异步让出再写账。
-    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未收尾。", "validation");
-    const closed = await this.entryRepo.closeInvokeAtomic(entry, input.otterId, input.speakEntryId);
-    if (!closed) throw new DomainError("当前回合不能收尾：不属于本轮、已结束/中断或需要交回检视。", "validation");
-    return closed;
+    const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
+    return (await this.commitSuccessfulEnd({ ...input, endEntry }, signal, isHostAborted)).invokeEndEntry;
+  }
+
+  private async commitSuccessfulEnd(input: SuccessfulInvokeEnd, signal?: AbortSignal, isHostAborted?: () => boolean) {
+    // 宿主可先收到取消而 SDK 尚未同步。最后一次查阅已结束；检查后同步进入事务。
+    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未提交本次终结。", "validation");
+    const committed = await this.entryRepo.completeInvokeAtomic(input);
+    if (!committed) throw new DomainError("当前回合不能终结：发言不属于本轮、已更新/结束/中断，或角色不允许。", "validation");
+    return committed;
   }
 
   async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {

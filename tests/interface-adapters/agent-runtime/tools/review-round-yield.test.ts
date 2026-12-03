@@ -53,9 +53,10 @@ describe("F20261110ryrev：yield 自动采集检视轮次", () => {
       otter: { getById: async (id: string) => ({ id, name: id, type: id === "big" ? "big" : "small", color: null }) },
       dispatch: { markDispatched: async () => {} },
     } as unknown as OtterToolClient;
+    const { entry } = await sendEntry.createSpeakEntry({ conversationId: "conv", otterId: input.otterId, invokeId: input.invokeId, body: "交回检视结果" });
     const ctx = {
       client, otterId: input.otterId, conversationId: "conv", currentInvokeId: input.invokeId,
-      currentMessageId: "msg", lastSpeakMessageId: "speak", workLedgerBinder: binder,
+      currentMessageId: "msg", lastSpeakMessageId: entry.id, workLedgerBinder: binder,
     } as ToolContext;
     const tool = createTools(ctx).find(t => t.name === "yield")!;
     const result = await runWithTrace({ traceId: input.traceId ?? "trace-work" }, () => tool.execute("call", {
@@ -97,15 +98,17 @@ describe("F20261110ryrev：yield 自动采集检视轮次", () => {
   it("生产 OtterToolClient 适配器透传派工角色并返回 invoke metadata", async () => {
     const client = buildOtterToolClient({ sendEntry } as never);
     const big = await invoke("big");
+    const bigSpeak = await sendEntry.createSpeakEntry({ conversationId: "conv", invokeId: big.id, otterId: "big", body: "发起检视" });
     const dispatched = await client.conversation.entry.createYieldEntry({
-      conversationId: "conv", invokeId: big.id, otterId: "big", yieldTargets: ["reviewer"], assignmentRole: "reviewer",
+      conversationId: "conv", invokeId: big.id, otterId: "big", speakEntryId: bigSpeak.entry.id, yieldTargets: ["reviewer"], assignmentRole: "reviewer",
     });
     const yieldRow = await sendEntry.getEntryById(dispatched.yieldEntry.id);
     expect(yieldRow!.metadata).toMatchObject({ assignmentRole: "reviewer" });
 
     const review = await invoke("reviewer", "reviewer");
+    const reviewSpeak = await sendEntry.createSpeakEntry({ conversationId: "conv", invokeId: review.id, otterId: "reviewer", body: "回传检视结果" });
     const completed = await client.conversation.entry.createYieldEntry({
-      conversationId: "conv", invokeId: review.id, otterId: "reviewer", yieldTargets: ["big"],
+      conversationId: "conv", invokeId: review.id, otterId: "reviewer", speakEntryId: reviewSpeak.entry.id, yieldTargets: ["big"],
     });
     expect(completed.invoke.metadata).toMatchObject({ assignmentRole: "reviewer", traceId: "trace-work" });
   });

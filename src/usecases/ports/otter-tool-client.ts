@@ -75,10 +75,11 @@ export interface OtterToolClient {
         conversationId: string;
         invokeId: string;
         otterId: string;
+        speakEntryId: string;
         yieldTargets: string[];
         assignmentRole?: "reviewer";
         userActionRequired?: boolean;
-      }): Promise<{
+      }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<{
         yieldEntry: { id: string; entryType: string; yieldTargets: string[] };
         invokeEndEntry: { id: string; entryType: string };
         invoke: { id: string; status: string; endedAt: string | null; toolCallCount: number; tokenUsageInput: number | null; tokenUsageOutput: number | null; tokenUsageCacheRead: number | null; tokenUsageCacheWrite: number | null; metadata: Record<string, unknown> | null };

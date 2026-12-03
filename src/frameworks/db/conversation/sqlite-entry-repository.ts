@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulClose, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
 import { attachEntryAttachment, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
@@ -14,6 +14,7 @@ import type {
   CreateEntryOptions,
   EntryRepository,
   GetEntriesOptions,
+  SuccessfulInvokeEnd,
 } from "@usecases/conversation/entry-repository";
 import { enqueueProjectionOutbox } from "../memory/projection-outbox-repository";
 import { assertUpdated } from "../assert-updated";
@@ -169,13 +170,20 @@ export class SqliteEntryRepository implements EntryRepository {
     return Promise.all(entries.map(async entry => (await this.getEntryById(entry.id)) ?? entry));
   }
 
-  async closeInvokeAtomic(endEntry: Entry, otterId: string, speakEntryId: string): Promise<Entry | null> {
-    const inserted = this.db.transaction(() => {
-      if (!claimSuccessfulClose(this.db, endEntry, otterId, speakEntryId)) return false;
+  async completeInvokeAtomic(input: SuccessfulInvokeEnd) {
+    return this.db.transaction(() => {
+      const invoke = claimSuccessfulInvokeEnd(this.db, input);
+      if (!invoke) return null;
+      const { yieldEntry, endEntry } = input;
+      if (yieldEntry) this.insertWithSequence(yieldEntry);
       this.insertWithSequence(endEntry);
-      return true;
+      const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");
+      return {
+        invoke,
+        invokeEndEntry: rowToEntry(byId.get(endEntry.id) as EntryRow),
+        ...(yieldEntry && { yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow) }),
+      };
     })();
-    return inserted ? this.getEntryById(endEntry.id) : null;
   }
 
   async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {

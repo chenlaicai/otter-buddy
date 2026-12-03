@@ -310,7 +310,7 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
 }
 
 /** 彻底切换：消息非空校验——有 speak entry 即视为有内容（lastSpeakMessageId = entry id） */
-async function validateMessageHasContent(ctx: ToolContext): Promise<string | null> {
+function validateMessageHasContent(ctx: ToolContext): string | null {
   if (!ctx.currentInvokeId) return "[错误] 系统错误：当前 invoke ID 未设置，无法交棒。";
   if (ctx.lastSpeakMessageId) return null;
   if (ctx.getTurnAssistantText?.().trim()) {
@@ -425,7 +425,6 @@ async function finalizeYieldSideEffects(
   yieldResult: { invoke?: { metadata?: Record<string, unknown> | null }; yieldEntry: { id: string } },
 ): Promise<string> {
   await recordCompletedReviewRoundOnYield(ctx, yieldResult.invoke?.metadata, resolvedIds);
-  ctx.lastSpeakMessageId = undefined;
   // （改造）：yield 成功后记账派工——
   // markDispatched 只刷 created 状态行（首次派工时间戳不被后续多轮交棒刷新）
   await updateDispatchLedgerOnYield(ctx, resolvedIds);
@@ -439,12 +438,14 @@ async function publishYieldPresentation(
   params: Record<string, unknown>,
   targets: string[],
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
-  logger?: Logger,
+  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId: string; logger?: Logger },
 ): Promise<string> {
-  const report = (error: unknown) => logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
-  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(ctx, params, targets, result).catch(report);
-  ctx.lastSpeakMessageId = undefined;
-  await emitYieldEvent(ctx, result, targets).catch(report);
+  const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
+  if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
+  try { origin.onYieldCommitted?.(result.yieldEntry.id); } catch (err) { report(err); }
+  const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent };
+  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result).catch(report);
+  await emitYieldEvent(committedCtx, result, targets).catch(report);
   return note ?? "";
 }
 
@@ -531,48 +532,41 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
     execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
       // 消息非空校验（有 speak entry 才能交棒）+ PR 卡片闸事故 PR 呈递拍板主闸（拆出控复杂度）
-      const msgError = await validateMessageHasContent(ctx);
+      const msgError = validateMessageHasContent(ctx);
       if (msgError) return errorResponse(msgError);
       const paramsError = validateYieldParams(params, legacyUserReturn);
       if (paramsError) return paramsError;
       const recipients = params.to as string[];
-      const speakBeforeGate = ctx.lastSpeakMessageId;
+      const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, conversationId, otterId, emitEvent, onYieldCommitted, isHostAborted } = ctx;
       const prCardGateError = runYieldPrCardGate(ctx, params);
       if (prCardGateError) return errorResponse(prCardGateError);
 
       // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
       const prRemind = await runYieldPrRemindGate(ctx, logger);
       if (prRemind.reject) return errorResponse(prRemind.reject);
-      if (params.outcome === "close") return closeYieldTurn(ctx, speakBeforeGate, signal, prRemind.graceNote);
+      if (params.outcome === "close") return closeYieldTurn(ctx, speakEntryId, signal, prRemind.graceNote);
 
-      const active = await ctx.client.conversation.participant.getActive(ctx.conversationId);
+      const active = await ctx.client.conversation.participant.getActive(conversationId);
       const { resolvedIds, error } = validateAndResolve(recipients, active);
       if (error) return errorResponse(error);
 
-      if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未交棒。");
-      const publishCommit = ctx.onYieldCommitted;
+      if (!invokeId || !speakEntryId || ctx.currentInvokeId !== invokeId || ctx.lastSpeakMessageId !== speakEntryId) {
+        return errorResponse("[错误] 复核期间本轮发言已更新，请重新检查后再交棒。");
+      }
+      let yieldResult;
       try {
-        // 彻底切换：唯一路径——yield entry + invoke_end entry + invoke 置 completed。
-        // speak entry 创建即 completed，无需完结动作。旧 startSpeaking 路径已删除。
-        const yieldResult = await ctx.client.conversation.entry.createYieldEntry({
-          conversationId: ctx.conversationId,
-          invokeId: ctx.currentInvokeId!,
-          otterId: ctx.otterId,
-          yieldTargets: resolvedIds,
+        yieldResult = await ctx.client.conversation.entry.createYieldEntry({
+          conversationId, invokeId, otterId, speakEntryId, yieldTargets: resolvedIds,
           userActionRequired: !legacyUserReturn && resolvedIds.includes("user"),
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
-        });
-
-        publishCommit?.(yieldResult.yieldEntry.id);
-        const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, logger);
-
-        return { ...textResponse(`[系统控制信号] 交棒成功，回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
+        }, signal, isHostAborted);
       } catch (err) {
-        if (err instanceof DomainError && err.kind === "conflict") {
-          return { ...textResponse("[系统控制信号] 本回合行动已交棒，无需重复调用 yield。请停止调用任何工具。"), terminate: true };
-        }
-        return errorResponse(`[错误] 交棒失败：${err instanceof Error ? err.message : String(err)}。请重试。`);
+        return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);
       }
+      const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, {
+        invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger,
+      });
+      return { ...textResponse(`[系统控制信号] 交棒成功，回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
     },
   };
 }

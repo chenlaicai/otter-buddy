@@ -142,7 +142,7 @@ describe("external entry isolation handoff", () => {
       { yieldTargets: ["user"], assignmentRole: "reviewer" as const },
     ]) {
       await expect(sendEntry.createYieldEntry({
-        conversationId: "conv-colink", invokeId: "invoke-colink", otterId: "otter-1", ...input,
+        conversationId: "conv-colink", invokeId: "invoke-colink", otterId: "otter-1", speakEntryId: "no-speak", ...input,
       })).rejects.toMatchObject({ kind: "forbidden" });
     }
     expect(repos.entries.size).toBe(0);

@@ -36,20 +36,20 @@ function gate() {
   return { promise, resolve };
 }
 
-function pauseCloseAtOtterLookup(client: ReturnType<typeof buildOtterToolClient>, otterRepo: ReturnType<typeof initRepositories>["otter"]) {
+function pauseAtOtterLookup<K extends "closeInvoke" | "createYieldEntry">(client: ReturnType<typeof buildOtterToolClient>, otterRepo: ReturnType<typeof initRepositories>["otter"], method: K) {
   const entered = gate();
   const resume = gate();
-  const original = client.conversation.entry.closeInvoke;
+  const original = client.conversation.entry[method];
   const lookup = otterRepo.getById.bind(otterRepo);
-  client.conversation.entry.closeInvoke = (...args) => {
-    client.conversation.entry.closeInvoke = original;
+  client.conversation.entry[method] = ((...args: never[]) => {
+    client.conversation.entry[method] = original;
     vi.spyOn(otterRepo, "getById").mockImplementationOnce(async (otterId) => {
       entered.resolve();
       await resume.promise;
       return lookup(otterId);
     });
-    return original(...args);
-  };
+    return (original as (...args: never[]) => unknown)(...args);
+  }) as typeof original;
   return { entered, resume };
 }
 
@@ -79,11 +79,12 @@ interface Scenario {
   atSelfYieldLimit?: boolean;
   closeQueuedTurn?: boolean;
   rejectTerminalInsert?: boolean;
+  routedRace?: "host-first" | "aborted-first" | "failed-first" | "rollback" | "duplicate" | "l2-host-first" | "l2-after-commit";
   closeRace?: "abort-before-commit" | "abort-after-commit" | "failure-before-close" | "host-abort-delay" | "http-abort-continuation" | "http-abort-running";
 }
 
-function hasDrainingSender({ abortBeforeYield, noYield, ordinaryFailure, restricted, omitPublisher, closeRace }: Scenario): boolean {
-  return !abortBeforeYield && !noYield && !ordinaryFailure && !restricted && !omitPublisher && closeRace !== "http-abort-running";
+function hasDrainingSender({ abortBeforeYield, noYield, ordinaryFailure, restricted, omitPublisher, closeRace, routedRace }: Scenario): boolean {
+  return !abortBeforeYield && !noYield && !ordinaryFailure && !restricted && !omitPublisher && closeRace !== "http-abort-running" && (!routedRace || routedRace === "duplicate");
 }
 
 async function seedSelfYieldHistory(enabled: boolean | undefined, repos: ReturnType<typeof initRepositories>, sendEntry: SendEntry, now: string) {
@@ -95,8 +96,8 @@ async function seedSelfYieldHistory(enabled: boolean | undefined, repos: ReturnT
       startedAt: now, endedAt: null, pid: null, metadata: null, toolCallCount: 0, ctxWindowUsed: null,
       tokenUsageInput: null, tokenUsageOutput: null, tokenUsageCacheRead: null, tokenUsageCacheWrite: null,
     });
-    await sendEntry.createSpeakEntry({ conversationId: "conv", otterId: "a", invokeId: id, body: `self ${n}` });
-    await sendEntry.createYieldEntry({ conversationId: "conv", otterId: "a", invokeId: id, yieldTargets: ["a"] });
+    const { entry } = await sendEntry.createSpeakEntry({ conversationId: "conv", otterId: "a", invokeId: id, body: `self ${n}` });
+    await sendEntry.createYieldEntry({ conversationId: "conv", otterId: "a", invokeId: id, yieldTargets: ["a"], speakEntryId: entry.id });
   }
 }
 
@@ -107,8 +108,8 @@ async function seedOtherInvoke(repos: ReturnType<typeof initRepositories>, sendE
   const other = await repos.invoke.getInvokeById(liveInvokeId);
   const anchor = { conversationId: "conv", otterId: "a", invokeId: OTHER_INVOKE_ID };
   await repos.invoke.createInvoke({ ...other!, id: OTHER_INVOKE_ID, status: "running" });
-  await sendEntry.createSpeakEntry({ ...anchor, body: "历史首棒" });
-  await sendEntry.createYieldEntry({ ...anchor, yieldTargets: ["c"] });
+  const { entry } = await sendEntry.createSpeakEntry({ ...anchor, body: "历史首棒" });
+  await sendEntry.createYieldEntry({ ...anchor, yieldTargets: ["c"], speakEntryId: entry.id });
   await sendEntry.createSpeakEntry({ ...anchor, body: "旧续轮" });
 }
 
@@ -127,7 +128,7 @@ function makeStopEndpoint(repos: ReturnType<typeof initRepositories>, logger: Re
 
 async function closeQueuedWork(race: Scenario["closeRace"], fixture: {
   close(signal: AbortSignal): Promise<void>;
-  pause(): ReturnType<typeof pauseCloseAtOtterLookup>;
+  pause(): ReturnType<typeof pauseAtOtterLookup>;
   abortHost(): void;
   abortHttp(): Promise<number>;
   afterCommit(): Promise<number>;
@@ -171,6 +172,11 @@ function seedParticipants(db: ReturnType<typeof createTestDb>, scenario: Scenari
       WHEN NEW.entry_type = 'invoke_end'
       BEGIN SELECT RAISE(ABORT, 'fixture: end insert failed'); END`);
   }
+  if (scenario.routedRace === "rollback") {
+    db.exec(`CREATE TRIGGER reject_routed_end BEFORE INSERT ON entries
+      WHEN NEW.entry_type = 'invoke_end' AND EXISTS (SELECT 1 FROM entries WHERE invoke_id = NEW.invoke_id AND entry_type = 'yield')
+      BEGIN SELECT RAISE(ABORT, 'fixture: routed end insert failed'); END`);
+  }
   if (scenario.restricted) db.prepare("UPDATE conversations SET kind = 'external' WHERE id = 'conv'").run();
   return { now, otterType };
 }
@@ -180,16 +186,72 @@ function toolsFor(id: string, options: InvokeOptions, deps: {
   client: ReturnType<typeof buildOtterToolClient>;
   logger: ReturnType<typeof createTestLogger>;
   workLedgerBinder: WorkLedgerBinder;
+  matterRepo: ReturnType<typeof initRepositories>["matter"];
 }) {
   const register = createInvokeRegister();
   const tools = buildCustomTools({
     otterId: id, otterType: deps.otterType,
     conversationId: "conv", allowedNames: ["speak", "yield"],
-    register, otterToolClient: deps.client, createTools, logger: deps.logger, workLedgerBinder: deps.workLedgerBinder,
+    register, otterToolClient: deps.client, createTools, logger: deps.logger, workLedgerBinder: deps.workLedgerBinder, matterRepo: deps.matterRepo,
     externalRestricted: options.externalProfile === "restricted",
   });
   resetInvokeRegister(register, options.messageId, { ...options, currentConversationId: "conv" });
   return { ...tools, register };
+}
+
+async function raceRoutedYield(scenario: NonNullable<Scenario["routedRace"]>, run: {
+  pause(): ReturnType<typeof pauseAtOtterLookup>;
+  yield(l2?: boolean): Promise<void>;
+  hostStop(): void;
+  writeEnd(status: "aborted" | "failed"): Promise<unknown>;
+}) {
+  if (scenario === "rollback") {
+    await run.yield();
+    throw new Error("fixture routed insertion rollback");
+  }
+  if (scenario === "l2-after-commit") {
+    await run.yield(true);
+    run.hostStop();
+    throw new Error("Request was aborted");
+  }
+  const { entered, resume } = run.pause();
+  const ending = run.yield(scenario === "l2-host-first");
+  try {
+    await Promise.race([entered.promise, ending]);
+    if (scenario === "host-first" || scenario === "l2-host-first") run.hostStop();
+    else await run.writeEnd(scenario === "aborted-first" ? "aborted" : "failed");
+  } finally { resume.resolve(); }
+  await ending;
+  throw new Error("fixture: attempt interrupted or ended");
+}
+
+function makeSpeakAndYield(id: string, scenario: Scenario, { tools, toolContext, results }: {
+  tools: ReturnType<typeof toolsFor>["tools"];
+  toolContext: ReturnType<typeof toolsFor>["toolContext"];
+  results: Array<{ id: string; error: unknown }>;
+}) {
+  const speak = tools.find((tool) => tool.name === "speak")!;
+  const handoff = tools.find((tool) => tool.name === "yield")!;
+  return async function speakAndYield(body: string, target: string | null, assignmentRole?: "reviewer", signal?: AbortSignal, l2?: boolean) {
+    const spoke = await speak.execute(`speak-${body}`, { body });
+    if (spoke.details?.__isError) throw new Error(JSON.stringify(spoke.content));
+    if (target === null && scenario.closeRace === "failure-before-close") throw new Error("fixture queue failure after speak");
+    const anchor = toolContext.lastSpeakMessageId;
+    const args = {
+      ...(target === null ? { to: [], outcome: "close" } : { to: [target] }),
+      ...(target === "user" && { outcome: "request_user", reason: "请确认是否继续。" }),
+      ...(assignmentRole && { assignmentRole }),
+      ...(l2 && { expects_partner_decision: true }),
+    };
+    const result = await handoff.execute(`yield-${body}`, args, signal);
+
+    results.push({ id, error: result.details?.__isError ?? false });
+    if (id === "a" && target === "C" && scenario.routedRace === "duplicate" && body === "A 的第一棒") {
+      toolContext.lastSpeakMessageId = anchor;
+      const duplicate = await handoff.execute("repeat-yield", args);
+      results.push({ id, error: duplicate.details?.__isError ?? false });
+    }
+  };
 }
 
 async function runDrainScenario(scenario: Scenario = {}) {
@@ -270,20 +332,8 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const sessionKey = `${id}:${invokeId}`;
     // The scripted SDK replaces _invokeInternal, so model its real exact-key registration.
     boundary.activeSessions.set(sessionKey, { epoch, abort: abortSession, toolCallCount: 0 });
-    const { tools, toolContext, register } = toolsFor(id, options, { otterType: otterType(id), client, logger, workLedgerBinder });
-    const speak = tools.find((tool) => tool.name === "speak")!;
-    const handoff = tools.find((tool) => tool.name === "yield")!;
-    async function speakAndYield(body: string, target: string | null, assignmentRole?: "reviewer", signal?: AbortSignal) {
-      const spoke = await speak.execute(`speak-${body}`, { body });
-      if (spoke.details?.__isError) throw new Error(JSON.stringify(spoke.content));
-      if (target === null && scenario.closeRace === "failure-before-close") throw new Error("fixture queue failure after speak");
-      const result = await handoff.execute(`yield-${body}`, {
-        ...(target === null ? { to: [], outcome: "close" } : { to: [target] }),
-        ...(target === "user" && { outcome: "request_user", reason: "请确认是否继续。" }),
-        ...(assignmentRole && { assignmentRole }),
-      }, signal);
-      results.push({ id, error: result.details?.__isError ?? false });
-    }
+    const { tools, toolContext, register } = toolsFor(id, options, { otterType: otterType(id), client, logger, workLedgerBinder, matterRepo: repos.matter });
+    const speakAndYield = makeSpeakAndYield(id, scenario, { tools, toolContext, results });
     function abort() {
       invoker.abort(id, options!.currentInvokeId!);
       throw new Error("Request was aborted");
@@ -291,6 +341,14 @@ async function runDrainScenario(scenario: Scenario = {}) {
     if (id === "a" && scenario.closeRace === "http-abort-running") {
       await stop(invokeId);
       throw new Error("Request was aborted");
+    }
+    if (id === "a" && scenario.routedRace && scenario.routedRace !== "duplicate") {
+      await raceRoutedYield(scenario.routedRace, {
+        pause: () => pauseAtOtterLookup(client, repos.otter, "createYieldEntry"),
+        yield: l2 => speakAndYield(l2 ? "请确认是否继续。" : "测试派工", l2 ? "user" : "C", l2 ? undefined : "reviewer", undefined, l2),
+        hostStop: () => invoker.abort(id, invokeId),
+        writeEnd: status => sendEntry.createInvokeEndEntry({ conversationId: "conv", invokeId, otterId: id, status }),
+      });
     }
     if (id === "a" && abortBeforeYield) abort();
     if (id === "a" && noYield) return { text: "没有调用工具" };
@@ -314,7 +372,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
       if (!abortAfterYield) {
         if (scenario.closeQueuedTurn) await closeQueuedWork(scenario.closeRace, {
           close: (signal) => speakAndYield(queue.shift()!, null, undefined, signal),
-          pause: () => pauseCloseAtOtterLookup(client, repos.otter),
+          pause: () => pauseAtOtterLookup(client, repos.otter, "closeInvoke"),
           abortHost: () => invoker.abort(id, invokeId),
           abortHttp: async () => {
             await seedOtherInvoke(repos, sendEntry, invokeId);
@@ -404,7 +462,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const guardEvents = await repos.healingEvent.findByConversation("conv");
     return {
       ...snapshot, abortCalls: abortSession.mock.calls.length, guardEvents, starts, results, sourceInvoke, sourceYields, invokes, reviewRounds, trigger: trigger.id, displayFailures, epochs, profiles, delegated, recipientStillPending, recipientStartDisplayFailures,
-      httpStatuses, terminalEvents, presentedEnds, sourceEnds, sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
+      httpStatuses, terminalEvents, presentedEnds, sourceEnds, matters: await repos.matter.findByConversation("conv"), sourceTargets: sourceYields.map(entry => entry.yieldTargets), speaks: speaks.map(entry => entry.body),
     };
   } finally {
     release.resolve();
@@ -480,6 +538,43 @@ it.each([
   expect(result.sourceInvoke?.status).toBe("running");
   expect(result.sourceEnds).toEqual([]);
   expect(result.terminalEvents).toEqual([]);
+});
+
+it.each([
+  ["host-first", "aborted"], ["aborted-first", "aborted"], ["failed-first", "failed"],
+  ["rollback", "failed"], ["l2-host-first", "aborted"],
+] as const)("有目标交棒未提交：%s 不派发、不留下假成功", async (routedRace, status) => {
+  const result = await runDrainScenario({ routedRace });
+  expect(result.starts).toEqual(["a"]);
+  expect(result.sourceTargets).toEqual([]);
+  expect(result.matters).toEqual([]);
+  expect(result.results).toEqual([{ id: "a", error: true }]);
+  expect(result.sourceInvoke?.status).toBe(status);
+  expect(result.sourceInvoke?.metadata).not.toHaveProperty("yieldAssignmentRole");
+  expect(result.sourceInvoke?.talkingStonePassedTo ?? []).not.toContain("c");
+  expect(result.sourceEnds.map(e => e.metadata?.invokeStatus)).toEqual([status]);
+  expect(result.presentedEnds.every(end => end.status !== "completed")).toBe(true);
+});
+
+it("真实 L2 先交棒、停止迟到：只留一次目标、事项和已完成事件", async () => {
+  const result = await runDrainScenario({ routedRace: "l2-after-commit" });
+  expect(result.starts).toEqual(["a"]);
+  expect(result.sourceTargets).toEqual([["user"]]);
+  expect(result.sourceYields[0]?.metadata).toMatchObject({ userActionRequired: true });
+  expect(result.matters).toHaveLength(1);
+  expect(result.matters[0]).toMatchObject({ state: "WAITING_PARTNER" });
+  expect(result.sourceInvoke?.status).toBe("completed");
+  const [end] = result.sourceEnds;
+  expect(result.sourceEnds).toHaveLength(1);
+  expect(result.presentedEnds).toEqual([{ id: end!.id, status: "completed" }]);
+});
+
+it("同一发言只提交一棒，新发言可复用同一 invoke 继续派", async () => {
+  const result = await runDrainScenario({ routedRace: "duplicate" });
+  expect(result.sourceTargets).toEqual([["c"], ["p4"]]);
+  expect(result.starts).toEqual(["a", "c", "p4"]);
+  expect(result.sourceEnds).toHaveLength(2);
+  expect(result.results.filter(r => r.id === "a").map(r => r.error)).toEqual([false, true, false]);
 });
 
 it("第五次自投只停止新自续；旧执行不被取消，仍完成已接纳工作并交给另一位", async () => {

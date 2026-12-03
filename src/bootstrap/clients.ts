@@ -205,16 +205,8 @@ export function buildOtterToolClient(
           return { id: entry.entry.id, entryType: entry.entry.entryType, body: entry.entry.body ?? '', sequenceNum: entry.entry.sequenceNum, createdAt: entry.entry.createdAt };
         },
         closeInvoke: (params, signal, isHostAborted) => uc.sendEntry.closeInvoke(params, signal, isHostAborted),
-        createYieldEntry: async (params) => {
-          // 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录
-          const result = await uc.sendEntry.createYieldEntry({
-            conversationId: params.conversationId,
-            invokeId: params.invokeId,
-            otterId: params.otterId,
-            yieldTargets: params.yieldTargets,
-            assignmentRole: params.assignmentRole,
-            userActionRequired: params.userActionRequired,
-          });
+        createYieldEntry: async (params, signal, isHostAborted) => {
+          const result = await uc.sendEntry.createYieldEntry(params, signal, isHostAborted);
           return {
             yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [] },
             invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType },

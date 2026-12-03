@@ -1,5 +1,7 @@
 import type Database from "better-sqlite3";
 import type { Entry } from "@entities/conversation/entry";
+import type { SuccessfulInvokeEnd } from "@usecases/conversation/entry-repository";
+import { rowToInvoke, type InvokeRow } from "./sqlite-invoke-repository";
 
 // 同一 invoke 可有多轮队列工作。旧终态之后又有本獭的发言，才有新一轮可结束。
 const HAS_UNTERMINATED_SPEAK = `EXISTS (
@@ -35,15 +37,34 @@ export function claimAbnormalInvokeEnd(db: Database.Database, end: Entry, otterI
     otterId, returnTargets: returnTargets ? JSON.stringify(returnTargets) : null }).changes;
 }
 
-/** 在同一事务内验证本次已复核的最后发言，保留已提交的旧派工。 */
-export function claimSuccessfulClose(db: Database.Database, endEntry: Entry, otterId: string, speakEntryId: string): boolean {
-  return !!db.prepare(`
-    UPDATE invokes AS i SET status = 'completed', ended_at = @now
+function routingBindings(yieldEntry?: Entry) {
+  if (!yieldEntry) return { routed: 0, targets: null, role: null, externalAllowed: 0 };
+  const targets = yieldEntry.yieldTargets ?? [];
+  const role = yieldEntry.metadata?.assignmentRole ?? null;
+  return {
+    routed: 1,
+    targets: targets.length ? JSON.stringify(targets) : null,
+    role,
+    externalAllowed: targets.length === 1 && targets[0] === 'user' && !role && !yieldEntry.metadata?.userActionRequired ? 1 : 0,
+  };
+}
+
+/** 同一轮归属/新鲜度谓词，不因是否接棒走两套仲裁。角色条件只限各自行为。 */
+export function claimSuccessfulInvokeEnd(db: Database.Database, { endEntry, otterId, speakEntryId, yieldEntry }: SuccessfulInvokeEnd) {
+  const row = db.prepare(`
+    UPDATE invokes AS i SET status = 'completed', ended_at = @now,
+      talking_stone_passed_to = COALESCE(@targets, talking_stone_passed_to),
+      metadata = CASE WHEN @routed = 0 THEN metadata
+        WHEN @role IS NULL THEN json_remove(metadata, '$.yieldAssignmentRole')
+        ELSE json_set(COALESCE(metadata, '{}'), '$.yieldAssignmentRole', @role) END
     WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
       AND i.status IN ('running', 'completed')
-      AND COALESCE(json_extract(i.metadata, '$.assignmentRole'), '') <> 'reviewer'
-      AND COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted'
-      AND EXISTS (SELECT 1 FROM otters o WHERE o.id = i.otter_id AND o.type = 'big')
+      AND ((@routed = 0
+        AND COALESCE(json_extract(i.metadata, '$.assignmentRole'), '') <> 'reviewer'
+        AND COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted'
+        AND EXISTS (SELECT 1 FROM otters o WHERE o.id = i.otter_id AND o.type = 'big'))
+        OR (@routed = 1 AND @targets IS NOT NULL
+          AND (COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted' OR @externalAllowed = 1)))
       AND EXISTS (
         SELECT 1 FROM entries s
         WHERE s.id = @speakEntryId AND s.conversation_id = i.conversation_id AND s.invoke_id = i.id
@@ -54,5 +75,10 @@ export function claimSuccessfulClose(db: Database.Database, endEntry: Entry, ott
               AND e.entry_type IN ('invoke_end', 'speak') AND e.sequence_num > s.sequence_num
           )
       )
-  `).run({ now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId, otterId, speakEntryId }).changes;
+    RETURNING *
+  `).get({
+    now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId, otterId, speakEntryId,
+    ...routingBindings(yieldEntry),
+  }) as InvokeRow | undefined;
+  return row ? rowToInvoke(row) : null;
 }

@@ -13,7 +13,7 @@ import type {
 } from "@usecases/conversation/invoke-repository";
 
 /** Invoke 表行类型 */
-interface InvokeRow {
+export interface InvokeRow {
   id: string;
   conversation_id: string;
   otter_id: string;
@@ -32,7 +32,7 @@ interface InvokeRow {
   metadata: string | null;
 }
 
-function rowToInvoke(row: InvokeRow): Invoke {
+export function rowToInvoke(row: InvokeRow): Invoke {
   return {
     id: row.id,
     conversationId: row.conversation_id,

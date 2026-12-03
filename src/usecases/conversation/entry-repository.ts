@@ -1,3 +1,4 @@
+import type { Invoke } from "@entities/conversation/invoke";
 import type {
   EntryMetadata,
   Entry,
@@ -6,6 +7,13 @@ import type {
   SenderType,
 } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
+
+export interface SuccessfulInvokeEnd {
+  endEntry: Entry;
+  otterId: string;
+  speakEntryId: string;
+  yieldEntry?: Entry;
+}
 
 export interface GetEntriesOptions {
   limit?: number;
@@ -32,8 +40,8 @@ export interface EntryRepository {
   createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry>;
   /** 原子序号批量插入（事务内逐条 MAX+1，天然连续递增）；返回携带真实序号的 Entry 列表 */
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
-  /** 有本轮发言且仍可结束时，原子完成 invoke 并插入结束条目。不改变旧派工去向。 */
-  closeInvokeAtomic(endEntry: Entry, otterId: string, speakEntryId: string): Promise<Entry | null>;
+  /** 正常终态唯一事务；已复核的发言仍开放时，原子写 invoke 与该次终结条目。 */
+  completeInvokeAtomic(input: SuccessfulInvokeEnd): Promise<{ invoke: Invoke; invokeEndEntry: Entry; yieldEntry?: Entry } | null>;
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
   endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;
   hasUnterminatedSpeak(invokeId: string): Promise<boolean>;
