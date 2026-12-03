@@ -47,7 +47,16 @@ describe("durable-native runtime", () => {
     expect(session.turnText).toBe("after");
     expect(events.map(e => e.type)).toContain("tool_execution_start");
     expect(events.map(e => e.type)).toContain("tool_execution_end");
-    expect(session.tokenUsage.output).toBeGreaterThan(0);
+    expect(session.tokenUsage?.output).toBeGreaterThan(0);
+    await session.close(BACKGROUND_CONTEXT);
+  });
+
+  it("before/after 成功测得零差值时返回已知零，而非 unknown", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "otter-durable-zero-usage-"));
+    const { session } = await open(path.join(dir, "session.sqlite"), [fauxAssistantMessage("done")]);
+    (session as unknown as { usage: () => Promise<unknown> }).usage = async () => ({ models: {}, tools: {} });
+    await session.prompt("zero", undefined, new DurableEventStream(), BACKGROUND_CONTEXT);
+    expect(session.tokenUsage).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
     await session.close(BACKGROUND_CONTEXT);
   });
 
@@ -538,6 +547,7 @@ describe("durable prompt exception lifecycle", () => {
         await expect(session.prompt("work", undefined, new DurableEventStream(), BACKGROUND_CONTEXT)).rejects.toThrow();
         expect(session.state).toBe("idle");
         expect(session.isStreaming).toBe(false);
+        expect(session.tokenUsage).toBeUndefined();
         expect(otterInvokeStorage.getStore()?.currentToolCallId).toBeUndefined();
       });
       // 恢复原方法，验证会话未被异常搞坏（后续 prompt 仍可用）
@@ -548,4 +558,19 @@ describe("durable prompt exception lifecycle", () => {
       await session.close(BACKGROUND_CONTEXT);
     });
   }
+
+  it("成功 A 后下一 attempt 测量前失败，不复用 A 的增量", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "otter-durable-stale-usage-"));
+    const { session } = await open(path.join(dir, "session.sqlite"), [fauxAssistantMessage("done")]);
+    await session.prompt("warm", undefined, new DurableEventStream(), BACKGROUND_CONTEXT);
+    expect(session.tokenUsage).toBeDefined();
+
+    const conv = (session as unknown as { conversation: Record<string, unknown> }).conversation;
+    const savedSubmit = (conv.submit as (...args: unknown[]) => Promise<unknown>).bind(conv);
+    conv.submit = async () => ({ wait: async () => { throw new Error("wait boom"); }, abort: async () => "settled" } as never);
+    await expect(session.prompt("next", undefined, new DurableEventStream(), BACKGROUND_CONTEXT)).rejects.toThrow("wait boom");
+    expect(session.tokenUsage).toBeUndefined();
+    conv.submit = savedSubmit as never;
+    await session.close(BACKGROUND_CONTEXT);
+  });
 });

@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
 import type {
   Invoke,
   InvokeStatus,
@@ -137,9 +138,10 @@ export class SqliteInvokeRepository implements InvokeRepository {
     cacheRead?: number,
     cacheWrite?: number,
   ): Promise<void> {
+    // 四列与语义证据原子写入；json_set 合并保留 trace/model 等既有 metadata。
     this.db.prepare(
-      "UPDATE invokes SET token_usage_input = ?, token_usage_output = ?, token_usage_cache_read = ?, token_usage_cache_write = ? WHERE id = ?",
-    ).run(input, output, cacheRead ?? null, cacheWrite ?? null, invokeId);
+      "UPDATE invokes SET token_usage_input = ?, token_usage_output = ?, token_usage_cache_read = ?, token_usage_cache_write = ?, metadata = json_set(COALESCE(metadata, '{}'), '$.tokenUsageSemantics', ?) WHERE id = ?",
+    ).run(input, output, cacheRead ?? null, cacheWrite ?? null, TURN_DELTA_TOKEN_USAGE_SEMANTICS, invokeId);
   }
 
   /** 更新末次 LLM 往返的上下文窗口占用（invoke.tick 数据落库，右栏刷新恢复用） */

@@ -555,7 +555,7 @@ export class AgentInvoker implements AgentTurnPort {
 
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
     return runWithTrace({ messageId: currentInvokeId }, async () => {
-      let previousRestartDelta: AgentTurnResult["tokenUsageDelta"];
+      let previousRestart: Pick<AgentTurnResult, "tokenUsageDelta" | "tokenUsageComplete"> = { tokenUsageComplete: true };
       // 用闭包捕获自重启信号（orchestrator 不透传未知字段）
       // 扩展 modelAlias 字段——配额耗尽时应急切模型
       let pendingSelfRestart: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined;
@@ -575,8 +575,8 @@ export class AgentInvoker implements AgentTurnPort {
       let turnResult: Awaited<ReturnType<typeof this.orchestrator.executeTurn>>;
       try {
         turnResult = await this.orchestrator.executeTurn(turnInput, driver, callbacks);
-        turnResult.tokenUsageDelta = addTokenUsage(previousRestartDelta, turnResult.tokenUsageDelta);
-        previousRestartDelta = turnResult.tokenUsageDelta;
+        this.withAdditionalDelta(turnResult, previousRestart.tokenUsageDelta, previousRestart.tokenUsageComplete !== false);
+        previousRestart = turnResult;
       } finally {
         // turn 结束清理 retry 观测窗（归因消费已发生在 executeTurn 内）
         this.retryContextByInvoke.delete(turnInput.invokeId);
@@ -588,7 +588,7 @@ export class AgentInvoker implements AgentTurnPort {
        */
       // 同 invoke 的 attempts 由 orchestrator 累加真实增量；递归重启的各段在下方合并。
       const retried = await this.handleAutomaticRecoverySignals(turnResult, params, emitEvent);
-      if (retried) return this.withAdditionalDelta(retried, turnResult.tokenUsageDelta);
+      if (retried) return this.withAdditionalDelta(retried, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false);
 
       /**
        * 首哑信号消费（_circuitBreak 之后——circuit break 是系统级保护优先于场景级信号）。
@@ -608,7 +608,7 @@ export class AgentInvoker implements AgentTurnPort {
       const selfRestart = ordinaryRecoveryValue(externalProfile, pendingSelfRestart);
       if (selfRestart) {
         const selfRestarted = await this.handleSelfRestartSignal(selfRestart, params, currentInvokeId);
-        if (selfRestarted) return this.withAdditionalDelta(selfRestarted, turnResult.tokenUsageDelta);
+        if (selfRestarted) return this.withAdditionalDelta(selfRestarted, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false);
       }
 
       // 死链修复：水位状态写回（此前 setLastCtxTokens 零调用 →
@@ -637,8 +637,13 @@ export class AgentInvoker implements AgentTurnPort {
     };
   }
 
-  private withAdditionalDelta(result: AgentTurnResult, delta: AgentTurnResult["tokenUsageDelta"]): AgentTurnResult {
+  private withAdditionalDelta<T extends Pick<AgentTurnResult, "tokenUsageDelta" | "tokenUsageComplete">>(
+    result: T,
+    delta: AgentTurnResult["tokenUsageDelta"],
+    deltaComplete: boolean,
+  ): T {
     result.tokenUsageDelta = addTokenUsage(delta, result.tokenUsageDelta);
+    result.tokenUsageComplete = deltaComplete && result.tokenUsageComplete !== false;
     return result;
   }
 

@@ -236,6 +236,8 @@ export interface AgentRunResult {
   queued?: boolean;
   /** session 累计 token 消耗（成本口径，仅日志用；不代表上下文窗口占用） */
   tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
+  /** 本 attempt 四分量增量；只在测量语义已证明的出口写入。 */
+  tokenUsageDelta?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   /** 上下文窗口占用：末次 LLM 调用的 input+output+cacheRead+cacheWrite */
   ctxTokens?: number;
   ctxMax?: number;
@@ -1361,6 +1363,9 @@ export class PiSessionFactory implements AgentGateway {
    *  空对象省略：undefined 与 {images:[]} 等价走纯文本路径 */
           await session.prompt(fullMessage, buildPromptOptions(options), durableStream, BACKGROUND_CONTEXT);
           const result: AgentRunResult = buildResult(session.turnText, session.tokenUsage, circuitBreaker, session.contextWindow, session.ctxTokens);
+          // Durable tokenUsage 已在测量点证明为本 attempt 增量；仅在此出口复制到 delta，
+          // 不改通用 buildResult——其他 session 快照可能是累计值。
+          result.tokenUsageDelta = session.tokenUsage;
           result.lastStopReason = session.lastStopReason;
           result.outputGuardMetadata = outputGuard.getMetadata();
           result.modelAlias = this.getModelAliasForLog(otterId);

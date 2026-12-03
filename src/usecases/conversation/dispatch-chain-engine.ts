@@ -60,8 +60,10 @@ export interface InvokeFnResult {
   /** Persisted invoke ID. */
   messageId: string;
   failureReturn?: FailureReturn;
-  /** 本次 invoke 的四分量 token 增量，绝非 session 累计快照。 */
+  /** 本次 invoke 所有 attempt 的已知四分量增量之和，绝非 session 累计快照。 */
   tokenUsageDelta?: TokenUsage;
+  /** false=turn 内有 attempt 无计量；已知和仍可观测，但不能冒充完整总量。 */
+  tokenUsageComplete?: boolean;
   /** @deprecated 仅旧调用者兼容，不参与调度。 */
   aggregatedTargets?: string[];
 }
@@ -357,7 +359,7 @@ export class DispatchChainEngine {
     if (result.value.delegated) return {};
     const usage = result.value.tokenUsageDelta;
     const canReturn = await this.canReturnFailure(input, hop, result.value);
-    return { usage, telemetryGap: !usage, next: canReturn ? { otterId: input.senderId, depth: hop.depth + 1, returningFailure: true } : undefined };
+    return { usage, telemetryGap: !usage || result.value.tokenUsageComplete === false, next: canReturn ? { otterId: input.senderId, depth: hop.depth + 1, returningFailure: true } : undefined };
   }
 
   private async canReturnFailure(input: ChainInput, hop: ChainHop, value: InvokeFnResult): Promise<boolean> {

@@ -64,6 +64,40 @@ describe("F20261026ctbg orchestrator token 增量", () => {
     expect(result.tokenUsageDelta?.cacheRead).toBe(0);
   });
 
+  it("unknown→B：保留 B 的已知和，同时显式保留整 turn 缺口", async () => {
+    let call = 0;
+    const attemptDriver: AttemptDriver = {
+      invoke: async () => {
+        if (call++ === 0) throw Object.assign(new Error("usage unavailable"), { _guardAbortReason: "first_byte_timeout" });
+        return { result: { text: "done", tokenUsageDelta: { input: 5, output: 1, cacheRead: 2, cacheWrite: 3 } }, toolCallCount: 0 };
+      },
+      abort: () => {}, getInternalAbortReason: () => undefined, isUserAborted: () => false,
+    };
+    const result = await new AgentTurnOrchestrator(createTestLogger()).executeTurn(input(), attemptDriver, callbacks("failed"));
+    expect(result.tokenUsageDelta).toMatchObject({ input: 5, output: 1, cacheRead: 2, cacheWrite: 3 });
+    expect(result.tokenUsageComplete).toBe(false);
+  });
+
+  it("A→unknown：已知和不消失，缺口不被后续异常吞掉", async () => {
+    let call = 0;
+    const attemptDriver: AttemptDriver = {
+      invoke: async () => {
+        if (call++ === 0) return { result: { text: "", tokenUsageDelta: { input: 40, output: 4 } }, toolCallCount: 0 };
+        throw new Error("second attempt has no measurement");
+      },
+      abort: () => {}, getInternalAbortReason: () => undefined, isUserAborted: () => false,
+    };
+    const result = await new AgentTurnOrchestrator(createTestLogger()).executeTurn(input(), attemptDriver, callbacks("failed"));
+    expect(result.tokenUsageDelta).toMatchObject({ input: 40, output: 4 });
+    expect(result.tokenUsageComplete).toBe(false);
+  });
+
+  it("真实零是已知值，不误标 telemetry gap", async () => {
+    const result = await new AgentTurnOrchestrator(createTestLogger()).executeTurn(input(), driver([{ input: 0, output: 0 }]), callbacks());
+    expect(result.tokenUsageDelta).toMatchObject({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+    expect(result.tokenUsageComplete).toBe(true);
+  });
+
   it("user_abort 晚到（invoke 已 completed）也不丢增量：handleUserAbort 收尾路径透传 tokenUsageDelta（审视发现 3① 防回退）", async () => {
     // 现场：SDK invoke 成功返回 + driver 已标记用户 abort → tryCompleteInvoke 让路（isUserAborted 短路）
     // → classify=user_abort → handleUserAbort 查库见 completed → 按成功收尾。增量已真实消耗，

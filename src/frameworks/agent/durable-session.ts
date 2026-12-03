@@ -23,7 +23,7 @@ import { DurableEventStream } from "./durable-event-stream";
 import { contextTokensFromUsage } from "./durable-event-stream";
 import { DurableToolSearch } from "./durable-tool-search";
 import type { InvokeRegister } from "./tool-builder";
-import type { TokenUsage } from "@usecases/conversation/token-usage";
+import { accumulateTokenUsage, diffTokenUsage, emptyTokenUsage, type TokenUsage } from "@usecases/conversation/token-usage";
 
 export interface DurablePromptOptions { images?: Array<{ type: "image"; data: string; mimeType: string }> }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
@@ -75,7 +75,8 @@ export class DurableSession {
   /** pi.live.generation.retry 边沿检测锚（auto_retry 生命周期） */
   private wasRetrying = false;
   private lastWatchedEntry?: number;
-  private invocationTokens: TokenUsage = { input: 0, output: 0 };
+  /** 当前 prompt 的四分量增量；undefined=本次尚未完成测量，绝不复用上一轮或伪造零。 */
+  private invocationTokens?: TokenUsage;
   private totalTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   readonly model: Model<Api>;
   readonly contextWindow?: number;
@@ -346,8 +347,9 @@ export class DurableSession {
   }
 
   // A turn owns watch, admission, settlement and usage accounting as one boundary.
-  // eslint-disable-next-line complexity, max-statements
+  // eslint-disable-next-line max-statements
   async prompt(text: string, options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<void> {
+    this.invocationTokens = undefined;
     const scope = otterInvokeStorage.getStore();
     // 原 scope.currentInvokeId fallback 分支是死代码（store 每次 execute 新建、
     // 此前无人写入）——摘除，避免本阶段写入后跨 prompt 复用旧值。
@@ -415,18 +417,7 @@ export class DurableSession {
     // 抛错之前——异常回合同样清除，非工具期 env 动作不误归属）。
     if (scope) scope.currentToolCallId = undefined;
     const after = await this.usage(BACKGROUND_CONTEXT);
-    this.invocationTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    for (const bucket of ["models", "tools"] as const) for (const [key, usage] of Object.entries(after?.[bucket] ?? {})) {
-      const previous = before?.[bucket]?.[key];
-      this.invocationTokens.input += usage.input - (previous?.input ?? 0);
-      this.invocationTokens.output += usage.output - (previous?.output ?? 0);
-      this.invocationTokens.cacheRead! += (usage.cacheRead ?? 0) - (previous?.cacheRead ?? 0);
-      this.invocationTokens.cacheWrite! += (usage.cacheWrite ?? 0) - (previous?.cacheWrite ?? 0);
-      this.totalTokens.input += usage.input - (previous?.input ?? 0);
-      this.totalTokens.output += usage.output - (previous?.output ?? 0);
-      this.totalTokens.cacheRead += (usage.cacheRead ?? 0) - (previous?.cacheRead ?? 0);
-      this.totalTokens.cacheWrite += (usage.cacheWrite ?? 0) - (previous?.cacheWrite ?? 0);
-    }
+    this.invocationTokens = this.measureInvocationUsage(before, after);
     if (settled.status === "unanswered") throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
     } finally {
       waitSteer.clear();
@@ -435,6 +426,20 @@ export class DurableSession {
       this._state = "idle";
       if (scope) scope.currentToolCallId = undefined;
     }
+  }
+
+  private measureInvocationUsage(
+    before: Awaited<ReturnType<DurableSession["usage"]>>,
+    after: Awaited<ReturnType<DurableSession["usage"]>>,
+  ): Required<TokenUsage> {
+    const invocationTokens: Required<TokenUsage> = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    for (const bucket of ["models", "tools"] as const) for (const [key, usage] of Object.entries(after?.[bucket] ?? {})) {
+      const previous = before?.[bucket]?.[key] ?? emptyTokenUsage();
+      const delta = diffTokenUsage(previous, usage) ?? emptyTokenUsage();
+      accumulateTokenUsage(invocationTokens, delta);
+      accumulateTokenUsage(this.totalTokens, delta);
+    }
+    return invocationTokens;
   }
 
   private promptInput(text: string, options?: DurablePromptOptions): string | { content: Array<Record<string, unknown>> } {

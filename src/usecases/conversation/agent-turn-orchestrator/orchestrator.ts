@@ -67,6 +67,7 @@ export class AgentTurnOrchestrator {
     const startTime = Date.now();
     let currentInput = input;
     let tokenUsageDelta: TurnResult["tokenUsageDelta"];
+    let tokenUsageComplete = true;
 
     // 主循环：重试时更新 currentInput 继续
     while (true) {
@@ -104,10 +105,11 @@ export class AgentTurnOrchestrator {
         this.recordedAttempts.delete(attemptKey);
       }
 
+      if (result.tokenUsageDelta === undefined) tokenUsageComplete = false;
       tokenUsageDelta = addTokenUsage(tokenUsageDelta, result.tokenUsageDelta);
       // invoke 成功检测——yield 工具置 invoke completed（离开 running 即成功）
       const completedResult = await this.tryCompleteInvoke(
-        currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount }, tokenUsageDelta,
+        currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
       );
       if (completedResult) return completedResult;
 
@@ -158,12 +160,14 @@ export class AgentTurnOrchestrator {
         startTime,
         hasOrphanText,
         tokenUsageDelta,
+        tokenUsageComplete,
       };
       const routeResult = await this.routeByReason(reason, routeCtx);
 
       if (routeResult) {
         // guard/circuit-break 终链也要把本 attempt 的增量带回 invoker；成功路径在 tryCompleteInvoke 已返回。
         routeResult.tokenUsageDelta = routeCtx.tokenUsageDelta;
+        routeResult.tokenUsageComplete = routeCtx.tokenUsageComplete;
         return routeResult as TurnResult;
       }
 
@@ -189,7 +193,7 @@ export class AgentTurnOrchestrator {
     input: TurnInput,
     result: InvokeResultShape,
     driver: AttemptDriver,
-    ctx: { callbacks: TurnCallbacks; startTime: number; attemptStartTime: number; toolCallCount: number },
+    ctx: { callbacks: TurnCallbacks; startTime: number; attemptStartTime: number; toolCallCount: number; tokenUsageComplete: boolean },
     tokenUsageDelta: TurnResult["tokenUsageDelta"],
   ): Promise<TurnResult | undefined> {
     const invoke = await ctx.callbacks.getInvokeById(input.invokeId);
@@ -206,9 +210,7 @@ export class AgentTurnOrchestrator {
       // turn 写末次 attempt 终态快照会漏计前几轮真实消耗；末次快照仅供 SSE/诊断
       // （emitInvokeEnd 的 tokenUsage 字段），不落账。telemetry 缺口（delta 缺失）
       // 不用快照伪造——四列留 null，由账本 usageGap 显式计出。
-      if (tokenUsageDelta) {
-        await ctx.callbacks.updateInvokeTokenUsage?.(input.invokeId, tokenUsageDelta.input, tokenUsageDelta.output, tokenUsageDelta.cacheRead, tokenUsageDelta.cacheWrite);
-      }
+      if (ctx.tokenUsageComplete) await this.persistCompletedTurnTokenUsage(ctx.callbacks, input.invokeId, tokenUsageDelta);
       // model 归属落 invoke metadata（成功路径）
       this.recordInvokeModelSafe(ctx.callbacks, input.invokeId, result.modelAlias);
 
@@ -247,10 +249,20 @@ export class AgentTurnOrchestrator {
         duration,
         tokenUsage: result.tokenUsage,
         tokenUsageDelta,
+        tokenUsageComplete: ctx.tokenUsageComplete,
       };
     } catch {
       return undefined;
     }
+  }
+
+  private async persistCompletedTurnTokenUsage(
+    callbacks: TurnCallbacks,
+    invokeId: string,
+    usage: TurnResult["tokenUsageDelta"],
+  ): Promise<void> {
+    if (!usage) return;
+    await callbacks.updateInvokeTokenUsage?.(invokeId, usage.input, usage.output, usage.cacheRead, usage.cacheWrite);
   }
 
   /** Route by classified exit reason */
@@ -1360,7 +1372,7 @@ export class AgentTurnOrchestrator {
       outcome: p.outcome as InvokeOutcomeRecord["outcome"],
       retry: toRetryLabel(p.retryCount, p.manualRetry),
       durationMs: Date.now() - p.startTime,
-      tokenUsage: p.result?.tokenUsage,
+      tokenUsage: p.result?.tokenUsageDelta,
       ctxTokens: p.result?.ctxTokens,
       firstByteLatencyMs,
     };

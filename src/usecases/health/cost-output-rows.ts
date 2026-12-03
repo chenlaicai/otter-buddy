@@ -13,6 +13,7 @@
  * Goodhart 防线：成本/产出只作信号不作 KPI——行内不含任何排名/评分/百分位。
  */
 
+import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
 import type { InvokeStatsRecord } from "./invoke-stats-collector";
 import type {
   OtterCostRecord,
@@ -72,6 +73,7 @@ export const COST_OUTPUT_KEYS = {
 /** invoke stats 行的 metadata（per-model 单次问答均值） */
 interface InvokeStatsMeta {
   model: string;
+  tokenUsageSemantics?: typeof TURN_DELTA_TOKEN_USAGE_SEMANTICS;
 }
 
 /** 全局 per-date 行集（PR/F 文档/dispatch） */
@@ -84,20 +86,22 @@ interface GlobalRecords {
 /**
  * 构建 invoke stats 快照行集。
  *
- * 每条 InvokeStatsRecord 生成 5 行（invoke_count + 4 均值），metadata 携带 model。
+ * 每条 InvokeStatsRecord 生成 3–5 行；token 均值无样本时不写 0。
+ * token 均值行携带 turn_delta_v1 语义标记，读者不会误用旧差分快照。
  * model="_total" 为全模型合计行，metadata.model 同值（消费端按需过滤）。
  */
 export function buildInvokeStatsRows(statsRecords: InvokeStatsRecord[]): CreateCostOutputRow[] {
   const rows: CreateCostOutputRow[] = [];
   for (const rec of statsRecords) {
     const metaStr = JSON.stringify({ model: rec.model } satisfies InvokeStatsMeta);
+    const tokenMetaStr = JSON.stringify({ model: rec.model, tokenUsageSemantics: TURN_DELTA_TOKEN_USAGE_SEMANTICS } satisfies InvokeStatsMeta);
     rows.push(
       makeRow(rec.date, COST_OUTPUT_KEYS.INVOKE_COUNT, rec.invokeCount, metaStr),
       makeRow(rec.date, COST_OUTPUT_KEYS.AVG_TOOL_CALLS, rec.avgToolCalls, metaStr),
       makeRow(rec.date, COST_OUTPUT_KEYS.AVG_DURATION_SEC, rec.avgDurationSec, metaStr),
-      makeRow(rec.date, COST_OUTPUT_KEYS.AVG_INPUT_TOKENS, rec.avgInputTokens, metaStr),
-      makeRow(rec.date, COST_OUTPUT_KEYS.AVG_OUTPUT_TOKENS, rec.avgOutputTokens, metaStr),
     );
+    if (rec.avgInputTokens !== null) rows.push(makeRow(rec.date, COST_OUTPUT_KEYS.AVG_INPUT_TOKENS, rec.avgInputTokens, tokenMetaStr));
+    if (rec.avgOutputTokens !== null) rows.push(makeRow(rec.date, COST_OUTPUT_KEYS.AVG_OUTPUT_TOKENS, rec.avgOutputTokens, tokenMetaStr));
   }
   return rows;
 }

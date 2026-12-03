@@ -90,6 +90,18 @@ describe("F20261026ctbg 链观测不替任务判死", () => {
     expect(gapWarnings[0]?.context).toMatchObject({ depth: 2, totalTokens: 50, pendingTargets: ["A"], telemetryGap: true });
   });
 
+  it("部分 turn 已知和仍入账，显式 completeness=false 不被已知和掩盖", async () => {
+    const f = fixture();
+    const chain = continuingChain(f.commits, 1, usage(50));
+    const original = chain.invokeFn;
+    await f.engine.executeChain({
+      conversationId: "conv-1", userMessageContent: "partial", senderId: "user", initialTargets: ["A"],
+      invokeFn: async args => ({ ...(await original(args)), tokenUsageComplete: false }),
+    });
+    expect(f.metrics).toContainEqual({ name: "tokens", value: 50 });
+    expect(f.metrics).toContainEqual({ name: "telemetry_gap", value: 1 });
+  });
+
   it("护栏抑制 A 自续后，A 与兄弟 B 的实际消耗仍一起结算", async () => {
     const f = fixture();
     const started: string[] = [];

@@ -15,6 +15,8 @@ export interface AgentTurnResult {
   invokeId: string;
   failureReturn?: FailureReturn;
   tokenUsageDelta?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
+  /** false=递归恢复或 turn 内至少一个 attempt 无计量；已知和仍保留。 */
+  tokenUsageComplete?: boolean;
   messageId: string;
   duration: number;
   tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };

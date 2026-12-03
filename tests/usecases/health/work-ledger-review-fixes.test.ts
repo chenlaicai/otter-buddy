@@ -120,4 +120,16 @@ describe("A5 回归：详情缺口显式", () => {
     expect(detail.truncatedCount).toBe(3);
     expect(detail.totalInvokeCount).toBe(5);
   });
+
+  it("cache-only 是有效计量，不因 input/output 为 null 误报 usageGap", async () => {
+    const w = await binder.start({ conversationId: "c1", otterId: "o1", traceId: "t-cache", title: "缓存计量" });
+    db.prepare(`
+      INSERT INTO invokes (id, conversation_id, otter_id, status, started_at,
+        token_usage_input, token_usage_output, token_usage_cache_read, token_usage_cache_write, metadata)
+      VALUES ('inv-cache-only', 'c1', 'o1', 'completed', '2026-10-27T01:00:00Z', NULL, NULL, 5, 0, ?)
+    `).run(JSON.stringify({ traceId: "t-cache" }));
+    const detail = (await new WorkDetailReportBuilder(repo).build(w.id))!;
+    expect(detail.tokens.totalTokens).toBe(5);
+    expect(detail.usageGapCount).toBe(0);
+  });
 });

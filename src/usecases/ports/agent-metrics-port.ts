@@ -43,7 +43,7 @@ export interface InvokeOutcomeRecord {
   outcome: InvokeOutcome;
   retry: RetryLabel;
   durationMs: number;
-  /** session 累计值（实现内部差分为 attempt 增量） */
+  /** 本 attempt 四分量增量（实现直接累加，不再做 session 快照差分） */
   tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   ctxTokens?: number;
   firstByteLatencyMs?: number;

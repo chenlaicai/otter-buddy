@@ -136,11 +136,43 @@ describe("AgentInvoker 熔断与重试（F20260913ctlv：invoke 状态机）", (
 
     expect(restarts).toBe(1);
     expect(result.tokenUsageDelta).toMatchObject({ input: 30, output: 15 });
+    expect(result.tokenUsageComplete).toBe(true);
     expect(calls).toBeGreaterThanOrEqual(2);
     // circuit_break healing 事件已落账
     expect(healing.events.some(e => e.errorType === "circuit_break")).toBe(true);
     // degenerate 事件已落账
     expect(healing.events.some(e => e.errorType === "degenerate")).toBe(true);
+  });
+
+  it("熔断恢复段无计量：保留前段已知和，completeness=false 跨递归边界不丢", async () => {
+    const sendEntry = mockSendEntry();
+    const manageSession = mockManageSession({
+      restartSession: async (otterId: string) => makeSession({ id: "sess-partial", otterId }),
+    });
+    const healing = mockHealingRepo();
+    let calls = 0;
+    const sdk = {
+      invoke: async () => {
+        calls++;
+        if (calls >= 2) return { text: "" };
+        return Object.assign({ text: "", tokenUsageDelta: { input: 10, output: 5, cacheRead: 2, cacheWrite: 1 } }, { _guardAbortReason: "degenerate_output" });
+      },
+      abort: () => {}, getInternalAbortReason: () => undefined,
+    } as unknown as SdkInvokePort;
+    const wrappedEntry = mockSendEntry();
+    Object.assign(wrappedEntry.store, sendEntry.store);
+    wrappedEntry.getInvokeById = async (id: string) => {
+      const invoke = sendEntry.store.invokes.get(id) ?? null;
+      if (invoke && calls >= 2) invoke.status = "completed";
+      return invoke;
+    };
+    const invoker = makeInvoker(sdk, wrappedEntry as never, { manageSession, healingRepo: healing.repo });
+    const result = await invoker.invokeConversation({
+      otterId: "otter-1", conversationId: "conv-1", userMessageContent: "Hi", senderId: "user-1",
+    });
+    expect(calls).toBe(2);
+    expect(result.tokenUsageDelta).toMatchObject({ input: 10, output: 5, cacheRead: 2, cacheWrite: 1 });
+    expect(result.tokenUsageComplete).toBe(false);
   });
 
   it("熔断上限：session 由熔断创建（2h 内）再退化 → abort 终态 + 系统通知", async () => {

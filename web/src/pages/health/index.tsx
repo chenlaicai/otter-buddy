@@ -506,6 +506,7 @@ function InvokeStatsTable({ stats }: { stats: api.RhiInvokeStatsDTO[] }) {
   const sorted = [...stats].sort((a, b) => (a.model === '_total' ? -1 : b.model === '_total' ? 1 : b.invokeCount - a.invokeCount))
   if (sorted.length === 0) return <EmptyChart text="无 invoke 数据（需有 model 归属的新 invoke）" />
   const fmtDuration = (sec: number) => (sec >= 90 ? `${(sec / 60).toFixed(1)}m` : `${Math.round(sec)}s`)
+  const fmtTokenAverage = (value: number | null) => value === null ? '—' : fmtLargeNumber(value)
   return (
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
@@ -526,8 +527,8 @@ function InvokeStatsTable({ stats }: { stats: api.RhiInvokeStatsDTO[] }) {
               <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{s.invokeCount}</td>
               <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{s.avgToolCalls}</td>
               <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{fmtDuration(s.avgDurationSec)}</td>
-              <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{fmtLargeNumber(s.avgInputTokens)}</td>
-              <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{fmtLargeNumber(s.avgOutputTokens)}</td>
+              <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{fmtTokenAverage(s.avgInputTokens)}</td>
+              <td className="py-2 pr-4 text-right tabular-nums text-stone-500">{fmtTokenAverage(s.avgOutputTokens)}</td>
             </tr>
           ))}
         </tbody>

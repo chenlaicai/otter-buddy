@@ -258,11 +258,10 @@ describe("collectInvokeStats（F20260914usgm：单次问答均值）", () => {
     );
   }
 
-  it("token 差分：同 session 连续 invoke 取相邻差值，新 session 回退取全量", () => {
-    insertInvoke({ id: "inv-1", started: "2026-09-14T08:00:00Z", ended: "2026-09-14T08:05:00Z", tools: 10, in: 100000, out: 20000, metadata: JSON.stringify({ model: "glm-5.3" }) });
-    insertInvoke({ id: "inv-2", started: "2026-09-14T09:00:00Z", ended: "2026-09-14T09:06:00Z", tools: 8, in: 160000, out: 26000, metadata: JSON.stringify({ model: "glm-5.3" }) });
-    // 新 session（累计值回退）：in < 前一条 → 取全量
-    insertInvoke({ id: "inv-3", started: "2026-09-14T10:00:00Z", ended: "2026-09-14T10:04:00Z", tools: 5, in: 50000, out: 8000, metadata: JSON.stringify({ model: "k3" }) });
+  it("带语义标记的新行直接求整 turn 均值，不再对相邻增量二次差分", () => {
+    insertInvoke({ id: "inv-1", started: "2026-09-14T08:00:00Z", ended: "2026-09-14T08:05:00Z", tools: 10, in: 100000, out: 20000, metadata: JSON.stringify({ model: "glm-5.3", tokenUsageSemantics: "turn_delta_v1" }) });
+    insertInvoke({ id: "inv-2", started: "2026-09-14T09:00:00Z", ended: "2026-09-14T09:06:00Z", tools: 8, in: 160000, out: 26000, metadata: JSON.stringify({ model: "glm-5.3", tokenUsageSemantics: "turn_delta_v1" }) });
+    insertInvoke({ id: "inv-3", started: "2026-09-14T10:00:00Z", ended: "2026-09-14T10:04:00Z", tools: 5, in: 50000, out: 8000, metadata: JSON.stringify({ model: "k3", tokenUsageSemantics: "turn_delta_v1" }) });
 
     const stats = collectInvokeStats(db, { since: "2026-09-14" });
     const glm = stats.find(s => s.model === "glm-5.3")!;
@@ -270,15 +269,30 @@ describe("collectInvokeStats（F20260914usgm：单次问答均值）", () => {
     expect(glm.invokeCount).toBe(2);
     expect(glm.avgToolCalls).toBe(9); // (10+8)/2
     expect(glm.avgDurationSec).toBe(330); // (300+360)/2
-    // 差分：inv-1=100000（首条全量），inv-2=160000-100000=60000 → 平均 (100000+60000)/2=80000
-    expect(glm.avgInputTokens).toBe(80000);
-    expect(glm.avgOutputTokens).toBe(13000); // (20000+6000)/2 — 差分：inv-1=20000 全量，inv-2=26000-20000=6000
+    expect(glm.avgInputTokens).toBe(130000);
+    expect(glm.avgOutputTokens).toBe(23000);
 
     const k3 = stats.find(s => s.model === "k3")!;
     expect(k3.avgInputTokens).toBe(50000); // 新 session 全量
 
     const total = stats.find(s => s.model === "_total")!;
     expect(total.invokeCount).toBe(3);
+  });
+
+  it("无标记历史行不混入新均值；没有新样本时显式 null，调用/工具/耗时仍统计", () => {
+    insertInvoke({ id: "legacy", started: "2026-09-14T08:00:00Z", ended: "2026-09-14T08:05:00Z", tools: 4, in: 999999, out: 88888, metadata: JSON.stringify({ model: "glm-5.3" }) });
+    insertInvoke({ id: "current", started: "2026-09-14T09:00:00Z", ended: "2026-09-14T09:01:00Z", tools: 2, in: 100, out: 20, metadata: JSON.stringify({ model: "glm-5.3", tokenUsageSemantics: "turn_delta_v1" }) });
+    const mixed = collectInvokeStats(db, { since: "2026-09-14" }).find(s => s.model === "glm-5.3")!;
+    expect(mixed.invokeCount).toBe(2);
+    expect(mixed.avgToolCalls).toBe(3);
+    expect(mixed.avgInputTokens).toBe(100);
+    expect(mixed.avgOutputTokens).toBe(20);
+
+    db.prepare("DELETE FROM invokes WHERE id = 'current'").run();
+    const legacyOnly = collectInvokeStats(db, { since: "2026-09-14" }).find(s => s.model === "glm-5.3")!;
+    expect(legacyOnly.invokeCount).toBe(1);
+    expect(legacyOnly.avgInputTokens).toBeNull();
+    expect(legacyOnly.avgOutputTokens).toBeNull();
   });
 
   it("无 metadata.model 归 unknown 桶；running/无终态行不进耗时均值", () => {
