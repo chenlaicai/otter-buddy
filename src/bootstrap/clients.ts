@@ -127,6 +127,8 @@ export function buildResourceClient(uc: UseCases) {
       uc.manageKeyInfo.updateResourceStatus(id, conversationId, status, supersededBy),
     archiveForReconciliation: (params: { artifactId: string; operatorOtterId: string; evidence: string }) =>
       uc.manageKeyInfo.archiveResourceForReconciliation(params),
+    findPrArtifacts: (params: { prUrl: string }) =>
+      uc.manageKeyInfo.findPrArtifacts(params.prUrl),
     supersede: (existingId: string, newInput: { conversationId: string; resourceType?: string; url?: string; title?: string; content?: string; category?: string; linkedBy: string; groupId?: string }) =>
       uc.manageKeyInfo.supersedeResource(existingId, {
         conversationId: newInput.conversationId,

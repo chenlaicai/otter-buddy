@@ -4,6 +4,7 @@
  * 装配具体实现。其 import 全部落在 entities/usecases（上移合法的前提）。
  */
 import type { ArtifactStatus, ConversationParticipant } from "@entities/conversation/conversation";
+import type { PrArtifactLookupResult } from "@usecases/conversation/manage-key-info";
 import type { Otter } from "@entities/otter/otter";
 import type { OtterSession } from "@entities/otter/otter-session";
 import type { LinkedResource } from "@entities/conversation/conversation";
@@ -189,6 +190,11 @@ export interface OtterToolClient {
     listByGroup(conversationId: string, groupId: string): Promise<LinkedResource[]>;
     updateStatus(id: string, conversationId: string, status: ArtifactStatus, supersededBy?: string): Promise<void>;
     archiveForReconciliation(params: { artifactId: string; operatorOtterId: string; evidence: string }): Promise<LinkedResource>;
+    /**
+     * 按完整 GitHub PR 链接精确查登记（F20261203bizqr find_pr_artifacts）。
+     * 返回白名单投影（无正文/metadata/绝对路径）；非法 URL 抛 DomainError(validation)。
+     */
+    findPrArtifacts(params: { prUrl: string }): Promise<PrArtifactLookupResult>;
     supersede(existingId: string, newInput: LinkResourceInput, currentTurnNumber: number): Promise<LinkedResource>;
     archive(id: string, conversationId: string, currentTurnNumber: number): Promise<void>;
   };
