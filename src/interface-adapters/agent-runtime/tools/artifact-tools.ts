@@ -1,5 +1,6 @@
 import type { AgentTool, ToolContext } from "@usecases/ports/agent-tools";
 import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
+import { DomainError } from "@entities/errors";
 
 /**
  * content 预览截断。按 code point（而非 UTF-16 code unit）切片，
@@ -92,6 +93,44 @@ export function createArchiveArtifactForReconciliationTool(ctx: ToolContext): Ag
         archivedAt: resource.archivedAt,
         archiveEvidence: resource.archiveEvidence,
       }));
+    },
+  };
+}
+
+/**
+ * find_pr_artifacts（F20261203bizqr）：按完整 GitHub PR 链接精确查中枢登记。
+ * 只读；仅 big 型可见（session-helpers / tool-manifest 白名单控制，本工具不判角色——
+ * 执行不信任参数中的角色或对话）。业务读全部在 ManageKeyInfo.findPrArtifacts。
+ */
+export function createFindPrArtifactsTool(ctx: ToolContext): AgentTool {
+  return {
+    name: "find_pr_artifacts",
+    description: "按完整 GitHub PR 链接精确查询中枢登记：归属对话、特性分组、产物生命周期状态（active/superseded/archived），并回同一对话同一分组的关联 worktree/branch. When: 拿到 PR 链接要核对登记/分组/归档状态（尤其跨对话场景，如 PR 合入后善后对账）. Not for: GitHub 上的合入状态（那是 gh pr view 的事）；本对话产物全量清单（用 list_artifacts 更直接）；模糊搜索（本工具无 SQL/全文能力）. Output: 匹配登记 + 关联机械产物（白名单投影，不含正文/metadata/绝对路径）+ 截断标记；查无登记=成功空结果，来源故障=isError. GOTCHA: 只接受完整 PR URL（https://github.com/<owner>/<repo>/pull/<编号>，大小写不敏感、允许尾斜杠/query/fragment）——裸号/子路径/其他 host/显式端口一律拒绝；分组关联不推断 PR 独占、不反映磁盘存在.",
+    parameters: {
+      type: "object",
+      properties: {
+        prUrl: { type: "string", description: "完整 GitHub PR 链接（https://github.com/<owner>/<repo>/pull/<编号>）" },
+      },
+      required: ["prUrl"],
+    },
+    execute: async (_id: string, params: Record<string, unknown>) => {
+      const prUrl = params.prUrl;
+      if (typeof prUrl !== "string" || !prUrl.trim()) {
+        return errorResponse("[错误] prUrl 必填——完整 GitHub PR 链接（https://github.com/<owner>/<repo>/pull/<编号>）");
+      }
+      try {
+        const result = await ctx.client.resource.findPrArtifacts({ prUrl: prUrl.trim() });
+        return textResponse(JSON.stringify({
+          ...result,
+          note: "登记与状态是中枢产物口径：分组关联不推断 PR 独占、不反映磁盘存在；GitHub 合入状态请用 gh pr view 核对。",
+        }));
+      } catch (err) {
+        if (err instanceof DomainError && err.kind === "validation") {
+          return errorResponse(`[错误] ${err.message}`);
+        }
+        // 来源故障与「查无登记」必须可区分（成功空结果不置 isError）
+        return errorResponse(`[错误] 登记查询失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     },
   };
 }

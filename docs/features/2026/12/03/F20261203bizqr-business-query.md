@@ -1,0 +1,89 @@
+---
+id: F20261203bizqr
+title: 海獭用业务工具查 PR 登记产物和健康分历史
+summary: 为已获内部系统查阅权限的大獭补齐精确 PR 产物查询和 RHI 健康分历史读取；数据来自中枢拥有的现有业务查询，不经执行机、库文件或通用 SQL。
+change_type: feature
+created_in_conversation: f3567df1-e24b-49cd-a020-cdb39572f853
+created_at: 2026-12-03
+capability_test: "tests/capability/business-query.capability.test.ts"
+causal_links:
+  from: [F20261113recon, F20261201danom]
+tags: [artifact, rhi, health, tool-discovery]
+intent:
+  problem: "海獭查 PR 登记分组/状态和 RHI 历史分数时，没有完整的模型侧业务入口，手写查库两次误建空库。"
+  expected_effect: "冷启动内部大獭能以准确 GitHub PR 链接和日期范围查到业务答案，状态、归属、日期可核对；越权、查不到和源故障分开，无需打开 SQLite、指定执行机或登录 HTTP。"
+  verify_by:
+    type: capability_test
+---
+
+# 海獭用业务工具查 PR 登记产物和健康分历史
+
+## 背景、预注册与回放
+
+目标是消除两类日常查询对数据库文件的依赖。下文描述的是查询契约与回放结论；原场记录只留在内部，公开验证使用合成登记和分数。
+
+- **X**：两题的业务结果都不天然需要 SQL；至少各有一种未被现有工具完整覆盖的读法，入口难发现可能放大缺口。
+- **Y**：回放已有工具，拆开链接和登记状态、告警和指标值；由源码和实际返回核实权限、字段与缺失态。
+- **Z**：某用例已能在原有权限下准确查到，就只改用法；只有确为工程级 schema 检查才读版本化源码，不做通用 schema 浏览器。
+
+| 原始现场与最小业务问题 | 回放 | 结论 |
+|---|---|---|
+| PR 合并后的产物核对：找登记的 PR、工作副本、分支，核对分组与归档。 | `search_memory`→`get_memory_detail` 能找来源和链接，不能证明实时分组和状态。`list_artifacts` 仅列当前对话登记（`artifact-tools.ts:27–55`），在原对话可按状态、分组查；GitHub 只能核对 GitHub 的合入状态。 | **原对话有合法路径**。跨对话精确查登记时，仍缺权威业务入口。 |
+| 排查 D2 跳分：要几天的日分数与可比较的采样日期。 | `list_rhi_signals` 只查告警，空结果不是没有采样。现有 HTTP 读口受鉴权约束；`rhi-controller.ts:112–135,452–501` 中 trends 无 D2，score 只有最近分数和走向判定；仓储已有 `HealthSnapshotRepository.findByDateRange`。 | **缺授权的模型侧历史查询**。复用业务口径，不替代公式复算，也不假设历史有新口径归因。 |
+
+**预期 vs 实际**：部分命中。两次现场均为内部大獭，日志证实已有 `list_artifacts`、`search_memory`、`list_rhi_signals`。PR 原场可排除「当时没这工具」，但不能从注册清单推断为什么没走这条路径。新入口填精确跨对话登记和健康历史字段缺口；导航只补可发现性。原对话与跨对话单独验；原对话基线若用 `list_artifacts` 正确回答，就记通过。
+
+## 目标与非目标
+
+- T1 给完整 GitHub PR URL，能精确找到中枢登记、归属对话、分组、产物生命周期状态；按同一对话同一分组回相关 worktree/branch，明确这是分组关系，不推断 PR 独占、磁盘是否存在或 GitHub 状态。
+- T2 给 UTC 日期范围，能查对应日期的 RHI 综合分/五维分（含 D2），时间与真实零分可核对，缺数留缺数；不重算历史。
+- T3 两类问题从模型可发现的工具查到；查不到记录、来源故障、无访问资格三者区分。无需库名、表名、运行端口、令牌和执行机。
+- 不碰独立的误建文件止损方案（#2108）、主仓旧文件、生产数据库或已有写权限；不加通用 SELECT、任意跨对话扫描、Web 新路由、数据回填或全局 shell 护栏。剩余其他日报 SQL 不在这两个用例的承诺范围。
+
+## 方案设计（独立复核通过）
+
+1. **产物**：保留 `list_artifacts` 本对话语义；新增内部只读 `find_pr_artifacts(prUrl)`，走现有 `OtterToolClient.resource → ManageKeyInfo` 装配。仓储增加**按规范 PR 身份定位登记**的参数化读方法，并复用现有同对话分组关系查询机械产物。入参与存量登记用同一身份定义：`https://github.com/<owner>/<repo>/pull/<正整数>`；host、owner、repo 忽略大小写；允许一个尾斜杠、query/fragment（不参与身份、不返回）；其余子路径（包括 `/files`、`/commits`）、显式端口、其他 host、用户信息、编码路径歧义、裸号一律拒绝。精确比较仓与编号，不复用正文摘录正则作验证。读源通过 `linked_resources JOIN conversations` 且**仅 `kind='normal'`**（包括已归档的普通对话）；external、assistant、web-assistant、未知或不存在来源一律不出。主查询借助 type 索引仍需扫候选 PR 登记并做 URL 条件匹配，当前无 URL 专用索引：在 DB 侧用完整身份和后缀边界过滤，只取有序 `limit+1`，不把全库行搬进 JS，不先截断再查身份，不加 schema/index；以后若有实测慢查，再评估索引。
+   - 只把 type=pr 的吻合记录当 PR 登记：active、superseded、archived 都读。同一 `conversationId` 与同一非空 `groupId` 才关联 worktree/branch；同组多 PR 只示组成员，不猜归属。PR 与关联记录只投影 id、type、status、groupId、conversationId、时间锚（PR 附规范链接）；不透传正文、metadata、绝对路径、授权原话。关联结果同样有总上限、稳定排序和截断提示；已故障用 `isError`，授权范围成功查无记录才返回空。GitHub 当前状态仍从 GitHub 查。
+2. **健康**：新增内部只读 `get_rhi_score_history`，`startDate/endDate` 同传或都不传；严格 UTC `YYYY-MM-DD` 真日历且 `start <= end`，首尾含、最多 90 个自然日；默认到 UTC 今天向前共 14 日。与 `/api/health/score` 共用日期—快照读和最近实际采样日口径（按日期、行序取得最后有效健康快照，**不是窗口末日或今天**）；同范围最后日/有效数值能和面板对照，不动既有 HTTP DTO、计分公式、存量数据。只返回已知 `overall/D1…D5` 的日期、分数和必要维度名；同日同指标以最近写入为准。真实 0 保留，未采日期/维度标为缺失，明确窗口与数据可用性，不透传原始 metadata，也不假设不同公式可跨期直比。
+3. **权限、接线与发现**：只注册给既有内部 big，不把工具加进 small 的能力组；执行不能信任参数中的角色或对话，受限外部及夜间角色不可发现/调用。调用侧使用现有主体档位，PR 查询另守上述普通对话来源白名单。小獭原有 `list_artifacts` 与所有写闸不变（普通跨对话 `update_artifact_status` 仍拒；对账归档仍走专用入口）。由中枢依赖注入，不改 HTTP 鉴权、不从连接器读取文件。要核对指定 PR 时走精确工具，要列当前对话全体产物时沿用原工具；查分数不同于查告警。优先用工具名/描述作可发现性，核心查询 skill 最多加一处短指路；这项只算导航，冷启动用例必须分别验能力与选路。
+
+## 设计取舍与影响边界
+
+- 选择新增两条窄的只读业务路径，沿用现有查询/注册机制；跨模块新调用路径命中检查点，按修法④ `mechanism-addition` 做重对抗。无配置开关、生命周期、定时器、表/持久状态或新的授权判断流程。`#2108` 的受控脚本只处理误建空文件，不能使命令不需要 SQL；被否作为日常入口。只提醒 `list_artifacts` 能治原对话误用，但不能填跨对话和历史分数两个已验证缺口。只增强记忆投影仍受索引/排序影响，不能回答权威状态、完整性与无结果。把 scope 参数扩到所有产物会扩大数据面，故不做；也不以健康 Web 401 为理由发明凭证通道。
+- **机制预算四问**：①做合入后核对或跨对话接班的内部大獭、查健康异常历史的内部大獭需要（两个现场如上）。②失败会让搭档按假状态清理或者把缺失当健康；工具错误需可见、不给兜底假数据。③不产生持久状态；新增维护债为业务投影与角色注册，分别用单源查询+权限与端到端对照测试覆盖，异常报错，超量显式截断。④若现有正式业务工具能提供同范围的精确 PR 登记与受控分数读法、权限回归和原问题重放通过，合并/退役对应入口与发现引用。
+- **准入三问**：①决策者不变，工具只返回证据，不替人决定状态/处置。②参数/上限/无写/权限/缺失态用加载面与集成测试机械验证；实际模型选工具和解释仍半机械+异体审。③日期、登记 ID、归属和 PR 链可点查，不再要求人判断库是否查对；不命中负面清单。
+- **影响**：仅中枢内部 agent 业务读面、共用查询与最短发现段。无新对外 API、无数据迁移、无需改 `archive_artifact_for_reconciliation` 的权限或任何任务运行态。唯一互操作风险是把登记状态误作 GitHub 或把日期缺失误作零；读口显式区分且验收覆盖。回滚：撤销本 PR 恢复旧读面，不回滚数据。
+- **未决**：历史动作未记录为何选 bash；本 PR 不声称全局消灭工程诊断/其他定时任务直查，不要求等待 #2108。
+
+## 可执行验收（先固化测试）
+
+| 场景 | 操作 | 结果 |
+|---|---|---|
+| PR 原题及跨对话 | 同一、不同对话种同号异仓、同名异对话组、archived/superseded 与工作副本 → 用原题措辞问合成的 PR 链接 | 精确身份，权威登记/分组/状态；不见无关组、非 normal 来源、任意私有内容；大小写和已定义尾部变体同身份；截断标明；不写库也不调用 bash。 |
+| PR 参数负向 | 裸编号、异 host、非 PR 路径/PR 子页、用户信息、显式端口及编码路径 | 参数错误不触发仓储读；合法 URL 不存在的成功空与来源异常的 `isError` 区分。 |
+| D2 原题 | 造 11/22–24 分数（含 0、缺日期/维度、同日覆盖），窗口末日无数据，再对照 `/api/health/score` | 得到采样数据和缺项，`latestSnapshotDate` 为最近实际采样而非末日；同范围和面板数值一致；告警和历史不混用，成功无历史与查询故障区分。 |
+| 日期边界 | 空参在 UTC 午夜两侧各测一次，指定 1/90/91 日、乱序、单传、`2026-02-30`、非标准日期/带时分 | 默认窗口随 UTC 日期只跨一天；首尾都含；1/90 日有效；91 日、格式/非法日拒绝，不查底层。 |
+| 不绕过任何权限 | 从内部 big / small / night-reviewer / restricted 的注册+发现链核验，并复跑本对话列表和跨对话写入的既有拒绝 | 仅授权角色获得新工具，所有旧写路径和视图不变。 |
+| 可发现 | 两个自然语言原任务，PR 原对话与跨对话分别跑；不在题里写工具名、SQL、库名；冷启动记录工具调用和回答并跑相关锚点 | 跨对话登记与健康分基线缺少完整结果；原对话基线可用合法工具就照实记。候选用业务工具答齐；没有 bash/sqlite 调用；只有真跑的轨迹才算模型验收。 |
+
+## 方案审视处置（独立增量复核通过）
+
+独立复核确认 S1–S6 均已修复：S1 精确 URL 边界避免串仓；S2 仓储侧筛选和限量，不承诺无扫描；S3 普通对话来源白名单；S4 最近实际采样日；S5 URL 和 UTC 日期的负向验收；S6 已注册不等于已发现，原对话与跨对话分开回放。重对抗结论：补业务查询能消除两处已证实的能力缺口；历史事件中模型为什么没选已有本对话查询仍未定位，不算本次已解决。代码实现仍需独立审视。
+
+## 实现要点（2026-12-03 落地）
+
+- **PR 身份**：`src/usecases/conversation/github-pr-identity.ts`——从原始串直接解析（刻意不用 `new URL()`：URL 规范会静默消化点段、剥离默认端口，两者都会放过非法输入）。身份 = `https://github.com/<owner>/<repo>/pull/<正整数>`，host/owner/repo 忽略大小写，允许一个尾斜杠与 query/fragment；子路径/显式端口（含 :443）/其他 host/用户信息/`%` 编码/点段/裸号/前导零一律拒绝。
+- **仓储预筛**：`conversation-repository-mixins.ts#findPrRegistrationCandidates`——DB 侧 6 个 LIKE 模式（精确、尾斜杠、`?%`、`#%`、`/?%`、`/#%`，ESCAPE 转义 `%`/`_`/`\`）覆盖全部合法身份变体，JOIN conversations 仅 `kind='normal'`（含已归档普通对话），`ORDER BY created_at, id LIMIT limit+1`；不把全库搬进 JS。JS 侧 `ManageKeyInfo.findPrArtifacts` 对候选逐行精确身份核验（LIKE 大小写不敏感会放进 `PULL` 大写等非身份行，身份裁决只认解析结果）；候选顶到上限即 `truncated=true`（宁多报不少报）。
+- **关联与投影**：同一 conversationId + 同一非空 groupId 的 worktree/branch，跨组去重、稳定排序、上限 20；投影白名单 id/type/status/groupId/conversationId/createdAt（PR 附规范链接），不透传正文/metadata/绝对路径/linkedBy。
+- **健康历史**：`src/usecases/health/rhi-score-history.ts`——窗口校验（同传/真日历/首尾含/≤90 日/缺省 UTC 今天向前 14 日）；读 = `HealthSnapshotRepository.findByDateRange(_, _, "health_index")`（与 `/api/health/score` 同一业务读），同日同指标按 (date, id) 行序后写赢；latestSnapshotDate 取窗口内最后一行日期（同面板口径）；真零保留、缺日期/缺维度分别列示；不透传 metadata。
+- **接线**：`get_rhi_score_history` 走 `healthSnapshotRepo` 条件注册（ToolContext ← tool-builder ← pi-session-factory（含白名单占位 ctx）← platforms `repos.healthSnapshot`）；`find_pr_artifacts` 走 `OtterToolClient.resource → ManageKeyInfo` 无条件注册。可见性：big manifest `"*"` 自动含、fallback 名单显式补；small 组/night-reviewer/restricted 均不列入——知道工具名也拿不到（白名单过滤，执行侧不信任参数角色）。
+- **可发现性**：只靠工具名/描述（description 写明 When/Not for 与 list_artifacts、list_rhi_signals 的边界）；未改 core-workflow/SYSTEM.md——「非必要不改」，冷启动能力由 capability 测试裁决。
+
+## 验证
+
+- **最简实现检查**：已过——身份解析/窗口校验/历史读均为纯函数 + 既有仓储方法复用；仓储预筛复用 resource_type 索引，未加新表/索引/依赖；无更简等价实现（HTTP 读口受鉴权、memory 投影非权威状态，见方案取舍）。
+- **基线红证据**（基线确实缺能力）：`business-query-tool-access.test.ts` 在未改动基线上 3 项断言红（注册全集/big manifest/fallback 均缺两个工具）——日志：对话工作区 `red-baseline-capability.log` 与 `red-baseline-tool-access.log`（命令：`npx vitest run tests/frameworks/agent/business-query-tool-access.test.ts`）。LLM 冷启动基线红因 mimo 端点 429（quota exhausted）未能取得——缺口与重试安排见下。
+- **A 类绿**：新测试 6 文件 81 用例全绿（identity 39 / PR 集成 8 / 健康历史 16 / 工具层 10 / 面板一致性 1 / 可见性 7）；相关既有套件 138 用例全绿（artifact-tools、manage-key-info 三件套、rhi-api、coding-tools、tool-universe、artifact-ownership、create-linked-resource）。
+- **负面向验收**：本次变更不破坏任何旧契约、不绕过任何既有保护——跨对话写闸（updateResourceStatus 归属闸）与对账归档专用入口行为不变（集成测试钉住）；无删除/替换旧机制，接管表不适用。
+- **同日覆盖口径**：面板 `parseLatestHealthIndex` 对同日同键重复行会重复 push（依赖生产写路径 replaceForDate 保证唯一）；本工具按方案「同日同指标以最近写入为准」。一致性测试用 replaceForDate 播种（生产形态）对照通过。
+- **Golden Gate / 锚点重放 / 真模型冷启动**：mimo 端点 429 quota exhausted（2026-12-03 21:40 左右实测，8/8 锚点请求全部 429）——已试：锚点重放脚本（异体 mimo，直调 anthropic 端点）、capability 基线跑（卡在 SDK 重试）。缺口：真模型轨迹与锚点评审待配额恢复后补跑；不把超时/未跑记成通过。

@@ -63,6 +63,33 @@ export function getLinkedResourcesByGroup(db: Database.Database, conversationId:
   return rows.map(rowToLinkedResource);
 }
 
+/**
+ * PR 登记候选查询（F20261203bizqr find_pr_artifacts 的仓储预筛）。
+ *
+ * DB 侧按「完整身份 + 后缀边界」过滤，只取有序 limit 行——不把全库搬进 JS、
+ * 也不先截断再查身份。LIKE 对 ASCII 大小写不敏感（SQLite 默认），天然覆盖
+ * host/owner/repo 大小写变体；后缀只放行 尾斜杠/query/fragment 三种边界，
+ * 子路径（/files 等）在 SQL 层就不出候选。JS 侧（ManageKeyInfo.findPrArtifacts）
+ * 对候选再做精确身份核验（LIKE 大小写不敏感会放进 PULL 大写等非身份行）。
+ *
+ * 来源白名单：JOIN conversations 仅 kind='normal'（含已归档普通对话）。
+ * 当前无 URL 专用索引——本查询借助 resource_type 索引扫候选 PR 行；以后若有实测慢查再评估索引。
+ */
+export function findPrRegistrationCandidates(db: Database.Database, canonicalUrl: string, limit: number): LinkedResource[] {
+  const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+  const base = esc(canonicalUrl);
+  const patterns = [base, `${base}/`, `${base}?%`, `${base}#%`, `${base}/?%`, `${base}/#%`];
+  const where = patterns.map(() => "lr.url LIKE ? ESCAPE '\\'").join(" OR ");
+  const rows = db.prepare(`
+    SELECT lr.* FROM linked_resources lr
+    JOIN conversations c ON c.id = lr.conversation_id AND c.kind = 'normal'
+    WHERE lr.resource_type = 'pr' AND (${where})
+    ORDER BY lr.created_at ASC, lr.id ASC
+    LIMIT ?
+  `).all(...patterns, limit) as LinkedResourceRow[];
+  return rows.map(rowToLinkedResource);
+}
+
 export function updateResourceStatus(db: Database.Database, id: string, status: ArtifactStatus, supersededBy?: string): void {
   const result = db.prepare(`
     UPDATE linked_resources

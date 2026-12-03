@@ -219,6 +219,7 @@ export class SqliteConversationRepository implements ConversationRepository {
   async getLinkedResources(conversationId: string, filters?: { status?: ArtifactStatus; resourceType?: string }): Promise<LinkedResource[]> { return mixins.getLinkedResources(this.db, conversationId, filters); }
   async getLinkedResourceById(id: string): Promise<LinkedResource | null> { return mixins.getLinkedResourceById(this.db, id); }
   async getLinkedResourcesByGroup(conversationId: string, groupId: string): Promise<LinkedResource[]> { return mixins.getLinkedResourcesByGroup(this.db, conversationId, groupId); }
+  async findPrRegistrationCandidates(canonicalUrl: string, limit: number): Promise<LinkedResource[]> { return mixins.findPrRegistrationCandidates(this.db, canonicalUrl, limit); }
   async updateResourceStatus(id: string, status: ArtifactStatus, supersededBy?: string): Promise<void> { mixins.updateResourceStatus(this.db, id, status, supersededBy); }
   async updateResourceArchiveAudit(id: string, audit: { archivedByOtterId: string; archivedAt: string; archiveEvidence: string }): Promise<void> { mixins.updateResourceArchiveAudit(this.db, id, audit); }
   async supersedeLinkedResource(existingId: string, newResource: LinkedResource): Promise<void> { mixins.supersedeLinkedResource(this.db, existingId, newResource); }
