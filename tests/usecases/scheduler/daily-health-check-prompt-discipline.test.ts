@@ -4,8 +4,9 @@
  * 9:00 任务的 prompt 真相源在 prompts/scheduled/daily-health-check.md（git 模板，
  * /确立），DB body 是运行时副本（update-scheduled-task-body.mjs 同步）。
  * 本测试锁定 加的两条数据核查纪律不被后续模板编辑误删：
- * 1. sqlite3 直查前置纪律——先 curl /api/settings 确认 dbPath（现场：错查孤儿库
- *    otter.db 得「零事件」，实际在用库 245 条）
+ * 1. 直查系统库纪律——一律走只读查库入口（服务自报路径），不手写 sqlite3 猜路径
+ *    （现场：错查孤儿库 otter.db 得「零事件」，实际在用库 245 条；
+ *    纪律机制后升级为入口自报——比「先确认路径」更强，且裸 curl 设置接口已随收权失效）
  * 2. 关键数字双源验证——单源数字标注「未交叉验证」（现场：口径混排把 other:33
  *    拆散隐去，呈现失真即数据不实）
  */
@@ -17,11 +18,11 @@ function readTemplate(): string {
 }
 
 describe('每日健康检查模板纪律锁（#791 P1）', () => {
-  it('sqlite3 直查前置纪律存在：先 curl /api/settings 确认 dbPath（#791 错库教训）', () => {
+  it('直查系统库纪律存在：走只读查库入口，不手写 sqlite3 猜路径（#791 错库教训的机制升级）', () => {
     const tpl = readTemplate();
-    expect(tpl).toContain('sqlite3 直查前置纪律');
-    expect(tpl).toContain('curl -s http://localhost:3000/api/settings');
-    expect(tpl).toContain('确认 dbPath');
+    expect(tpl).toContain('直查系统库');
+    expect(tpl).toContain('query-system-db.mjs');
+    expect(tpl).toContain('服务自报路径');
   });
 
   it('关键数字双源验证纪律存在（#791 口径混排教训）', () => {

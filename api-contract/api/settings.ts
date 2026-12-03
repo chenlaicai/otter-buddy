@@ -27,6 +27,8 @@ export interface SettingsDTO {
   defaultOtters: MahjongDefaultOtterDTO[];
   port: number;
   dbPath: string;
+  /** 服务自报的库绝对路径（F20261203qdbro；本机只读诊断入口 query-system-db.mjs 的权威路径源） */
+  dbPathAbsolute: string;
   embeddingModelPath: string;
   /** 本地模型根目录。设置后走本地加载，未设置走远程下载 */
   embeddingLocalModelPath?: string;
