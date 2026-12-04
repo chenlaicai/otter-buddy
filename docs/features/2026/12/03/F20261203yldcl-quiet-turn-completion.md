@@ -1,7 +1,7 @@
 ---
 id: F20261203yldcl
 title: 正常收尾不再等搭档接棒
-summary: 为现有 yield 加无接棒人的收尾分支，明确需要搭档行动的交棒，按真实请求投影等待状态；保留派工、人工授权和无终结重试。
+summary: 收尾也必须写明交给搭档，但不再标记需要动作；只有真等搭档答复/审批才请求接棒并投影等待，保留派工、人工授权和无终结重试。
 change_type: fix
 capability_test: tests/capability/golden/yield-handoff-protocol.golden.ts
 created_at: '2026-12-03'
@@ -147,3 +147,10 @@ intent:
 - `c12311b85` 先加真实工具/SQLite/调度回归：`node_modules/.bin/vitest run tests/usecases/conversation/dispatch-committed-yield-e2e.test.ts -t '有目标交棒未提交|同一发言只提交' --silent` → **6 failed**：宿主未同步 signal 或异常先落账时实际启动了 C，写 `invoke_end` 被拒仍残留派工 reviewer，先停止 L2 仍写向 user 的目标，同一发言重复交到 C。修后同命令 **6 passed**。再加真实 L2 先落账对照 **1 passed**：恰好一个已完成终态、`userActionRequired` 标记和 `WAITING_PARTNER` 事项；先停止则三者皆不伪造。其他原派工时机、HTTP 续轮、大小獭/受限、审视及授权一起回归。
 - 后端 **88 文件／1076 项**、`npm run check`（含 build/两类 SQLite 启动冒烟）、tsc 与提交 hooks 通过。定向首轮并发 build 清理 `dist` 导致录音 E2E 缺 worker，等 build 完成后同命令全绿，日志分别留存。真实 SDK 录音网关 3 项、Golden 离线自检 15/15；真实模型 15 项没有采样，匿名场景仍待按最终 head 异模型判定。仍保留 draft，CI 和独立复核不是作者自报可替代的门。
 - 回滚仅撤本 PR，不动既有独立派发和数据；无迁移或部署。受存储故障影响，事务可拒写而不发成功或重复通知，不能保证失败的存储一定立即恢复。后置 L2/展示仍依赖既有投影与事项路径，本次不扩大其权限或引入新补偿。
+
+### 表示修正：收尾始终写明对象，只区分「要不要搭档动作」（2026-12-04 16:52）
+
+- 触发：搭档指出「说话没有目标不可能存在」。原实现让 `close` 用 `to: []`，表示层等于「无对象收尾」，与「每句话都有对象」冲突；真实样本也出现该等你批准却 close 的分类偏差。
+- 修正：`close` 必须 `{to: ['user'], outcome: 'close'}`；`invoke_end.metadata.closedWith=['user']` 记录本轮交给谁，但不写 `userActionRequired`，会话投影仍为 idle。`request_user` 仍写 `userActionRequired:true`（必要时 `WAITING_PARTNER`）。
+- 不变：状态机三态（processing / awaiting_user / idle）、小獭不暴露 close、受限档与检视回传、L2 打标与合入授权口径。派工仍只认真实獭目标（dispatch 过滤 `user`）。
+- 测试：`yield-close.test.ts` 新增「close 必须指向搭档」（空数组与指向小獭均被拒），并断言 `closedWith` 与无 `userActionRequired`；`pr-card-gate`、派工 E2E、能力层 `yieldScript` 默认值同步。

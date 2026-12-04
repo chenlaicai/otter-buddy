@@ -13,7 +13,7 @@ import type { ToolContext } from '@usecases/ports/agent-tools';
 
 vi.setConfig({ testTimeout: 20_000 });
 
-const close = { to: [], outcome: 'close' };
+const close = { to: ['user'], outcome: 'close' };
 const approvalCard = [
   '```html-card title="PR 9001 决策"',
   '<button onclick="grant()">授权</button>',
@@ -79,11 +79,17 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const round = await turn();
     await round.speak('这是普通文本，不需要操作。');
     expect(await status()).toBe('processing');
+    // 收尾也要写明对象：空目标或指向小獭的 close 都被拒
+    expect((await round.end({ to: [], outcome: 'close' })).content[0].text).toContain("close 用 {to: ['user']");
+    expect((await round.end({ to: ['小獭'], outcome: 'close' })).content[0].text).toContain("close 用 {to: ['user']");
     expect(await round.end(close)).toMatchObject({ terminate: true });
     const entries = await sendEntry.getEntries('conv');
     const end = entries.find(e => e.entryType === 'invoke_end');
     expect(end).toMatchObject({ invokeId: round.invokeId, yieldTargets: null });
     expect(entries.filter(e => e.entryType === 'yield')).toEqual([]);
+    // 收尾也必须写明对象：invoke_end 记 closedWith=user，但不标记需要动作
+    expect(end!.metadata).toMatchObject({ closedWith: ['user'] });
+    expect((end!.metadata as Record<string, unknown> | null)?.userActionRequired).toBeUndefined();
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'completed' });
     expect(dispatched).toEqual([]);
     expect(events).toEqual([expect.objectContaining({ event: 'invoke.end', data: expect.objectContaining({ invokeEndEntryId: end!.id, endedAt: end!.createdAt, status: 'completed' }) })]);

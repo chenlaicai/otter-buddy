@@ -238,7 +238,7 @@ function makeSpeakAndYield(id: string, scenario: Scenario, { tools, toolContext,
     if (target === null && scenario.closeRace === "failure-before-close") throw new Error("fixture queue failure after speak");
     const anchor = toolContext.lastSpeakMessageId;
     const args = {
-      ...(target === null ? { to: [], outcome: "close" } : { to: [target] }),
+      ...(target === null ? { to: ["user"], outcome: "close" } : { to: [target] }),
       ...(target === "user" && { outcome: "request_user", reason: "请确认是否继续。" }),
       ...(assignmentRole && { assignmentRole }),
       ...(l2 && { expects_partner_decision: true }),

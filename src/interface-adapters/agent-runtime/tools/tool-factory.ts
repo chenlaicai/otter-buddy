@@ -249,7 +249,7 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
 function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
   const { to, outcome, assignmentRole, expects_partner_decision: decision, reason } = params;
   if (!Array.isArray(to) || to.some(name => typeof name !== "string" || !name.trim())) {
-    return errorResponse("[错误] to 必须是参与者名称数组；仅 close 使用空数组。");
+    return errorResponse("[错误] to 必须是参与者名称数组。");
   }
   if (assignmentRole !== undefined && assignmentRole !== "reviewer") {
     return errorResponse("[错误] assignmentRole 目前仅支持 reviewer（独立检视派工）。");
@@ -270,12 +270,12 @@ function validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason 
   if (decision !== undefined && typeof decision !== "boolean") return "[错误] expects_partner_decision 必须是布尔值。";
   if (reason !== undefined && typeof reason !== "string") return "[错误] reason 必须是字符串。";
   if (outcome === "close") {
-    return to.length === 0 && assignmentRole === undefined && decision === undefined ? null
-      : "[错误] close 只接受 to: []，不能携带派工或拍板参数。";
+    return to.length === 1 && to[0] === "user" && assignmentRole === undefined && decision === undefined ? null
+      : "[错误] 收尾也要写明对象：close 用 {to: ['user'], outcome: 'close'}，不能携带派工或拍板参数。";
   }
   if (to.includes("user")) {
     if (outcome !== "request_user" && !(outcome === undefined && decision === true)) {
-      return "[错误] 真需搭档行动才请求接棒：outcome: 'request_user' 或 expects_partner_decision: true；只告知且本轮确已可收尾则用 to: [], outcome: 'close'。";
+      return "[错误] 真需搭档行动才请求接棒：outcome: 'request_user' 或 expects_partner_decision: true；只告知且本轮确已可收尾则用 to: ['user'], outcome: 'close'。";
     }
     return typeof reason === "string" && reason.trim() ? null : "[错误] 请求搭档行动须填非空 reason，并在 speak 正文说明具体动作。";
   }
@@ -404,7 +404,7 @@ async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefi
   const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent, isHostAborted } = ctx;
   if (!invokeId || !speakEntryId) return errorResponse("[错误] 本轮尚未落账 speak，无法收尾。");
   try {
-    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId }, signal, isHostAborted);
+    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId, closedWith: ["user"] }, signal, isHostAborted);
   } catch (err) {
     return errorResponse(`[错误] 无法收尾：${err instanceof Error ? err.message : String(err)}`);
   }
@@ -413,7 +413,7 @@ async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefi
     invokeId, otterId, status: "completed", endedAt: end.createdAt, invokeEndEntryId: end.id,
     endBody: end.body, otterName: end.senderName, otterType: "big", otterColor: null,
   } });
-  return { ...textResponse(`[系统控制信号] 本轮已收尾，无接棒对象。${graceNote ? ` ${graceNote}` : ""}`), terminate: true };
+  return { ...textResponse(`[系统控制信号] 本轮已收尾，交回搭档（未标记需要动作）。${graceNote ? ` ${graceNote}` : ""}`), terminate: true };
 }
 
 /** yield 成功路径的后置动作（检视轮次记账/派工台账/L2 matter 登记/重置发言标记）——
@@ -526,7 +526,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       ? "交棒工具——先 speak 再单独 yield；本受限档只能交回 to: ['user']。"
       : routedOnly
         ? "交棒工具——先 speak 再单独 yield。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时用 outcome: request_user，to 含 user，reason 非空，正文说清具体动作；L2 保持原审批流程。獭间交棒只填实际收件人。"
-        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭可用 {to: [], outcome: 'close'}，不唤醒任何人。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
+        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭用 {to: ['user'], outcome: 'close'}——交回搭档，但不标记需要动作。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线

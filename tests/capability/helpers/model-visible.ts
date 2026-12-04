@@ -30,7 +30,7 @@ export function speakScript(body: string): ScriptedReply {
 }
 
 /** yield 工具调用回复（交棒收尾，终结回合）。必须与 speak 分开两轮脚本（yield 与其他工具同批时 terminate 不生效） */
-export function yieldScript(input: { to: string[]; outcome?: "close" | "request_user"; reason?: string } = { to: [], outcome: "close" }): ScriptedReply {
+export function yieldScript(input: { to: string[]; outcome?: "close" | "request_user"; reason?: string } = { to: ["user"], outcome: "close" }): ScriptedReply {
   return { toolCalls: [{ name: "yield", input }] };
 }
 
