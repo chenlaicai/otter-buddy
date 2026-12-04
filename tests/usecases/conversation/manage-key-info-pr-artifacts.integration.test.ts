@@ -196,6 +196,61 @@ describe("findPrArtifacts：身份归并与来源白名单（真 sqlite）", () 
     }
   });
 
+  it("脏候选挤不掉真登记（假空回归）：大量 PULL 大写非法行排在前面时，合法登记仍被查到", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      // 22 条 PULL 大写（非身份行，created_at 早）——LIKE 时代会占满 limit+1 候选把真登记挤掉
+      for (let i = 0; i < PR_ARTIFACT_MATCH_LIMIT + 2; i++) {
+        await linkResourceAt(repo, CONV_A, { resourceType: "pr", url: "https://github.com/acme/widgets/PULL/42", createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString() });
+      }
+      // 真登记排在最后（created_at 最晚）
+      await linkResourceAt(repo, CONV_A, { id: "pr-real", resourceType: "pr", url: "https://github.com/acme/widgets/pull/42", createdAt: new Date(Date.UTC(2026, 11, 1)).toISOString() });
+
+      const result = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+
+      expect(result.matches.map((m) => m.id)).toEqual(["pr-real"]);
+      // 脏行不占候选额度：无截断误报（真登记已被查到，而非「空+truncated」假空）
+      expect(result.truncated).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("存量 URL 纯首尾空白按同一读取定义匹配（好值不静默漏）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      await linkResourceAt(repo, CONV_A, { id: "pr-ws", resourceType: "pr", url: "  https://github.com/acme/widgets/pull/42\n" });
+
+      const result = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+
+      expect(result.matches.map((m) => m.id)).toEqual(["pr-ws"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("合法匹配恰满上限不截断、溢出一行显式截断（候选全是合法身份，截断语义不误报）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      for (let i = 0; i < PR_ARTIFACT_MATCH_LIMIT; i++) {
+        await linkResourceAt(repo, CONV_A, { resourceType: "pr", url: "https://github.com/acme/widgets/pull/42" });
+      }
+      const exact = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+      expect(exact.matches).toHaveLength(PR_ARTIFACT_MATCH_LIMIT);
+      expect(exact.truncated).toBe(false);
+
+      await linkResourceAt(repo, CONV_A, { resourceType: "pr", url: "https://github.com/acme/widgets/pull/42" });
+      const over = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+      expect(over.matches).toHaveLength(PR_ARTIFACT_MATCH_LIMIT);
+      expect(over.truncated).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
   it("非法 URL 直接拒绝（不触发仓储读由参数错误语义保证）", async () => {
     const { db, uc } = buildFixture();
     try {
