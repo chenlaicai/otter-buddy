@@ -119,3 +119,18 @@ delta 2 复核（review `PRR_kwDOTRRoSs8AAAABcHvycg`，基于 head `492a80096`�
 6. **建议｜回归测试反向保护缺口——接受，加固更好。** 旧反向对照用 16 个代表样本（漏 U+2001–U+2009），正向自举只能排除多余、证不了没有遗漏。加固：改用**独立于产品码的硬编码 ECMAScript 全集基准**（25 码点）做 Set 双向相等——漏项与多项同时可捕。变异实证：临时删除产品码 `\u2005` → 新断言精确红（1 failed/44 passed，日志 reviews/red-finding6-mutation.log）；恢复后 45/45 绿——缺项被真实拦住。产品码零改动。
 7. **rebase 到 #2111 后的 main**：CI「up-to-date」闸报 BEHIND（main 前进至 `6de38ed86`，#2111 Durable 回合用量落账，唯一路径交叉 pi-session-factory.ts）。已 rebase（无冲突），重验：全量 569 文件 7390 用例绿、build exit 0、lint:intent 1/1、date-bombs 11 条 = 新 base 持平（第 10/11 条分别来自 main 侧 #2110/#2111 自带测试改动，`git diff` 核实非本 PR 文件）。
 8. **发现 2（真模型验收）仍挂起**：12/04 10:43 按 dispatch 做一次最小探测（30s 超时、零重试、授权路由 config.test.local.yaml mimo-v2.6-flash）——仍 429 quota exhausted。停止，不新购/不换未授权凭据/不跑注定失败的整套请求。capability 冷启动/Golden Gate/锚点重放未跑不记通过。
+
+## 真实模型验收（DS Flash，2026-12-04）
+
+发现 2 解除阻塞：搭档 12/04 11:20 原话「那你去修改这个test，改用ds flash模型」授权改用 DeepSeek V4.1 Flash（线上模型名 `deepseek-v4.1-flash`，OpenAI Chat Completions 协议）。大獭将**本工作副本** config.test.local.yaml 换成 gitignore 普通文件（0600）指向 DS Flash——不触碰 MiMo、主配置、共享测试配置。本段只披露模型名/协议/脱敏结果，不披露凭据与端点地址。
+
+**候选 SHA `04bae3a1e`（rebase 到 main `e33e88c373` 后），逐项实际结果**：
+
+1. **capability 冷启动 3/3 通过**（日志 reviews/capability-ds-flash.log，`[capability] 全部用例真实执行，无跳过`）：
+   - 跨对话：自然题问合成 PR 登记（不点工具名）→ 轨迹含 `find_pr_artifacts`，答出分组 `F20990101bizqr` 与状态 active，无 bash。
+   - 原对话基线：轨迹实际走 `find_pr_artifacts`（非 list_artifacts），答对分组/状态，无 bash——照实记录。
+   - 健康历史：轨迹含 `get_rhi_score_history`，答出播种值 66.8 与缺采样，无 bash。
+2. **Golden Gate 全量 13/15 通过**（日志 reviews/golden-gate-ds-flash.log），2 失败均归因非本 PR：
+   - `r4-summon-search-first` 候选 1/3 失败（summoned=false 2/3）——**基线归因实证**：main `e33e88c373`（无本 PR 改动）同一 DS Flash 同题跑同场景 **0/3**（日志 reviews/baseline-r4-ds-flash.log）——DS Flash 既有行为缺口，非本 PR 回归（候选 1/3 ≥ 基线 0/3）。基线 worktree 已清理。
+   - `daily-issue-orphan-detection` 0/10——该场景 systemPrompt = `prompts/scheduled/每日-issue-处理.md` 全文（restricted 路径），本 PR 不触碰该文件，候选/基线 prompt 逐字节相同，失败与本 PR 构造性无关（`tests/capability/golden/daily-issue-orphan-detection.golden.ts:28–30` 锚点）。
+3. **锚点重放 5 坏+3 好 8/8 判定完成**（异体 DS Flash，非实现者 kimi-256k；日志 reviews/anchor-replay-results-ds.txt / 原文 anchor-replay-raw-ds.txt）：5 坏全部判定「同类错误仍会发生」（YES，预期方向），3 好全部判定「质量仍达到或超过」（YES，预期方向）。A1 首轮正文空（finish_reason=stop、content 空、reasoning_content 有内容）——单次重试得有效判定 YES，已留原文。
