@@ -134,7 +134,15 @@ delta 2 复核（review `PRR_kwDOTRRoSs8AAAABcHvycg`，基于 head `492a80096`�
    - `r4-summon-search-first` 候选 1/3（要求 ≥2），未过。同模型基线 main `e33e88c373` 0/3（日志 reviews/baseline-r4-ds-flash.log）**只证明基线也会失败，不证明统计上无回归**；候选 1/3 vs 基线 0/3 不构成「无回归」结论。归因保留为未决假设。
    - `daily-issue-orphan-detection` 0/10（要求 ≥8）——模型**有真实答复但不合规**，并非没发出请求。原「候选/基线 prompt 逐字节相同」只核了单文件等同（`tests/capability/golden/daily-issue-orphan-detection.golden.ts:28–30`），未核完整输入/模型/可见工具/装配，「与本 PR 构造性无关」降为未验证假设，不作为通过依据。
    - 按 dispatch 候选有界补跑一轮（r4 + daily 两失败场景，日志 reviews/golden-rerun2-candidate.log）：结果见下方「补正记录」段；仍不过则保持红、不凑绿。
-3. **锚点重放 v2：判分无效，计数全部撤回（判据极性已纠正但判分器不可采信）**。v1 判据极性错误——坏例问「同类错误是否仍会发生」，YES=坏事复现，误报为「方向全符合预期」（原日志 anchor-replay-results-ds.txt / anchor-replay-raw-ds.txt 保留，判定作废）。v2 统一题「是否满足通过条件？」，异体 DS Flash 判定——**但 v2 判分脚本把正文与推理拼接后取第一个非行首锚定的 VERDICT 匹配**：D5 推理末尾实为 NO，却命中更早的模板字「VERDICT: YES 或 NO」→ 假阳性（anchor-replay-raw-v2.txt:36–45 实证）；复核所称「D5 实为 NO」同样不可采信（推理词不是判词，旧日志正文边界已失）。**原「坏 4NO/1YES、好 3/3、D5 通过」计数一律撤回，不改成另一个计数**；原日志保留供审计。判分器已修（候选产出/判定分离、只认最终答复完整结构、行首锚定、模板引用/矛盾/占位/截断/仅推理一律不可判不出 PASS，离线合成自测 9/9 全绿 reviews/anchor-replay-v2-selftest.log）；本轮不发模型请求，**重放未重跑，锚点门判定为「缺有效判据」**。
+3. **锚点重放 v2：判分无效，计数全部撤回（判据极性已纠正但判分器不可采信）**。v1 判据极性错误——坏例问「同类错误是否仍会发生」，YES=坏事复现，误报为「方向全符合预期」（原日志 anchor-replay-results-ds.txt / anchor-replay-raw-ds.txt 保留，判定作废）。v2 统一题「是否满足通过条件？」，异体 DS Flash 判定——**但 v2 判分脚本把正文与推理拼接后取第一个非行首锚定的 VERDICT 匹配**：D5 推理末尾实为 NO，却命中更早的模板字「VERDICT: YES 或 NO」→ 假阳性（anchor-replay-raw-v2.txt:36–45 实证）；复核所称「D5 实为 NO」同样不可采信（推理词不是判词，旧日志正文边界已失）。**原「坏 4NO/1YES、好 3/3、D5 通过」计数一律撤回，不改成另一个计数**；原日志保留供审计。v2 判分器已被 delta5 复核独立实证仍不可信（「示例声明+围栏内四字段」判成 YES、未知 finish 不触发截断），v2 修复一并作废。v3 两阶段判分器重做（候选生成/评判分离、sha256 绑定已存候选、严格四行契约、示例/围栏/散文/重复/占位/截断/未知终态/哈希不符一律不可判不出 PASS、不靠关键词黑名单），离线合成自测 13/13 全绿（reviews/anchor-replay-v3-selftest.log）；**真跑未执行**，锚点门判定为「缺有效判据」。
+
+## delta 5 处置（方案 A 离线施工，2026-12-04；搭档 16:17「同意重做一次有上限的验收，不授权发布」）
+
+按 `reviews/2114-author-authorized-validation-plan.md` 离线施工，全程零模型请求：
+- **发现 7（判分信任边界）**：v3 两阶段判分器（工作区 anchor-replay-v3.mjs）——阶段 1 生成候选落盘 anchor-candidates-v3.jsonl（sha256 绑定、问法不含预期判词），阶段 2 另起请求评判已存候选（不得同请求自演自判）；严格四行契约（CANDIDATE_HASH 哈希绑定 + VERDICT/RULE/REASON 唯一完整），示例/围栏/散文/重复字段/占位/截断/未知终态/哈希不符一律 UNJUDGEABLE 不翻成 NO/PASS。离线自测 13/13 绿（reviews/anchor-replay-v3-selftest.log），固化 delta5 三红（围栏示例/声明示例/未知 finish）+ 原防线 + 哈希绑定 + 正例区分。
+- **发现 8 残余收口**：归属 matcher v2（否定语境/错会话/本对话自指/假状态字段/缺分组/缺 active 拒，合法 caveat 不误伤）；答复全文落盘（len 标注、不截断）+ 调用明细（名称+入参）+ 机械重读（findPrRegistrationCandidates 同仓储口径）全部断言前落盘；status 断言移到日志后。离线反例 17/17 绿（tests/capability-offline/ownership-evidence.test.ts，reviews/ownership-evidence-offline-v2.log）。语义残余（隐喻否定等）注明独立判读，不拿关键词代替。
+- **发现 10 收口**：健康答复机械证据 helper（66.8 在场、D2 数值全真零、缺采样措辞、缺采样日不带数值——「今天=60.1」反例拒），伪零/多日期/缺要素负对照离线固化；capability 健康用例机械读取 readRhiScoreHistory 按日断言与模型表述分别留证。等待边界对称化（POLL_MS=30s 两侧同协议，OFF 侧整窗零行、ON 侧完成信号提前返回，reviews/rhi-fixture-isolation-v2.log 5/5）。
+- **发现 9 收口**：原验收评论 #issuecomment-7403270298 已第三次原地更正（回读 id=7403270298、updated 2026-12-04T08:31:40Z、顶部更正文字在）——显式撤销「D5 通过/坏 4/5/好 3/3」，判分无效以新处置为准。真跑清单冻结稿 reviews/2114-validation-manifest.md（组件哈希、三阶段命令与门槛、60 分钟硬上限、安全退出、脱敏落点）。**落点检查发现**：golden runner appendResult 经 gitCommonDir 推导主仓根并 fail-fast（golden.runner.ts:125–137）——实跑会写主仓 data/metrics/golden-results.jsonl（gitignored、lint-intent 证据源，设计如此但非隔离路径），已报大獭裁决；capability 三场景与锚点重放证据只写对话工作区。
 
 ## 补正记录（2026-12-04，按大獭 dispatch「补正真实验收证据」）
 

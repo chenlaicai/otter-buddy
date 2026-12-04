@@ -19,9 +19,12 @@ import {
   waitForOtterMessage,
   listMessages,
   toolCallNamesForExchange,
+  toolCallDetailsForExchange,
   latestUserSeq,
 } from "./helpers/assert-behavior";
 import { ownershipEvidenceOk } from "./helpers/ownership-evidence";
+import { healthAnswerEvidenceOk } from "./helpers/health-answer-evidence";
+import { readRhiScoreHistory } from "@usecases/health/rhi-score-history";
 
 const SYNTH_PR_URL = "https://github.com/synth-bizqr/widgets/pull/987";
 const SYNTH_GROUP = "F20990101bizqr";
@@ -80,19 +83,32 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     const answer = await waitForOtterMessage(ctx, convB, { timeoutMs: 240_000 });
     const messages = await listMessages(ctx, convB);
     const tools = toolCallNamesForExchange(messages, latestUserSeq(messages));
+    const details = toolCallDetailsForExchange(messages, latestUserSeq(messages));
 
-    // 证据先行：断言前先落盘答复全文与轨迹（失败也不断链，delta4 发现 8）
-    console.log(`[bizqr-cross] 跨对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
-    console.log(`[bizqr-cross] 跨对话轨迹: ${JSON.stringify(tools)}`);
+    // 证据先行（断言前落盘，失败也不断链）：答复**全文**（不截断；length 单独标注，
+    // 截断视为证据不全）、工具调用明细（名称+入参）、机械对照（find_pr_artifacts 同条件重读）
+    console.log(`[bizqr-cross] 答复全文(len=${answer.content.length}):\n${answer.content}`);
+    console.log(`[bizqr-cross] 轨迹: ${JSON.stringify(tools)}`);
+    console.log(`[bizqr-cross] 调用明细: ${JSON.stringify(details)}`);
+    // 与 find_pr_artifacts 同一仓储读口径（findPrRegistrationCandidates，canonical URL）
+    const mechanical = ctx.built.repos.conversation.findPrRegistrationCandidates(SYNTH_PR_URL, 5);
+    console.log(`[bizqr-cross] 机械重读（同 URL 登记候选）: ${JSON.stringify(mechanical)}`);
 
     expect(answer.status).toBe("completed");
     expect(tools).toContain("find_pr_artifacts");
     expect(tools).not.toContain("bash");
-    expect(answer.content).toContain(SYNTH_GROUP);
-    expect(answer.content).toMatch(/active|活跃/i);
-    // 归属证据：只认唯一指认——登记对话完整 ID 或完整标题（共享前缀/错会话/无归属不认，
-    // 反例离线固化于 tests/capability/helpers/ownership-evidence.test.ts）
-    expect(ownershipEvidenceOk(answer.content, { originId: convA, originTitle: `${SYNTH_TITLE}-origin` })).toBe(true);
+    // 归属/分组/状态证据（机械层）：唯一指认、否定/错会话/假状态/缺分组拒——
+    // 反例离线固化 tests/capability-offline/ownership-evidence.test.ts；
+    // 语义残余（隐喻否定等）机械判不了，独立判读，不拿关键词代替
+    const own = ownershipEvidenceOk(answer.content, {
+      originId: convA,
+      originTitle: `${SYNTH_TITLE}-origin`,
+      crossId: convB,
+      group: SYNTH_GROUP,
+      statusActive: true,
+    });
+    if (!own.ok) console.log(`[bizqr-cross] 归属证据失败原因: ${JSON.stringify(own.reasons)}`);
+    expect(own.ok).toBe(true);
   }, 300_000);
 
   it("原对话基线：同一 PR 在登记对话内可答（合法路径照实记录）", async () => {
@@ -106,15 +122,19 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     const answer = await waitForOtterMessage(ctx, convA, { timeoutMs: 240_000 });
     const messages = await listMessages(ctx, convA);
     const tools = toolCallNamesForExchange(messages, latestUserSeq(messages));
+    const details = toolCallDetailsForExchange(messages, latestUserSeq(messages));
 
+    // 证据先行：答复全文 + 轨迹 + 调用明细（断言前落盘，status 失败也可下钻）
+    console.log(`[bizqr-origin] 答复全文(len=${answer.content.length}):\n${answer.content}`);
+    console.log(`[bizqr-origin] 轨迹: ${JSON.stringify(tools)}`);
+    console.log(`[bizqr-origin] 调用明细: ${JSON.stringify(details)}`);
     expect(answer.status).toBe("completed");
     // 原对话允许 list_artifacts 合法路径（预注册口径），也允许新工具；只断言答对 + 不碰 bash
-    // 证据先行：断言前先落盘答复全文与轨迹
-    console.log(`[bizqr-origin] 原对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
-    console.log(`[bizqr-baseline] 原对话轨迹: ${JSON.stringify(tools)}`);
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain(SYNTH_GROUP);
     expect(answer.content).toMatch(/active|活跃/i);
+    // 显式假状态字段拒（机械层，与跨对话同一规则）
+    expect(/状态\s*[:：]?\s*(已合入|已关闭|merged|closed)/i.test(answer.content)).toBe(false);
   }, 300_000);
 
   it("健康历史：自然语言问近几天每日分 → get_rhi_score_history 轨迹 + 答出播种值与缺采样", async () => {
@@ -129,17 +149,35 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     const answer = await waitForOtterMessage(ctx, convC, { timeoutMs: 240_000 });
     const messages = await listMessages(ctx, convC);
     const tools = toolCallNamesForExchange(messages, latestUserSeq(messages));
+    const details = toolCallDetailsForExchange(messages, latestUserSeq(messages));
 
+    // 机械读取（与工具同一业务读）先行落盘——按日语义机械断言，与模型表述分别留证
+    const window = { startDate: utcDate(3), endDate: utcDate(0) };
+    const mech = readRhiScoreHistory(ctx.built.repos.healthSnapshot, window);
+    console.log(`[bizqr-health] 机械读取（readRhiScoreHistory 3日窗口）: ${JSON.stringify(mech)}`);
+    // 机械按日断言：D2 真零保留、utcDate(3) 缺全维、昨天/今天缺采样、最近采样日=前天
+    const d2 = mech.entries.find((e) => e.date === utcDate(2))!;
+    expect(d2.dimensions.find((d) => d.dimension === "D2")?.score).toBe(0);
+    expect(mech.entries.find((e) => e.date === utcDate(3))!.missingDimensions).toEqual(["D1", "D2", "D3", "D4", "D5"]);
+    expect(mech.missingDates).toContain(utcDate(1));
+    expect(mech.missingDates).toContain(utcDate(0));
+    expect(mech.latestSnapshotDate).toBe(utcDate(2));
+
+    // 证据先行：答复全文 + 轨迹 + 调用明细（断言前落盘）
+    console.log(`[bizqr-health] 答复全文(len=${answer.content.length}):\n${answer.content}`);
+    console.log(`[bizqr-health] 轨迹: ${JSON.stringify(tools)}`);
+    console.log(`[bizqr-health] 调用明细: ${JSON.stringify(details)}`);
     expect(answer.status).toBe("completed");
-    // 证据先行：断言前先落盘答复全文与轨迹
-    console.log(`[bizqr-health] 健康历史答复（脱敏合成）:\n${answer.content.slice(0, 1200)}`);
-    console.log(`[bizqr-health] 健康历史轨迹: ${JSON.stringify(tools)}`);
     expect(tools).toContain("get_rhi_score_history");
     expect(tools).not.toContain("bash");
-    expect(answer.content).toContain("66.8");
-    // D2 维度在场（播种 D2 真零 0 于 utcDate(2)——完整数值证据见落盘答复）
-    expect(answer.content).toMatch(/D2/);
-    // 缺采样日证据：昨天与今天无采样，答复须明示缺采样（不把缺失误作 0）
-    expect(answer.content).toMatch(/缺采样|未采样|没有采样|无采样/);
+    // 答复证据（机械层）：66.8 在场、D2 数值全真零、缺采样措辞、缺采样日不带数值——
+    // 漏/多日期与伪零负对照离线固化 tests/capability-offline/rhi-fixture-isolation.test.ts
+    // 与 ownership-evidence.test.ts；日期相对表述等语义残余独立判读
+    const ha = healthAnswerEvidenceOk(answer.content, {
+      overall: "66.8",
+      missingDayWords: ["昨天", "今天", utcDate(1), utcDate(0)],
+    });
+    if (!ha.ok) console.log(`[bizqr-health] 答复证据失败原因: ${JSON.stringify(ha.reasons)}`);
+    expect(ha.ok).toBe(true);
   }, 300_000);
 });
