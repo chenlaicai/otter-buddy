@@ -34,7 +34,7 @@ function bigText(totalChars = 5_000) {
 
 /** 期望的收缩产物（与实现同模板；模板稳定性由「幂等」用例交叉验证） */
 function projectedOf(original: string) {
-  return `${original.slice(0, KEEP_HEAD_CHARS)}…\n\n[工具返回值已投影：原 ${original.length} 字符。历史层收缩仅保留开头；完整原文在 session 历史 jsonl，可按本条 toolCallId 检索回读，或重新执行原工具获取]`;
+  return `${original.slice(0, KEEP_HEAD_CHARS)}…\n\n[工具返回值已投影：原 ${original.length} 字符。历史层收缩仅保留开头；完整原文留存在本会话历史记录中（未随本轮发送）]`;
 }
 
 describe("externalizeHistoricalToolResults", () => {
@@ -54,7 +54,7 @@ describe("externalizeHistoricalToolResults", () => {
     expect(projected.content[0].text).toContain("HEAD-MARKER 开头内容");
     expect(projected.content[0].text).not.toContain("TAIL-MARKER");
     expect(projected.content[0].text).toContain("原 5000 字符");
-    expect(projected.content[0].text).toContain("toolCallId");
+    expect(projected.content[0].text).toContain("未随本轮发送");
     // 消息其余元数据不动
     expect(projected.toolCallId).toBe("tc-1");
     expect(projected.isError).toBe(false);

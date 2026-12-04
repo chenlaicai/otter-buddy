@@ -8,14 +8,14 @@
  * 设计（对齐 image-externalizer 的投影语义，取舍见特性文档）：
  * - 当前 turn 的 toolResult 原样保留（invoke 内多步工具链中模型还要回看刚拿到的结果）
  * - 上一 turn 及更早、超过 PROJECT_MIN_CHARS 的文本块投影为「头 400 字符 + 收缩标记」
- * - 存储不动：session jsonl 原文保留（回读按 toolCallId 检索），只有发给 LLM 的消息数组被投影
+ * - 存储不动：会话历史记录原文保留，只有发给 LLM 的消息数组被投影
  * - 纯函数无状态、每次请求实时计算；投影产物 < 门槛，天然幂等；zero-copy 快路径
  *
  * 收缩标记模板（稳定不变，幂等与前缀缓存稳定性依赖它）：
  *   `{头 400 字符}…\n\n[工具返回值已投影：原 {N} 字符。…]`
  */
 
-import { findTurnBoundary } from "./image-externalizer";
+import { toIsHistorical, type HistoryBoundary } from "./image-externalizer";
 
 /** 投影门槛：≤此值的文本块不动（短结果信息密度高、体积无害，投影反而丢信息加标记） */
 export const PROJECT_MIN_CHARS = 1_000;
@@ -25,7 +25,7 @@ export const KEEP_HEAD_CHARS = 400;
 
 /** 构造收缩标记（模板稳定不变） */
 function buildMarker(originalChars: number): string {
-  return `[工具返回值已投影：原 ${originalChars} 字符。历史层收缩仅保留开头；完整原文在 session 历史 jsonl，可按本条 toolCallId 检索回读，或重新执行原工具获取]`;
+  return `[工具返回值已投影：原 ${originalChars} 字符。历史层收缩仅保留开头；完整原文留存在本会话历史记录中（未随本轮发送）]`;
 }
 
 /**
@@ -33,28 +33,29 @@ function buildMarker(originalChars: number): string {
  * 「头 KEEP_HEAD_CHARS 字符 + … + 收缩标记」；其余（当前 turn、小文本、非 text 块、
  * 非 toolResult 消息）原样不动。
  *
- * Turn 边界语义与 externalizeHistoricalImages 完全一致（复用 findTurnBoundary）：
+ * Turn 边界语义与 externalizeHistoricalImages 完全一致（缺省复用 findTurnBoundary）：
  * 以最后一条「非 assistant/toolResult」的消息（user / compactionSummary 等）为界，
  * 该位置及之后视为当前 turn；无边界消息 = 全部保守保留。
  *
  * @param messages 发给 LLM 的消息数组
+ * @param boundary 历史判定：数字索引（idx < boundary 投影）或逐消息判定函数；缺省用 findTurnBoundary（旧链语义）
  * @returns 新数组；无可投影内容时原样返回（zero-copy）
  */
-export function externalizeHistoricalToolResults(messages: any[]): any[] {
+export function externalizeHistoricalToolResults(messages: any[], boundary?: HistoryBoundary): any[] {
   if (messages.length === 0) return messages;
-  const boundary = findTurnBoundary(messages);
+  const isHist = toIsHistorical(messages, boundary);
   let changed = false;
   const result = messages.map((msg, idx) => {
-    const projected = projectMessage(msg, idx, boundary);
+    if (!isHist(msg, idx)) return msg;
+    const projected = projectMessage(msg);
     if (projected !== msg) changed = true;
     return projected;
   });
   return changed ? result : messages;
 }
 
-/** 投影单条消息：历史区 toolResult 的超大 text 块收缩；其余原样 */
-function projectMessage(msg: any, idx: number, boundary: number): any {
-  if (idx >= boundary) return msg;
+/** 投影单条消息：历史区 toolResult 的超大 text 块收缩；其余原样（历史判定由外层完成） */
+function projectMessage(msg: any): any {
   if (msg?.role !== "toolResult" || !Array.isArray(msg.content)) return msg;
   if (!msg.content.some((c: any) => isProjectableText(c))) return msg;
   return {
