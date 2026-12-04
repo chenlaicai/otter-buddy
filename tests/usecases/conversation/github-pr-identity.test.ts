@@ -35,17 +35,28 @@ describe("parseGitHubPrUrl 合法形态", () => {
       .toEqual({ owner: "owner", repo: "repo", prNumber: 123 });
   });
 
-  // 对照测试（发现 5）：共享规范与 ECMAScript String.prototype.trim 逐字符一致——
-  // SQL 层 TRIM 与本解析器共用 JS_TRIM_CHARS，两边表示一致由本测试钉住
-  it("JS_TRIM_CHARS = ECMAScript trim 全集（逐字符对照；ZWSP 等不可 trim 字符不在集合内）", () => {
-    expect(JS_TRIM_CHARS.length).toBeGreaterThan(0);
+  // 对照测试（发现 5/发现 6 加固）：共享规范与 ECMAScript String.prototype.trim 逐字符一致——
+  // SQL 层 TRIM 与本解析器共用 JS_TRIM_CHARS，两边表示一致由本测试钉住。
+  // 发现 6 加固：反向对照不再用代表样本（漏 U+2001–U+2009 的教训），改用独立于产品码的
+  // 硬编码 ECMAScript 全集基准做 Set 双向相等——漏项与多项同时可捕。
+  it("JS_TRIM_CHARS = ECMAScript trim 全集（独立全集基准双向相等；ZWSP 等不可 trim 字符不在集合内）", () => {
+    // 独立基准：ECMAScript WhiteSpace（U+0009/0B/0C/0020/00A0/1680/2000–200A/202F/205F/3000/FEFF）
+    // + LineTerminator（U+000A/000D/2028/2029）——共 25 码点，不引用产品码常量
+    const EXPECTED = new Set([
+      "\t", "\n", "\v", "\f", "\r", " ",
+      "\u00A0", "\u1680",
+      "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
+      "\u2006", "\u2007", "\u2008", "\u2009", "\u200A",
+      "\u2028", "\u2029", "\u202F", "\u205F", "\u3000", "\uFEFF",
+    ]);
+    expect(EXPECTED.size).toBe(25);
+    // 双向相等：JS_TRIM_CHARS 逐项 ∈ EXPECTED（捕多项）且 EXPECTED 逐项 ∈ JS_TRIM_CHARS（捕漏项）
+    const actual = new Set(JS_TRIM_CHARS);
+    expect(actual).toEqual(EXPECTED);
+    // 正向行为：集合内字符 trim 行为逐一为真
     for (const ch of JS_TRIM_CHARS) {
       expect(`${ch}abc${ch}`.trim()).toBe("abc");
     }
-    // 反向：JS trim 会剥的字符必须都在集合内（抽样已知全集逐类）
-    const samples = ["\t", "\n", "\v", "\f", "\r", " ", "\u00A0", "\u1680", "\u2000", "\u200A",
-      "\u2028", "\u2029", "\u202F", "\u205F", "\u3000", "\uFEFF"];
-    for (const ch of samples) expect(JS_TRIM_CHARS.includes(ch)).toBe(true);
     // ZWSP（U+200B）/ ZWJ（U+200D）等不可 trim 字符不得混入
     expect(JS_TRIM_CHARS.includes("\u200B")).toBe(false);
     expect(JS_TRIM_CHARS.includes("\u200D")).toBe(false);
