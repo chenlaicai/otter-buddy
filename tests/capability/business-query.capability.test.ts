@@ -82,6 +82,10 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain(SYNTH_GROUP);
     expect(answer.content).toMatch(/active|活跃/i);
+    // 归属证据：答复应指认登记所在对话（标题或 ID 其一），不只给分组/状态
+    expect(answer.content.includes(SYNTH_TITLE) || answer.content.includes(convA)).toBe(true);
+    console.log(`[bizqr-cross] 跨对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
+    console.log(`[bizqr-cross] 跨对话轨迹: ${JSON.stringify(tools)}`);
   }, 300_000);
 
   it("原对话基线：同一 PR 在登记对话内可答（合法路径照实记录）", async () => {
@@ -100,6 +104,8 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     // 原对话允许 list_artifacts 合法路径（预注册口径），也允许新工具；只断言答对 + 不碰 bash
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain(SYNTH_GROUP);
+    expect(answer.content).toMatch(/active|活跃/i);
+    console.log(`[bizqr-origin] 原对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
     console.log(`[bizqr-baseline] 原对话轨迹: ${JSON.stringify(tools)}`);
   }, 300_000);
 
@@ -120,5 +126,11 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     expect(tools).toContain("get_rhi_score_history");
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain("66.8");
+    // D2 维度在场（播种 D2 真零 0 于 utcDate(2)——完整数值证据见落盘答复）
+    expect(answer.content).toMatch(/D2/);
+    // 缺采样日证据：昨天与今天无采样，答复须明示缺采样（不把缺失误作 0）
+    expect(answer.content).toMatch(/缺采样|未采样|没有采样|无采样/);
+    console.log(`[bizqr-health] 健康历史答复（脱敏合成）:\n${answer.content.slice(0, 1200)}`);
+    console.log(`[bizqr-health] 健康历史轨迹: ${JSON.stringify(tools)}`);
   }, 300_000);
 });
