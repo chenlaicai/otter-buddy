@@ -15,6 +15,7 @@ import type Database from "better-sqlite3";
 import { createTestDb } from "../../helpers/db";
 import { SqliteConversationRepository } from "@frameworks/db/conversation/sqlite-conversation-repository";
 import { ManageKeyInfo, PR_ARTIFACT_MATCH_LIMIT } from "@usecases/conversation/manage-key-info";
+import { JS_TRIM_CHARS } from "@usecases/conversation/github-pr-identity";
 import type { MemoryIndexGateway } from "@usecases/conversation/memory-index-gateway";
 import type { LinkedResource } from "@entities/conversation/conversation";
 
@@ -269,6 +270,87 @@ describe("findPrArtifacts：身份归并与来源白名单（真 sqlite）", () 
       await linkResourceAt(repo, CONV_A, { id: "pr-a", resourceType: "pr", url: "https://github.com/acme/widgets/pull/42", groupId: GROUP_1 });
 
       await expect(uc.updateResourceStatus("pr-a", CONV_B, "archived")).rejects.toThrow(/not found/i);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+// 发现 5 回归组（delta 复核新增发现）：独立 describe 避免原组超 max-lines-per-function
+describe("findPrArtifacts：发现 5 边界（trim 全集 + NUL 守卫，真 sqlite）", () => {
+  // 发现 5 回归：SQL 读时规范化与 JS String.prototype.trim 同一字符集（共享 JS_TRIM_CHARS）——
+  // NBSP/VT/FF/BOM/U+2028 等非 ASCII 空白首尾的存量登记不得被 SQL 层漏掉（窄场景假空）
+  it("ECMAScript trim 全集逐类空白两端匹配（非 ASCII 空白不静默漏）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      const classes = ["\u00A0", "\u000B", "\u000C", "\uFEFF", "\u2028", "\u3000"];
+      for (let i = 0; i < classes.length; i++) {
+        await linkResourceAt(repo, CONV_A, { id: `pr-wsc-${i}`, resourceType: "pr", url: classes[i] + "https://github.com/acme/widgets/pull/42" + classes[i] });
+      }
+      // 混合空白
+      await linkResourceAt(repo, CONV_A, { id: "pr-wsc-mix", resourceType: "pr", url: " \u00A0\thttps://github.com/acme/widgets/pull/42\u2028\uFEFF\n" });
+
+      const result = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+
+      expect(result.matches.map((m) => m.id).sort()).toEqual(
+        [...classes.map((_, i) => `pr-wsc-${i}`), "pr-wsc-mix"].sort(),
+      );
+      expect(result.truncated).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("仓储层全覆盖：JS_TRIM_CHARS 逐字符前缀的存量登记全部出候选（不被 SQL 层漏掉）", async () => {
+    const { db, repo } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      const chars = [...JS_TRIM_CHARS];
+      for (let i = 0; i < chars.length; i++) {
+        await linkResourceAt(repo, CONV_A, { id: `pr-full-${i}`, resourceType: "pr", url: chars[i] + "https://github.com/acme/widgets/pull/42" });
+      }
+
+      const candidates = await repo.findPrRegistrationCandidates("https://github.com/acme/widgets/pull/42", chars.length + 5);
+
+      expect(candidates.map((r) => r.id).sort()).toEqual(chars.map((_, i) => `pr-full-${i}`).sort());
+    } finally {
+      db.close();
+    }
+  });
+
+  it("ZWSP（U+200B，不可 trim）前缀不是身份——两边一致拒绝（坏值不误入）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      await linkResourceAt(repo, CONV_A, { id: "pr-zwsp", resourceType: "pr", url: "\u200Bhttps://github.com/acme/widgets/pull/42" });
+      await linkResourceAt(repo, CONV_A, { id: "pr-real-z", resourceType: "pr", url: "https://github.com/acme/widgets/pull/42" });
+
+      const result = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+
+      expect(result.matches.map((m) => m.id)).toEqual(["pr-real-z"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  // 发现 5 NUL 负向：SQLite LIKE/GLOB 对嵌入式 NUL 有前缀误命中怪癖——
+  // 'canonical\0garbage' 结构坏值会在 SQL 层命中 base 模式，若不在限量前排除会挤掉真登记
+  it("NUL 结构坏值挤不掉真登记（假空回归变体）：SQL 限量前排除含 NUL 的伪候选", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      seedConversation(db, CONV_A);
+      // NUL 结构坏值（created_at 早）——LIKE/GLOB 前缀怪癖会误命中 base 模式
+      for (let i = 0; i < PR_ARTIFACT_MATCH_LIMIT + 2; i++) {
+        await linkResourceAt(repo, CONV_A, { resourceType: "pr", url: "https://github.com/acme/widgets/pull/42\0garbage", createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString() });
+      }
+      // 真登记排在最后
+      await linkResourceAt(repo, CONV_A, { id: "pr-real", resourceType: "pr", url: "https://github.com/acme/widgets/pull/42", createdAt: new Date(Date.UTC(2026, 11, 1)).toISOString() });
+
+      const result = await uc.findPrArtifacts("https://github.com/acme/widgets/pull/42");
+
+      expect(result.matches.map((m) => m.id)).toEqual(["pr-real"]);
+      expect(result.truncated).toBe(false);
     } finally {
       db.close();
     }

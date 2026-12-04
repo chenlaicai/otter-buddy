@@ -103,3 +103,11 @@ PR #2114 首轮对抗审视（review `PRR_kwDOTRRoSs8AAAABb_LGyg`，基于 head 
 4. **建议｜latestSnapshotDate 自相矛盾——接受，修复更好。** 旧实现取「窗口内最后一行日期」，未知指标键（实验性行）所在日会被记为最近采样日，与 entries/missingDates 口径矛盾。修复：只认有已知健康分（overall/D1…D5）的日子。面板对照：面板 score 端点（`rhi-controller.ts`）同样取最后一行日期——正常生产采样全为已知键时两路一致（一致性测试用生产形态 replaceForDate 播种对照通过）；存在未知键时面板旧口径会取未知键所在日，旧 HTTP 契约不在本方案范围、不悄改，分歧记录于此。红→绿：「unknown 键落在窗口最后一行/全窗仅未知键」用例先红后绿。
 
 **复验**：全量 vitest 567 文件 7365 用例全绿；build exit 0；lint:intent 1/1；date-bombs 守卫 9 条（≤基线 14）= base 持平；红绿日志存对话工作区（`reviews/red-finding1-4.log` / `reviews/green-finding1-4.log`）。main 无新提交（`git merge-base --is-ancestor origin/main HEAD` 成立），无需 rebase。
+
+## delta 复核处置（发现 5，2026-12-04）
+
+delta 复核（review `PRR_kwDOTRRoSs8AAAABcHHKkw`，基于 head `631e1b77e`）确认发现 1/3/4 闭环，新增建议发现 5，作者处置（接受，修复更好）：
+
+5. **建议｜SQL TRIM 字符集 ⊂ JS trim——接受，修复更好。** 旧修复的 `TRIM(url, ' \t\n\r')` 只覆盖 ASCII 空白，JS `String.prototype.trim()` 全集还含 NBSP/VT/FF/BOM/U+2028/U+2029/U+1680/U+2000–U+200A/U+202F/U+205F/U+3000——非 ASCII 空白首尾的存量登记 JS 可识别但 SQL 漏查（窄场景假空），且 JS 核验在 SQL 之后运行兜不住。修复：**共享一份规范**——`JS_TRIM_CHARS`（ECMAScript WhiteSpace + LineTerminator 全集）定义在 `github-pr-identity.ts`（读契约的家），仓储层 `TRIM(url, ?)` 绑定同一集合；`github-pr-identity.test.ts` 逐字符对照测试钉住两边表示一致（含 ZWSP U+200B 不可 trim 反向钉住）。
+   **NUL 对照核实**：better-sqlite3 `:memory:` 探针实测——SQLite LIKE 与 GLOB 对嵌入式 NUL 均有「前缀误命中」怪癖（`'canonical\0garbage'` 命中 base 模式、`'canonical?\0x'` 反而不命中通配区）。结构坏值确实会在 LIMIT 前被纳入候选挤占真登记。处置双闸：SQL 层 `INSTR(trimmed, char(0)) = 0` 限量前排除 + 读契约 `parseGitHubPrUrl` 整串拒绝 NUL（query/fragment 内含 NUL 的旧接受口径同步收紧，身份定义显式化）——两边一致，不重新引入错误候选挤占。
+   红→绿：6 断言先红（逐类空白/仓储全覆盖/NUL 挤占 3 集成断言 + JS_TRIM_CHARS 缺导出/query-NUL/fragment-NUL 3 解析断言），修复后 60/60 绿（日志：对话工作区 reviews/red-finding5.log / green-finding5.log）。复验：全量 567 文件 7375 用例绿、build exit 0、lint:intent 1/1、date-bombs 9 条 = base 持平。发现 1/3/4 未回归（同批测试内含其回归断言）。发现 2（真模型验收）仍挂起——12/04 08:47 授权测试路由（config.test.local.yaml mimo-v2.6-flash）最小探测仍 429，本轮未重复打端点。
