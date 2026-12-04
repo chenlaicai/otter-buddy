@@ -1,9 +1,9 @@
 ---
-id: F20261203duhri
+id: F20261204duhri
 title: 恢复健康面板对 Durable 会话的用量采集
 summary: 现有 RHI 重扫读取普通 Durable 会话的实际逐模型用量和工具调用，同时保留旧 JSONL 历史。
 change_type: bugfix
-created_at: 2026-12-03
+created_at: 2026-12-04
 created_in_conversation: cf698fdc-2cfd-46d1-9afa-d6631e8cef31
 modules: [health, session]
 intent:
