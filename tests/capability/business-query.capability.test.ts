@@ -21,6 +21,7 @@ import {
   toolCallNamesForExchange,
   latestUserSeq,
 } from "./helpers/assert-behavior";
+import { ownershipEvidenceOk } from "./helpers/ownership-evidence";
 
 const SYNTH_PR_URL = "https://github.com/synth-bizqr/widgets/pull/987";
 const SYNTH_GROUP = "F20990101bizqr";
@@ -35,7 +36,10 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
   let convA: string; // PR 登记所在对话
 
   beforeAll(async () => {
-    ctx = await bootCapabilityApp();
+    // 本用例 opt-in 关闭 RHI 巡检 worker（#2114 delta4 发现 10）：默认装配下
+    // patrolWorker 首轮 tick 的 rhi-scan 会向隔离库写入「今天」的 health_index 行，
+    // 污染「昨天/今天缺采样」断言（离线实证 tests/capability-offline/rhi-fixture-isolation.test.ts）。
+    ctx = await bootCapabilityApp({ startRhiWorker: false });
     if (!ctx.llmAvailable) return;
 
     convA = await createConversation(ctx, `${SYNTH_TITLE}-origin`);
@@ -77,15 +81,18 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     const messages = await listMessages(ctx, convB);
     const tools = toolCallNamesForExchange(messages, latestUserSeq(messages));
 
+    // 证据先行：断言前先落盘答复全文与轨迹（失败也不断链，delta4 发现 8）
+    console.log(`[bizqr-cross] 跨对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
+    console.log(`[bizqr-cross] 跨对话轨迹: ${JSON.stringify(tools)}`);
+
     expect(answer.status).toBe("completed");
     expect(tools).toContain("find_pr_artifacts");
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain(SYNTH_GROUP);
     expect(answer.content).toMatch(/active|活跃/i);
-    // 归属证据：答复应指认登记所在对话（标题或 ID 其一），不只给分组/状态
-    expect(answer.content.includes(SYNTH_TITLE) || answer.content.includes(convA)).toBe(true);
-    console.log(`[bizqr-cross] 跨对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
-    console.log(`[bizqr-cross] 跨对话轨迹: ${JSON.stringify(tools)}`);
+    // 归属证据：只认唯一指认——登记对话完整 ID 或完整标题（共享前缀/错会话/无归属不认，
+    // 反例离线固化于 tests/capability/helpers/ownership-evidence.test.ts）
+    expect(ownershipEvidenceOk(answer.content, { originId: convA, originTitle: `${SYNTH_TITLE}-origin` })).toBe(true);
   }, 300_000);
 
   it("原对话基线：同一 PR 在登记对话内可答（合法路径照实记录）", async () => {
@@ -102,11 +109,12 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
 
     expect(answer.status).toBe("completed");
     // 原对话允许 list_artifacts 合法路径（预注册口径），也允许新工具；只断言答对 + 不碰 bash
+    // 证据先行：断言前先落盘答复全文与轨迹
+    console.log(`[bizqr-origin] 原对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
+    console.log(`[bizqr-baseline] 原对话轨迹: ${JSON.stringify(tools)}`);
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain(SYNTH_GROUP);
     expect(answer.content).toMatch(/active|活跃/i);
-    console.log(`[bizqr-origin] 原对话答复（脱敏合成）:\n${answer.content.slice(0, 900)}`);
-    console.log(`[bizqr-baseline] 原对话轨迹: ${JSON.stringify(tools)}`);
   }, 300_000);
 
   it("健康历史：自然语言问近几天每日分 → get_rhi_score_history 轨迹 + 答出播种值与缺采样", async () => {
@@ -123,6 +131,9 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     const tools = toolCallNamesForExchange(messages, latestUserSeq(messages));
 
     expect(answer.status).toBe("completed");
+    // 证据先行：断言前先落盘答复全文与轨迹
+    console.log(`[bizqr-health] 健康历史答复（脱敏合成）:\n${answer.content.slice(0, 1200)}`);
+    console.log(`[bizqr-health] 健康历史轨迹: ${JSON.stringify(tools)}`);
     expect(tools).toContain("get_rhi_score_history");
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain("66.8");
@@ -130,7 +141,5 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     expect(answer.content).toMatch(/D2/);
     // 缺采样日证据：昨天与今天无采样，答复须明示缺采样（不把缺失误作 0）
     expect(answer.content).toMatch(/缺采样|未采样|没有采样|无采样/);
-    console.log(`[bizqr-health] 健康历史答复（脱敏合成）:\n${answer.content.slice(0, 1200)}`);
-    console.log(`[bizqr-health] 健康历史轨迹: ${JSON.stringify(tools)}`);
   }, 300_000);
 });
