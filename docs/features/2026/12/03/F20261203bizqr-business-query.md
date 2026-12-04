@@ -111,3 +111,11 @@ delta 复核（review `PRR_kwDOTRRoSs8AAAABcHHKkw`，基于 head `631e1b77e`）�
 5. **建议｜SQL TRIM 字符集 ⊂ JS trim——接受，修复更好。** 旧修复的 `TRIM(url, ' \t\n\r')` 只覆盖 ASCII 空白，JS `String.prototype.trim()` 全集还含 NBSP/VT/FF/BOM/U+2028/U+2029/U+1680/U+2000–U+200A/U+202F/U+205F/U+3000——非 ASCII 空白首尾的存量登记 JS 可识别但 SQL 漏查（窄场景假空），且 JS 核验在 SQL 之后运行兜不住。修复：**共享一份规范**——`JS_TRIM_CHARS`（ECMAScript WhiteSpace + LineTerminator 全集）定义在 `github-pr-identity.ts`（读契约的家），仓储层 `TRIM(url, ?)` 绑定同一集合；`github-pr-identity.test.ts` 逐字符对照测试钉住两边表示一致（含 ZWSP U+200B 不可 trim 反向钉住）。
    **NUL 对照核实**：better-sqlite3 `:memory:` 探针实测——SQLite LIKE 与 GLOB 对嵌入式 NUL 均有「前缀误命中」怪癖（`'canonical\0garbage'` 命中 base 模式、`'canonical?\0x'` 反而不命中通配区）。结构坏值确实会在 LIMIT 前被纳入候选挤占真登记。处置双闸：SQL 层 `INSTR(trimmed, char(0)) = 0` 限量前排除 + 读契约 `parseGitHubPrUrl` 整串拒绝 NUL（query/fragment 内含 NUL 的旧接受口径同步收紧，身份定义显式化）——两边一致，不重新引入错误候选挤占。
    红→绿：6 断言先红（逐类空白/仓储全覆盖/NUL 挤占 3 集成断言 + JS_TRIM_CHARS 缺导出/query-NUL/fragment-NUL 3 解析断言），修复后 60/60 绿（日志：对话工作区 reviews/red-finding5.log / green-finding5.log）。复验：全量 567 文件 7375 用例绿、build exit 0、lint:intent 1/1、date-bombs 9 条 = base 持平。发现 1/3/4 未回归（同批测试内含其回归断言）。发现 2（真模型验收）仍挂起——12/04 08:47 授权测试路由（config.test.local.yaml mimo-v2.6-flash）最小探测仍 429，本轮未重复打端点。
+
+## delta 2 复核处置（发现 6 + rebase，2026-12-04）
+
+delta 2 复核（review `PRR_kwDOTRRoSs8AAAABcHvycg`，基于 head `492a80096`）确认发现 5 代码闭环（独立取证：JS_TRIM_CHARS 实际 25 码点与 Node 原生 trim 逐字符双向一致——作者口头「24」系误称，代码无误项）与发现 1/3/4 未回归，新增建议发现 6，作者处置（接受，修复更好）：
+
+6. **建议｜回归测试反向保护缺口——接受，加固更好。** 旧反向对照用 16 个代表样本（漏 U+2001–U+2009），正向自举只能排除多余、证不了没有遗漏。加固：改用**独立于产品码的硬编码 ECMAScript 全集基准**（25 码点）做 Set 双向相等——漏项与多项同时可捕。变异实证：临时删除产品码 `\u2005` → 新断言精确红（1 failed/44 passed，日志 reviews/red-finding6-mutation.log）；恢复后 45/45 绿——缺项被真实拦住。产品码零改动。
+7. **rebase 到 #2111 后的 main**：CI「up-to-date」闸报 BEHIND（main 前进至 `6de38ed86`，#2111 Durable 回合用量落账，唯一路径交叉 pi-session-factory.ts）。已 rebase（无冲突），重验：全量 569 文件 7390 用例绿、build exit 0、lint:intent 1/1、date-bombs 11 条 = 新 base 持平（第 10/11 条分别来自 main 侧 #2110/#2111 自带测试改动，`git diff` 核实非本 PR 文件）。
+8. **发现 2（真模型验收）仍挂起**：12/04 10:43 按 dispatch 做一次最小探测（30s 超时、零重试、授权路由 config.test.local.yaml mimo-v2.6-flash）——仍 429 quota exhausted。停止，不新购/不换未授权凭据/不跑注定失败的整套请求。capability 冷启动/Golden Gate/锚点重放未跑不记通过。
