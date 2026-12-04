@@ -58,7 +58,7 @@ describe("resolveRhiHistoryWindow 窗口校验", () => {
     ["斜杠日期", "2026/01/01"],
     ["空串", ""],
   ])("非法日期拒绝：%s", (_label, bad) => {
-    expect(() => resolveRhiHistoryWindow(bad, "2026-12-03", new Date())).toThrow();
+    expect(() => resolveRhiHistoryWindow(bad, "2026-12-03", new Date())).toThrow(); // date-literal: fixture-relative
   });
 });
 
@@ -133,6 +133,25 @@ describe("readRhiScoreHistory 读取语义（真 sqlite）", () => {
     expect(r.entries[0]!.overall).toBeNull();
     expect(JSON.stringify(r)).not.toContain("999");
     expect(JSON.stringify(r)).not.toContain("experimental_key");
+  });
+
+  it("unknown 键落在窗口最后一行/全窗仅未知键：latestSnapshotDate 只认实际有已知健康分的日子", () => {
+    repo.createBatch([
+      hi("2026-11-20", "overall", 55),
+      hi("2026-11-23", "experimental_key", 1), // unknown-only 且更晚
+    ]);
+
+    const r = readRhiScoreHistory(repo, { startDate: "2026-11-20", endDate: "2026-11-24" });
+
+    // 最近有效采样日 = 有已知健康分的 11-20，不是 unknown 键所在的 11-23
+    expect(r.latestSnapshotDate).toBe("2026-11-20");
+    expect(r.missingDates).toContain("2026-11-23");
+    expect(r.entries.map((e) => e.date)).toEqual(["2026-11-20"]);
+
+    // 全窗仅未知键 → null
+    const r2 = readRhiScoreHistory(repo, { startDate: "2026-11-23", endDate: "2026-11-24" });
+    expect(r2.latestSnapshotDate).toBeNull();
+    expect(r2.entries).toEqual([]);
   });
 
   it("窗口内零采样：成功空结果（entries 空、全窗 missing、latestSnapshotDate null）", () => {

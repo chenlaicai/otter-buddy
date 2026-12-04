@@ -238,7 +238,8 @@ export class ManageKeyInfo {
       return stored !== null
         && stored.owner === identity.owner && stored.repo === identity.repo && stored.prNumber === identity.prNumber;
     });
-    // 候选顶到拉取上限 = 可能还有未取登记（预筛完备，核验只滤非身份行）——显式截断
+    // 候选顶到拉取上限 = 确还有未取登记（SQL 层身份条件完备——候选即精确身份行，见
+    // findPrRegistrationCandidates 契约），截断语义如实上报而非假空
     const truncated = candidates.length > PR_ARTIFACT_MATCH_LIMIT;
     const matches: PrArtifactMatch[] = verified.slice(0, PR_ARTIFACT_MATCH_LIMIT).map((r) => ({
       id: r.id, conversationId: r.conversationId, groupId: r.groupId, status: r.status, createdAt: r.createdAt, url: canonicalUrl,

@@ -66,11 +66,16 @@ export function getLinkedResourcesByGroup(db: Database.Database, conversationId:
 /**
  * PR 登记候选查询（F20261203bizqr find_pr_artifacts 的仓储预筛）。
  *
- * DB 侧按「完整身份 + 后缀边界」过滤，只取有序 limit 行——不把全库搬进 JS、
- * 也不先截断再查身份。LIKE 对 ASCII 大小写不敏感（SQLite 默认），天然覆盖
- * host/owner/repo 大小写变体；后缀只放行 尾斜杠/query/fragment 三种边界，
- * 子路径（/files 等）在 SQL 层就不出候选。JS 侧（ManageKeyInfo.findPrArtifacts）
- * 对候选再做精确身份核验（LIKE 大小写不敏感会放进 PULL 大写等非身份行）。
+ * 身份条件完整下沉到 SQL 层 ORDER BY/LIMIT 之前——候选即精确身份行，
+ * 不存在「先截断再查身份」的假空窗口（PULL 大写等脏候选挤掉真登记的教训）：
+ * - LOWER(TRIM(url, 空白字符集)) LIKE 锚定模式：结构（恰好四段/后缀边界）与
+ *   host/owner/repo 大小写不敏感由模式锚定保证；TRIM 与 JS 读契约（trim 后解析）
+ *   同一定义，纯首尾空白存量登记不静默漏；子路径（/files 等）锚定排除。
+ * - pull 段大小写敏感（GitHub 路径段大小写敏感，读契约要求精确小写 'pull'）：
+ *   LIKE 大小写不敏感会放进 /PULL/ 变体，故用 SUBSTR 在规范 URL 的固定偏移
+ *   （host/owner/repo 均为 ASCII，大小写折叠不改变长度，偏移不变）做精确比对。
+ * 两条件合起来与 parseGitHubPrUrl(trim(url)) === 查询身份严格等价；JS 侧
+ * （ManageKeyInfo.findPrArtifacts）的精确身份核验保留为冗余防线。
  *
  * 来源白名单：JOIN conversations 仅 kind='normal'（含已归档普通对话）。
  * 当前无 URL 专用索引——本查询借助 resource_type 索引扫候选 PR 行；以后若有实测慢查再评估索引。
@@ -79,11 +84,16 @@ export function findPrRegistrationCandidates(db: Database.Database, canonicalUrl
   const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
   const base = esc(canonicalUrl);
   const patterns = [base, `${base}/`, `${base}?%`, `${base}#%`, `${base}/?%`, `${base}/#%`];
-  const where = patterns.map(() => "lr.url LIKE ? ESCAPE '\\'").join(" OR ");
+  // JS trim 等价的读时规范化：首尾空格/制表/换行/回车
+  const trimExpr = "TRIM(lr.url, ' ' || char(9) || char(10) || char(13))";
+  const where = patterns.map(() => `LOWER(${trimExpr}) LIKE ? ESCAPE '\\'`).join(" OR ");
+  // '/pull/' 在规范 URL 中的固定偏移（SQLite SUBSTR 从 1 起计）——精确小写 pull 段核验
+  const pullPos = canonicalUrl.indexOf("/pull/") + 1;
   const rows = db.prepare(`
     SELECT lr.* FROM linked_resources lr
     JOIN conversations c ON c.id = lr.conversation_id AND c.kind = 'normal'
     WHERE lr.resource_type = 'pr' AND (${where})
+      AND SUBSTR(${trimExpr}, ${pullPos}, 6) = '/pull/'
     ORDER BY lr.created_at ASC, lr.id ASC
     LIMIT ?
   `).all(...patterns, limit) as LinkedResourceRow[];

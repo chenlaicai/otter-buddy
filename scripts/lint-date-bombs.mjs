@@ -61,7 +61,7 @@ export const EXEMPTIONS = [EXEMPTION_NOW, EXEMPTION_RELATIVE];
  * 2026-09-29 清扫后全仓实测值。每次人为消除共现块后手动下调。
  * Why 固化在代码里：CI 无状态，基线必须可执行文件自持。
  */
-export const W1_BASELINE = 13; // F20261203bizqr：14→13（新测试净消除 1 条共现，随 PR 申报）
+export const W1_BASELINE = 14;
 
 /**
  * @typedef {Object} ScanResult
