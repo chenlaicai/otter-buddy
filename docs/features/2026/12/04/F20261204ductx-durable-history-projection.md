@@ -1,11 +1,11 @@
 ---
-id: F20261203ductx
+id: F20261204ductx
 title: durable 发送前历史投影接线（图片外置 + 长文本工具结果收缩恢复）
 summary: pi-durable 迁移（F20261109pidrx）遗漏——F20260915iext / F20260922txre 的发送层历史投影（历史图片外置、历史长文本 toolResult 收缩）只挂在旧 coding-agent context hook（model-runtime-registry.ts:112），durable 的 GenerationTask.beforeRequest 只接了 kimi 净化，导致 11/09 起所有 durable 会话历史图片 base64 与超大 toolResult 每轮全量重发。本特性把两个既有纯函数接入 durable beforeRequest（净化后执行），不改存储、不接 thinking 剥离（provider 约束未核实，记录为残余）。
 change_type: bugfix
 tags: [durable, context-projection, migration-gap, token-cost]
 modules: [src/frameworks/agent/durable-session.ts, src/frameworks/agent/durable-history-projection.ts, src/frameworks/agent/image-externalizer.ts, src/frameworks/agent/toolresult-externalizer.ts, tests/frameworks/agent/durable-history-projection.test.ts, tests/interface-adapters/tool-helpers.test.ts]
-created_at: 2026-12-03
+created_at: 2026-12-04
 created_in_conversation: cf698fdc-2cfd-46d1-9afa-d6631e8cef31
 from: [F20261109pidrx, F20260915iext, F20260922txre]
 intent:
@@ -128,3 +128,11 @@ intent:
 | 当前归属证明版 | 0 | 11 | `/tmp/otter-2113-author-baselines.DqLwpv/current.log` |
 
 矩阵中「图片摘录安全降级断言」是本轮有意放宽的断言，不把该红计成旧实现丢当轮内容；多步与 ID 复用红则是旧实现真实错投影。
+
+## 12/04 叠加定稿与验证
+
+- 主线已依次合入面板读取与回合用量修复；本 PR 无冲突 rebase 到 `6de38ed863095289b2a33633efe22f8c5c5623de`。`range-diff afb1f0e9f..b11e77070 → 6de38ed86..b9b821cc1` 三个业务提交均等价，无额外冲突解法。
+- 合并后 `durable-session.ts` 同时保留用量测量的 `undefined` 初始语义和本 PR 的 run 归属证明；业务语义范围未变。
+- 叠加回归：15 文件 / 150 测试通过，覆盖本 PR 多步/steer/tool_search/ID 复用/重开、面板 Durable+JSONL 合并与失读保留、回合单写/异常不串账/部分已知+缺口、committed-yield；日志 `/tmp/otter-2113-author-baselines.DqLwpv/final-20261204-stacked.log`。
+- 定稿前构建与全量：build 通过；564 文件 / 7306 测试通过，日志分别为 `final-20261204-build.log` / `final-20261204-full.log`。
+- 文档随定稿日顺延为 `F20261204ductx`，仅改未合入文档路径、frontmatter `id/created_at` 与本验证记录。镜舟对 `b11e77070` 的通过回执属历史证据，新 head 仍须 delta 复核与 CI。
