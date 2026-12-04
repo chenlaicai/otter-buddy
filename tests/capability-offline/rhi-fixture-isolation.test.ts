@@ -67,9 +67,14 @@ async function buildIsolated(startRhiWorker: boolean): Promise<{ built: BuiltApp
   return { built, tmpDir };
 }
 
-/** 轮询今日 health_index 行：给巡检首轮 tick 留执行窗口（最长 maxMs），返回最终快照 */
-async function pollTodayRows(built: BuiltApp, maxMs: number) {
-  const deadline = Date.now() + maxMs;
+/**
+ * 等待边界对称（delta5 残余④）：两侧同一上限 POLL_MS、同一轮询协议。
+ * ON 侧的完成信号=「今日行出现」提前返回；OFF 侧用同一窗口证实「整窗零行」——
+ * 同一触发源（postListenInit 返回即首轮 tick 已触发）+ 同一时钟，不用猜测睡时。
+ */
+const POLL_MS = 30_000;
+async function pollTodayRows(built: BuiltApp) {
+  const deadline = Date.now() + POLL_MS;
   let rows = built.repos.healthSnapshot.findByDateRange(todayUtc(), todayUtc(), "health_index");
   while (rows.length === 0 && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1000));
@@ -92,14 +97,14 @@ describe("rhi 夹具污染路径动态对照（离线）", () => {
 
   it("默认装配（startRhiWorker 开）：postListenInit 后隔离库被写入今日 health_index 行", { timeout: 240_000 }, async () => {
     a = await buildIsolated(true);
-    const rows = await pollTodayRows(a.built, 60_000);
+    const rows = await pollTodayRows(a.built);
     console.log(`[rhi-iso] 默认装配今日行数=${rows.length} keys=${JSON.stringify(rows.map((r) => r.metric_key))}`);
     expect(rows.length).toBeGreaterThan(0);
   });
 
   it("startRhiWorker:false：同等等待窗口内无今日行（隔离生效）", { timeout: 240_000 }, async () => {
     b = await buildIsolated(false);
-    const rows = await pollTodayRows(b.built, 20_000);
+    const rows = await pollTodayRows(b.built);
     expect(rows.length).toBe(0);
   });
 });
