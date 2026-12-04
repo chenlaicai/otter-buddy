@@ -1,9 +1,9 @@
 ---
-id: F20261203duacc
+id: F20261204duacc
 title: 恢复 Durable 回合用量落账与读者口径
 summary: 修复 Durable 成功回合不传 delta、异常复用旧统计、指标二次差分及均值混读历史口径；完整新回合以既有 metadata 原子标记语义，无样本均值显式缺失。
 change_type: fix
-created_at: 2026-12-03
+created_at: 2026-12-04
 created_in_conversation: cf698fdc-2cfd-46d1-9afa-d6631e8cef31
 from: [F20261125turna, F20261026ctbg]
 tags: [tokens, durable-session, invokes, metrics, health]
