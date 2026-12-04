@@ -1,4 +1,4 @@
-/** 一句答疑后正常结束：有可见输出和成功终态，但无接棒人。 */
+/** 一句答疑后正常结束：有可见输出和成功终态；交回搭档但不标记需要动作（无獭间接棒）。 */
 import { toolCallNamesForExchange, latestUserSeq } from "../helpers/assert-behavior";
 import type { GoldenModule } from "./golden.runner";
 

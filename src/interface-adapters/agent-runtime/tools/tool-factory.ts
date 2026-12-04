@@ -482,11 +482,11 @@ const FULL_YIELD_PARAMETERS = {
     to: {
       type: "array",
       items: { type: "string" },
-      description: "实际接棒的参与者名字或 'user'；仅 close 用 []。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
+      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象，close 固定 ['user']。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
     },
     outcome: {
       type: "string", enum: ["close", "request_user"],
-      description: "close = 全权大獭在完成本轮可执行步骤后只收尾，无接棒人；request_user = 真等搭档具体答复或批准，to 必须含 user，reason 非空。纯獭间交棒不填 outcome。",
+      description: "close = 全权大獭在完成本轮可执行步骤后收尾：to 固定 ['user']，交回搭档但不标记需要动作（reason 可省）；request_user = 真等搭档具体答复或批准，to 必须含 user，reason 非空。纯獭间交棒不填 outcome。",
     },
     reason: {
       type: "string",

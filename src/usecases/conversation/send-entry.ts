@@ -411,7 +411,7 @@ export class SendEntry {
 
   async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<Entry> {
     const otter = await this.otterRepo.getById(input.otterId);
-    if (otter?.type !== "big") throw new DomainError("仅全权大獭可无接棒收尾；请交回召唤者或下一位。", "validation");
+    if (otter?.type !== "big") throw new DomainError("仅全权大獭可收尾；小獭请交回召唤者或下一位。", "validation");
     const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
     return (await this.commitSuccessfulEnd({ ...input, endEntry }, signal, isHostAborted)).invokeEndEntry;
   }
