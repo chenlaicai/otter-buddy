@@ -14,6 +14,7 @@
 /* eslint-disable max-lines -- 护栏 +11 行（steerSession 方法 + activeSessions steer 字段）；拆工厂会切断 session 生命周期与 steer/abort 的闭包内聚 */
 
 import type { YieldCommitted } from "@usecases/ports/yield-routing";
+import { durableSessionDir } from "./durable-session-path";
 import fs from 'fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -477,7 +478,7 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   private durableFile(otterId: string, externalProfile?: 'restricted', conversationId?: string): string {
-    const base = this.cfg.sessionDir.replace(/([\\/])sessions[\\/]?$/, "$1durable-sessions");
+    const base = durableSessionDir(this.cfg.sessionDir);
     if (externalProfile !== 'restricted') return path.join(base, `${otterId}.sqlite`);
     // 受限外部持久历史按 Otter Conversation 隔离，绝不打开普通 Web/其他外部会话的 transcript。
     if (!conversationId || !/^[A-Za-z0-9_-]+$/.test(conversationId) || !/^[A-Za-z0-9_-]+$/.test(otterId)) {

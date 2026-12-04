@@ -6,20 +6,65 @@
  * embedding worker 用立即报错的 stub（验证降级不炸启动）；
  * 全部路径指向临时目录，syncAuth=false 隔离全局副作用。
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ModelEfficiencyReport } from "@usecases/health/model-efficiency-report";
 import { buildApp, type BuiltApp } from "../../src/app";
 import { loadConfig, resetConfigForTests } from "../../src/frameworks/config";
 import { initFauxModels } from "../../src/frameworks/llm/models-factory";
 import { createCapturingLogger, type CapturedLogs } from "../helpers/logger";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID, type EntryRecord, type StorageWrite } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { withIdentity } from "../helpers/with-identity";
 
 /** 立即上报 load error 的 stub embedding worker（CJS：tmp 目录无 package.json type:module） */
 const STUB_WORKER = `
 process.send({ type: "error", error: "test stub worker", id: -1 });
 `;
+
+const usage = { input: 10, output: 2, cacheRead: 30, cacheWrite: 4, totalTokens: 46,
+  cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 } };
+const baseModel = fauxAssistantMessage("synthetic only");
+const assistant = (provider: string, iso: string, error = false) => ({
+  ...baseModel, provider, model: "same-model", usage, timestamp: Date.parse(iso),
+  stopReason: error ? "error" as const : "toolUse" as const,
+  content: error ? [] : [fauxToolCall("synthetic-tool", {})],
+});
+
+async function seedDurableUsage(file: string) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const storage = await openNodeSqliteStorage(file);
+  const root = ROOT_CONVERSATION_ID;
+  const history = async (kind: string, message?: ReturnType<typeof assistant>): Promise<StorageWrite> => {
+    const id = await storage.mintId<EntryRecord["id"]>();
+    return { type: "entry", value: { id, conversationId: root, kind, ...(message ? { model: [message] } : { head: id }) } };
+  };
+  try {
+    // Non-model entries force the scan across a page while retaining equal-timestamp calls.
+    const first = await history("pi.assistant", assistant("provider-a", "2026-11-09T15:59:00Z"));
+    const filler: StorageWrite[] = [];
+    for (let i = 0; i < 505; i++) {
+      const id = await storage.mintId<EntryRecord["id"]>();
+      filler.push({ type: "entry", value: { id, conversationId: root, kind: "fixture.filler" } });
+    }
+    const result = await storage.commit([[
+      { type: "conversation", value: { id: root } },
+      first,
+      ...filler,
+      await history("pi.reset"),
+      await history("pi.assistant", assistant("provider-b", "2026-11-09T15:59:00Z", true)),
+      await history("pi.assistant", assistant("provider-b", "2026-11-09T16:01:00Z")),
+      await history("pi.assistant", assistant("outside-window", "2026-09-01T00:00:00Z")),
+    ]], () => {}, BACKGROUND_CONTEXT);
+    expect(result.stored).toBe(1);
+  } finally {
+    await storage.close(BACKGROUND_CONTEXT);
+  }
+}
 
 describe("buildApp 组装根启动", () => {
   let tmpDir: string;
@@ -127,6 +172,66 @@ describe("buildApp 组装根启动", () => {
       memoryVecOrphanRatio: 0,
     });
   }, 60_000);
+
+  it("RHI 合并 Durable 历史与 JSONL，按上海日和 provider 保留逐模型实际用量", { timeout: 60_000 }, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-10T13:00:00Z"));
+    const dir = path.join(tmpDir, "sessions");
+    const file = path.join(tmpDir, "durable-sessions", "archived-otter.sqlite");
+    try {
+      await seedDurableUsage(file);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "2026-11-09_legacy.jsonl"), JSON.stringify({
+        type: "message", id: "legacy-call", timestamp: "2026-11-09T15:59:00Z",
+        message: { ...assistant("provider-a", "2026-11-09T15:59:00Z"), content: [] },
+      }) + "\n");
+      fs.mkdirSync(path.join(tmpDir, "durable-sessions", "external", "private-fixture"), { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, "durable-sessions", "external", "private-fixture", "restricted.sqlite"), "excluded");
+      const bytes = fs.readFileSync(file);
+      const scan = () => built.app.request("/api/health/scan", { method: "POST" });
+      const report = async () => (await built.app.request("/api/health/cost-output?days=7")).json() as Promise<{ totals: unknown }>;
+      expect((await scan()).status).toBe(200);
+      const first = await report();
+      expect(first.totals).toMatchObject({ totalTokens: 184, callCount: 4, errorCalls: 1 });
+      const day = built.repos.healthSnapshot.findByDateRange("2026-11-10", "2026-11-10", "cost_output");
+      const metrics = Object.fromEntries(day.map(r => [r.metric_key, r.metric_value]));
+      expect(metrics).toMatchObject({ input_tokens: 10, output_tokens: 2, cache_read_tokens: 30, cache_write_tokens: 4,
+        cost_total: 10, tool_call_count: 1 });
+      const efficiency = await (await built.app.request("/api/health/model-efficiency")).json() as ModelEfficiencyReport;
+      expect(efficiency.rows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ provider: "provider-a", model: "same-model", month: expect.objectContaining({ totalTokens: 92, errorCalls: 0 }) }),
+        expect.objectContaining({ provider: "provider-b", model: "same-model", month: expect.objectContaining({ totalTokens: 92, errorCalls: 1 }) }),
+      ]));
+      expect(efficiency.snapshotDays).toBe(2);
+      expect((await scan()).status).toBe(200);
+      expect(await report()).toEqual(first);
+      expect(fs.readFileSync(file).equals(bytes)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("RHI 保留失读库当天已有快照，并让成本采集失败可见", { timeout: 60_000 }, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-10T13:00:00Z"));
+    const root = path.join(tmpDir, "durable-sessions");
+    const badFile = path.join(root, "bad-durable.sqlite");
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(badFile, "not a database");
+      const day = new Date().toISOString().slice(0, 10);
+      built.repos.healthSnapshot.replaceForDate(day, [{ snapshotDate: day, metricType: "cost_output", metricKey: "total_tokens", metricValue: 4242 }], "cost_output");
+      const before = built.repos.healthSnapshot.findByDateRange(day, day, "cost_output");
+      const res = await built.app.request("/api/health/scan", { method: "POST" });
+      expect(res.status).toBe(200);
+      expect(built.repos.healthSnapshot.findByDateRange(day, day, "cost_output")).toEqual(before);
+      expect(capturedLogs.warns).toContain("Cost/output snapshot failed, signals already stored");
+      expect(fs.readFileSync(badFile, "utf8")).toBe("not a database");
+    } finally {
+      fs.rmSync(badFile, { force: true });
+      vi.useRealTimers();
+    }
+  });
 
   it("建獭全链路：POST /api/otters → 真 sqlite 落行 → GET 可取回", async () => {
     const createRes = await built.app.request("/api/otters", {
