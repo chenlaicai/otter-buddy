@@ -248,7 +248,8 @@ export class SqliteWorkLedgerRepository implements WorkLedgerRepository {
         SUM(COALESCE(i.token_usage_output, 0)) AS output_sum,
         SUM(COALESCE(i.token_usage_cache_read, 0)) AS cache_read_sum,
         SUM(COALESCE(i.token_usage_cache_write, 0)) AS cache_write_sum,
-        SUM(CASE WHEN i.token_usage_input IS NULL AND i.token_usage_output IS NULL THEN 1 ELSE 0 END) AS usage_gap,
+        SUM(CASE WHEN i.token_usage_input IS NULL AND i.token_usage_output IS NULL
+          AND i.token_usage_cache_read IS NULL AND i.token_usage_cache_write IS NULL THEN 1 ELSE 0 END) AS usage_gap,
         SUM(CASE WHEN JSON_EXTRACT(i.metadata, '$.traceId') IS NOT NULL THEN 1 ELSE 0 END) AS has_trace
       FROM invokes i
       LEFT JOIN work_item_traces wit ON wit.trace_id = JSON_EXTRACT(i.metadata, '$.traceId')

@@ -1,3 +1,6 @@
+/** 完整成功 turn 的四分量增量；与四列在同一条 UPDATE 原子写入，供均值读者排除混合历史。 */
+export const TURN_DELTA_TOKEN_USAGE_SEMANTICS = "turn_delta_v1";
+
 /** Invoke 实体：一次獭行动的完整生命周期 */
 
 /** Invoke 状态机 */

@@ -714,8 +714,8 @@ export interface RhiInvokeStatsDTO {
   invokeCount: number
   avgToolCalls: number
   avgDurationSec: number
-  avgInputTokens: number
-  avgOutputTokens: number
+  avgInputTokens: number | null
+  avgOutputTokens: number | null
 }
 
 export interface RhiCostOutputOtterDTO {

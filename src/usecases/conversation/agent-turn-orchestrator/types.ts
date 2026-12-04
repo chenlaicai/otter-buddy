@@ -105,7 +105,10 @@ export interface FirstDumbInfo {
 export interface TurnResult {
   failureReturn?: FailureReturn;
   invokeId: string;
+  /** 所有 attempt 的已知增量之和；部分缺失时仍返回已知和。 */
   tokenUsageDelta?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
+  /** false=至少一个 attempt 无计量；不得把已知和当完整整 turn 总量。 */
+  tokenUsageComplete?: boolean;
   duration: number;
   tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   /** degenerate 二次退化时携带，agent-invoker 执行熔断重启 */
@@ -216,8 +219,9 @@ export interface RouteContext {
   startTime: number;
   /** LLM 输出了直出文本但未调 speak（旁白流失检测） */
   hasOrphanText?: boolean;
-  /** 同一 invoke 已执行 attempts 的累计增量，终态统一读取。 */
+  /** 同一 invoke 已执行 attempts 的已知增量之和，终态统一读取。 */
   tokenUsageDelta?: TurnResult["tokenUsageDelta"];
+  tokenUsageComplete: boolean;
 }
 
 /** 重试上下文 */

@@ -43,10 +43,11 @@ describe("F20261026ctbg invoke token 透传", () => {
     internals.composeInvokePrompt = async () => "PROMPT";
     internals.activeSessions.set("otter-1:invoke-1", { abort: async () => {}, toolCallCount: 0 });
     let tokens = { input: 100, output: 20, cacheRead: 40, cacheWrite: 2 };
+    let shouldThrow = true;
     const session = {
       subscribe: () => () => {},
       updateOptions: () => {},
-      prompt: async () => { tokens = { input: 150, output: 25, cacheRead: 60, cacheWrite: 5 }; session.tokenUsage = { input: 50, output: 5, cacheRead: 20, cacheWrite: 3 }; throw new Error("prompt rejected after billable work"); },
+      prompt: async () => { tokens = { input: 150, output: 25, cacheRead: 60, cacheWrite: 5 }; session.tokenUsage = { input: 50, output: 5, cacheRead: 20, cacheWrite: 3 }; if (shouldThrow) throw new Error("prompt rejected after billable work"); },
       tokenUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       configureGuards() {},
       abort: async () => {}, getSessionStats: () => ({ tokens }), sessionManager: { getBranch: () => [] }, state: {},
@@ -55,6 +56,10 @@ describe("F20261026ctbg invoke token 透传", () => {
       .catch((e: unknown) => e as Error & { _tokenUsageDelta?: unknown });
     expect(error).toBeInstanceOf(Error);
     expect((error as { _tokenUsageDelta?: unknown })._tokenUsageDelta).toEqual({ input: 50, output: 5, cacheRead: 20, cacheWrite: 3 });
+
+    shouldThrow = false;
+    const success = await internals._executeWithSession("otter-1", "work", undefined, session, "otter-1:invoke-1", {}, { text: "" }) as { tokenUsageDelta?: unknown };
+    expect(success.tokenUsageDelta).toEqual({ input: 50, output: 5, cacheRead: 20, cacheWrite: 3 });
     db.close();
   });
   it("buildResult 不再丢 cacheRead/cacheWrite（#1149 返回端遗漏）", () => {

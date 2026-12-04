@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildCostOutputSnapshotRows } from "@usecases/health/cost-output-rows";
+import { buildCostOutputSnapshotRows, buildInvokeStatsRows } from "@usecases/health/cost-output-rows";
 import type { OtterCostRecord, OtterOutputRecord, DispatchCountRecord } from "@usecases/health/cost-output-collector";
 
 function fakeCostRecord(overrides?: Partial<OtterCostRecord>): OtterCostRecord {
@@ -38,6 +38,16 @@ function fakeOutputRecord(overrides?: Partial<OtterOutputRecord>): OtterOutputRe
 }
 
 describe("buildCostOutputSnapshotRows", () => {
+  it("token 均值无样本不写 0；新均值快照带语义标记，旧快照无法冒充同口径", () => {
+    const rows = buildInvokeStatsRows([{
+      date: "2026-12-03", model: "k3", invokeCount: 2, avgToolCalls: 1,
+      avgDurationSec: 5, avgInputTokens: null, avgOutputTokens: 100,
+    }]);
+    expect(rows.map(r => r.metricKey)).toEqual(["invoke_count", "avg_tool_calls", "avg_duration_sec", "avg_output_tokens"]);
+    expect(rows.find(r => r.metricKey === "avg_input_tokens")).toBeUndefined();
+    expect(JSON.parse(rows.find(r => r.metricKey === "avg_output_tokens")!.metadata!).tokenUsageSemantics).toBe("turn_delta_v1");
+    expect(JSON.parse(rows.find(r => r.metricKey === "invoke_count")!.metadata!).tokenUsageSemantics).toBeUndefined();
+  });
   it("每条 cost 记录生成 12 行（#602 删 cache_hit_rate 后 11 键 + F20260914usgm error_call_count），日期取记录真实日期", () => {
     const rows = buildCostOutputSnapshotRows([fakeCostRecord()], []);
     expect(rows.length).toBe(12);

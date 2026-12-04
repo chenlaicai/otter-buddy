@@ -23,8 +23,8 @@
  * 口径（指标语义契约，重构不许漂移——见 F 文档"指标语义契约"节）：
  * - guard reason 归一化封闭枚举：degenerate_output | streaming_timeout | first_byte_timeout
  *   | circuit_break | internal_abort | other（circuit_break:* 归一化，未知归 other）
- * - token 为 attempt 增量：tokenUsage 是 session 累计值，按 otterId 缓存上次快照差分；
- *   cur < last（session 重置）时取 cur 全量。otterId 仅作缓存 key，不入 label。
+ * - tokenUsage 入参已是 attempt 四分量增量：直接累加，不按 otterId 再差分。
+ *   高基数 otterId 只用于调用上下文，不入 label。
  * - 高基数字段（messageId/otterId/conversationId/errorMessage）严禁入 label。
  */
 import type { Counter, Histogram } from "prom-client";
@@ -59,6 +59,8 @@ export class AgentMetrics implements AgentMetricsPort {
   private readonly invokeDuration: Histogram<string>;
   private readonly tokenInput: Counter<string>;
   private readonly tokenOutput: Counter<string>;
+  private readonly tokenCacheRead: Counter<string>;
+  private readonly tokenCacheWrite: Counter<string>;
   private readonly contextTokens: Histogram<string>;
   private readonly firstByteLatency: Histogram<string>;
   private readonly retryTotal: Counter<string>;
@@ -75,15 +77,14 @@ export class AgentMetrics implements AgentMetricsPort {
   private readonly noYieldWithOrphanTextTotal: Counter<string>;
   private readonly synthesisTotal: Counter<string>;
 
-  /** otterId → 上次 session 累计 token 快照（attempt 增量差分用；基数=獭数） */
-  private lastTokenSnapshot = new Map<string, { input: number; output: number }>();
-
   constructor(registry: MetricsRegistry) {
     const invoke = AgentMetrics.buildInvokeMetrics(registry);
     this.invokeTotal = invoke.invokeTotal;
     this.invokeDuration = invoke.invokeDuration;
     this.tokenInput = invoke.tokenInput;
     this.tokenOutput = invoke.tokenOutput;
+    this.tokenCacheRead = invoke.tokenCacheRead;
+    this.tokenCacheWrite = invoke.tokenCacheWrite;
     this.contextTokens = invoke.contextTokens;
     this.firstByteLatency = invoke.firstByteLatency;
 
@@ -130,12 +131,22 @@ export class AgentMetrics implements AgentMetricsPort {
       }),
       tokenInput: registry.counter({
         name: "agent_token_input_total",
-        help: "Input tokens consumed per invocation attempt (session-cumulative diff)",
+        help: "Input tokens consumed per invocation attempt (attempt delta)",
         labelNames: TOKEN_LABELS,
       }),
       tokenOutput: registry.counter({
         name: "agent_token_output_total",
-        help: "Output tokens consumed per invocation attempt (session-cumulative diff)",
+        help: "Output tokens consumed per invocation attempt (attempt delta)",
+        labelNames: TOKEN_LABELS,
+      }),
+      tokenCacheRead: registry.counter({
+        name: "agent_token_cache_read_total",
+        help: "Cache-read tokens consumed per invocation attempt (attempt delta)",
+        labelNames: TOKEN_LABELS,
+      }),
+      tokenCacheWrite: registry.counter({
+        name: "agent_token_cache_write_total",
+        help: "Cache-write tokens consumed per invocation attempt (attempt delta)",
         labelNames: TOKEN_LABELS,
       }),
       contextTokens: registry.histogram({
@@ -217,7 +228,7 @@ export class AgentMetrics implements AgentMetricsPort {
 
   /**
    * 记录一次 invoke attempt 的完整退出画像（唯一入口，保证 outcome 计数不重不漏）。
-   * tokenUsage 为 session 累计值，此处差分为 attempt 增量。
+   * tokenUsage 已是本 attempt 增量，直接累加；不再维护 session 快照缓存。
    */
   recordInvoke(p: InvokeOutcomeRecord): void {
     this.invokeTotal.inc({
@@ -226,13 +237,11 @@ export class AgentMetrics implements AgentMetricsPort {
     this.invokeDuration.observe({ model: p.model, otter_type: p.otterType, outcome: p.outcome }, p.durationMs);
 
     if (p.tokenUsage) {
-      const last = this.lastTokenSnapshot.get(p.otterId);
-      /** cur < last：session 重置/重建，累计值回落，取全量 */
-      const dInput = last && p.tokenUsage.input >= last.input ? p.tokenUsage.input - last.input : p.tokenUsage.input;
-      const dOutput = last && p.tokenUsage.output >= last.output ? p.tokenUsage.output - last.output : p.tokenUsage.output;
-      if (dInput > 0) this.tokenInput.inc({ model: p.model, otter_type: p.otterType }, dInput);
-      if (dOutput > 0) this.tokenOutput.inc({ model: p.model, otter_type: p.otterType }, dOutput);
-      this.lastTokenSnapshot.set(p.otterId, { input: p.tokenUsage.input, output: p.tokenUsage.output });
+      const labels = { model: p.model, otter_type: p.otterType };
+      if (p.tokenUsage.input > 0) this.tokenInput.inc(labels, p.tokenUsage.input);
+      if (p.tokenUsage.output > 0) this.tokenOutput.inc(labels, p.tokenUsage.output);
+      if ((p.tokenUsage.cacheRead ?? 0) > 0) this.tokenCacheRead.inc(labels, p.tokenUsage.cacheRead);
+      if ((p.tokenUsage.cacheWrite ?? 0) > 0) this.tokenCacheWrite.inc(labels, p.tokenUsage.cacheWrite);
     }
 
     if (p.ctxTokens !== undefined) {

@@ -79,5 +79,19 @@ describe("turn accounting persist", () => {
     await new AgentTurnOrchestrator(createTestLogger()).executeTurn(input(), gap, cb);
     // delta 缺失：不落库（四列留 null，账本 usageGap 显式计出），不用末次快照伪造总量
     expect(writes).toHaveLength(0);
+
+    let partialCalls = 0;
+    cb.getInvokeById = async () => ({ status: partialCalls >= 2 ? "completed" : "running", toolCallCount: 0 });
+    const partial: AttemptDriver = {
+      invoke: async () => {
+        if (partialCalls++ === 0) throw Object.assign(new Error("unknown first attempt"), { _guardAbortReason: "first_byte_timeout" });
+        return { result: { text: "done", tokenUsageDelta: { input: 5, output: 1, cacheRead: 2, cacheWrite: 3 } }, toolCallCount: 0 };
+      },
+      abort: () => {}, getInternalAbortReason: () => undefined, isUserAborted: () => false,
+    } as AttemptDriver;
+    const partialResult = await new AgentTurnOrchestrator(createTestLogger()).executeTurn(input(), partial, cb);
+    expect(partialResult.tokenUsageDelta).toMatchObject({ input: 5, output: 1, cacheRead: 2, cacheWrite: 3 });
+    expect(partialResult.tokenUsageComplete).toBe(false);
+    expect(writes).toHaveLength(0);
   });
 });

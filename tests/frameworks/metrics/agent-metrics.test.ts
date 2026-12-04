@@ -46,34 +46,30 @@ describe("AgentMetrics", () => {
     expect(text).toContain('agent_invoke_duration_ms_bucket{le="5000"');
   });
 
-  it("token 按 otterId 差分为 attempt 增量（session 累计值不虚增）", async () => {
-    // 第一次 attempt：session 累计 1000/200 → 增量 1000/200
-    metrics.recordInvoke({
-      otterId: "otter-1", model: "mimo", otterType: "big", source: "chain",
-      outcome: "success", retry: "0", durationMs: 100,
-      tokenUsage: { input: 1000, output: 200 },
-    });
-    // 第二次 attempt：session 累计 1500/300 → 增量 500/100
-    metrics.recordInvoke({
-      otterId: "otter-1", model: "mimo", otterType: "big", source: "chain",
-      outcome: "success", retry: "0", durationMs: 100,
-      tokenUsage: { input: 1500, output: 300 },
-    });
+  it("tokenUsage 已是 attempt 增量：连续等值也各计一次，不二次差分", async () => {
+    for (let i = 0; i < 2; i++) {
+      metrics.recordInvoke({
+        otterId: "otter-1", model: "mimo", otterType: "big", source: "chain",
+        outcome: "success", retry: "0", durationMs: 100,
+        tokenUsage: { input: 1000, output: 200, cacheRead: 300, cacheWrite: 40 },
+      });
+    }
     const text = await registry.metricsText();
-    expect(text).toContain('agent_token_input_total{model="mimo",otter_type="big"} 1500');
-    expect(text).toContain('agent_token_output_total{model="mimo",otter_type="big"} 300');
+    expect(text).toContain('agent_token_input_total{model="mimo",otter_type="big"} 2000');
+    expect(text).toContain('agent_token_output_total{model="mimo",otter_type="big"} 400');
+    expect(text).toContain('agent_token_cache_read_total{model="mimo",otter_type="big"} 600');
+    expect(text).toContain('agent_token_cache_write_total{model="mimo",otter_type="big"} 80');
   });
 
-  it("session 重置后累计值回落 → 取全量（不记负数）", async () => {
+  it("不同 otter 的增量不按 otterId 共享快照，失败 attempt 的有效增量也入账", async () => {
     metrics.recordInvoke({
       otterId: "otter-1", model: "mimo", otterType: "big", source: "chain",
       outcome: "success", retry: "0", durationMs: 100,
       tokenUsage: { input: 1500, output: 300 },
     });
-    // session 重置：累计回落到 100
     metrics.recordInvoke({
-      otterId: "otter-1", model: "mimo", otterType: "big", source: "chain",
-      outcome: "success", retry: "0", durationMs: 100,
+      otterId: "otter-2", model: "mimo", otterType: "big", source: "chain",
+      outcome: "api_error", retry: "0", durationMs: 100,
       tokenUsage: { input: 100, output: 20 },
     });
     const text = await registry.metricsText();

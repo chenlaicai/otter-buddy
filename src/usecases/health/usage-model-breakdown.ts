@@ -8,6 +8,8 @@
  * 口径：无 model 或非法 metadata → "unknown"（两处同口径，）。
  */
 
+import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
+
 /** per-model 用量汇总（面板主维度） */
 export interface ModelUsage {
   model: string;
@@ -27,8 +29,8 @@ export interface InvokeStats {
   invokeCount: number;
   avgToolCalls: number;
   avgDurationSec: number;
-  avgInputTokens: number;
-  avgOutputTokens: number;
+  avgInputTokens: number | null;
+  avgOutputTokens: number | null;
 }
 
 /** metadata → model（无/非法 → "unknown"） */
@@ -38,6 +40,15 @@ function extractModelFromMeta(metadata: string | null | undefined): string {
     return (JSON.parse(metadata) as { model?: string }).model ?? "unknown";
   } catch {
     return "unknown";
+  }
+}
+
+function hasTurnDeltaSemantics(metadata: string | null | undefined): boolean {
+  if (!metadata) return false;
+  try {
+    return (JSON.parse(metadata) as { tokenUsageSemantics?: string }).tokenUsageSemantics === TURN_DELTA_TOKEN_USAGE_SEMANTICS;
+  } catch {
+    return false;
   }
 }
 
@@ -94,7 +105,7 @@ export function buildModelBreakdown(
 interface InvokeStatsSAcc {
   snapshotDate: string;
   invokeCount: number; avgToolCalls: number; avgDurationSec: number;
-  avgInputTokens: number; avgOutputTokens: number;
+  avgInputTokens: number | null; avgOutputTokens: number | null;
 }
 
 /** 累加一行 stats 指标（返回是否命中 STATS_KEYS） */
@@ -117,11 +128,13 @@ export function buildInvokeStats(
   const byModel = new Map<string, InvokeStatsSAcc>();
   for (const row of costRows) {
     if (!STATS_KEYS.has(row.metric_key)) continue;
+    // 历史 avg_*_tokens 是相邻累计快照差分；没有新语义证据的旧行不参与展示。
+    if ((row.metric_key === "avg_input_tokens" || row.metric_key === "avg_output_tokens") && !hasTurnDeltaSemantics(row.metadata)) continue;
     const model = extractModelFromMeta(row.metadata);
     let s = byModel.get(model);
     // 取最新快照日的值（同日多行覆盖后只剩一份；跨日取大）
     if (!s || row.snapshot_date > s.snapshotDate) {
-      s = { snapshotDate: row.snapshot_date, invokeCount: 0, avgToolCalls: 0, avgDurationSec: 0, avgInputTokens: 0, avgOutputTokens: 0 };
+      s = { snapshotDate: row.snapshot_date, invokeCount: 0, avgToolCalls: 0, avgDurationSec: 0, avgInputTokens: null, avgOutputTokens: null };
       byModel.set(model, s);
     }
     applyStatsMetric(s, row.metric_key, row.metric_value);
