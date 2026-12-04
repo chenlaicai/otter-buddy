@@ -60,7 +60,7 @@ describe('resolveOtterVisual — 三态解析', () => {
     expect(r1.color.hex).toBe(r2.color.hex)
     expect(r2.color.hex).toBe(r3.color.hex)
     // 大獭头像判定不受影响（小獭池头像）
-    expect(r1.avatar).toMatch(/^\/avatars\/otter-\d{2}-[a-z]+\.svg$/)
+    expect(r1.avatar).toMatch(/^\/avatars\/liandeng\/otter-\d{2}-[a-z]+\.webp$/)
   })
 
   it('未知 color key（脏数据/未来色板变更）：回退而非炸渲染', () => {
@@ -68,10 +68,10 @@ describe('resolveOtterVisual — 三态解析', () => {
     expect(OTTER_PALETTE_KEYS.map(k => OTTER_PALETTE_HEX[k])).toContain(color.hex)
   })
 
-  it('大獭：color 不参与（即便带脏 color，type=big 恒品牌棕 + datu 头像）', () => {
+  it('大獭：color 不参与（即便带脏 color，type=big 恒品牌棕 + 照夜头像）', () => {
     const { color, avatar } = resolveOtterVisual('big-uuid', { type: 'big', color: 'teal' })
     expect(color.hex).toBe('#8B6F47')
-    expect(avatar).toBe('/avatars/datu.svg')
+    expect(avatar).toBe('/avatars/liandeng/zhaoye.webp')
   })
 })
 
@@ -79,6 +79,6 @@ describe('resolveOtterVisual — 头像联动', () => {
   it('small 獭头像走九款池（hash 稳定）', () => {
     const id = crypto.randomUUID()
     const { avatar } = resolveOtterVisual(id, { type: 'small', color: 'plum' })
-    expect(avatar).toMatch(/^\/avatars\/otter-\d{2}-[a-z]+\.svg$/)
+    expect(avatar).toMatch(/^\/avatars\/liandeng\/otter-\d{2}-[a-z]+\.webp$/)
   })
 })

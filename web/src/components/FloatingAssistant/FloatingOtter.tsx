@@ -1,8 +1,9 @@
 import type { OtterMood } from './global-conversation-store'
+import { BIG_OTTER_AVATAR } from '../../lib/otter-avatars'
 
 /**
  * 浮动獭本体（纯展示 + 交互回调）。
- * datu 像素头像三态（只加装饰不动脸）：
+ * 大獭头像三态（只加装饰不动脸）：
  * - sleep 睡觉：呼吸（scale 1→1.03）+ zZ 气泡
  * - look 张望：左右探头（rotate ±6°）
  * - bubble 冒泡：红点（未读数）+ 轻跳
@@ -56,7 +57,7 @@ export function FloatingOtter(props: FloatingOtterProps) {
           ${mood === 'bubble' ? 'animate-otter-hop' : ''}
           ${dragging ? 'cursor-grabbing scale-105' : ''}`}
       >
-        <img src="/avatars/datu.svg" alt="" draggable={false} className="w-11 h-11 mx-auto pointer-events-none" />
+        <img src={BIG_OTTER_AVATAR} alt="" draggable={false} className="w-11 h-11 mx-auto rounded-full object-cover pointer-events-none" />
         {/* 冒泡红点 */}
         {mood === 'bubble' && (
           <span

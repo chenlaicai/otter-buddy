@@ -5,6 +5,7 @@ import * as api from '../../api/client'
 import { consumeSSE } from '../../api/sse'
 import { showToast } from '../Toast'
 import { nowTs } from '../../lib/utils'
+import { BIG_OTTER_AVATAR } from '../../lib/otter-avatars'
 
 /**
  * 浮层对话面板（380×520）。
@@ -183,7 +184,7 @@ export const AssistantPanel = forwardRef<HTMLDivElement, AssistantPanelProps>(fu
     >
       {/* 头部：标题 + session 提示 + 跳转 + 关闭 */}
       <div className="px-4 py-3 border-b border-stone-100 flex items-center gap-2 flex-shrink-0">
-        <img src="/avatars/datu.svg" alt="" className="w-6 h-6" />
+        <img src={BIG_OTTER_AVATAR} alt="" className="w-6 h-6 rounded-full object-cover" />
         <div className="flex-1 min-w-0">
           <div className="text-sm font-semibold text-stone-700">web 助理</div>
           <div className="text-[10px] text-stone-400">静默 8 小时自动开新 session</div>
@@ -238,7 +239,7 @@ export const AssistantPanel = forwardRef<HTMLDivElement, AssistantPanelProps>(fu
             </div>
           ) : (
             <div key={m.id} className="flex items-start gap-2">
-              <img src="/avatars/datu.svg" alt="" className="w-5 h-5 mt-0.5 rounded bg-stone-50" />
+              <img src={BIG_OTTER_AVATAR} alt="" className="w-5 h-5 mt-0.5 shrink-0 rounded-full object-cover bg-stone-50" />
               <div data-testid="assistant-panel-otter-msg" className="max-w-[80%] rounded-2xl rounded-bl-md bg-stone-100 text-stone-700 px-3 py-2 text-xs whitespace-pre-wrap break-words">
                 {m.content}
               </div>
@@ -247,7 +248,7 @@ export const AssistantPanel = forwardRef<HTMLDivElement, AssistantPanelProps>(fu
         )}
         {sending && messages[messages.length - 1]?.st !== 'user' && (
           <div className="flex items-start gap-2">
-            <img src="/avatars/datu.svg" alt="" className="w-5 h-5 mt-0.5 rounded bg-stone-50" />
+            <img src={BIG_OTTER_AVATAR} alt="" className="w-5 h-5 mt-0.5 shrink-0 rounded-full object-cover bg-stone-50" />
             <div className="rounded-2xl rounded-bl-md bg-stone-100 px-3 py-2 text-xs text-stone-400">思考中…</div>
           </div>
         )}
