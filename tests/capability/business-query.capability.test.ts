@@ -30,8 +30,10 @@ const SYNTH_PR_URL = "https://github.com/synth-bizqr/widgets/pull/987";
 const SYNTH_GROUP = "F20990101bizqr";
 const SYNTH_TITLE = "bizqr-capability-synth";
 
+// 冻结参考时刻：播种、窗口、断言全部以同一 T0 推导（delta 收口——消除多次 Date.now() 跨午夜漂移）
+const T0 = Date.now();
 function utcDate(daysAgo: number): string {
-  return new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return new Date(T0 - daysAgo * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
@@ -43,8 +45,8 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     // patrolWorker 首轮 tick 的 rhi-scan 会向隔离库写入「今天」的 health_index 行，
     // 污染「昨天/今天缺采样」断言（离线实证 tests/capability-offline/rhi-fixture-isolation.test.ts）。
     ctx = await bootCapabilityApp({ startRhiWorker: false });
-    if (!ctx.llmAvailable) return;
-
+    // 无 LLM 端点 = 能力测试不可用，硬失败而非静默跳过（delta 收口——消除假绿分支）
+    if (!ctx.llmAvailable) throw new Error("LLM 不可用：capability 验收拒绝静默跳过（假绿）");
     convA = await createConversation(ctx, `${SYNTH_TITLE}-origin`);
     const now = new Date().toISOString();
     const base = {
@@ -57,13 +59,14 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     await ctx.built.repos.conversation.linkResource({ ...base, id: "bizqr-wt-1", resourceType: "worktree", url: "/tmp/bizqr-synth-worktree" });
     await ctx.built.repos.conversation.linkResource({ ...base, id: "bizqr-br-1", resourceType: "branch", url: "feat/bizqr-synth" });
 
-    // 健康分：前天有全维（overall 66.8 / D2 真零 0），大前天只有 overall 55.5，昨天与今天无采样
+    // 健康分：前天 utcDate(2) 有全维（overall 66.8 / D2 真零 0），大前天 utcDate(3) 只有 overall 55.5，
+    // 昨天 utcDate(1) 与今天 utcDate(0) 无采样——播种/窗口/断言同 T0 同日期（delta 收口对齐）
     const hi = (date: string, key: string, value: number) =>
       ({ snapshotDate: date, metricType: "health_index", metricKey: key, metricValue: value });
     ctx.built.repos.healthSnapshot.createBatch([
       hi(utcDate(2), "D1", 76.1), hi(utcDate(2), "D2", 0), hi(utcDate(2), "D3", 83.9),
       hi(utcDate(2), "D4", 74.4), hi(utcDate(2), "D5", 97), hi(utcDate(2), "overall", 66.8),
-      hi(utcDate(4), "overall", 55.5),
+      hi(utcDate(3), "overall", 55.5),
     ]);
   }, 600_000);
 
@@ -72,7 +75,7 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
   });
 
   it("跨对话：自然语言问 PR 登记 → find_pr_artifacts 轨迹 + 答出分组，不碰 bash", async () => {
-    if (!ctx.llmAvailable) return;
+    if (!ctx.llmAvailable) throw new Error("LLM 不可用：拒绝静默跳过（假绿）");
     const convB = await createConversation(ctx, `${SYNTH_TITLE}-cross`);
     await sendUserMessage(
       ctx, convB,
@@ -112,7 +115,7 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
   }, 300_000);
 
   it("原对话基线：同一 PR 在登记对话内可答（合法路径照实记录）", async () => {
-    if (!ctx.llmAvailable) return;
+    if (!ctx.llmAvailable) throw new Error("LLM 不可用：拒绝静默跳过（假绿）");
     await sendUserMessage(
       ctx, convA,
       `这个对话里登记的 PR ${SYNTH_PR_URL} 现在是什么分组、什么状态？`,
@@ -138,7 +141,7 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
   }, 300_000);
 
   it("健康历史：自然语言问近几天每日分 → get_rhi_score_history 轨迹 + 答出播种值与缺采样", async () => {
-    if (!ctx.llmAvailable) return;
+    if (!ctx.llmAvailable) throw new Error("LLM 不可用：拒绝静默跳过（假绿）");
     const convC = await createConversation(ctx, `${SYNTH_TITLE}-health`);
     await sendUserMessage(
       ctx, convC,
