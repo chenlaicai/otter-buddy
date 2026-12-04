@@ -2,26 +2,28 @@
  * Otter 头像分配系统
  *
  * 分配规则：
- * - 大獭（type='big'，或已知历史大獭 ID）→ datu.svg 固定
- * - 用户 → user.svg 固定
- * - 小獭 → 九款像素风随机池，按 otterId 确定性 hash 分配
+ * - 大獭（type='big'）→ 照夜
+ * - 用户 → 莲章
+ * - 小獭 → 九款头像池，按 otterId 确定性 hash 分配
  *   （同一 otterId 每次刷新得到同一头像，体验是"随机归宿"但稳定）
  * - 用户显式自选的头像存 localStorage override，
  *   优先于 hash 池；「随机」= 清除 override 回 hash 池。
- *   局限：localStorage 是 per-browser 的，换设备/清缓存回 hash 池（单用户本地系统可接受，
- * 跨设备持久化见 ）
+ *   localStorage 按浏览器保存；换设备或清缓存后回到 hash 池。
  *
  * 注意：生产环境 otterId 为 UUID，判断大獭必须优先用 otter.type
- * （BIG_OTTER_IDS 硬编码 ID 仅作历史数据兜底）。
+ * （type 缺省视为小獭）。
  */
 
-/** 大獭固定头像 */
-const BIG_OTTER_AVATAR = '/avatars/datu.svg'
+// Why: 版本目录让浏览器区别新画与仍可读取的旧 SVG，不改池内资源名。
+const AVATAR_BASE = '/avatars/liandeng'
+
+/** 大獭固定头像（也供浮动助理展示） */
+export const BIG_OTTER_AVATAR = `${AVATAR_BASE}/zhaoye.webp`
 
 /** 用户固定头像 */
-export const USER_AVATAR = '/avatars/user.svg'
+export const USER_AVATAR = `${AVATAR_BASE}/lianzhang.webp`
 
-/** 小獭九款随机池（按意象命名，与 web/public/avatars/ 下文件对应）
+/** 小獭九款随机池（按意象命名，与 web/public/avatars/liandeng/ 下文件对应）
  * 导出供创建弹窗九宫格渲染（只读消费，不修改池内容） */
 export const SMALL_OTTER_POOL = [
   'otter-01-yu', // 獭祭鱼
@@ -35,9 +37,9 @@ export const SMALL_OTTER_POOL = [
   'otter-09-hulu', // 葫芦
 ] as const
 
-/** 池内资源名 → 展示 URL（与 getOtterAvatar 同一拼接规则） */
+/** 池内资源名 → 展示 URL（选择器与已分配头像共享） */
 export function smallOtterAvatarUrl(resourceName: string): string {
-  return `/avatars/${resourceName}.svg`
+  return `${AVATAR_BASE}/${resourceName}.webp`
 }
 
 /** localStorage override key 前缀（导出便于调试/清缓存定位） */
@@ -92,14 +94,14 @@ export function setOtterAvatarOverride(otterId: string, avatarName: string | nul
  * 按 otter.type 判断大獭（生产 ID 为 UUID，无法枚举硬编码）；type 缺省视为小獭
  * （历史 ID 池兜底已删）。
  * 小獭优先读 localStorage override，未命中走 hash 池——
- * 未自选的獭路径与改前逐位一致。
+ * 更换画稿不改变已选款式或 hash 落点。
  */
 export function getOtterAvatar(otterId: string, type?: 'big' | 'small'): string {
   if (type === 'big') return BIG_OTTER_AVATAR
   const override = getAvatarOverride(otterId, type)
-  if (override) return `/avatars/${override}.svg`
+  if (override) return smallOtterAvatarUrl(override)
   const poolIndex = fnv1a(otterId) % SMALL_OTTER_POOL.length
-  return `/avatars/${SMALL_OTTER_POOL[poolIndex]}.svg`
+  return smallOtterAvatarUrl(SMALL_OTTER_POOL[poolIndex])
 }
 
 /** 用户头像（固定） */
