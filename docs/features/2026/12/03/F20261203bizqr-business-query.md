@@ -92,3 +92,14 @@ intent:
 
 - PR #2114（head `9e8eeaf82`，base main `afb1f0e9f` 上方 rebase 后 force-with-lease）。CI run 47125973476：除 review-closure 闸（status=no_review，等异体审视——设计如此）外全绿；证据包闸首轮因缺「## Rollback」「## 证据分层声明」独立段失败，补段后过（本地复跑 check-pr-evidence exit 0）。
 - LLM 侧验收（capability 冷启动 ×3 场景 / golden gate 全量 / 锚点重放 5 坏+3 好）仍阻塞于 mimo 端点 429（最近探测 22:25 仍 quota exhausted）。配额恢复后补跑并回写 PR。
+
+## 首审补正处置（2026-12-04，提交 c56fc5f2f）
+
+PR #2114 首轮对抗审视（review `PRR_kwDOTRRoSs8AAAABb_LGyg`，基于 head `40f6b1078`）给出 2 严重 2 建议，作者逐条处置（更好/更差判断与红→绿证据）：
+
+1. **严重｜查 PR 假空——接受，修复更好。** 根因：旧 SQL 只做 LIKE 宽松预筛，`ORDER BY created_at` 下 `PULL` 大写等非法候选排在真登记前占满 `limit+1`，JS 精确核验后返回空——已登记被「查成空」。修复：身份条件完整下沉到 SQL 层 `ORDER BY/LIMIT` 之前——`LOWER(TRIM(url, 空白字符集)) LIKE` 锚定模式（恰好四段结构、后缀边界、host/owner/repo 大小写不敏感）+ `SUBSTR` 在规范 URL 固定偏移精确比对 `/pull/`（大小写敏感；owner/repo 均 ASCII，大小写折叠不改长度，偏移不变）。两条件与 `parseGitHubPrUrl(trim(url)) === 查询身份` 严格等价——首尾空白按同一读取定义规范化（好值不静默漏、坏值不误入），JS 侧精确核验保留为冗余防线。未靠写闸改严/扫全库到 JS/扩大上限解决。红→绿：新增「脏候选挤不掉真登记（PULL 大写占满候选+真登记最后）」「存量 URL 纯首尾空白同身份」「合法匹配恰满/溢出上限截断语义」3 用例先红（前两条为缺陷实证）修复后绿。
+2. **严重｜真实验收缺失——接受，未终态。** mimo 端点 429 quota exhausted 持续（12/03 21:40–22:45 四次探测 + 12/04 复探均 429）。capability 冷启动（PR 原对话/跨对话/健康历史三场景，不提示工具名）、Golden Gate、5 坏+3 好锚点重放均未跑，不记通过；配额恢复后补跑并回写 PR。
+3. **建议｜W1_BASELINE 申报失实——接受，撤回更好。** 实测 base 9 条 → 修复前 head 10 条（净新增来自本 PR 新测试夹具，非申报的「净消除 1 条」）。处置：撤回守卫阈值改动（`lint-date-bombs.mjs` 对 base 净 diff 归零、基线回 14），给 `rhi-score-history.test.ts` 非法日期 it.each 块补 `// date-literal: fixture-relative` 豁免（传的是固定字面量、不参与真实时钟差值）——修夹具而非降保护/掩问题。修复后守卫输出 9 条 = base 持平（exit 0）。
+4. **建议｜latestSnapshotDate 自相矛盾——接受，修复更好。** 旧实现取「窗口内最后一行日期」，未知指标键（实验性行）所在日会被记为最近采样日，与 entries/missingDates 口径矛盾。修复：只认有已知健康分（overall/D1…D5）的日子。面板对照：面板 score 端点（`rhi-controller.ts`）同样取最后一行日期——正常生产采样全为已知键时两路一致（一致性测试用生产形态 replaceForDate 播种对照通过）；存在未知键时面板旧口径会取未知键所在日，旧 HTTP 契约不在本方案范围、不悄改，分歧记录于此。红→绿：「unknown 键落在窗口最后一行/全窗仅未知键」用例先红后绿。
+
+**复验**：全量 vitest 567 文件 7365 用例全绿；build exit 0；lint:intent 1/1；date-bombs 守卫 9 条（≤基线 14）= base 持平；红绿日志存对话工作区（`reviews/red-finding1-4.log` / `reviews/green-finding1-4.log`）。main 无新提交（`git merge-base --is-ancestor origin/main HEAD` 成立），无需 rebase。
