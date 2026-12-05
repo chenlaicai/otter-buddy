@@ -15,6 +15,7 @@ import type { YieldCommitted } from "./yield-routing";
 import type { OtterToolClient } from "./otter-tool-client";
 import type { SignalEventRepository } from "@usecases/signal/signal-event-repository";
 import type { SignalRepository } from "@usecases/health/signal-repository";
+import type { HealthSnapshotRepository } from "@usecases/health/health-snapshot-repository";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import type { WorkLedgerBinder } from "@usecases/health/work-ledger-binder";
 import type { ModelPoolLike } from "./model-pool-like";
@@ -180,6 +181,8 @@ export interface ToolContext {
   matterRepo?: MatterRepository;
   /** RHI 健康信号仓库（signals 表——triage_signal/list_rhi_signals 注册条件） */
   rhiSignalRepo?: SignalRepository;
+  /** 健康快照仓库（health_snapshots 表——get_rhi_score_history 注册条件；装配层注入） */
+  healthSnapshotRepo?: HealthSnapshotRepository;
   /** 工作账本 binder（track_work 工具注册条件；invoke 级注入） */
   workLedgerBinder?: WorkLedgerBinder;
   /** 附件上传管线（upload_device_file 工具依赖；装配层注入。缺省 = 工具不注册）。 */

@@ -48,6 +48,12 @@ export interface BootOptions {
   rootDir?: string;
   /** embedding 就绪等待上限，默认 240s（bge-m3 冷加载较慢） */
   embeddingTimeoutMs?: number;
+  /**
+   * RHI 巡检 worker 开关（对齐 app.ts options.startRhiWorker，缺省 true 与生产一致）。
+   * 仅个别测试 opt-in 关闭：默认装配下 patrolWorker 首轮 tick 含 rhi-scan，会向隔离库
+   * 写入「今天」的 health_index 行（#2114 delta4 发现 10 实证），污染按日缺采样断言。
+   */
+  startRhiWorker?: boolean;
 }
 
 function repoRoot(): string {
@@ -231,6 +237,7 @@ export async function bootCapabilityApp(options: BootOptions = {}): Promise<Capa
       staticRoot: false,
       syncAuth: false,
       startScheduler: false,
+      startRhiWorker: options.startRhiWorker ?? true,
     });
     // Why: the real entrypoint runs deferred workers after listen; capability must use the same delivery path.
     await built.postListenInit();
