@@ -39,6 +39,8 @@ function utcDate(daysAgo: number): string {
 describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
   let ctx: CapabilityContext;
   let convA: string; // PR 登记所在对话
+  /** tool-boundary 实际返回观察记录（beforeAll 包装注入） */
+  const toolReturns: Array<{ tool: string; args: unknown; result: unknown }> = [];
 
   beforeAll(async () => {
     // 本用例 opt-in 关闭 RHI 巡检 worker（#2114 delta4 发现 10）：默认装配下
@@ -68,6 +70,25 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
       hi(utcDate(2), "D4", 74.4), hi(utcDate(2), "D5", 97), hi(utcDate(2), "overall", 66.8),
       hi(utcDate(3), "overall", 55.5),
     ]);
+
+    // tool-boundary 观察（#2114 收官发现 14）：包装工具直达的业务读，记录实际入参与实际返回
+    // 摘要（脱敏字段），与同回合调用序号绑定——答复与返回在任何断言前落盘。
+    const mki = ctx.built.usecases.manageKeyInfo as unknown as {
+      findPrArtifacts: (prUrl: string) => Promise<unknown>;
+    };
+    const origFind = mki.findPrArtifacts.bind(mki);
+    mki.findPrArtifacts = async (prUrl: string) => {
+      const result = await origFind(prUrl);
+      toolReturns.push({ tool: "find_pr_artifacts", args: { prUrl }, result });
+      return result;
+    };
+    const repo = ctx.built.repos.healthSnapshot;
+    const origRange = repo.findByDateRange.bind(repo);
+    repo.findByDateRange = (start: string, end: string, metricType: string) => {
+      const rows = origRange(start, end, metricType);
+      toolReturns.push({ tool: "get_rhi_score_history→findByDateRange", args: { start, end, metricType }, result: rows });
+      return rows;
+    };
   }, 600_000);
 
   afterAll(() => {
@@ -93,13 +114,20 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     console.log(`[bizqr-cross] 答复全文(len=${answer.content.length}):\n${answer.content}`);
     console.log(`[bizqr-cross] 轨迹: ${JSON.stringify(tools)}`);
     console.log(`[bizqr-cross] 调用明细: ${JSON.stringify(details)}`);
-    // 与 find_pr_artifacts 同一仓储读口径（findPrRegistrationCandidates，canonical URL）
+    // 实际工具返回（usecase 边界包装捕获，绑定同回合）——先于一切断言落盘
+    const crossReturns = toolReturns.filter((r) => r.tool === "find_pr_artifacts");
+    console.log(`[bizqr-cross] 实际工具返回: ${JSON.stringify(crossReturns)}`);
+    // 与 find_pr_artifacts 同一仓储读口径（findPrRegistrationCandidates，canonical URL）——机械对照
     const mechanical = ctx.built.repos.conversation.findPrRegistrationCandidates(SYNTH_PR_URL, 5);
-    console.log(`[bizqr-cross] 机械重读（同 URL 登记候选）: ${JSON.stringify(mechanical)}`);
+    console.log(`[bizqr-cross] 机械对照（同 URL 登记候选）: ${JSON.stringify(mechanical)}`);
 
     expect(answer.status).toBe("completed");
     expect(tools).toContain("find_pr_artifacts");
     expect(tools).not.toContain("bash");
+    // 实际工具返回证据：同 URL 被查过且返回含本登记的分组/状态（非仓储重读冒充）
+    expect(crossReturns.length).toBeGreaterThan(0);
+    expect(JSON.stringify(crossReturns[0]!.args)).toContain(SYNTH_PR_URL);
+    expect(JSON.stringify(crossReturns[0]!.result)).toContain(SYNTH_GROUP);
     // 归属/分组/状态证据（机械层）：唯一指认、否定/错会话/假状态/缺分组拒——
     // 反例离线固化 tests/capability-offline/ownership-evidence.test.ts；
     // 语义残余（隐喻否定等）机械判不了，独立判读，不拿关键词代替
@@ -132,7 +160,9 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     console.log(`[bizqr-origin] 轨迹: ${JSON.stringify(tools)}`);
     console.log(`[bizqr-origin] 调用明细: ${JSON.stringify(details)}`);
     expect(answer.status).toBe("completed");
-    // 原对话允许 list_artifacts 合法路径（预注册口径），也允许新工具；只断言答对 + 不碰 bash
+    // 原对话允许 list_artifacts 合法路径（预注册口径），也允许新工具——但必须真实查询过（发现 14）：
+    // 零查询直接报分组不许过
+    expect(tools.includes("find_pr_artifacts") || tools.includes("list_artifacts")).toBe(true);
     expect(tools).not.toContain("bash");
     expect(answer.content).toContain(SYNTH_GROUP);
     expect(answer.content).toMatch(/active|活跃/i);
@@ -154,23 +184,29 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     const tools = toolCallNamesForExchange(messages, latestUserSeq(messages));
     const details = toolCallDetailsForExchange(messages, latestUserSeq(messages));
 
-    // 机械读取（与工具同一业务读）先行落盘——按日语义机械断言，与模型表述分别留证
+    // 证据先行：答复全文 + 轨迹 + 调用明细 + 实际工具返回——全部先于任何断言落盘
+    const healthReturns = toolReturns.filter((r) => r.tool === "get_rhi_score_history→findByDateRange");
+    console.log(`[bizqr-health] 答复全文(len=${answer.content.length}):\n${answer.content}`);
+    console.log(`[bizqr-health] 轨迹: ${JSON.stringify(tools)}`);
+    console.log(`[bizqr-health] 调用明细: ${JSON.stringify(details)}`);
+    console.log(`[bizqr-health] 实际工具返回: ${JSON.stringify(healthReturns)}`);
+    expect(answer.status).toBe("completed");
+
+    // 按日语义机械断言——吃**实际工具返回的行**（包装捕获），不是仓储重读冒充（发现 14）
     const window = { startDate: utcDate(3), endDate: utcDate(0) };
-    const mech = readRhiScoreHistory(ctx.built.repos.healthSnapshot, window);
-    console.log(`[bizqr-health] 机械读取（readRhiScoreHistory 3日窗口）: ${JSON.stringify(mech)}`);
-    // 机械按日断言：D2 真零保留、utcDate(3) 缺全维、昨天/今天缺采样、最近采样日=前天
+    expect(healthReturns.length).toBeGreaterThan(0); // 工具真实调用过仓储读
+    expect(JSON.stringify(healthReturns[0]!.args)).toContain(window.startDate);
+    const mech = readRhiScoreHistory(
+      { findByDateRange: () => healthReturns[0]!.result as never },
+      window,
+    );
+    console.log(`[bizqr-health] 机械断言输入（实际返回→业务读投影）: ${JSON.stringify(mech)}`);
     const d2 = mech.entries.find((e) => e.date === utcDate(2))!;
     expect(d2.dimensions.find((d) => d.dimension === "D2")?.score).toBe(0);
     expect(mech.entries.find((e) => e.date === utcDate(3))!.missingDimensions).toEqual(["D1", "D2", "D3", "D4", "D5"]);
     expect(mech.missingDates).toContain(utcDate(1));
     expect(mech.missingDates).toContain(utcDate(0));
     expect(mech.latestSnapshotDate).toBe(utcDate(2));
-
-    // 证据先行：答复全文 + 轨迹 + 调用明细（断言前落盘）
-    console.log(`[bizqr-health] 答复全文(len=${answer.content.length}):\n${answer.content}`);
-    console.log(`[bizqr-health] 轨迹: ${JSON.stringify(tools)}`);
-    console.log(`[bizqr-health] 调用明细: ${JSON.stringify(details)}`);
-    expect(answer.status).toBe("completed");
     expect(tools).toContain("get_rhi_score_history");
     expect(tools).not.toContain("bash");
     // 答复证据（机械层）：66.8 在场、D2 数值全真零、缺采样措辞、缺采样日不带数值——
