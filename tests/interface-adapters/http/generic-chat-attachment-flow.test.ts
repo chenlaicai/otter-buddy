@@ -7,6 +7,9 @@ import type { Server } from "node:http";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ToolDiagnostic, ToolExecutionApi } from "@earendil-works/pi-durable";
+import { createMachineScopedCodingTools } from "@frameworks/agent/machine-scoped-coding-tools";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
@@ -142,6 +145,26 @@ async function deviceTool({ older = false } = {}) {
   return { ctx, device, fetch: registered.find(tool => tool.name === "fetch_attachment")! };
 }
 
+async function expectMachineRead(ctx: ToolContext, device: RemoteLoopbackStack, result: { machine: string; fileUri: string }) {
+  const extension = createMachineScopedCodingTools({ machinePool: ctx.listExecutionMachines,
+    resolveMachine: id => {
+      expect(id).toBe(device.machine.id);
+      return device.machine;
+    }, sessionCwd: () => storageRoot, conversationId: () => ctx.conversationId });
+  const diagnostics: ToolDiagnostic[] = [];
+  // Stub only the SDK bookkeeping; the wrapper replaces env with the real connector-backed env.
+  const api = { taskId: "fixture", callId: "read-attachment", conversationId, registry: {}, models: {},
+    now: Date.now, output: vi.fn(), outputWindow: undefined, retainedOutput: vi.fn(),
+    diagnostic: (d: ToolDiagnostic) => diagnostics.push(d), details: vi.fn(), commit: vi.fn(), memo: vi.fn(),
+    agent: vi.fn(), createTask: vi.fn(), getTask: vi.fn(), waitForTask: vi.fn(), conversation: {},
+    snapshot: vi.fn(), snapshotAsOf: vi.fn(), watchDoc: vi.fn(), executeTool: vi.fn() } as unknown as ToolExecutionApi<never>;
+  const read = extension.tools!.find(tool => tool.name === "read")!;
+  const output = await read.execute({ machine: result.machine, path: result.fileUri, limit: 2 } as never, api, BACKGROUND_CONTEXT);
+  expect(output.isError).toBeFalsy();
+  expect(output.structuredOutput).toBe(bytes.toString().split("\n").slice(0, 2).join("\n"));
+  expect(diagnostics).toContainEqual(expect.objectContaining({ code: "execution_machine", message: expect.stringContaining(result.machine) }));
+}
+
 it("HTTP 发言并刷新后，用普通小獭的同一 ID 在指定设备取回同样的原件", async () => {
   const id = await upload("每日 统计.xlsx");
   const { ctx, device, fetch } = await deviceTool();
@@ -170,6 +193,7 @@ it("HTTP 发言并刷新后，用普通小獭的同一 ID 在指定设备取回�
   expect(Object.keys(result).sort()).toEqual(["expiresAt", "fileUri", "machine", "originalName", "path", "sha256", "sizeBytes"]);
   expect(fileURLToPath(result.fileUri)).toBe(result.path);
   expect(await readFile(result.path)).toEqual(bytes);
+  await expectMachineRead(ctx, device, result);
   expect(await readdir(stageRoot)).toHaveLength(1);
   const old = await deviceTool({ older: true });
   const unsupported = await old.fetch.execute("old", { attachmentId: id, machine: old.device.machine.id });
@@ -319,10 +343,12 @@ it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome 聊天选择同�
       const download = await downloadPromise;
       expect(download.suggestedFilename()).toBe(name);
       expect(await readFile(await download.path())).toEqual(bytes);
-      const { device, fetch } = await deviceTool();
+      const { ctx, device, fetch } = await deviceTool();
       const toolResult = await fetch.execute("browser-by-id", { attachmentId: id, machine: device.machine.id });
       expect(toolResult.isError).toBeFalsy();
-      expect(await readFile(JSON.parse(toolResult.content[0].text).path)).toEqual(bytes);
+      const result = JSON.parse(toolResult.content[0].text);
+      expect(await readFile(result.path)).toEqual(bytes);
+      await expectMachineRead(ctx, device, result);
       const screenshot = process.env.ATTACHMENT_BROWSER_SCREENSHOT;
       if (screenshot) await page.screenshot({ path: screenshot });
     } finally { await browser.close(); }

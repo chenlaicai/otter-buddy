@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
 import { Readable } from "node:stream";
 import * as fs from "node:fs";
@@ -41,6 +41,20 @@ describe("AttachmentUploadService（上传管线集成，多模态 Phase 1）", 
   afterEach(() => {
     db.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it("Web 模式不会把传输错误、截断或 spool I/O 错误转成附件", async () => {
+    const bytes = Buffer.from([0xff, 0xd8, 0xff, 0x31]);
+    const fixture = { originalName: "sample.jpg", declaredMimeType: "image/jpeg", uploaderId: "user-1", allowOpaque: true };
+    const broken = Readable.from((async function* () { yield bytes; throw new Error("fixture transport error"); })());
+    await expect(service.upload({ ...fixture, stream: broken })).rejects.toThrow("fixture transport error");
+    await expect(service.upload({ ...fixture, stream: Readable.from(bytes), isTruncated: () => true })).rejects.toThrow(/传输不完整/);
+    const read = vi.spyOn(fs.promises, "readFile").mockRejectedValueOnce(new Error("fixture spool read error"));
+    try {
+      await expect(service.upload({ ...fixture, stream: Readable.from(bytes) })).rejects.toThrow("fixture spool read error");
+    } finally { read.mockRestore(); }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()).toEqual({ n: 0 });
+    expect(fs.readdirSync(tmpRoot)).toEqual([]);
   });
 
   it("PNG 上传：识别为 image，落盘 resize 后尺寸正确", async () => {

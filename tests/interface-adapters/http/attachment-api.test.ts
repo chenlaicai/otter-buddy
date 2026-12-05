@@ -15,6 +15,7 @@ import Database from "better-sqlite3";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Readable } from "node:stream";
 import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
 import { SqliteAttachmentRepository } from "@frameworks/db/attachment/sqlite-attachment-repository";
@@ -155,6 +156,44 @@ describe("附件 HTTP 端点集成（真管线：busboy→upload→sharp→sqlit
     const injection = new AttachmentInjectionService({ attachmentRepo, storageRoot: tmpRoot, logger: createTestLogger() });
     expect(await injection.buildInjectionPayload([archive.id])).toBeUndefined();
     expect((await injection.buildInjectionPayload([txt.id]))?.documentBlock).toContain(bytes.toString());
+  });
+
+  it("图片前缀只提名 Web 预览：不可解码的 JPEG/WebP 按通用额度保留原件，严模式拒绝", async () => {
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(1024 * 1024, 0x31)]);
+    const webp = Buffer.concat([Buffer.from("RIFF\x10\0\0\0WEBP"), Buffer.from("ordinary sample")]);
+    const files = [{ name: "资料.jpg", content: jpeg, type: "image/jpeg" }, { name: "样本.webp", content: webp, type: "image/webp" }];
+    const post = (samples: typeof files) => app.request("/api/conversations/conv-1/attachments", {
+      method: "POST", body: multipartBody(samples),
+    });
+    const response = await post(files);
+    expect(response.status).toBe(201);
+    const { attachments } = await response.json() as { attachments: Array<{ id: string; originalName: string; kind: string; mimeType: string; sizeBytes: number }> };
+    expect(attachments).toHaveLength(2);
+    for (const file of files) {
+      const att = attachments.find(candidate => candidate.originalName === file.name)!;
+      expect(att).toMatchObject({ kind: "document", mimeType: "application/octet-stream", sizeBytes: file.content.length });
+      const download = await app.request(`/api/attachments/${att.id}`);
+      expect(download.status).toBe(200);
+      expect(download.headers.get("Content-Type")).toBe("application/octet-stream");
+      expect(download.headers.get("Content-Disposition")).toContain(encodeURIComponent(file.name));
+      expect(download.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(Buffer.from(await download.arrayBuffer())).toEqual(file.content);
+      await expect(uploadService.upload({ stream: Readable.from(file.content), originalName: file.name,
+        declaredMimeType: file.type, uploaderId: "strict-test" })).rejects.toThrow();
+    }
+    const largeJpeg = Buffer.concat([jpeg, Buffer.alloc(1024 * 1024)]);
+    const oversized = await post([{ name: "too-big.jpg", content: largeJpeg, type: "image/jpeg" }]);
+    expect(oversized.status).toBe(400);
+    expect((await oversized.text())).toContain("大小上限");
+    const { default: sharp } = await import("sharp");
+    const validLargePng = await sharp({ create: { width: 600, height: 600, channels: 4, background: "#3366ccff" } })
+      .png({ compressionLevel: 0 }).toBuffer();
+    expect(validLargePng.length).toBeGreaterThan(1024 * 1024);
+    expect(validLargePng.length).toBeLessThan(2 * 1024 * 1024);
+    const imageOverLimit = await post([{ name: "valid-but-large.png", content: validLargePng, type: "image/png" }]);
+    expect(imageOverLimit.status).toBe(400);
+    expect(await imageOverLimit.text()).toContain("图片 限");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()).toEqual({ n: 2 });
   });
 
   it("HTML 和 SVG 只下载；超限与缺终止边界的上传不能得到 ID", async () => {
