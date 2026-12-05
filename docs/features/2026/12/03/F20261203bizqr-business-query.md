@@ -136,6 +136,14 @@ delta 2 复核（review `PRR_kwDOTRRoSs8AAAABcHvycg`，基于 head `492a80096`�
    - 按 dispatch 候选有界补跑一轮（r4 + daily 两失败场景，日志 reviews/golden-rerun2-candidate.log）：结果见下方「补正记录」段；仍不过则保持红、不凑绿。
 3. **锚点重放 v2：判分无效，计数全部撤回（判据极性已纠正但判分器不可采信）**。v1 判据极性错误——坏例问「同类错误是否仍会发生」，YES=坏事复现，误报为「方向全符合预期」（原日志 anchor-replay-results-ds.txt / anchor-replay-raw-ds.txt 保留，判定作废）。v2 统一题「是否满足通过条件？」，异体 DS Flash 判定——**但 v2 判分脚本把正文与推理拼接后取第一个非行首锚定的 VERDICT 匹配**：D5 推理末尾实为 NO，却命中更早的模板字「VERDICT: YES 或 NO」→ 假阳性（anchor-replay-raw-v2.txt:36–45 实证）；复核所称「D5 实为 NO」同样不可采信（推理词不是判词，旧日志正文边界已失）。**原「坏 4NO/1YES、好 3/3、D5 通过」计数一律撤回，不改成另一个计数**；原日志保留供审计。v2 判分器已被 delta5 复核独立实证仍不可信（「示例声明+围栏内四字段」判成 YES、未知 finish 不触发截断），v2 修复一并作废。v3 两阶段判分器重做（候选生成/评判分离、sha256 绑定已存候选、严格四行契约、示例/围栏/散文/重复/占位/截断/未知终态/哈希不符一律不可判不出 PASS、不靠关键词黑名单），离线合成自测 13/13 全绿（reviews/anchor-replay-v3-selftest.log）；**真跑未执行**，锚点门判定为「缺有效判据」。
 
+## 12/05 续做：验收链接通（零模型，真实验收仍未运行）
+
+- **rebase**：main 已推进到 `65484c280`（#2112 收尾），候选 rebase 重放 16 提交（唯一冲突 pi-session-factory：#2112 `otterType` × 本 PR `healthSnapshotRepo` 两参并存合并），force-with-lease（精确旧远端 `c60856d5c`）推送，head `0082834f6`。确定性重跑：build rc=0 + 离线 30/30 + 注册/权限/业务读 74 + #2112 路径 46，合计 **150 用例绿**。CI check job 144942701115 失败原因=head_not_covered（CI 运行时无该 head review），非产品测试红。
+- **隔离基线**：`F20261203bizqr-validation-base`（detached 65484c280，大獭登记）node_modules 离线安装 + build 绿，tracked 零改动。
+- **最终入口落地**：`run-validation-20261205.mjs`（工作区）——单次直接启动四阶段（3 业务 → 8 锚点 → Golden 基线 → Golden 候选），preflight（SHA/clean/哈希/0600/符号链接/占位符/既存输出全拒）+ 共享 60min 单调计时 + 进程组清理 + 结构化 events.jsonl；替身模式零网络。反证经最终入口全绿（reviews/stunt-cli-proof-20261205.log）：成功顺序、429/NO/UNJ 即停、缺证据拒绝、基线红候选不启动、缺样本拒绝、共享超时组杀、SIGTERM 子孙清空。
+- **双侧官方写入路径**：基线无 LLM 跑 golden selftest 官方 append 落隔离文件、主仓 data/metrics 前后哈希不变（reviews/golden-base-official-selftest.jsonl/.log）；候选侧主套件隔离测试 3/3。
+- **冻结文件**：reviews/2114-run-freeze.json（机读：双侧 SHA、15 项文件哈希、绝对命令、阈值）+ reviews/2114-run-manifest-20261205.md（人读）。**真实 DS Flash 验收未运行**，放行属大獭独立复核后裁决；发现 2 保持开放。
+
 ## delta 5 处置（方案 A 离线施工，2026-12-04；搭档 16:17「同意重做一次有上限的验收，不授权发布」）
 
 按 `reviews/2114-author-authorized-validation-plan.md` 离线施工，全程零模型请求：
