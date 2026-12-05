@@ -175,3 +175,11 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 - **异模型语义重放（独立报告）**：12:44 附件检视獭，消息 `41d3b62e-f925-40c2-bb6b-543770a5dee2`，以新描述和普通角色 manifest 为材料，A1/A2/B5/C1/D4、A3/B4/D2 共 8/8 未见退化。此项补足上文的异体锚点重放，不代表 Golden 联机通过。
 - **真实附件链（机器证据）**：上述 Chrome + SQLite + connector 回环实测独立于两项 Golden 证据；浏览器下载、设备副本与上传测试文件逐字节一致。
 - **联机模型采样：未运行。** 专用测试配置与运行配置存在共享端点，无法确认隔离，未导入配置或凭据，也未发请求。若后续联机核验正常角色暴露，capability 启动沙箱须带当前 `config/tool-manifest.json` 并确认实际加载；现有 helper 默认未复制该文件。
+
+### #2124 代码初审处置
+
+- **S1**：图片魔数仅提名预览；在完整、未截断的 spool 上尝试内存解码，失败时 Web 以通用额度保存原字节，不根据解码错误文案准入。可解码图片仍按图片额度；严模式仍拒绝未知格式或不可解码图片。磁盘与传输失败、落盘计数不符、实际超限均不降级。无害 JPEG/WebP 前缀样本经真 HTTP 验证，包括跨图片额度但仍在通用额度的文件、原字节下载和安全响应头；另测真图片超图片额度，以及运输/截断/读取失败不入库。
+- **N1**：Chrome 与 API 回环都把 `fetch_attachment` 实际返回的 `machine + fileUri` 交给 machine-scoped `read`；经 connector 到设备真实读工具，断言设备落点及指定范围的文本。保留 Node 直读的全文件字节对照，它不替代读工具验收。
+- **S3**：PR 加入「测试改动声明」；只放宽 Web 格式拒收预期，权限、事务、体积、注入和下载保护的断言不放松。按 CI 命令 `lint:pr-tests -- --base origin/main` 本地运行通过。
+- **S2 仍开放**：生产者联机采样没有运行，当前无新增联机证据。
+- 当前修订机械验收：`attachment-upload`、`attachment-api`、`generic-chat-attachment-flow` 三文件含 Chrome 共 36/36，`npm run check` 通过（`/tmp/otter-2124-delta-check.log`）。独立 delta 待检视獭，不将实现者自检作审视通过。

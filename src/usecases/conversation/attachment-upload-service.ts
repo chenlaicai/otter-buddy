@@ -94,7 +94,7 @@ export class AttachmentUploadService {
     try {
       if (input.isTruncated?.()) throw new DomainError("文件超过大小上限或传输不完整", "validation");
       const detected = this.detectAndValidate(tempPath, size, originalName, input.allowOpaque === true);
-      const prepared = await this.prepareBytes(tempPath, detected, input.allowOpaque === true);
+      const prepared = await this.prepareBytes(tempPath, size, detected, input.allowOpaque === true);
       const { bytes, width, height, kind, mimeType } = prepared;
       const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
       const existing = await this.repo.findBySha256(sha256, input.uploaderId, originalName, mimeType);
@@ -115,21 +115,26 @@ export class AttachmentUploadService {
     }
   }
 
-  private async prepareBytes(tempPath: string, detected: DetectedType, allowOpaque: boolean) {
+  private async prepareBytes(tempPath: string, size: number, detected: DetectedType, allowOpaque: boolean) {
     const bytes = await fs.promises.readFile(tempPath);
+    if (bytes.length !== size) throw new Error("Attachment spool byte count mismatch");
     if (detected.kind !== "image") return { ...detected, bytes, width: null, height: null };
     const { default: sharp } = await import("sharp");
-    try {
-      const { data, info } = await sharp(bytes).resize(IMAGE_MAX_DIMENSION, IMAGE_MAX_DIMENSION, {
-        fit: "inside", withoutEnlargement: true,
-      }).toBuffer({ resolveWithObject: true });
-      return { ...detected, bytes: data, width: info.width, height: info.height };
-    } catch (err) {
-      // A magic prefix can be incidental. Decoder truncation, limits and I/O errors are not a format mismatch.
-      if (!allowOpaque || !(err instanceof Error) || err.message !== "Input buffer contains unsupported image format") throw err;
-      this.validateSize(bytes.length, "document");
+    const preview = sharp(bytes, { failOn: "warning" }).resize(IMAGE_MAX_DIMENSION, IMAGE_MAX_DIMENSION, {
+      fit: "inside", withoutEnlargement: true,
+    });
+    // Magic only nominates a preview. Only failure of the in-memory interpretation can
+    // downgrade it; transport, spool reads/writes, and size checks stay outside this catch.
+    const decoded = await preview.toBuffer({ resolveWithObject: true }).catch((err: unknown) => {
+      if (!allowOpaque) throw err;
+      return null;
+    });
+    if (!decoded) {
+      this.validateSize(size, "document");
       return { kind: "document" as const, mimeType: OPAQUE_ATTACHMENT_MIME, bytes, width: null, height: null };
     }
+    this.validateSize(size, "image");
+    return { ...detected, bytes: decoded.data, width: decoded.info.width, height: decoded.info.height };
   }
 
   /** 探嗅头部 + 双路径 MIME 校验 + 按 kind 精确大小校验 */
@@ -139,7 +144,12 @@ export class AttachmentUploadService {
     let head: Buffer;
     try {
       head = Buffer.alloc(Math.min(size, 65536));
-      fs.readSync(fd, head, 0, head.length, 0);
+      let offset = 0;
+      while (offset < head.length) {
+        const count = fs.readSync(fd, head, offset, head.length - offset, offset);
+        if (count === 0) throw new Error("Attachment spool ended while reading header");
+        offset += count;
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -153,7 +163,7 @@ export class AttachmentUploadService {
       );
     }
 
-    this.validateSize(size, detected.kind);
+    if (!allowOpaque || detected.kind !== "image") this.validateSize(size, detected.kind);
     return detected;
   }
 
