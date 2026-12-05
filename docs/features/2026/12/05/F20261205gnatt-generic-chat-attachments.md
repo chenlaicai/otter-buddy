@@ -168,3 +168,10 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 - 负面向验收：取消的是 **Web 格式准入**，不取消文件限额、下载防护、注入白名单或会话工具权限。文件下载及取件不等于内容安全认证；系统不打开链接、解包或执行附件。未实际连接端上的复制、关机/锁文件、磁盘耗尽仍须按部署条件定性；connector 清扫失败记录重试。
 - 正常回滚按 §风险与约束：下线 Web opaque 准入及工具入口，但保留四列索引/查找、通用定位解析、下载与注入保护及旧副本清扫；不删除已保存附件。旧 hub 仅只读诊断，无法读 opaque 物理原件；旧 connector 接管前让新版进程退出清扫；异常退出的残留只处理设备 `~/.otter/connector/<device>/attachment-leases/`，不要触碰会话工作区。
 - 影响锚点：单 feature worktree，多文件跨 Web、SQLite、agent 描述及 connector 代码。不改 SYSTEM、skill、CI、hook、守卫定义；变更可 git 回退，附件落盘后需按兼容回滚保留数据，connector 在线设备需升级才可取件。
+
+### PR 前追加验证（2026-12-05，代码 `90473cf63`）
+
+- **离线 Golden selftest（机器证据）**：按 `.github/workflows/ci.yml:336-348` 跑 capability Golden suite；显式用 `GOLDEN_RESULTS_PATH` 写工作副本 `.attachment-golden.3B5Ul4k1/results.jsonl`，15 条均为 `selftest: true, passed: true`，无模型采样行。`selftest-isolated.log` 记录 Vitest 退出 0，15 条模型采样按无 LLM 配置跳过；同时保留沙箱 Git 探测和原生 teardown 诊断。JSONL SHA-256：`a8e978b89aa0efd635351bca4eaf085b72d97bc02963c1fdbefa531105b2c4b1`。
+- **异模型语义重放（独立报告）**：12:44 附件检视獭，消息 `41d3b62e-f925-40c2-bb6b-543770a5dee2`，以新描述和普通角色 manifest 为材料，A1/A2/B5/C1/D4、A3/B4/D2 共 8/8 未见退化。此项补足上文的异体锚点重放，不代表 Golden 联机通过。
+- **真实附件链（机器证据）**：上述 Chrome + SQLite + connector 回环实测独立于两项 Golden 证据；浏览器下载、设备副本与上传测试文件逐字节一致。
+- **联机模型采样：未运行。** 专用测试配置与运行配置存在共享端点，无法确认隔离，未导入配置或凭据，也未发请求。若后续联机核验正常角色暴露，capability 启动沙箱须带当前 `config/tool-manifest.json` 并确认实际加载；现有 helper 默认未复制该文件。
