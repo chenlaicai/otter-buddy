@@ -52,6 +52,7 @@ import { WorkspaceActionExecutor } from "@frameworks/execution/workspace-action-
 import { ConnectorActionDispatcher } from "./action-dispatcher";
 import { ShellActionExecutor } from "./shell-action-executor";
 import { FileActionExecutor } from "./file-action-executor";
+import { AttachmentStageLeases } from "./attachment-stage-leases";
 import { acquireInstanceLock, releaseInstanceLock } from "./instance-lock";
 import { askHubUrl, isInteractive, runFirstRunWizard, type DeviceIdentity } from "./first-run-wizard";
 import { ConnectorLogger, connectorLogFilePath } from "./logger";
@@ -290,6 +291,7 @@ function sendOutputFrame(data: Extract<ConnectorFrame, { type: "action.output" }
  *  落点与中枢原内置执行机同路径——存量对话工作区零迁移；缺省 = 设备数据目录自身，
  *  独立设备行为不变） */
 interface ConnectorRuntime {
+  attachmentStage: AttachmentStageLeases;
   dispatcher: ConnectorActionDispatcher;
   shellExecutor: ShellActionExecutor;
   fileExecutor: FileActionExecutor;
@@ -318,7 +320,10 @@ async function buildRuntime(identity: DeviceIdentity, workspaceRoot?: string): P
     sendOutput: sendOutputFrame,
     log: (message, meta) => log(message, meta),
   });
+  const attachmentStage = new AttachmentStageLeases(path.join(dataRoot, "attachment-leases"), log);
+  await attachmentStage.start();
   const fileExecutor = new FileActionExecutor({
+    attachmentStage,
     ledger,
     resolveWorkspaceRoot: conversationId => workspaceGateway.getWorkspacePath(conversationId),
     log: (message, meta) => log(message, meta),
@@ -331,7 +336,7 @@ async function buildRuntime(identity: DeviceIdentity, workspaceRoot?: string): P
     send: sendResultFrame,
     log: (message, meta) => log(message, meta),
   });
-  return { dispatcher, shellExecutor, fileExecutor, ledger };
+  return { dispatcher, shellExecutor, fileExecutor, ledger, attachmentStage };
 }
 
 /** 单次连接生命周期。resolve "fatal" = 协议不兼容（重连无意义）；"closed" = 可重连。 */
@@ -437,6 +442,7 @@ async function main(): Promise<void> {
     // 读器句柄全量关闭（进程内资源随下线释放）
     await runtime.fileExecutor.closeAllResources("connector shutting down (graceful offline)")
       .catch(err => log("file executor close failed (non-fatal)", { error: String(err) }));
+    await runtime.attachmentStage.shutdown();
     await runtime.dispatcher.markInflightInterrupted();
   });
   // 受管模式孤儿 watch（三重判定，见 orphan-watch.ts）：父死后直调 requestGracefulShutdown
@@ -456,6 +462,7 @@ async function main(): Promise<void> {
   for (;;) {
     const outcome = await connectOnce(hub, identity, runtime);
     if (outcome === "fatal") {
+      await runtime.attachmentStage.shutdown();
       process.stderr.write("protocol version incompatible with hub — upgrade connector (reconnect pointless)\n");
       process.exit(3);
     }

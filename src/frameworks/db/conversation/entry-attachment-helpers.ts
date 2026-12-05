@@ -2,6 +2,7 @@
  * SqliteEntryRepository 的附件与 FTS 维护助手（拆分：主文件超 450 行 lint 上限，
  * 附件读写与 FTS upsert 是独立关注面，抽为模块级函数供仓库类薄委托）。
  */
+import { DomainError } from "@entities/errors";
 import type Database from "better-sqlite3";
 import type { AttachmentRef } from "@entities/conversation/attachment";
 import { stripHtmlCardFences } from "@entities/conversation/message-body-projection";
@@ -10,6 +11,17 @@ export function attachEntryAttachment(db: Database.Database, entryId: string, at
   db.prepare(
     "INSERT OR IGNORE INTO entry_attachments (entry_id, attachment_id, sequence_num) VALUES (?, ?, ?)",
   ).run(entryId, attachmentId, sequenceNum);
+}
+
+export function bindEntryAttachments(db: Database.Database, entryId: string, ids: string[]): string[] {
+  const unique = [...new Set(ids)];
+  if (!unique.length) return unique;
+  const insert = db.prepare(`INSERT INTO entry_attachments (entry_id, attachment_id, sequence_num)
+    SELECT ?, id, ? FROM attachments WHERE id = ?`);
+  unique.forEach((id, index) => {
+    if (!insert.run(entryId, index, id).changes) throw new DomainError("附件不存在或无法绑定", "validation");
+  });
+  return unique;
 }
 
 interface AttachmentJoinRow { attachment_id: string; sequence_num: number }

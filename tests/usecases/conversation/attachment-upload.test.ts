@@ -63,17 +63,16 @@ describe("AttachmentUploadService（上传管线集成，多模态 Phase 1）", 
     expect(att.sizeBytes).toBeLessThan(png.length); // resize 压缩后更小
   });
 
-  it("同内容同 uploader 二次上传：sha256 去重返回已有 id", async () => {
+  it("同内容、上传者及展示元数据二次上传：复用已有 ID", async () => {
     const png = await makePng(100, 100);
     const first = await service.upload({
       stream: Readable.from(png), originalName: "a.png", declaredMimeType: "image/png", uploaderId: "user-1",
     });
     const second = await service.upload({
-      stream: Readable.from(png), originalName: "b.png", declaredMimeType: "image/png", uploaderId: "user-1",
+      stream: Readable.from(png), originalName: "a.png", declaredMimeType: "image/png", uploaderId: "user-1",
     });
     expect(second.id).toBe(first.id);
     // 只有一行
-    expect(repo.getById != null).toBe(true);
     const count = (db.prepare("SELECT COUNT(*) AS c FROM attachments").get() as { c: number }).c;
     expect(count).toBe(1);
   });

@@ -10,12 +10,11 @@ import type { Attachment } from "@entities/conversation/attachment";
 
 
 export interface AttachmentRepository {
-  /** 插入附件行。sha256+uploader_id 撞唯一索引时抛 AttachmentDuplicateError（携带已有行） */
+  /** 插入附件行。附件内容及展示元数据 撞唯一索引时抛 AttachmentDuplicateError（携带已有行） */
   insert(attachment: Attachment): Promise<void>;
-  /** 按 sha256+uploader 查重（撞唯一索引前的预查与降级路径） */
-  findBySha256(sha256: string, uploaderId: string): Promise<Attachment | null>;
+  /** 按 内容、上传者、名称及 MIME 查重（撞唯一索引前的预查与降级路径） */
+  findBySha256(sha256: string, uploaderId: string, originalName: string, mimeType: string): Promise<Attachment | null>;
   getById(id: string): Promise<Attachment | null>;
   getByIds(ids: string[]): Promise<Attachment[]>;
-  /** 消息-附件关联批量写入（同事务） */
-  /** 批量取消息附件引用（消息组装点①：repository 加载回填） */
+  getAuthorizedForConversation(attachmentId: string, conversationId: string): Promise<Attachment | null>;
 }

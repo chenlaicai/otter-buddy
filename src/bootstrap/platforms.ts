@@ -106,6 +106,7 @@ function buildOtterTools(
     ? { manage: lateRefs.mst, pending: options.repos.scheduledTaskPending }
     : undefined;
   injectUploadChannel(ctx, lateRefs.attach, options);
+  ctx.attachmentFetch = options.attachmentFetch;
   injectMachinePool(ctx, options.machinePool);
   return createTools(ctx, repo, log, options.toolActionRunner ?? options.executionMachines, scheduledTaskDeps);
 }
@@ -145,6 +146,7 @@ export async function createAgentGateway(options: {
   /** 工具面动作路由器（对话级当前机；缺省退化
    *  executionMachines——零行为变化，测试/旧装配兼容） */
   toolActionRunner?: ActionRunner;
+  attachmentFetch?: ToolContext["attachmentFetch"];
   /** 主仓 data/ 目录绝对路径（resolveSessionCwd 用） */
   dataDir?: string;
 }): Promise<{ agentGateway: PiSessionFactory; resolveOtterToolClient: (client: OtterToolClient) => void; resolveManageScheduledTask: (mst: ManageScheduledTask) => void; resolveAttachmentUpload: (svc: AttachmentUploadService) => void }> {

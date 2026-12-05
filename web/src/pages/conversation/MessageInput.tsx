@@ -4,7 +4,7 @@ import type { LocalOtter as Otter } from '../../lib/mappers'
 import { OTTER_GRADIENT } from '../../lib/otter-colors'
 import { resolveOtterVisual } from '../../lib/otter-visual'
 import { useDraftCache } from '../../hooks/use-draft-cache'
-import { ATTACHMENT_ACCEPT, MAX_IMAGES_PER_SEND, MAX_FILES_PER_UPLOAD, fmtBytes } from '../../lib/attachments'
+import { MAX_IMAGES_PER_SEND, MAX_FILES_PER_UPLOAD, fmtBytes } from '../../lib/attachments'
 import type { StagedAttachment, UploadErrorInfo } from './hooks/useAttachmentStaging'
 import { MagicWordHelp } from './MagicWordHelp'
 import { withIdentity } from '../../api/identity'
@@ -41,7 +41,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
   }, [conversationId])
 
   /** 附件携带时允许空文本发送（纯图/纯文件消息），与纯文本发送互斥条件分开判定 */
-  const canSend = !disabled && (draft.trim().length > 0 || staged.some(s => !s.uploading))
+  const canSend = !disabled && !staged.some(s => s.uploading) && (draft.trim().length > 0 || staged.length > 0)
 
   /** 输入框固定边界（搭档拍板：微信式固定隔离边界）：玻璃框高度由
    *  inputHeight（分割条拖动状态）决定，与输入内容无关——内容超出时 textarea 内部滚动
@@ -129,7 +129,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
    *  仅拦截含文件的粘贴；纯文本粘贴（含截图工具自动写入的文本 URL）走原生行为不打断。 */
   function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const files = Array.from(e.clipboardData?.files ?? [])
-    if (files.length === 0) return // 纯文本粘贴：原生行为
+    if (disabled || files.length === 0) return // 纯文本粘贴：原生行为
     e.preventDefault()
     onPickFiles(files)
   }
@@ -137,7 +137,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
   /** 多模态：拖拽文件进输入框（与粘贴同管线）。拖文本/链接走原生 */
   function handleDrop(e: React.DragEvent<HTMLTextAreaElement>) {
     const files = Array.from(e.dataTransfer?.files ?? [])
-    if (files.length === 0) return
+    if (disabled || files.length === 0) return
     e.preventDefault()
     onPickFiles(files)
   }
@@ -185,7 +185,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
         {(staged.length > 0 || uploadError) && (
           <div className="mb-2 flex flex-wrap gap-2 px-1">
             {staged.map(s => (
-              <div key={s.id} className={`relative group rounded-xl glass-card p-1.5 flex items-center gap-2 ${s.uploading ? 'opacity-60' : ''}`}>
+              <div key={s.stagingId} className={`relative group rounded-xl glass-card p-1.5 flex items-center gap-2 ${s.uploading ? 'opacity-60' : ''}`}>
                 {s.kind === 'image' ? (
                   <img
                     src={s.localPreviewUrl || withIdentity(`/api/attachments/${s.id}`)}
@@ -202,7 +202,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
                   <div className="text-[10px] text-stone-400">{s.uploading ? '上传中...' : fmtBytes(s.sizeBytes)}</div>
                 </div>
                 <button
-                  onClick={() => onRemoveAttachment(s.id)}
+                  onClick={() => onRemoveAttachment(s.stagingId)}
                   className="w-4 h-4 rounded-full bg-stone-400/80 text-white flex items-center justify-center absolute -top-1.5 -right-1.5 opacity-0 group-hover:opacity-100 transition"
                   aria-label={`移除 ${s.originalName}`}
                 >
@@ -240,7 +240,6 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
             ref={fileInputRef}
             type="file"
             multiple
-            accept={ATTACHMENT_ACCEPT}
             className="hidden"
             onChange={(e) => {
               const files = Array.from(e.target.files ?? [])

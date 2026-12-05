@@ -114,15 +114,72 @@ describe("附件 HTTP 端点集成（真管线：busboy→upload→sharp→sqlit
       method: "POST",
       body: multipartBody([
         { name: "a.png", content: png, type: "image/png" },
-        { name: "b.png", content: png, type: "image/png" }, // 同内容不同名——sha256 去重返回已有 id
+        { name: "b.png", content: png, type: "image/png" },
         { name: "notes.txt", content: Buffer.from("hello 多模态"), type: "text/plain" },
       ]),
     });
     expect(res.status).toBe(201);
     const body = await res.json() as { attachments: Array<{ id: string; kind: string }> };
     expect(body.attachments).toHaveLength(3);
-    expect(new Set(body.attachments.map((a: { id: string }) => a.id)).size).toBe(2); // a/b 同 sha 同 uploader 去重
+    expect(new Set(body.attachments.map((a: { id: string }) => a.id)).size).toBe(3);
     expect(body.attachments.some((a: { kind: string }) => a.kind === "document")).toBe(true);
+  });
+
+  it("通用文件保留原件、UTF-8 文件名及旧版物理隔离，同名同内容才复用 ID", async () => {
+    const bytes = Buffer.from("independent test bytes 资料");
+    const post = async (name: string, type = "text/html") => {
+      const response = await app.request("/api/conversations/conv-1/attachments", {
+        method: "POST", body: multipartBody([{ name, content: bytes, type }]),
+      });
+      expect(response.status).toBe(201);
+      return (await response.json() as { attachments: Array<{ id: string; originalName: string; mimeType: string }> }).attachments[0];
+    };
+    const archive = await post("测试 资料.xlsx");
+    expect(archive.originalName).toBe("测试 资料.xlsx");
+    expect(archive.mimeType).toBe("application/octet-stream");
+    expect((await post("测试 资料.xlsx", "image/png")).id).toBe(archive.id);
+    const txt = await post("测试 资料.txt");
+    expect(txt.id).not.toBe(archive.id);
+    expect(txt.mimeType).toBe("text/plain");
+
+    const read = await app.request(`/api/attachments/${archive.id}`);
+    expect(read.status).toBe(200);
+    expect(read.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(read.headers.get("Content-Disposition")).toContain("attachment; filename*=");
+    expect(read.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(read.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(Buffer.from(await read.arrayBuffer())).toEqual(bytes);
+    const row = (await attachmentRepo.getById(archive.id))!;
+    expect(fs.existsSync(path.join(tmpRoot, row.filePath))).toBe(false);
+
+    const injection = new AttachmentInjectionService({ attachmentRepo, storageRoot: tmpRoot, logger: createTestLogger() });
+    expect(await injection.buildInjectionPayload([archive.id])).toBeUndefined();
+    expect((await injection.buildInjectionPayload([txt.id]))?.documentBlock).toContain(bytes.toString());
+  });
+
+  it("HTML 和 SVG 只下载；超限与缺终止边界的上传不能得到 ID", async () => {
+    const res = await app.request("/api/conversations/conv-1/attachments", {
+      method: "POST", body: multipartBody([
+        { name: "note.html", content: Buffer.from("<p>sample</p>"), type: "text/html" },
+        { name: "shape.svg", content: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'), type: "image/svg+xml" },
+        { name: "oversize.zip", content: Buffer.alloc(2 * 1024 * 1024 + 1), type: "application/zip" },
+      ]),
+    });
+    expect(res.status).toBe(201);
+    const { attachments, errors } = await res.json() as { attachments: Array<{ id: string; mimeType: string }>; errors: Array<{ originalName: string }> };
+    expect(errors.map(error => error.originalName)).toEqual(["oversize.zip"]);
+    expect(attachments.map(att => att.mimeType)).toEqual(["application/octet-stream", "application/octet-stream"]);
+    for (const { id } of attachments) {
+      const response = await app.request(`/api/attachments/${id}`);
+      expect(response.headers.get("Content-Disposition")).toContain("attachment");
+      await response.arrayBuffer();
+    }
+    const broken = await app.request("/api/conversations/conv-1/attachments", {
+      method: "POST", headers: { "Content-Type": "multipart/form-data; boundary=sample" },
+      body: '--sample\r\nContent-Disposition: form-data; name="files"; filename="short.zip"\r\n\r\npartial',
+    });
+    expect(broken.status).toBe(400);
+    expect(db.prepare("SELECT id FROM attachments WHERE original_name = 'short.zip'").get()).toBeUndefined();
   });
 
   it("非 multipart Content-Type 拒绝 400", async () => {

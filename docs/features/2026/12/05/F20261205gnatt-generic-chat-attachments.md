@@ -137,3 +137,34 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 | `dispatch-chain-engine`、`signal-router`、工具工厂与 manifest | 传引用、按需取件、普通角色权限 |
 | connector 文件动作 | 租约传输、落盘校验及本机过期清扫 |
 | HTTP、Web、派发、工具、迁移回归 | 验证完整链路与负向边界 |
+
+## 实现与验证记录
+
+### 变更清单
+
+- Web：`MessageInput.tsx` 的选择、拖放、粘贴共用中转入口。每个真实 `File` 独立上传，结算和发送清理以一次性本地行键隔离；等上传结算才能发，下载仍走既有消息卡。Chrome 试跑找出发言端点拒收纯附件的旧限制：现在仅有有效附件引用时接受空字符串正文；无正文且无附件仍拒绝。
+- HTTP / 存储：`attachment-controller.ts` 明确开通通用分类；`attachment-storage.ts` 统一受限定位解析。opaque 标识不等于物理路径；保留已知图像变换和既有 MIME 读法。索引迁移只扩唯一键，不搬原件；数据库表、关联及历史 ID 不重写。
+- 消息 / 会话：`entry-attachment-helpers.ts` 在 SQLite 提交内绑定并保序去重，同事务线内入 FTS/outbox。`dispatch-chain-engine.ts`、`signal-router.ts` 只在 agent 上下文投影结构化引用。真实热会话接收前检查归属；冷链不重复渲染附件。现行 Web SignalRouter 主路本来不重建图片/纯文本内容，本次不重新打开；既有直连降级与 IM 的内容注入仍由原管线处理（通用 MIME 不读取）。
+- 按需取件：`attachment-fetch-service.ts` 在打开文件前做已完成用户消息授权查询，设备返回前复查；调用 `fetch-attachment.ts` 仅指定附件 ID 及执行机。`attachment-stage-leases.ts` 独立于对话工作区，64 KiB 块顺序写、设备实盘重算及一小时硬截止；实盘截止同时受墙钟与单调钟限制。单副本协议上限 32 MiB，高于 Web 上传上限；若提高非 Web 上传配置，超上限原件仍可下载，不承诺设备取件。正常角色由真实 manifest 放行；外部 / 夜间审视档不注册。
+
+### 验收证据（机器锚点）
+
+| 操作 | 已验证行为 |
+| --- | --- |
+| `tests/interface-adapters/http/generic-chat-attachment-flow.test.ts` | 同一无害文件过 HTTP → 真 SQLite 条目 → 刷新 GET → 小獭工具 → 真设备落盘。工具返回没有字节，实际原件逐字节一致；未发、跨会话、非用户、未完成、归档、外部、离线及老 v2 设备拒绝。传输中断或归档未交付，临时目录无副本。第二绑定硬失败时条目、FTS、outbox、广播与点火均无，重试去重保序。冷启动/插话/排队/重放可见 ID，未把通用原文注入。 |
+| `ATTACHMENT_BROWSER_TEST=1`，同文件的 Chrome 用例 | 实际构建网页选择一个 168000 字节 `.xlsx` 测试文件、纯附件发言、刷新点下载；用该消息卡 ID 调普通小獭工具，浏览器下载与设备文件均逐字节一致。浏览器形态：Chrome headless、1280×720；截图 `generic-attachment-browser.png`（本对话工作区）。不使用真实 Excel 内容或解析器。 |
+| `tests/interface-adapters/http/attachment-api.test.ts` / `tests/frameworks/db/attachments-kind-migration.test.ts` | 真 UTF-8 名称、跨 MIME 去重隔离、安全下载头、超限和截断、旧定位符直拼物理读不到；旧索引升级及重复启动下的结构、数据、真实写入及 `foreign_key_check`。图片与纯文本前向对照。 |
+| `tests/connector/attachment-stage-leases.test.ts` | 连续偏移与同会话校验，拒并发写，同长度错字节/短写不发布，独立定时清扫与启动清理，其他目录不动。 |
+| Web Vitest / build | 92 个测试文件 891 通过，`tsc --noEmit` 与 Vite build 通过。真实 `File` 覆盖选择、拖贴、体积限额、移除和会话切换；交错结果不串 ID，SVG 和 MIME 不符不做本地预览。 |
+
+### 未复验与交付门
+
+- [未复验] 真实配置的生产数据库副本启动、跨 OS 设备与真实远端 WSS。本地回环用真实 hub 动作登记、connector 分发和设备临时根，但不是另一台物理机器；旧索引验证用合成存量形态。
+- [未复验] 真模型对 `fetch_attachment` 的工具选择及异体锚点重放。本次新增工具描述有行为语义，A 类测试和 manifest 静态门不能代替该门。
+- 最简检查：复用已有文件选择/下载组件、HTTP 与附件实体、SQLite 事务/outbox、connector v2 文件动作与台账；新机制限于通用定位解析和设备租约，不新增依赖、帧、公开 API 或中枢扫描。
+
+### 风险、回滚与影响锚点
+
+- 负面向验收：取消的是 **Web 格式准入**，不取消文件限额、下载防护、注入白名单或会话工具权限。文件下载及取件不等于内容安全认证；系统不打开链接、解包或执行附件。未实际连接端上的复制、关机/锁文件、磁盘耗尽仍须按部署条件定性；connector 清扫失败记录重试。
+- 正常回滚按 §风险与约束：下线 Web opaque 准入及工具入口，但保留四列索引/查找、通用定位解析、下载与注入保护及旧副本清扫；不删除已保存附件。旧 hub 仅只读诊断，无法读 opaque 物理原件；旧 connector 接管前让新版进程退出清扫；异常退出的残留只处理设备 `~/.otter/connector/<device>/attachment-leases/`，不要触碰会话工作区。
+- 影响锚点：单 feature worktree，多文件跨 Web、SQLite、agent 描述及 connector 代码。不改 SYSTEM、skill、CI、hook、守卫定义；变更可 git 回退，附件落盘后需按兼容回滚保留数据，connector 在线设备需升级才可取件。

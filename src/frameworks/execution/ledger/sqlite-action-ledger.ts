@@ -57,7 +57,7 @@ interface ActionRow {
 }
 
 const HASH_VERIFIABLE_KINDS = new Set<ActionKind>(["file.write", "file.append", "workspace.write"]);
-const INTERRUPTIBLE_KINDS = new Set<ActionKind>(["file.truncate", "file.rename", "file.remove", "file.mkdir", "workspace.delete"]);
+const INTERRUPTIBLE_KINDS = new Set<ActionKind>(["file.truncate", "file.rename", "file.remove", "file.mkdir", "file.stageAttachment", "workspace.delete"]);
 /** unknown（转检查）行的保留窗：比常规终态长，检查语义的宽限期 */
 const UNKNOWN_RETENTION_DAYS = 30;
 

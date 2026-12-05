@@ -7,7 +7,7 @@ import { DomainError } from "@entities/errors";
 import type { Attachment } from "@entities/conversation/attachment";
 import type { AttachmentRepository } from "@usecases/conversation/attachment-repository";
 
-/** sha256+uploader 撞唯一索引：携带已存在行，上传管线直接返回已有 id（去重语义） */
+/** 内容及展示元数据撞唯一索引：携带已存在行，上传管线直接返回已有 id（去重语义） */
 export class AttachmentDuplicateError extends DomainError {
   constructor(public readonly existing: Attachment) {
     super(`Attachment duplicate: sha256=${existing.sha256} uploader=${existing.uploaderId}`, "conflict");
@@ -66,17 +66,17 @@ export class SqliteAttachmentRepository implements AttachmentRepository {
     } catch (err) {
       // better-sqlite3 唯一冲突消息："UNIQUE constraint failed: attachments.sha256, attachments.uploader_id"（复合索引不带索引名）
       if (err instanceof Error && err.message.includes("UNIQUE constraint failed: attachments.sha256")) {
-        const existing = await this.findBySha256(attachment.sha256, attachment.uploaderId);
+        const existing = await this.findBySha256(attachment.sha256, attachment.uploaderId, attachment.originalName, attachment.mimeType);
         if (existing) throw new AttachmentDuplicateError(existing);
       }
       throw err;
     }
   }
 
-  async findBySha256(sha256: string, uploaderId: string): Promise<Attachment | null> {
+  async findBySha256(sha256: string, uploaderId: string, originalName: string, mimeType: string): Promise<Attachment | null> {
     const row = this.db.prepare(
-      `SELECT ${SELECT_COLS} FROM attachments WHERE sha256 = ? AND uploader_id = ?`,
-    ).get(sha256, uploaderId) as AttachmentRow | undefined;
+      `SELECT ${SELECT_COLS} FROM attachments WHERE sha256 = ? AND uploader_id = ? AND original_name = ? AND mime_type = ?`,
+    ).get(sha256, uploaderId, originalName, mimeType) as AttachmentRow | undefined;
     return row ? rowToAttachment(row) : null;
   }
 
@@ -84,6 +84,19 @@ export class SqliteAttachmentRepository implements AttachmentRepository {
     const row = this.db.prepare(
       `SELECT ${SELECT_COLS} FROM attachments WHERE id = ?`,
     ).get(id) as AttachmentRow | undefined;
+    return row ? rowToAttachment(row) : null;
+  }
+
+  async getAuthorizedForConversation(attachmentId: string, conversationId: string): Promise<Attachment | null> {
+    const row = this.db.prepare(`
+      SELECT a.* FROM attachments a WHERE a.id = ? AND EXISTS (
+        SELECT 1 FROM entry_attachments ea
+        JOIN entries e ON e.id = ea.entry_id
+        JOIN conversations c ON c.id = e.conversation_id
+        WHERE ea.attachment_id = a.id AND c.id = ? AND c.status = 'active' AND c.kind = 'normal'
+        AND e.entry_type = 'user' AND e.sender_type = 'user' AND e.status = 'completed'
+      )
+    `).get(attachmentId, conversationId) as AttachmentRow | undefined;
     return row ? rowToAttachment(row) : null;
   }
 

@@ -191,14 +191,11 @@ export function ChatView(props: ChatViewProps) {
     window.addEventListener('pointercancel', onFinish, { passive: true })
   }, [])
 
-  /** 发送成功后清空中转区——此前 MessageInput 直接透传 staged 给 onSend，
-   *  没有任何环节调 clearAll/takeForSend，导致悬浮附件发送后不消失、下一条消息还会重复携带。
-   * await 到 Promise 落定再 clearAll（修复）：失败路径（sendMessage reject）不清空，
-   *  附件保留在中转区供重试；错误 toast 由 index.tsx handleSend 内部统一出，这里不重复。 */
+  // Only remove the rows in this send. An upload or conversation switch may happen while it awaits ACK.
   async function handleSendWithStaging(text: string, mentionOtterIds?: string[], attachments?: StagedAttachment[], mode?: 'steer' | 'followUp') {
     try {
       await props.onSend(text, mentionOtterIds, attachments, mode)
-      staging.clearAll()
+      if (attachments) staging.removeSent(attachments.map(attachment => attachment.stagingId))
     } catch {
       // 发送失败：附件保留在中转区供重试（toast 已在 handleSend 内部出过）
     }

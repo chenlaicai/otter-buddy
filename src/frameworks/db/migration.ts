@@ -143,6 +143,7 @@ export function migrateDatabase(db: Database.Database, logger: Logger): void {
 
   /** attachments 表 kind CHECK 约束扩展 audio/video（存量库迁移）。 */
   rebuildAttachmentsKindCheck(db, logger);
+  migrateAttachmentIdentityIndex(db);
 
   /** turn 系统整体退役（存量库迁移）——
    *  ① entries 表去 turn_id 列重建（FK 指向 turns，须先拆 FK 再 drop 表）；
@@ -686,6 +687,16 @@ function rebuildOtterConfigsTypeCheck(db: Database.Database, logger: Logger): vo
   logger.info('otter_configs otter_type CHECK widened: night-reviewer now accepted');
 }
 
+function migrateAttachmentIdentityIndex(db: Database.Database): void {
+  const columns = db.prepare("PRAGMA index_info('idx_attachments_sha')").all() as { name: string }[];
+  if (columns.map(column => column.name).join(",") === "sha256,uploader_id,original_name,mime_type") return;
+  db.transaction(() => db.exec(`
+    DROP INDEX IF EXISTS idx_attachments_sha;
+    -- lint-schema:allow-index-before-column — schema.ts creates attachments and the kind rebuild preserves the identity columns.
+    CREATE UNIQUE INDEX idx_attachments_sha ON attachments(sha256, uploader_id, original_name, mime_type);
+  `))();
+}
+
 /** attachments 表 kind CHECK 约束扩展 audio/video（存量库迁移）。
  *  Why 表重建而非 ALTER：SQLite 无法修改已有 CHECK 约束，只能重建表替换。
  *  与 rebuildDocumentTablesDropCheck 同模式：检测 sqlite_master 的旧 CHECK 文本判存量。
@@ -728,7 +739,7 @@ function rebuildAttachmentsKindCheck(db: Database.Database, logger: Logger): voi
       DROP TABLE attachments;
       ALTER TABLE attachments_new RENAME TO attachments;
       -- lint-schema:allow-index-before-column——表重建场景：索引建在 RENAME 后的新表上，列由旧表继承
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256, uploader_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256, uploader_id, original_name, mime_type);
       CREATE INDEX IF NOT EXISTS idx_attachments_uploader ON attachments(uploader_id);
     `);
     })();
