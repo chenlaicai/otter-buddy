@@ -27,6 +27,7 @@ describe("Settings API", () => {
       expect(body.defaultModelAlias).toBe("main");
       expect(body.port).toBe(3000);
       expect(body.dbPath).toBe("./otter-buddy.db");
+      expect(body.dbPathAbsolute).toBe("/tmp/test-abs/otter-buddy.db");
     });
 
     it("does not expose apiKey/apiBaseUrl in models", async () => {
@@ -52,7 +53,7 @@ describe("Settings API", () => {
       const { Hono } = await import("hono");
       const multiPoolApp = new Hono();
       const ctrl = new SettingsController(
-        { port: 3000, dbPath: "/tmp/db", embeddingModelPath: "bge-m3", embeddingDim: 1024, assistantWebEnabled: true },
+        { port: 3000, dbPath: "/tmp/db", dbPathAbsolute: "/tmp/db", embeddingModelPath: "bge-m3", embeddingDim: 1024, assistantWebEnabled: true },
         deps.settingsRepo,
         pool,
         createTestLogger(),
