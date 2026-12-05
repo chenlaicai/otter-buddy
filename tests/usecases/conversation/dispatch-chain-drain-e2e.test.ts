@@ -75,7 +75,10 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
       const { tools, toolContext } = buildCustomTools({ otterId: id, conversationId: "conv", allowedNames: ["speak", "yield"], register, otterToolClient: client, createTools, logger });
       resetInvokeRegister(register, options.messageId, { ...options, currentConversationId: "conv" });
       async function turn(body: string, to: string) {
-        for (const [name, params] of [["speak", { body }], ["yield", { to: [to] }]] as const) {
+        const action = "请确认是否继续。";
+        const speech = to === "user" ? `${body}。${action}` : body;
+        const route = { to: [to], ...(to === "user" && { outcome: "request_user", reason: action }) };
+        for (const [name, params] of [["speak", { body: speech }], ["yield", route]] as const) {
           const result = await tools.find(tool => tool.name === name)!.execute(name, { ...params });
           if (result.details?.__isError) throw new Error(JSON.stringify(result.content));
         }
@@ -138,7 +141,7 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
     }
 
     const speaks = (await repos.entry.getEntries("conv", { entryType: "speak" })).map((entry) => entry.body);
-    expect(speaks).toEqual(expect.arrayContaining(["B 原任务先交回搭档", "A 交给 B", "B 消化委托，交给 C", "C 收到 B 的续轮"]));
+    expect(speaks).toEqual(expect.arrayContaining(["B 原任务先交回搭档。请确认是否继续。", "A 交给 B", "B 消化委托，交给 C", "C 收到 B 的续轮。请确认是否继续。"]));
     const holder = await repos.invoke.getInvokes("conv", { otterId: "b" });
     expect(holder).toHaveLength(1);
     expect(followUpQueue).toHaveLength(0);

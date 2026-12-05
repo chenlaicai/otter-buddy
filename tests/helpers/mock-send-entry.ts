@@ -83,6 +83,8 @@ export function mockSendEntry(options?: {
     ...partial,
   });
 
+  const hasUnterminatedSpeak = (invokeId: string) => [...store.entries].reverse().find(e => e.invokeId === invokeId && (e.entryType === "speak" || e.entryType === "invoke_end"))?.entryType === "speak";
+
   const impl = {
     createInvoke: async (input: { conversationId: string; otterId: string; triggerEntryId?: string; metadata?: Record<string, unknown> }) => {
       const invoke = makeInvoke(input.conversationId, input.otterId);
@@ -117,16 +119,21 @@ export function mockSendEntry(options?: {
       store.entries.push(yieldEntry, invokeEndEntry);
       return { yieldEntry, invokeEndEntry, invoke: invoke! };
     },
-    createInvokeEndEntry: async (input: { conversationId: string; invokeId: string; otterId: string; status: "failed" | "aborted" | "completed"; body?: string }) => {
+    hasUnterminatedSpeak: async (invokeId: string) => hasUnterminatedSpeak(invokeId),
+    createInvokeEndEntry: async (input: Parameters<SendEntry["createInvokeEndEntry"]>[0], returnTargets?: string[]) => {
       const invoke = store.invokes.get(input.invokeId);
-      if (invoke) {
-        invoke.status = input.status;
-        invoke.endedAt = now();
+      if (!invoke || !(invoke.status === "running" || (invoke.status === "completed" && hasUnterminatedSpeak(invoke.id)))) return null;
+      invoke.status = input.status;
+      invoke.endedAt = now();
+      store.statusUpdates.push({ invokeId: input.invokeId, status: input.status });
+      if (!invoke.talkingStonePassedTo && returnTargets) {
+        invoke.talkingStonePassedTo = returnTargets;
+        store.tspUpdates.push({ invokeId: input.invokeId, targets: returnTargets });
       }
-      const invokeEndEntry = makeEntry(input.conversationId, { entryType: "invoke_end", invokeId: input.invokeId, body: input.body ?? null });
-      store.entries.push(invokeEndEntry);
+      const end = makeEntry(input.conversationId, { entryType: "invoke_end", invokeId: input.invokeId, body: input.body ?? null });
+      store.entries.push(end);
       store.invokeEndCalls.push({ invokeId: input.invokeId, status: input.status, body: input.body });
-      return { invokeEndEntry, invoke: invoke! };
+      return end;
     },
     createSystemEntry: async (input: { conversationId: string; body: string }) => {
       store.systemBodies.push(input.body);

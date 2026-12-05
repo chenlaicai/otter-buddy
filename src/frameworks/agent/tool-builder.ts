@@ -41,6 +41,7 @@ export interface InvokeRegister {
   /** SSE 发射通道（工具层发 entry.yield 等事件用；invoke 级注入） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
+  isHostAborted?: () => boolean;
   /** 当前打开的 speak entry ID（speak/yield 检测「本轮已发言」用；
    *  新 invoke 重置为 undefined） */
   lastSpeakEntryId?: string;
@@ -78,7 +79,7 @@ export function createInvokeRegister(): InvokeRegister {
  * 扩展：currentInvokeId/emitEvent 每次刷新（池命中不刷新则第二次
  *  invoke 复用旧 invoke ID，speak/yield entry 挂错 invoke）；lastSpeakEntryId
  *  重置 undefined（新 invoke 从零开始计发言）。 */
-export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, invokeDeps?: Pick<InvokeRegister, "currentInvokeId" | "emitEvent" | "onYieldCommitted"> & { currentConversationId?: string }): void {
+export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, invokeDeps?: Pick<InvokeRegister, "currentInvokeId" | "emitEvent" | "onYieldCommitted" | "isHostAborted"> & { currentConversationId?: string }): void {
   reg.currentMessageId = messageId ?? "";
   reg.currentConversationId = invokeDeps?.currentConversationId ?? "";
   reg.turnText.text = "";
@@ -89,6 +90,7 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.currentInvokeId = invokeDeps?.currentInvokeId;
   reg.emitEvent = invokeDeps?.emitEvent;
   reg.onYieldCommitted = invokeDeps?.onYieldCommitted;
+  reg.isHostAborted = invokeDeps?.isHostAborted;
   reg.lastSpeakEntryId = undefined;
   reg.turnPrUrls = undefined;
   reg.turnYieldPrRemindCount = 0;
@@ -102,6 +104,7 @@ export interface BuildCustomToolsParams {
   conversationId: string;
   /** 本对话搭档（用户）id；缺省 "user"（Web 口径） */
   partnerUserId?: string;
+  otterType?: string;
   /** 受限外部会话标记——透传到 ToolContext，供 speak/yield 窄化副作用 */
   externalRestricted?: boolean;
   allowedNames: string[];
@@ -170,20 +173,17 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
   const { otterId, conversationId, allowedNames, register, otterToolClient, modelPool, otterConfigProvider, createTools, healingRepo, signalRepo, rhiSignalRepo, matterRepo, workLedgerBinder, isOtterRunning, logger, toolExposure, partnerUserId, externalRestricted } = params;
   // 新建 session 时初始化；后续 invoke 只能经 resetInvokeRegister 重绑。
   register.currentConversationId = conversationId;
-  // signalRepo 挂 ToolContext（tool-factory 从 ctx 读，避免 createTools 参数膨胀）
-  // matterRepo 同模式挂 ToolContext
 
   // 返回 toolContext 引用，供 PiSessionFactory 检查 pendingRestart
   // invoke 级字段 getter 化——闭包捕获 ctx 对象，字段读取时
   // 穿透到寄存器当前值（池化后闭包跨 invoke 复用，寄存器在 invoke 入口重置）。
   const toolContext: ToolContext = {
     client: otterToolClient,
-    otterId,
+    otterId, otterType: params.otterType,
     get conversationId() { return register.currentConversationId; },
     partnerUserId: partnerUserId ?? "user",
     ...(externalRestricted ? { externalRestricted: true } : {}),
-    modelPool,
-    otterConfigProvider,
+    modelPool, otterConfigProvider,
     signalRepo,
     rhiSignalRepo,
     matterRepo,
@@ -201,6 +201,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     get currentInvokeId() { return register.currentInvokeId; },
     get emitEvent() { return register.emitEvent; },
     get onYieldCommitted() { return register.onYieldCommitted; },
+    get isHostAborted() { return register.isHostAborted; },
     get lastSpeakMessageId() { return register.lastSpeakEntryId; },
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
     ...prGuardAccessors(register),

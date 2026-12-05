@@ -286,6 +286,7 @@ export interface InvokeOptions {
   /** SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
+  isHostAborted?: () => boolean;
   /** 本对话搭档（用户）id——belief preference 来源身份校验用。
    *  Web 缺省走 tool-builder "user"；IM 平台由装配层经 PartnerResolver 解析后注入。
    * 注：IM 注入（agent-invoker 填充本字段）为 已知未接线项。 */
@@ -1082,7 +1083,7 @@ export class PiSessionFactory implements AgentGateway {
       }
       if (createdNew) this.pendingIdentity.add(otterId);
       const register = createInvokeRegister();
-      resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted });
+      resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted, isHostAborted: options?.isHostAborted });
       const { session, sessionKey, toolContext } = await this._createSessionWithTools(
         otterId, otterConfig.otterType, options, register, options?.readOnly,
       );
@@ -1112,7 +1113,7 @@ export class PiSessionFactory implements AgentGateway {
       } else {
         // 整合移植：池命中时刷新 invoke 级 ctlv 字段——currentInvokeId 不刷新
         // 则第二次 invoke 复用旧 ID，speak/yield entry 挂错 invoke（时间线结错链）
-        resetInvokeRegister(existing.register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted });
+        resetInvokeRegister(existing.register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted, isHostAborted: options?.isHostAborted });
         const turnText = existing.register.turnText;
         const sessionKey = options?.messageId ? `${otterId}:${options.messageId}` : otterId;
         // 池命中时重置 cwd 到当前对话工作区（U1：invoke 入口重置，不动池结构）
@@ -1132,7 +1133,7 @@ export class PiSessionFactory implements AgentGateway {
     }
     if (createdNew) this.pendingIdentity.add(otterId);
     const register = createInvokeRegister();
-    resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted });
+    resetInvokeRegister(register, options?.messageId, { currentConversationId: options?.conversationId, currentInvokeId: options?.currentInvokeId, emitEvent: options?.emitEvent, onYieldCommitted: options?.onYieldCommitted, isHostAborted: options?.isHostAborted });
     const { session, sessionKey, toolContext } = await this._createSessionWithTools(
       otterId, otterConfig.otterType, options, register, options?.readOnly,
     );
@@ -1614,7 +1615,7 @@ export class PiSessionFactory implements AgentGateway {
     // deferred 工具不声明给模型，由 tool_search 按需激活。readOnly（合成路径）
     // 不启用 tool_search——工具已白名单过滤，搜索能力只会扩大合成面。
     const toolExposure = readOnly || external ? undefined : loadToolExposureFromManifest(process.cwd(), this.logger);
-    const { tools: customTools, toolContext } = buildCustomTools({ otterId, conversationId, partnerUserId: options?.partnerUserId, allowedNames: otterToolNames, register, otterToolClient: this.otterToolClient!, modelPool: this.cfg.modelPool, otterConfigProvider: this.cfg.otterConfigProvider, createTools: this.cfg.createTools, healingRepo: this.cfg.healingRepo, signalRepo: this.cfg.signalRepo, rhiSignalRepo: this.cfg.rhiSignalRepo, matterRepo: this.cfg.matterRepo, workLedgerBinder: this.cfg.workLedgerBinder, isOtterRunning: (id: string) => this.isRunning(id), logger: this.logger, ...(external ? { externalRestricted: true } : {}), ...(toolExposure ? { toolExposure } : {}) });
+    const { tools: customTools, toolContext } = buildCustomTools({ otterId, conversationId, otterType, partnerUserId: options?.partnerUserId, allowedNames: otterToolNames, register, otterToolClient: this.otterToolClient!, modelPool: this.cfg.modelPool, otterConfigProvider: this.cfg.otterConfigProvider, createTools: this.cfg.createTools, healingRepo: this.cfg.healingRepo, signalRepo: this.cfg.signalRepo, rhiSignalRepo: this.cfg.rhiSignalRepo, matterRepo: this.cfg.matterRepo, workLedgerBinder: this.cfg.workLedgerBinder, isOtterRunning: (id: string) => this.isRunning(id), logger: this.logger, ...(external ? { externalRestricted: true } : {}), ...(toolExposure ? { toolExposure } : {}) });
     const codingTools = getCodingToolsForOtterType(otterType, options?.externalProfile);
     // readOnly 模式只保留 read 工具，排除 write/edit/bash
     const filteredCodingTools = readOnly ? codingTools.filter(t => t === 'read') : codingTools;
@@ -1693,6 +1694,13 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   getInternalAbortReason(messageId: string): string | undefined { const s = `:${messageId}`; for (const [k, e] of this.activeSessions) { if (e.guardAbortReason && k.endsWith(s) && k.length > s.length) { const r = e.guardAbortReason; e.guardAbortReason = undefined; return r; } } return undefined; }
+
+  isActivePooledInvoke(otterId: string, invokeId: string): boolean {
+    const active = this.activeSessions.get(`${otterId}:${invokeId}`);
+    const pooled = this.poolMeta.get(otterId);
+    // 已被移出池的旧 session 可能仍在清理，不能凭旧的活跃键为它打开停止例外。
+    return !!active?.epoch && pooled?.epoch === active.epoch && pooled.register.currentInvokeId === invokeId;
+  }
 
   /** 合流：检查 otter 是否有 session 正在运行（isStreaming）。
    *  Part A signal-router 依赖。查 activeSessions（invoke 运行期）+ poolMeta（invoke 间隙

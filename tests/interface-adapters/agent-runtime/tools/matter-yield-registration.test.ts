@@ -93,20 +93,20 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
 
   it('不打标（缺省）→ 不登记（防泛滥=机械）', async () => {
     const { ctx } = makeCtx(repo);
-    const result = await runYield(ctx, { to: ['user'], reason: '常规汇报' });
+    const result = await runYield(ctx, { to: ['user'], outcome: 'request_user', reason: '请提供缺失日期' });
 
     expect(result.terminate).toBe(true);
     expect(result.content[0].text).not.toContain('已登记 M-');
     expect(await repo.findByConversation('conv-1')).toHaveLength(0);
   });
 
-  it('打标但 to 不含 user（传给小獭）→ 不登记（L2 拍板项定义 = yield to user）', async () => {
+  it('打标但 to 不含 user → 拒绝且不登记', async () => {
     const { ctx } = makeCtx(repo);
     const result = await runYield(ctx, {
       to: ['大獭'], expects_partner_decision: true, reason: '派工',
     });
 
-    expect(result.terminate).toBe(true);
+    expect(result.isError).toBe(true);
     expect(await repo.findByConversation('conv-1')).toHaveLength(0);
   });
 

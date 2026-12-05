@@ -124,3 +124,17 @@ describe('F20261104ssfde：entry.system SSE 帧端到端（帧 → handler → s
     expect(container.textContent).toContain('运行时提示')
   })
 })
+
+
+it('无接棒收尾：带真实 ID 的 completed SSE 渲染一次，纯统计终态帧不重复插条', async () => {
+  await mountPage()
+  const xhr = SSEStubXHR.instances[0]
+  expect(xhr).toBeTruthy()
+  const end = { invokeId: 'one-invoke', otterId: 'big', status: 'completed', endedAt: '2026-11-04T00:31:00.000Z' }
+  const detail = { ...end, invokeEndEntryId: 'real-end-entry', endBody: '🦦 大獭先休息一下～', otterName: '大獭' }
+  act(() => {
+    for (const e of [detail, end, detail]) xhr!.tick(`event: invoke.end\ndata: ${JSON.stringify(e)}\n\n`)
+  })
+  await act(async () => { await new Promise(r => setTimeout(r, 120)) })
+  expect(container.textContent?.match(/大獭先休息一下～/g)).toHaveLength(1)
+})

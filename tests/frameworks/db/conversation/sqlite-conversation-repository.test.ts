@@ -258,12 +258,12 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     expect(item.activityStatus).toBe("processing");
   });
 
-  it("active 对话 + 仅有 completed entries → awaiting_user", async () => {
+  it("active 对话 + 无标记的旧交棒 → idle", async () => {
     await repo.create(conversationFixture());
-    await entryRepo.createEntryAtomic(entryFixture({ yieldTargets: ["user"] }));
+    await entryRepo.createEntryAtomic(entryFixture({ entryType: "yield", yieldTargets: ["user"] }));
 
     const { items: [item] } = await repo.listConversationsWithMeta("user-1");
-    expect(item.activityStatus).toBe("awaiting_user");
+    expect(item.activityStatus).toBe("idle");
   });
 
   it("active 对话 + 无任何 entry → idle", async () => {
@@ -354,7 +354,7 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     } as never);
 
     await repo.create(conversationFixture({ id: "conv-b", createdAt: "2026-07-22T00:01:00Z" }));
-    await entryRepo.createEntryAtomic(entryFixture({ id: "e-b", conversationId: "conv-b" }));
+    await entryRepo.createEntryAtomic(entryFixture({ id: "e-b", conversationId: "conv-b", entryType: "yield", metadata: { userActionRequired: true } }));
 
     await repo.create(conversationFixture({ id: "conv-c", createdAt: "2026-07-22T00:02:00Z" }));
 
@@ -371,7 +371,7 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     // 根因修复 = （bootTs 守卫 + 周期清理）；本用例锁死事故链路末端的
     // 状态一致性：reconcile 清理后，同一对话的派生状态必须回到 awaiting_user。
     await repo.create(conversationFixture());
-    await entryRepo.createEntryAtomic(entryFixture({ yieldTargets: ["user"] }));
+    await entryRepo.createEntryAtomic(entryFixture({ entryType: "yield", yieldTargets: ["user"], metadata: { userActionRequired: true } }));
     await invokeRepo.createInvoke({
       id: "inv-orphan", conversationId: "conv-1", otterId: "otter-1", turnId: "turn-1",
       status: "running", triggerType: "user_message", triggerSource: "web",

@@ -743,11 +743,11 @@ export default function ConversationPage() {
           m.invokeId === d.invokeId && isInFlight(m)
             ? { ...m, status: d.status === 'completed' ? 'completed' as const : d.status === 'aborted' ? 'aborted' as const : 'failed' as const, content: m.content || (d.status === 'completed' ? '' : d.status === 'aborted' ? '[中断]' : '[未完成]') }
             : m))
-        /** test17：fail/abort 终态的 invoke_end 居中条目（正常 yield 路径由
+        /** test17：带真实条目 ID 的 invoke_end（有收件人的 yield 仍由
          *  entry.yield 顺带插入）。endBody = invoke_end entry 真实 body（如「[搭档中断]…」），
          *  实时渲染与历史渲染同源同文案 */
-        if (d.invokeEndEntryId && d.status !== 'completed') {
-          const otterName = ottersRef.current[activeId!]?.find(o => o.id === otterId)?.name
+        if (d.invokeEndEntryId) {
+          const otterName = d.otterName ?? ottersRef.current[activeId!]?.find(o => o.id === otterId)?.name
           batchUpdateMessages(activeId!, (list) => insertCenteredByTs(list, {
             id: d.invokeEndEntryId!, st: 'otter', si: otterId, sn: otterName,
             scolor: d.otterColor ?? null,
@@ -1084,18 +1084,18 @@ export default function ConversationPage() {
           }
         },
         'invoke.end': (data) => {
-          const d = data as { invokeId: string; otterId?: string; status: 'completed' | 'failed' | 'aborted'; endedAt?: string; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null }
+          const d = data as { invokeId: string; otterId?: string; status: 'completed' | 'failed' | 'aborted'; endedAt?: string; invokeEndEntryId?: string; endBody?: string; otterName?: string; otterType?: string; otterColor?: string | null }
           batchUpdateMessages(activeId!, (list) => list.map(m =>
             m.invokeId === d.invokeId && isInFlight(m)
               ? { ...m, status: d.status === 'completed' ? 'completed' as const : d.status === 'aborted' ? 'aborted' as const : 'failed' as const, content: m.content || (d.status === 'completed' ? '' : d.status === 'aborted' ? '[中断]' : '[未完成]') }
               : m))
-          if (d.invokeEndEntryId && d.status !== 'completed') {
+          if (d.invokeEndEntryId) {
             const otterId = d.otterId
-            const otterName = ottersRef.current[activeId!]?.find(o => o.id === otterId)?.name
+            const otterName = d.otterName ?? ottersRef.current[activeId!]?.find(o => o.id === otterId)?.name
             batchUpdateMessages(activeId!, (list) => insertCenteredByTs(list, {
               id: d.invokeEndEntryId!, st: 'otter', si: otterId || '', sn: otterName,
               scolor: d.otterColor ?? null,
-              content: '', ts: d.endedAt || nowTs(), dur: null,
+              content: d.endBody ?? '', ts: d.endedAt || nowTs(), dur: null,
               entryType: 'invoke_end', invokeId: d.invokeId, status: 'completed',
             }))
           }
@@ -1368,18 +1368,18 @@ export default function ConversationPage() {
           }
         },
         'invoke.end': (data) => {
-          const d = data as { invokeId: string; otterId?: string; status: 'completed' | 'failed' | 'aborted'; endedAt?: string; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null }
+          const d = data as { invokeId: string; otterId?: string; status: 'completed' | 'failed' | 'aborted'; endedAt?: string; invokeEndEntryId?: string; endBody?: string; otterName?: string; otterType?: string; otterColor?: string | null }
           batchUpdateMessages(activeId, (list) => list.map(m =>
             m.invokeId === d.invokeId && isInFlight(m)
               ? { ...m, status: d.status === 'completed' ? 'completed' as const : d.status === 'aborted' ? 'aborted' as const : 'failed' as const, content: m.content || (d.status === 'completed' ? '' : d.status === 'aborted' ? '[中断]' : '[未完成]') }
               : m))
-          if (d.invokeEndEntryId && d.status !== 'completed') {
+          if (d.invokeEndEntryId) {
             const otterId = d.otterId
-            const otterName = ottersRef.current[activeId]?.find(o => o.id === otterId)?.name
+            const otterName = d.otterName ?? ottersRef.current[activeId]?.find(o => o.id === otterId)?.name
             batchUpdateMessages(activeId, (list) => insertCenteredByTs(list, {
               id: d.invokeEndEntryId!, st: 'otter', si: otterId || '', sn: otterName,
               scolor: d.otterColor ?? null,
-              content: '', ts: d.endedAt || nowTs(), dur: null,
+              content: d.endBody ?? '', ts: d.endedAt || nowTs(), dur: null,
               entryType: 'invoke_end', invokeId: d.invokeId, status: 'completed',
             }))
           }

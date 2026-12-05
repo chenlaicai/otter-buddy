@@ -61,18 +61,33 @@ describe("durable 模型可见身份与 skills（录音网关）", () => {
     await ctx.built.usecases.manageParticipant.join(convId, peer.id, "接棒测试獭加入");
     const host = (await ctx.built.repos.conversation.getActiveParticipants(convId)).find(p => p.otterId !== peer.id)!;
 
+    const hostName = (await ctx.built.repos.otter.getById(host.otterId))!.name;
     for (const text of ["冷启动", "复用"]) {
-      gateway.queue([speakScript(`${text}发给同伴`), yieldScript([peer.name]), speakScript(`${text}接到棒`), yieldScript()]);
+      gateway.queue([
+        speakScript(`${text}发给同伴`),
+        yieldScript({ to: [peer.name] }),
+        speakScript(`${text}接到棒`),
+        yieldScript({ to: [hostName] }),
+        speakScript(`${text}收悉`),
+        yieldScript(),
+      ]);
       await sendUserMessage(ctx, convId, `${text}任务`, { talkingStonePassedTo: [host.otterId] });
       await vi.waitFor(async () => {
         const entries = await ctx.built.repos.entry.getEntries(convId, { entryType: "speak" });
         expect(entries.some(e => e.senderId === peer.id && e.body === `${text}接到棒`)).toBe(true);
+        expect(entries.some(e => e.senderId === host.otterId && e.body === `${text}收悉`)).toBe(true);
         expect(ctx.built.agentInvoker.isRunning(host.otterId)).toBe(false);
         expect(ctx.built.agentInvoker.isRunning(peer.id)).toBe(false);
       }, { timeout: 8000 });
     }
 
     const yields = (await ctx.built.repos.entry.getEntries(convId, { entryType: "yield" })).filter(e => e.yieldTargets?.includes(peer.id));
+    const returned = (await ctx.built.repos.entry.getEntries(convId, { entryType: "yield" })).filter(entry => entry.yieldTargets?.includes(host.otterId));
+    expect(returned).toHaveLength(2);
+    const hostHops = await ctx.built.repos.invoke.getInvokes(convId, { otterId: host.otterId });
+    expect(hostHops.filter(hop => hop.metadata?.yieldEntryId).map(hop => hop.metadata?.yieldEntryId)).toEqual(returned.map(entry => entry.id));
+    expect((await ctx.built.repos.conversation.listConversationsWithMeta("user")).items)
+      .toContainEqual(expect.objectContaining({ id: convId, activityStatus: "idle" }));
     const hops = await ctx.built.repos.invoke.getInvokes(convId, { otterId: peer.id });
     expect(hops).toHaveLength(2);
     expect(hops.map(hop => hop.metadata?.yieldEntryId)).toEqual(yields.map(entry => entry.id));

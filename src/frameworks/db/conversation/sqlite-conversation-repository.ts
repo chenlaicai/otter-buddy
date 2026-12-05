@@ -62,6 +62,29 @@ const LAST_ACTIVITY_ENTRY_PREDICATE = `(
   )
 )`;
 
+// 其它獭在运行时先显示处理中；结束时再回到本会话独立的待人事实。
+const ACTIVITY_STATUS_SQL = `CASE
+  WHEN EXISTS (SELECT 1 FROM invokes WHERE conversation_id = c.id AND status = 'running')
+    THEN 'processing'
+  WHEN c.status = 'active' AND (
+    EXISTS (
+      SELECT 1 FROM matters m WHERE m.conversation_id = c.id
+        AND m.state IN ('WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
+    ) OR EXISTS (
+      SELECT 1 FROM entries r WHERE r.conversation_id = c.id AND r.entry_type = 'yield'
+        AND json_extract(r.metadata, '$.userActionRequired') = 1
+        AND r.sequence_num > COALESCE((
+          SELECT MAX(u.sequence_num) FROM entries u
+          WHERE u.conversation_id = c.id AND u.entry_type = 'user'
+        ), 0)
+        -- 若已落到待办，状态以待办为准；回复只清理尚无待办的请求提示。
+        AND NOT EXISTS (SELECT 1 FROM matters m WHERE m.conversation_id = c.id AND m.origin_message_id = r.id)
+    )
+  )
+    THEN 'awaiting_user'
+  ELSE 'idle'
+END`;
+
 export class SqliteConversationRepository implements ConversationRepository {
   /** 多模态：附件 repo（消息组装点①——repository 加载回填 attachments） */
   /** 附件 JOIN 降级时留痕（不再吞错——真实 DB 故障须可观测） */
@@ -268,13 +291,7 @@ export class SqliteConversationRepository implements ConversationRepository {
         le.created_at AS last_entry_ts,
         le.body AS last_entry_body,
         (SELECT GROUP_CONCAT(otter_id, ',') FROM conversation_otters WHERE conversation_id = c.id) AS otter_ids_flat,
-        CASE
-          WHEN EXISTS (SELECT 1 FROM invokes WHERE conversation_id = c.id AND status = 'running')
-            THEN 'processing'
-          WHEN c.status = 'active' AND EXISTS (SELECT 1 FROM entries WHERE conversation_id = c.id)
-            THEN 'awaiting_user'
-          ELSE 'idle'
-        END AS activity_status
+        ${ACTIVITY_STATUS_SQL} AS activity_status
       FROM conversations c
       LEFT JOIN conversation_user_read_state u ON u.conversation_id = c.id AND u.user_id = ?
       LEFT JOIN entries le ON le.id = (

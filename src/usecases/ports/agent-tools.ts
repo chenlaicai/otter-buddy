@@ -208,6 +208,8 @@ export interface ToolContext {
   /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;
+  /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
+  otterType?: string;
 
   /** PR 呈递三件套守卫（回合寄存器）：本回合 speak 中出现过的 GitHub PR URL，
    *  分强信号（独占段，unfurl 口径）/弱信号（句中等形态）——yield 边界复核台账，
@@ -226,6 +228,7 @@ export interface ToolContext {
   speakBodiesThisTurn?: string[];
   /** 当前 invoke ID（invoke 级上下文）。合流：getter 化穿透寄存器 */
   readonly currentInvokeId?: string;
+  readonly isHostAborted?: () => boolean;
   /** SSE 发射通道（工具层发 entry.yield 等事件用）。寄存器穿透 */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   /** 目标獭活跃性查询（halt_otter 打标前检查——不在执行中则拒绝打标，从入口杜绝孤儿指令）。

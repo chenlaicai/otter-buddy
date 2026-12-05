@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
 import { attachEntryAttachment, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
@@ -13,6 +14,7 @@ import type {
   CreateEntryOptions,
   EntryRepository,
   GetEntriesOptions,
+  SuccessfulInvokeEnd,
 } from "@usecases/conversation/entry-repository";
 import { enqueueProjectionOutbox } from "../memory/projection-outbox-repository";
 import { assertUpdated } from "../assert-updated";
@@ -131,9 +133,9 @@ export class SqliteEntryRepository implements EntryRepository {
     })();
   }
 
-  /** 彻底切换：原子序号插入（INSERT ... SELECT MAX+1，消灭读后写竞态） */
-  async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
-    const insertSql = `
+  /** INSERT ... SELECT MAX+1 消灭序号的读后写竞态；调用者须在事务内更新投影。 */
+  private insertWithSequence(entry: Entry, options?: CreateEntryOptions): void {
+    const inserted = this.db.prepare(`
       INSERT INTO entries (
         id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
         body, invoke_id, yield_targets, status, source, metadata,
@@ -141,8 +143,7 @@ export class SqliteEntryRepository implements EntryRepository {
       )
       SELECT ?, ?, COALESCE(MAX(sequence_num), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM entries WHERE conversation_id = ?
-    `;
-    const params = [
+    `).run(
       entry.id, entry.conversationId, entry.entryType,
       entry.senderType, entry.senderId, entry.body, entry.invokeId,
       entry.yieldTargets ? JSON.stringify(entry.yieldTargets) : null,
@@ -151,48 +152,55 @@ export class SqliteEntryRepository implements EntryRepository {
       entry.senderName, entry.contextTokens, entry.contextTokensMax,
       entry.createdAt, entry.completedAt,
       entry.conversationId,
-    ];
-    this.db.transaction(() => {
-      this.db.prepare(insertSql).run(...params);
-      this.upsertEntryFts(entry.id, entry.body ?? "", options?.attachmentIntentIds);
-    })();
-    const created = await this.getEntryById(entry.id);
-    return created ?? entry;
+    );
+    if (!inserted.changes) throw new Error("条目未插入，拒绝提交事务");
+    this.upsertEntryFts(entry.id, entry.body ?? "", options?.attachmentIntentIds);
   }
 
-  /** 彻底切换：原子序号批量插入（事务内逐条 MAX+1） */
+  async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
+    this.db.transaction(() => this.insertWithSequence(entry, options))();
+    return (await this.getEntryById(entry.id)) ?? entry;
+  }
+
   async createEntriesAtomic(entries: Entry[]): Promise<Entry[]> {
     if (entries.length === 0) return [];
-    const insertSql = `
-      INSERT INTO entries (
-        id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
-        body, invoke_id, yield_targets, status, source, metadata,
-        sender_name, context_tokens, context_tokens_max, created_at, completed_at
-      )
-      SELECT ?, ?, COALESCE(MAX(sequence_num), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-      FROM entries WHERE conversation_id = ?
-    `;
     this.db.transaction(() => {
-      for (const entry of entries) {
-        this.db.prepare(insertSql).run(
-          entry.id, entry.conversationId, entry.entryType,
-          entry.senderType, entry.senderId, entry.body, entry.invokeId,
-          entry.yieldTargets ? JSON.stringify(entry.yieldTargets) : null,
-          entry.status, entry.source,
-          entry.metadata ? JSON.stringify(entry.metadata) : null,
-          entry.senderName, entry.contextTokens, entry.contextTokensMax,
-          entry.createdAt, entry.completedAt,
-          entry.conversationId,
-        );
-        this.upsertEntryFts(entry.id, entry.body ?? "");
-      }
+      for (const entry of entries) this.insertWithSequence(entry);
     })();
-    const result: Entry[] = [];
-    for (const entry of entries) {
-      const created = await this.getEntryById(entry.id);
-      result.push(created ?? entry);
-    }
-    return result;
+    return Promise.all(entries.map(async entry => (await this.getEntryById(entry.id)) ?? entry));
+  }
+
+  async completeInvokeAtomic(input: SuccessfulInvokeEnd) {
+    return this.db.transaction(() => {
+      const invoke = claimSuccessfulInvokeEnd(this.db, input);
+      if (!invoke) return null;
+      const { yieldEntry, endEntry } = input;
+      if (yieldEntry) this.insertWithSequence(yieldEntry);
+      this.insertWithSequence(endEntry);
+      const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");
+      return {
+        invoke,
+        invokeEndEntry: rowToEntry(byId.get(endEntry.id) as EntryRow),
+        ...(yieldEntry && { yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow) }),
+      };
+    })();
+  }
+
+  async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
+    return hasUnterminatedSpeak(this.db, invokeId);
+  }
+
+  hasOpenCompletedContinuation(invokeId: string): boolean {
+    return hasOpenCompletedContinuation(this.db, invokeId);
+  }
+
+  async endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null> {
+    const inserted = this.db.transaction(() => {
+      if (!claimAbnormalInvokeEnd(this.db, endEntry, otterId, status, returnTargets)) return false;
+      this.insertWithSequence(endEntry);
+      return true;
+    })();
+    return inserted ? this.getEntryById(endEntry.id) : null;
   }
 
   async updateEntryStatus(

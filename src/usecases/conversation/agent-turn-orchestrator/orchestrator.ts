@@ -185,7 +185,7 @@ export class AgentTurnOrchestrator {
   /**
    * invoke 成功检测（取代 tryCompleteSpeaking 的 messages speaking 判据）。
    *
-   * 判据：invoke.status 离开 running——yield 工具调 createYieldEntry 时置 completed。
+   * 判据：yield 终结（有目标交棒或仅收尾）持久化 invoke.status=completed。
    * user abort 时不抢先完成（让 abort 路径收尾）。
    */
    
@@ -197,13 +197,9 @@ export class AgentTurnOrchestrator {
     tokenUsageDelta: TurnResult["tokenUsageDelta"],
   ): Promise<TurnResult | undefined> {
     const invoke = await ctx.callbacks.getInvokeById(input.invokeId);
-    if (!invoke || invoke.status === "running") return undefined;
-
-    // If user has aborted, don't complete - let abort path handle it
+    // 已结束的旧交棒不代表随后接纳的新发言已经终结。
+    if (invoke?.status !== "completed" || invoke.hasUnterminatedSpeak) return undefined;
     if (driver.isUserAborted(input.invokeId)) return undefined;
-
-    // invoke 已终态但非 completed（failed/aborted）：跳过成功收尾，让路由分支处理
-    if (invoke.status !== "completed") return undefined;
 
     try {
       // token usage 落 invoke 行（整 turn 聚合，预算/账本唯一口径）：多 attempt
@@ -234,8 +230,7 @@ export class AgentTurnOrchestrator {
         status: 'success',
       });
 
-      // 发送 invoke.end + turn.complete 事件（yield 已发 entry.yield/invoke_end 由 tool-factory 负责；
-      // 此处补发 invoke.end 终态事件保证前端右栏状态收敛——emitInvokeEnd 幂等安全）
+      // 终结工具先发送带条目 ID 的事件；此处仍发统计终态与 turn.complete。
       // completed 路径补 otter 身份（前端气泡终态收敛时 upsert 占位用）
       {
         const otter = await ctx.callbacks.getOtterById(input.otterId);
@@ -557,14 +552,6 @@ export class AgentTurnOrchestrator {
 
   /** Handle user abort: 成功检测 → abort terminal */
   private async handleUserAbort(ctx: RouteContext, reason?: ExitReason & { kind: 'user_abort' }): Promise<TurnResult> {
-    const invoke = await ctx.callbacks.getInvokeById(ctx.input.invokeId);
-    /** invoke 已 completed（yield 后用户才点中断，或中断信号晚到）：按成功收尾 */
-    if (invoke?.status === 'completed') {
-      const duration = Date.now() - ctx.startTime;
-      this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
-      return { invokeId: ctx.input.invokeId, duration };
-    }
-
     return this.abortTerminal({ input: ctx.input, toolCallCount: ctx.toolCallCount, callbacks: ctx.callbacks, startTime: ctx.startTime, kind: 'user', underlyingError: reason?.underlyingError });
   }
 
@@ -803,12 +790,14 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return;
     this.terminalInvokes.add(input.invokeId);
     try {
-      await callbacks.updateInvokeStatus(input.invokeId, 'failed');
       const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody);
+      if (endEntry === null) return;
       // 终态事件补 otter 身份
-      const endOtter = await callbacks.getOtterById(input.otterId);
-      callbacks.emitInvokeEnd(input.invokeId, 'failed', Date.now() - startTime, { toolCallCount: 0, invokeEndEntryId: endEntry?.entryId, endBody: endEntry?.body, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
-    } catch { /* already terminal */ }
+      const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
+      try {
+        callbacks.emitInvokeEnd(input.invokeId, 'failed', Date.now() - startTime, { toolCallCount: 0, invokeEndEntryId: endEntry.entryId, endBody: endEntry.body, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
+      } catch { /* Presentation is independent of the recorded terminal state. */ }
+    } catch (error) { this.warnTerminalWrite(input.invokeId, error); }
   }
 
   /** Handle auto-retry: fail 过渡 + 系统提醒 + 同 invoke 重试
@@ -1077,6 +1066,7 @@ export class AgentTurnOrchestrator {
 
     // 发言石回传触发者（终态时无 yield 目标）
     const recorded = await this.finalizeInvokeFailedWithTsp(ctx.input, failBody, [ctx.input.senderId], ctx.callbacks, ctx.startTime);
+    if (!recorded) return { invokeId: ctx.input.invokeId, duration: Date.now() - ctx.startTime };
     // entry.failed 补 otter 身份（前端 failed 气泡 upsert 占位用）
     const failOtter = await ctx.callbacks.getOtterById(ctx.input.otterId).catch(() => null);
     this.safeEmitEvent(ctx.callbacks, {
@@ -1086,7 +1076,7 @@ export class AgentTurnOrchestrator {
 
     return {
       invokeId: ctx.input.invokeId,
-      ...(recorded && { failureReturn: { kind: "no-yield-exhausted", invokeId: ctx.input.invokeId } }),
+      failureReturn: { kind: "no-yield-exhausted", invokeId: ctx.input.invokeId },
       duration: Date.now() - ctx.startTime,
       tokenUsage: ctx.result.tokenUsage,
       tokenUsageDelta: ctx.tokenUsageDelta,
@@ -1104,16 +1094,16 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return false;
     this.terminalInvokes.add(input.invokeId);
     try {
-      await callbacks.updateInvokeStatus(input.invokeId, 'failed');
-      await callbacks.updateInvokeTalkingStonePassedTo?.(input.invokeId, talkingStonePassedTo);
-      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody);
+      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody, talkingStonePassedTo);
+      if (endEntry === null) return false;
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
       try {
-        callbacks.emitInvokeEnd(input.invokeId, 'failed', Date.now() - startTime, { invokeEndEntryId: endEntry?.entryId, endBody: endEntry?.body, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
+        callbacks.emitInvokeEnd(input.invokeId, 'failed', Date.now() - startTime, { invokeEndEntryId: endEntry.entryId, endBody: endEntry.body, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
       } catch { /* Presentation is independent of the recorded terminal state. */ }
-      return Boolean(endEntry);
-    } catch {
+      return true;
+    } catch (error) {
+      this.warnTerminalWrite(input.invokeId, error);
       return false;
     }
   }
@@ -1129,7 +1119,7 @@ export class AgentTurnOrchestrator {
 
   /** Abort terminal: invoke 终态化 aborted + invoke_end entry + SSE */
   // eslint-disable-next-line complexity -- +终态事件 otter 身份查询分支（guard bounce 判定/终态化/观测写入同内聚）
-   private async abortTerminal(ctx: TerminalContext): Promise<TurnResult> {
+  private async abortTerminal(ctx: TerminalContext): Promise<TurnResult> {
     const { invokeId, otterId } = ctx.input;
 
     if (this.terminalInvokes.has(invokeId)) {
@@ -1152,23 +1142,27 @@ export class AgentTurnOrchestrator {
     const actualToolCallCount = ctx.toolCallCount || 0;
     const body = await this.buildAbortBody(ctx, actualToolCallCount);
 
-    let invokeEndEntryId: string | undefined;
-    let endBody: string | undefined;
+    let endEntry;
     try {
-      await ctx.callbacks.updateInvokeStatus(invokeId, 'aborted');
-      await ctx.callbacks.updateInvokeTalkingStonePassedTo?.(invokeId, ctx.input.senderId ? [ctx.input.senderId] : []);
-      const endEntry = await ctx.callbacks.createInvokeEndEntry(invokeId, 'aborted', body);
-      invokeEndEntryId = endEntry?.entryId;
-      endBody = endEntry?.body;
-    } catch { /* ignore */ }
+      endEntry = await ctx.callbacks.createInvokeEndEntry(invokeId, 'aborted', body, ctx.input.senderId ? [ctx.input.senderId] : []);
+      if (endEntry === null) {
+        if (ctx.kind === 'user' && (await ctx.callbacks.getInvokeById(invokeId))?.status === 'completed') {
+          this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
+        }
+        return { invokeId, duration: Date.now() - ctx.startTime };
+      }
+    } catch (error) {
+      this.warnTerminalWrite(invokeId, error);
+      return { invokeId, duration: Date.now() - ctx.startTime };
+    }
 
     // 终态事件补 otter 身份（前端 aborted 气泡 upsert 占位用）
     const abortOtter = await ctx.callbacks.getOtterById(otterId).catch(() => null);
     try {
-      ctx.callbacks.emitInvokeEnd(invokeId, 'aborted', Date.now() - ctx.startTime, { toolCallCount: actualToolCallCount, invokeEndEntryId, endBody, otterName: abortOtter?.name, otterType: abortOtter?.type, otterColor: abortOtter?.color ?? null });
+      ctx.callbacks.emitInvokeEnd(invokeId, 'aborted', Date.now() - ctx.startTime, { toolCallCount: actualToolCallCount, invokeEndEntryId: endEntry.entryId, endBody: endEntry.body, otterName: abortOtter?.name, otterType: abortOtter?.type, otterColor: abortOtter?.color ?? null });
     } catch { /* Presentation is independent of the recorded terminal state. */ }
 
-    return { invokeId, duration: Date.now() - ctx.startTime, ...(invokeEndEntryId && { failureReturn: { kind: "aborted", invokeId } }) };
+    return { invokeId, duration: Date.now() - ctx.startTime, failureReturn: { kind: "aborted", invokeId } };
   }
 
   /** bash 守卫二拦终态判定（自 abortTerminal 拆出控复杂度）。
@@ -1261,32 +1255,21 @@ export class AgentTurnOrchestrator {
 
     this.terminalInvokes.add(invokeId);
 
-    let invokeEndEntryId: string | undefined;
-    let endBody: string | undefined;
     try {
-      await callbacks.updateInvokeStatus(invokeId, 'failed');
       const endEntry = await callbacks.createInvokeEndEntry(invokeId, 'failed', `[错误] ${errorMessage}`);
-      invokeEndEntryId = endEntry?.entryId;
-      endBody = endEntry?.body;
-    } catch { /* ignore */ }
-
-    // 终态事件补 otter 身份（前端 failed 气泡 upsert 占位用）
-    const endOtter = await callbacks.getOtterById(otterId);
-    callbacks.emitInvokeEnd(invokeId, 'failed', Date.now() - startTime, { invokeEndEntryId, endBody, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
-
-    // error 事件仅在 invoke_end 落账失败时作兜底发射——正常路径下
-    // invoke_end 居中条已承载错误文案（实时/历史同源同文案），error 事件再发会让
-    // 前端「error 处理器」额外造一条 otter 气泡（DB 无对应 entry，刷新后气泡消失，
-    // 表现为「实时渲染与历史渲染不一致」）。invokeEndEntryId 存在 = 错误已被 invoke_end
-    // 完整承载，跳过 error 事件；落账失败才发 error 保证用户可见。
-    if (!invokeEndEntryId) {
-      this.safeEmitEvent(callbacks, {
-        event: 'error',
-        data: { message: errorMessage, invokeId, otterId },
-      });
-    }
-
+      if (endEntry) {
+        const endOtter = await callbacks.getOtterById(otterId).catch(() => null);
+        try {
+          callbacks.emitInvokeEnd(invokeId, 'failed', Date.now() - startTime, { invokeEndEntryId: endEntry.entryId, endBody: endEntry.body, otterName: endOtter?.name, otterType: endOtter?.type, otterColor: endOtter?.color ?? null });
+        } catch { /* Presentation is independent of the recorded terminal state. */ }
+      }
+    } catch (error) { this.warnTerminalWrite(invokeId, error); }
     return { invokeId, duration: Date.now() - startTime };
+  }
+
+  /** No terminal event can stand in for a rolled-back terminal transaction. */
+  private warnTerminalWrite(invokeId: string, error: unknown): void {
+    this.logger.warn('Invoke terminal write failed; no terminal event emitted', { invokeId, error: String(error) });
   }
 
   /** 流事件埋点 - metrics 由 invoker 层 recordStreamEventMetrics 统一处理 */

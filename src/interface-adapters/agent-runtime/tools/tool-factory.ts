@@ -42,7 +42,7 @@ import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
-import { checkSpeakGate, checkYieldGate } from "@usecases/conversation/pr-card-gate";
+import { checkSpeakGate, checkYieldGate, decisionCardPresent } from "@usecases/conversation/pr-card-gate";
 
 
  
@@ -107,7 +107,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
     // 判断标准归位（原设计 L81，在 description 压缩中失传）。
     // 勿再移出：行为触发类引导必须在工具 description（每请求随 tools 参数注入，pi-ai
     // anthropic-messages.js convertTools），references 指针对「要不要用」的决策无效。
-    description: restricted ? RESTRICTED_SPEAK_DESCRIPTION : "发言工具——你在聊天室里唯一的发言通道：普通文本输出其他人不可见，只有 speak(body) 的内容会被所有人看到；进展/结论/提问/汇报一律 speak. 纯内容输出不移交行动权，调用后 agent loop 继续，可连续多次 speak（body 按顺序拼接）. TIP: 形态选择（六形态平权，什么场景选什么形态）——短问答/代码片段/简单列表等纯对话用 md 言语直答；方案对比/设计思路/排查结论/结构化数据正文先写 1-2 句结论、html-card 卡片放详情（每条都出卡等于没出卡）；可交互演示/游戏/小工具用 html-card-play 围栏（默认展开运行，自动登记产物）；外部链接/PR 呈递把 URL 裸写独占一段（勿 [label](url)、勿句中夹带——独占一段才自动 unfurl 预览卡；编排者动作）；PR/文档/报告等产物用 create_linked_resource 登记（摘要卡自动混排进时间轴）；技术图解（架构/流程/时序/关系图）用图类卡＝html-card 内联 SVG（importance=\"high\" 默认展开——图的感知动词是「看」，折叠态没意义；绘制规范见 diagram skill）；图片文件类暂无我方发图通道（lightbox 只管消息附件）；形态选对 ≠ 内容讲清——内容纪律仍由 SYSTEM.md 兑住. GOTCHA: speak≠交棒——说完还需 yield 回合才结束；HTML 卡片（```html-card 围栏）必须完整写在 body 内（写在外面系统会拒绝并指导重试），一条消息最多 2 张、单卡体积限制等具体数值以 get_html_card_contract 返回的契约为准；写卡前必调该工具. 议题汇报卡（L2 拍板）用 importance=\"high\" 默认展开——写进 meta 属性（如 ```html-card title=\"议题\" importance=\"high\"），不豁免单消息卡片预算；折叠态摘要行取卡内首个有效文本行（≤120 字符），关键结论放可见文本靠前位置. 呈递 PR 请拍板时必出一张带授权按钮的决策卡（脚本内 otterCard.submit({ summary: '<PR号>合入' })，搭档点按即合法授权源）——这是机械闸校验项，缺卡 speak/yield 会被拒. 搭档回复中的 ```html-card-reply 围栏是卡片回执（内嵌 JSON 可解析）. 系统自愈：遇系统问题（工具故障/检索缺失/格式异常/工具难用等）用 healing 参数上报——数组，每条 {type, severity, description, suggestion}；type 选 tool_failure/missing_context/wrong_tool/format_violation/knowledge_gap/performance/other/tool_use_feedback/runtime_status_mismatch，severity 缺省 low。禁止在 body 文本里写 <healing> 标签——body 原样展示给搭档，不再解析剥离。工具难用报 type=tool_use_feedback，description 以 [tool:工具名] 开头写清痛点与建议；该报的时机：调用失败且自行绕路解决/同一意图连试多个工具/参数语义反直觉/疑似与相邻工具职责重叠. 獭间信号：对派工的事实性异议/卡住升级用 signal 参数上报（objection/blocked，每条 {type, severity, payload}）；禁止在 body 文本写 <signal> 标签——body 原样展示，不再解析剥离；halt 只能大獭经 halt_otter 工具发出。",
+    description: restricted ? RESTRICTED_SPEAK_DESCRIPTION : "发言工具——你在聊天室里唯一的发言通道：普通文本输出其他人不可见，只有 speak(body) 的内容会被所有人看到；进展/结论/提问/汇报一律 speak. 纯内容输出不移交行动权，调用后 agent loop 继续，可连续多次 speak（body 按顺序拼接）. TIP: 形态选择（六形态平权，什么场景选什么形态）——短问答/代码片段/简单列表等纯对话用 md 言语直答；方案对比/设计思路/排查结论/结构化数据正文先写 1-2 句结论、html-card 卡片放详情（每条都出卡等于没出卡）；可交互演示/游戏/小工具用 html-card-play 围栏（默认展开运行，自动登记产物）；外部链接/PR 呈递把 URL 裸写独占一段（勿 [label](url)、勿句中夹带——独占一段才自动 unfurl 预览卡；编排者动作）；PR/文档/报告等产物用 create_linked_resource 登记（摘要卡自动混排进时间轴）；技术图解（架构/流程/时序/关系图）用图类卡＝html-card 内联 SVG（importance=\"high\" 默认展开——图的感知动词是「看」，折叠态没意义；绘制规范见 diagram skill）；图片文件类暂无我方发图通道（lightbox 只管消息附件）；形态选对 ≠ 内容讲清——内容纪律仍由 SYSTEM.md 兑住. GOTCHA: speak 不是结束——如果还有授权范围内可执行的下一步，继续做，不要因为已汇报就 yield。先验证结果落在指定交付位置；真需要搭档行动时，正文先说清楚具体要做什么；满足收尾条件后才单独调用 yield；HTML 卡片（```html-card 围栏）必须完整写在 body 内（写在外面系统会拒绝并指导重试），一条消息最多 2 张、单卡体积限制等具体数值以 get_html_card_contract 返回的契约为准；写卡前必调该工具. 议题汇报卡（L2 拍板）用 importance=\"high\" 默认展开——写进 meta 属性（如 ```html-card title=\"议题\" importance=\"high\"），不豁免单消息卡片预算；折叠态摘要行取卡内首个有效文本行（≤120 字符），关键结论放可见文本靠前位置. 呈递 PR 请拍板时必出一张带授权按钮的决策卡（脚本内 otterCard.submit({ summary: '<PR号>合入' })，搭档点按即合法授权源）——这是机械闸校验项，缺卡 speak/yield 会被拒. 搭档回复中的 ```html-card-reply 围栏是卡片回执（内嵌 JSON 可解析）. 系统自愈：遇系统问题（工具故障/检索缺失/格式异常/工具难用等）用 healing 参数上报——数组，每条 {type, severity, description, suggestion}；type 选 tool_failure/missing_context/wrong_tool/format_violation/knowledge_gap/performance/other/tool_use_feedback/runtime_status_mismatch，severity 缺省 low。禁止在 body 文本里写 <healing> 标签——body 原样展示给搭档，不再解析剥离。工具难用报 type=tool_use_feedback，description 以 [tool:工具名] 开头写清痛点与建议；该报的时机：调用失败且自行绕路解决/同一意图连试多个工具/参数语义反直觉/疑似与相邻工具职责重叠. 獭间信号：对派工的事实性异议/卡住升级用 signal 参数上报（objection/blocked，每条 {type, severity, payload}）；禁止在 body 文本写 <signal> 标签——body 原样展示，不再解析剥离；halt 只能大獭经 halt_otter 工具发出。",
     parameters: restricted ? RESTRICTED_SPEAK_PARAMETERS : {
       type: "object",
       properties: {
@@ -246,13 +246,41 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
 
 /** （改造）：yield 成功后记账派工——行动权首次/再次交给目标獭。
  *  markDispatched 只刷 created 状态行：首次派工时间戳不被后续多轮交棒刷新。 */
-function validateYieldParams(params: Record<string, unknown>): ToolResponse | null {
-  const recipients = params.to as string[] | undefined;
-  if (!recipients || recipients.length === 0) return errorResponse("[错误] 交棒目标不能为空。请指定下一个应该行动的参与者名字。");
-  if (params.assignmentRole !== undefined && params.assignmentRole !== "reviewer") {
+function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
+  const { to, outcome, assignmentRole, expects_partner_decision: decision, reason } = params;
+  if (!Array.isArray(to) || to.some(name => typeof name !== "string" || !name.trim())) {
+    return errorResponse("[错误] to 必须是参与者名称数组。");
+  }
+  if (assignmentRole !== undefined && assignmentRole !== "reviewer") {
     return errorResponse("[错误] assignmentRole 目前仅支持 reviewer（独立检视派工）。");
   }
-  return null;
+  if (restricted) {
+    const error = restrictedYieldParamError(params, to);
+    return error ? errorResponse(error) : null;
+  }
+  const routeError = validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason });
+  return routeError ? errorResponse(routeError) : null;
+}
+
+// 路由参数只表达谁继续行动，不替模型判断任务是否确已交付。
+// eslint-disable-next-line complexity -- 三路互斥且兼容现有明确 L2 触发
+function validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason }: {
+  to: string[]; outcome: unknown; assignmentRole: unknown; decision: unknown; reason: unknown;
+}): string | null {
+  if (decision !== undefined && typeof decision !== "boolean") return "[错误] expects_partner_decision 必须是布尔值。";
+  if (reason !== undefined && typeof reason !== "string") return "[错误] reason 必须是字符串。";
+  if (outcome === "close") {
+    return to.length === 1 && to[0] === "user" && assignmentRole === undefined && decision === undefined ? null
+      : "[错误] 收尾也要写明对象：close 用 {to: ['user'], outcome: 'close'}，不能携带派工或拍板参数。";
+  }
+  if (to.includes("user")) {
+    if (outcome !== "request_user" && !(outcome === undefined && decision === true)) {
+      return "[错误] 真需搭档行动才请求接棒：outcome: 'request_user' 或 expects_partner_decision: true；只告知且本轮确已可收尾则用 to: ['user'], outcome: 'close'。";
+    }
+    return typeof reason === "string" && reason.trim() ? null : "[错误] 请求搭档行动须填非空 reason，并在 speak 正文说明具体动作。";
+  }
+  return to.length && outcome === undefined && decision !== true ? null
+    : "[错误] 獭间交棒须给实际收件人，不填 outcome；request_user 和 L2 拍板必须有 user 目标。";
 }
 
 /** 检视者完成交棒即自动计一轮；角色来自当前 invoke，工作来自链级 trace。 */
@@ -282,7 +310,7 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
 }
 
 /** 彻底切换：消息非空校验——有 speak entry 即视为有内容（lastSpeakMessageId = entry id） */
-async function validateMessageHasContent(ctx: ToolContext): Promise<string | null> {
+function validateMessageHasContent(ctx: ToolContext): string | null {
   if (!ctx.currentInvokeId) return "[错误] 系统错误：当前 invoke ID 未设置，无法交棒。";
   if (ctx.lastSpeakMessageId) return null;
   if (ctx.getTurnAssistantText?.().trim()) {
@@ -311,18 +339,18 @@ async function registerMatterOnTaggedYield(
   }
   try {
     const register = new RegisterMatter(ctx.matterRepo);
-    const reason = (params.reason as string | undefined)?.trim();
+    const reason = (params.reason as string).trim();
     const matter = await register.execute({
       conversationId: ctx.conversationId,
-      title: reason ? reason.slice(0, 200) : '待搭档拍板（yield 未填 reason——下次请填，板上需要一句话事情名）',
+      title: reason.slice(0, 200),
       originMessageId: yieldEntryId,
       ownerOtterId: ctx.otterId,
       level: 'L2',
       initialState: 'WAITING_PARTNER',
       waitingOn: 'partner',
-      waitingFor: reason ?? '拍板',
+      waitingFor: reason,
       // 简报内容单源：payload 存 reason 全文——板上详情/ P2 简报卡渲染的数据源
-      payload: reason ? JSON.stringify({ brief: reason }) : null,
+      payload: JSON.stringify({ brief: reason }),
     });
     return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。`;
   } catch (err) {
@@ -354,13 +382,38 @@ async function emitYieldEvent(
   });
 }
 
-/** PR 卡片闸事故 yield 主闸：yield 给搭档且本回合呈递面（speak 累计 + reason）命中 [PR 引用 + 宽表请求措辞]
- *  但无带 otterCard.submit 的决策卡 → 拒绝交棒指导补卡。拆出控 execute 复杂度。
- *  yield to user 是「请搭档行动」的结构信号，与请求措辞共现才拦——检视獭 yield 回大獭不触发；
- *  判定面用累计而非单条（防拆条规避）。fail-open：speakBodies 未注入时视为空。 */
+/** 同回合累计而非只看末条：close 不能消解本轮新呈递，獭间检视回传仍不走拍板闸。 */
 function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>): string | null {
-  if (!(params.to as string[] | undefined)?.includes("user")) return null;
-  return checkYieldGate(ctx.speakBodiesThisTurn ?? [], params.reason as string | undefined, cardFenceValues);
+  const closing = params.outcome === "close";
+  if (!closing && !(params.to as string[]).includes("user")) return null;
+  const speaks = ctx.speakBodiesThisTurn ?? [];
+  const reason = params.reason as string | undefined;
+  const error = checkYieldGate(speaks, reason, cardFenceValues);
+  if (error || !closing) return error;
+  // 命中呈递措辞但没有授权卡已被主闸拒绝；有卡的呈递也不能被 close 隐去。
+  if (decisionCardPresent(speaks, cardFenceValues)) {
+    return "[错误] 这轮已发出拍板请求或授权卡，不能仅收尾；请用 outcome: 'request_user' 明确搭档需做什么。";
+  }
+  return null;
+}
+
+async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefined, signal?: AbortSignal, graceNote?: string): Promise<ToolResponse> {
+  if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未收尾。");
+  if (ctx.lastSpeakMessageId !== reviewedSpeakId) return errorResponse("[错误] 复核期间发言已更新，请只调用 yield 重试收尾。");
+  let end;
+  const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent, isHostAborted } = ctx;
+  if (!invokeId || !speakEntryId) return errorResponse("[错误] 本轮尚未落账 speak，无法收尾。");
+  try {
+    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId, closedWith: ["user"] }, signal, isHostAborted);
+  } catch (err) {
+    return errorResponse(`[错误] 无法收尾：${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (ctx.currentInvokeId === invokeId && ctx.lastSpeakMessageId === speakEntryId) ctx.lastSpeakMessageId = undefined;
+  emitEvent?.({ event: "invoke.end", data: {
+    invokeId, otterId, status: "completed", endedAt: end.createdAt, invokeEndEntryId: end.id,
+    endBody: end.body, otterName: end.senderName, otterType: "big", otterColor: null,
+  } });
+  return { ...textResponse(`[系统控制信号] 本轮已收尾，交回搭档（未标记需要动作）。${graceNote ? ` ${graceNote}` : ""}`), terminate: true };
 }
 
 /** yield 成功路径的后置动作（检视轮次记账/派工台账/L2 matter 登记/重置发言标记）——
@@ -372,7 +425,6 @@ async function finalizeYieldSideEffects(
   yieldResult: { invoke?: { metadata?: Record<string, unknown> | null }; yieldEntry: { id: string } },
 ): Promise<string> {
   await recordCompletedReviewRoundOnYield(ctx, yieldResult.invoke?.metadata, resolvedIds);
-  ctx.lastSpeakMessageId = undefined;
   // （改造）：yield 成功后记账派工——
   // markDispatched 只刷 created 状态行（首次派工时间戳不被后续多轮交棒刷新）
   await updateDispatchLedgerOnYield(ctx, resolvedIds);
@@ -386,12 +438,14 @@ async function publishYieldPresentation(
   params: Record<string, unknown>,
   targets: string[],
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
-  logger?: Logger,
+  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId: string; logger?: Logger },
 ): Promise<string> {
-  const report = (error: unknown) => logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
-  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(ctx, params, targets, result).catch(report);
-  ctx.lastSpeakMessageId = undefined;
-  await emitYieldEvent(ctx, result, targets).catch(report);
+  const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
+  if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
+  try { origin.onYieldCommitted?.(result.yieldEntry.id); } catch (err) { report(err); }
+  const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent };
+  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result).catch(report);
+  await emitYieldEvent(committedCtx, result, targets).catch(report);
   return note ?? "";
 }
 
@@ -415,9 +469,9 @@ async function runYieldPrRemindGate(
 /** 受限外部会话的 yield 参数面校验——只允许交回 user，禁内部编排参数。
  *  拆出保持 createYieldTool 行数（与 speak 侧同理：台账写入面不得越出本对话边界）。 */
 function restrictedYieldParamError(params: Record<string, unknown>, recipients: string[]): string | null {
-  const forbidden = params.expects_partner_decision !== undefined ? "expects_partner_decision" : params.assignmentRole !== undefined ? "assignmentRole" : null;
+  const forbidden = ["expects_partner_decision", "assignmentRole", "outcome"].find(key => params[key] !== undefined);
   if (forbidden) return `[错误] 受限外部会话不支持 ${forbidden} 参数（不在本对话边界内）。`;
-  if (recipients.some(name => name !== "user")) return "[错误] 受限外部会话只能 yield 给 'user'，不能把行动权交给其他海獭。";
+  if (recipients.length === 0 || recipients.some(name => name !== "user")) return "[错误] 受限外部会话只能 yield 给 'user'，不能把行动权交给其他海獭。";
   return null;
 }
 
@@ -428,12 +482,16 @@ const FULL_YIELD_PARAMETERS = {
     to: {
       type: "array",
       items: { type: "string" },
-      description: "行动权交给谁（用 Otter 的名字或 'user'，见在场成员名册）。接到行动权的人会被系统立即唤醒执行。路由规则：(1) 子任务完成时，传回召唤你的海獭（小獭默认交回召唤者）或工作流下一步的执行者——不是 'user'；(2) 整个协作任务完成、需要搭档（用户）拍板时，才传 'user'；(3) 任务未完成需下轮继续时，可以传自己（任务锚点入箱，下轮继续；连续自链受梯度护栏保护）。",
-},
+      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象，close 固定 ['user']。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
+    },
+    outcome: {
+      type: "string", enum: ["close", "request_user"],
+      description: "close = 全权大獭在完成本轮可执行步骤后收尾：to 固定 ['user']，交回搭档但不标记需要动作（reason 可省）；request_user = 真等搭档具体答复或批准，to 必须含 user，reason 非空。纯獭间交棒不填 outcome。",
+    },
     reason: {
       type: "string",
-      description: "（to 包含 'user' 时建议提供）说明为什么需要用户介入。生成理由的过程就是暂停思考的过程。",
-},
+      description: "给 user 接棒时必填：还缺什么、请搭档具体做什么。也要在 speak 正文说清，reason 不会作为用户气泡展示。",
+    },
     assignmentRole: {
       type: "string", enum: ["reviewer"],
       description: "本次派工角色；派给独立检视者时传 reviewer。角色随本次 yield 传递，完成交回后系统自动累计检视轮次，无需额外上报。",
@@ -446,60 +504,69 @@ const FULL_YIELD_PARAMETERS = {
   required: ["to"],
 };
 
+const ROUTED_YIELD_PARAMETERS = {
+  ...FULL_YIELD_PARAMETERS,
+  properties: {
+    ...FULL_YIELD_PARAMETERS.properties,
+    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。子任务交回召唤者，检视按流程回传。" },
+    outcome: { type: "string", enum: ["request_user"], description: "真需搭档答复或批准才用 request_user，to 含 user，reason 非空；獭间交棒不填 outcome。" },
+  },
+};
+
 function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话——只能把行动权交回 user，不得登记 matter/计检视轮次/刷派工台账 */
   const restricted = ctx.externalRestricted === true;
+  const legacyUserReturn = restricted || ctx.otterType === "night-reviewer";
+  // 稳定身份决定展示面；审视角色随 invoke 更换，仍由落账层按当前 invoke 校验。
+  const routedOnly = !!ctx.otterType && ctx.otterType !== "big";
+  const parameters = legacyUserReturn ? RESTRICTED_YIELD_PARAMETERS : routedOnly ? ROUTED_YIELD_PARAMETERS : FULL_YIELD_PARAMETERS;
   return {
     name: "yield",
-    description: "交棒工具——结束本轮行动，把行动权交给指定参与者（对方立即被唤醒）。先 speak 再 yield（yield 不携带内容）；若 yield 被拒「尚未落账 speak」，直接补一次 speak 再 yield，勿排查工具。yield 必须单独调用（同批 terminate 不生效）。路由：子任务完成传回召唤者或流程下一步执行者；终审才传 'user'；不确定在场成员先调 get_active_participants。yield 给自己=任务锚点入箱下轮续跑（合法但受梯度护栏保护，禁止长期占用不产出）。⚠️ yield to 'user' 前先想：为什么需要用户介入？自己能处理或该先找其他獭就别传，用 reason 说明理由。",
-    parameters: restricted ? RESTRICTED_YIELD_PARAMETERS : FULL_YIELD_PARAMETERS,
+    description: legacyUserReturn
+      ? "交棒工具——先 speak 再单独 yield；本受限档只能交回 to: ['user']。"
+      : routedOnly
+        ? "交棒工具——先 speak 再单独 yield。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时用 outcome: request_user，to 含 user，reason 非空，正文说清具体动作；L2 保持原审批流程。獭间交棒只填实际收件人。"
+        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭用 {to: ['user'], outcome: 'close'}——交回搭档，但不标记需要动作。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
+    parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
     execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
       // 消息非空校验（有 speak entry 才能交棒）+ PR 卡片闸事故 PR 呈递拍板主闸（拆出控复杂度）
-      const msgError = await validateMessageHasContent(ctx);
+      const msgError = validateMessageHasContent(ctx);
       if (msgError) return errorResponse(msgError);
+      const paramsError = validateYieldParams(params, legacyUserReturn);
+      if (paramsError) return paramsError;
+      const recipients = params.to as string[];
+      const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, conversationId, otterId, emitEvent, onYieldCommitted, isHostAborted } = ctx;
       const prCardGateError = runYieldPrCardGate(ctx, params);
       if (prCardGateError) return errorResponse(prCardGateError);
-      const paramsError = validateYieldParams(params);
-      if (paramsError) return paramsError; const recipients = params.to as string[];
-      // 受限外部会话的 yield 面收窄——不得携带内部编排参数，且只能交回 user。
-      if (restricted) {
-        const restrictedError = restrictedYieldParamError(params, recipients);
-        if (restrictedError) return errorResponse(restrictedError);
-      }
 
       // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
       const prRemind = await runYieldPrRemindGate(ctx, logger);
       if (prRemind.reject) return errorResponse(prRemind.reject);
+      if (params.outcome === "close") return closeYieldTurn(ctx, speakEntryId, signal, prRemind.graceNote);
 
-      const active = await ctx.client.conversation.participant.getActive(ctx.conversationId);
+      const active = await ctx.client.conversation.participant.getActive(conversationId);
       const { resolvedIds, error } = validateAndResolve(recipients, active);
       if (error) return errorResponse(error);
 
-      if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未交棒。");
-      const publishCommit = ctx.onYieldCommitted;
-      try {
-        // 彻底切换：唯一路径——yield entry + invoke_end entry + invoke 置 completed。
-        // speak entry 创建即 completed，无需完结动作。旧 startSpeaking 路径已删除。
-        const yieldResult = await ctx.client.conversation.entry.createYieldEntry({
-          conversationId: ctx.conversationId,
-          invokeId: ctx.currentInvokeId!,
-          otterId: ctx.otterId,
-          yieldTargets: resolvedIds,
-          assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
-        });
-
-        publishCommit?.(yieldResult.yieldEntry.id);
-        const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, logger);
-
-        return { ...textResponse(`[系统控制信号] 交棒成功，回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
-      } catch (err) {
-        if (err instanceof DomainError && err.kind === "conflict") {
-          return { ...textResponse("[系统控制信号] 本回合行动已交棒，无需重复调用 yield。请停止调用任何工具。"), terminate: true };
-        }
-        return errorResponse(`[错误] 交棒失败：${err instanceof Error ? err.message : String(err)}。请重试。`);
+      if (!invokeId || !speakEntryId || ctx.currentInvokeId !== invokeId || ctx.lastSpeakMessageId !== speakEntryId) {
+        return errorResponse("[错误] 复核期间本轮发言已更新，请重新检查后再交棒。");
       }
+      let yieldResult;
+      try {
+        yieldResult = await ctx.client.conversation.entry.createYieldEntry({
+          conversationId, invokeId, otterId, speakEntryId, yieldTargets: resolvedIds,
+          userActionRequired: !legacyUserReturn && resolvedIds.includes("user"),
+          assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
+        }, signal, isHostAborted);
+      } catch (err) {
+        return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);
+      }
+      const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, {
+        invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger,
+      });
+      return { ...textResponse(`[系统控制信号] 交棒成功，回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
     },
   };
 }
