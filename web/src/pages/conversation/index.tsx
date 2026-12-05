@@ -981,7 +981,7 @@ export default function ConversationPage() {
     const userMsg: LocalMessage = {
       id: 'tmp-' + Date.now(), st: 'user', si: 'user',
       content: text, ts: nowTs(), dur: null,
-      ...(attachments && attachments.length > 0 && { atts: attachments.map(({ localPreviewUrl: _u, uploading: _up, ...a }) => a) }),
+      ...(attachments && attachments.length > 0 && { atts: attachments.map(({ localPreviewUrl: _u, uploading: _up, stagingId: _local, ...a }) => a) }),
     }
     setAllMessages(prev => ({
       ...prev,

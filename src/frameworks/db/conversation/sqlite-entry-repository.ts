@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
-import { attachEntryAttachment, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
+import { attachEntryAttachment, bindEntryAttachments, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
   EntryStatus,
@@ -105,7 +105,7 @@ export class SqliteEntryRepository implements EntryRepository {
         entry.senderName, entry.contextTokens, entry.contextTokensMax,
         entry.createdAt, entry.completedAt,
       );
-      this.upsertEntryFts(entry.id, entry.body ?? "", options?.attachmentIntentIds);
+      this.indexCreatedEntry(entry, options);
     })();
   }
 
@@ -154,7 +154,7 @@ export class SqliteEntryRepository implements EntryRepository {
       entry.conversationId,
     );
     if (!inserted.changes) throw new Error("条目未插入，拒绝提交事务");
-    this.upsertEntryFts(entry.id, entry.body ?? "", options?.attachmentIntentIds);
+    this.indexCreatedEntry(entry, options);
   }
 
   async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
@@ -465,6 +465,12 @@ export class SqliteEntryRepository implements EntryRepository {
       }
     })();
     return count;
+  }
+
+  private indexCreatedEntry(entry: Entry, options?: CreateEntryOptions): void {
+    const intent = options?.attachmentIds === undefined ? options?.attachmentIntentIds
+      : bindEntryAttachments(this.db, entry.id, options.attachmentIds);
+    this.upsertEntryFts(entry.id, entry.body ?? "", intent);
   }
 
   private upsertEntryFts(entryId: string, body: string, attachmentIntentIds?: string[]): void {

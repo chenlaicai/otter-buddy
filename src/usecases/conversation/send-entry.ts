@@ -207,28 +207,8 @@ export class SendEntry {
     };
 
     const created = await this.entryRepo.createEntryAtomic(entry, {
-      attachmentIntentIds: input.attachmentIds ?? [],
+      attachmentIds: input.attachmentIds ?? [],
     });
-
-    // 终审修复：附件绑定下沉 usecases（三入口统一——此前仅 Web 路径
-    // 由 controller 手动 attach，IM 路径 attachmentIds 传入但从未消费，附件悬空）。
-    // attach 后重查，返回的 entry 带 attachments 投影（SSE 载荷数据源）。
-    // delta 回修（大獭裁决）：非阻断语义——attach 失败不阻断发送（原 controller
-    // 语义，）：entry 已落库，抛错 = 幽灵消息（500+刷新复活+不点火）；
-    // 文字消息优先送达，附件投影为空由前端 tmp 保留逻辑兑底（本地预览）
-    let result: Entry = created;
-    if (input.attachmentIds && input.attachmentIds.length > 0) {
-      try {
-        await this.attachEntryAttachments(created.id, input.attachmentIds);
-        const withAttachments = await this.entryRepo.getEntryById(created.id);
-        if (withAttachments) result = withAttachments;
-      } catch (err) {
-        this.logger.warn('Failed to attach entry attachments (non-fatal)', {
-          entryId: created.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
 
     // 预抓取钩子（非阻断——发送路径不等待网络）。URL 扫描规则
     // 与前端 bare-url 插件同一口径：行内（含行首）裸 http/https URL，独占一段
@@ -245,7 +225,7 @@ export class SendEntry {
 
     this.triggerEntryProjection(created.id);
 
-    return { entry: result, talkingStonePassedTo, mentionFeedback };
+    return { entry: created, talkingStonePassedTo, mentionFeedback };
   }
 
   /** 预抓取触发——裸 URL 扫描（纯函数）+ 非阻断分发。
@@ -518,13 +498,6 @@ export class SendEntry {
 
   /** 批4a：按 ID 取条目（get_message 工具） */
   async getEntryById(entryId: string): Promise<Entry | null> { return this.entryRepo.getEntryById(entryId); }
-
-  /** 彻底切换：user entry 挂附件（多模态：接线） */
-  async attachEntryAttachments(entryId: string, attachmentIds: string[]): Promise<void> {
-    for (let i = 0; i < attachmentIds.length; i++) {
-      await this.entryRepo.attachAttachment(entryId, attachmentIds[i]!, i);
-    }
-  }
 
   /** 收尾批3：全文搜索（entries_fts——search_messages 工具数据源） */
   async searchEntries(conversationId: string, query: string, limit?: number): Promise<Entry[]> {

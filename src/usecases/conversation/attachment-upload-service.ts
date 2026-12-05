@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
 import type { Readable } from "node:stream";
+import { attachmentLocator, OPAQUE_ATTACHMENT_MIME, resolveAttachmentPath } from "./attachment-storage";
 import type { Attachment } from "@entities/conversation/attachment";
 import { DomainError } from "@entities/errors";
 import type { AttachmentRepository } from "./attachment-repository";
@@ -39,11 +40,9 @@ export interface UploadInput {
   declaredMimeType: string;
   /** 上传者（user 或 otter id；飞书 为 sender 身份） */
   uploaderId: string;
-}
-
-/** 相对存储路径：attachments/<sha前2>/<sha次2>/<sha>.<ext>（内容寻址分桶） */
-function buildRelativePath(sha256: string, ext: string): string {
-  return path.posix.join("attachments", sha256.slice(0, 2), sha256.slice(2, 4), `${sha256}${ext}`);
+  /** Only the Web conversation endpoint may opt in to opaque storage. */
+  allowOpaque?: boolean;
+  isTruncated?: () => boolean;
 }
 
 /** MIME → 存储扩展名（表驱动；扩 audio/video/pdf） */
@@ -93,40 +92,70 @@ export class AttachmentUploadService {
     const { tempPath, size } = await this.spoolSimple(input.stream, hardCap);
 
     try {
-      // 2-4. 探嗅 + 双路径校验 + 精确大小校验
-      const detected = this.detectAndValidate(tempPath, size, originalName);
-
-      // 5. 落盘（图片 resize 2048px；文档直移）→ 最终字节即存储字节
-      const sha256 = await this.persist(tempPath, detected.kind, detected.mimeType);
-
-      // 6. 查重：sha256+uploader 命中返回已有行（不重复落库）
-      const existing = await this.repo.findBySha256(sha256, input.uploaderId);
-      if (existing) {
-        this.logger.info("Attachment deduplicated (sha256 hit)", { sha256, existingId: existing.id });
-        return existing;
-      }
-
-      // 7. 落库
-      return await this.insertAttachment(tempPath, sha256, detected, originalName, input.uploaderId);
+      if (input.isTruncated?.()) throw new DomainError("文件超过大小上限或传输不完整", "validation");
+      const detected = this.detectAndValidate(tempPath, size, originalName, input.allowOpaque === true);
+      const prepared = await this.prepareBytes(tempPath, size, detected, input.allowOpaque === true);
+      const { bytes, width, height, kind, mimeType } = prepared;
+      const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+      const existing = await this.repo.findBySha256(sha256, input.uploaderId, originalName, mimeType);
+      const filePath = existing?.filePath ?? attachmentLocator(sha256, mimeType, extForMime(mimeType));
+      const finalPath = resolveAttachmentPath(this.config.storageRoot, { filePath, sha256, mimeType });
+      await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
+      // Publish only a whole blob; duplicate concurrent uploads write the same bytes to the same destination.
+      if (kind === "image") await fs.promises.writeFile(tempPath, bytes);
+      await fs.promises.rename(tempPath, finalPath);
+      if (existing) return existing;
+      return await this.insertAttachment({
+        id: crypto.randomUUID(), sha256, filePath, originalName, mimeType, kind,
+        sizeBytes: bytes.length, width, height, caption: null, uploaderId: input.uploaderId,
+        createdAt: new Date().toISOString(),
+      });
     } finally {
-      // 临时目录清理（persist 成功时文件已移走；失败时清掉残留）
-      try { fs.rmSync(path.dirname(tempPath), { recursive: true, force: true }); } catch { /* 尽力清理 */ }
+      await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true }).catch(() => {});
     }
   }
 
+  private async prepareBytes(tempPath: string, size: number, detected: DetectedType, allowOpaque: boolean) {
+    const bytes = await fs.promises.readFile(tempPath);
+    if (bytes.length !== size) throw new Error("Attachment spool byte count mismatch");
+    if (detected.kind !== "image") return { ...detected, bytes, width: null, height: null };
+    const { default: sharp } = await import("sharp");
+    const preview = sharp(bytes, { failOn: "warning" }).resize(IMAGE_MAX_DIMENSION, IMAGE_MAX_DIMENSION, {
+      fit: "inside", withoutEnlargement: true,
+    });
+    // Magic only nominates a preview. Only failure of the in-memory interpretation can
+    // downgrade it; transport, spool reads/writes, and size checks stay outside this catch.
+    const decoded = await preview.toBuffer({ resolveWithObject: true }).catch((err: unknown) => {
+      if (!allowOpaque) throw err;
+      return null;
+    });
+    if (!decoded) {
+      this.validateSize(size, "document");
+      return { kind: "document" as const, mimeType: OPAQUE_ATTACHMENT_MIME, bytes, width: null, height: null };
+    }
+    this.validateSize(size, "image");
+    return { ...detected, bytes: decoded.data, width: decoded.info.width, height: decoded.info.height };
+  }
+
   /** 探嗅头部 + 双路径 MIME 校验 + 按 kind 精确大小校验 */
-  private detectAndValidate(tempPath: string, size: number, originalName: string): DetectedType {
+  private detectAndValidate(tempPath: string, size: number, originalName: string, allowOpaque: boolean): DetectedType {
     // 探嗅头部（前 64KB 足够 magic bytes + NUL 探嗅）
     const fd = fs.openSync(tempPath, "r");
     let head: Buffer;
     try {
       head = Buffer.alloc(Math.min(size, 65536));
-      fs.readSync(fd, head, 0, head.length, 0);
+      let offset = 0;
+      while (offset < head.length) {
+        const count = fs.readSync(fd, head, offset, head.length - offset, offset);
+        if (count === 0) throw new Error("Attachment spool ended while reading header");
+        offset += count;
+      }
     } finally {
       fs.closeSync(fd);
     }
 
-    const detected = sniffType(head, originalName);
+    const detected = sniffType(head, originalName) ?? (allowOpaque
+      ? { kind: "document", mimeType: OPAQUE_ATTACHMENT_MIME } as const : null);
     if (!detected) {
       throw new DomainError(
         `不支持的文件类型：${originalName}（白名单：png/jpeg/webp/gif 图片；wav/mp3 音频；mp4 视频；pdf/txt/md/csv/json 文档）`,
@@ -134,137 +163,63 @@ export class AttachmentUploadService {
       );
     }
 
-    // 按 kind 精确大小校验（document 的 NUL 探嗅已在 sniffType 内做：含 NUL 判二进制拒绝）
-    const limit = sizeLimitFor(detected.kind, this.config);
-    if (size > limit) {
-      throw new DomainError(`文件超过大小上限（${kindLabel(detected.kind)} 限 ${limit} 字节，实际 ${size}）`, "validation");
-    }
+    if (!allowOpaque || detected.kind !== "image") this.validateSize(size, detected.kind);
     return detected;
   }
 
-  /** 组装实体 + 落库（撞唯一索引竞态返回已有行） */
-  private async insertAttachment(
-    tempPath: string,
-    sha256: string,
-    detected: DetectedType,
-    originalName: string,
-    uploaderId: string,
-  ): Promise<Attachment> {
-    // 尺寸：图片落盘后真实尺寸；文档 null
-    const { width, height } = detected.kind === "image"
-      ? await this.imageDimensions(tempPath)
-      : { width: null as number | null, height: null as number | null };
+  private validateSize(size: number, kind: DetectedType["kind"]): void {
+    const limit = sizeLimitFor(kind, this.config);
+    if (size > limit) {
+      throw new DomainError(`文件超过大小上限（${kindLabel(kind)} 限 ${limit} 字节，实际 ${size}）`, "validation");
+    }
+  }
 
-    const finalSize = fs.statSync(tempPath).size;
-    const attachment: Attachment = {
-      id: crypto.randomUUID(),
-      sha256,
-      filePath: buildRelativePath(sha256, extForMime(detected.mimeType)),
-      originalName,
-      mimeType: detected.mimeType,
-      kind: detected.kind,
-      sizeBytes: finalSize,
-      width, height,
-      caption: null, // 异步 worker 回填
-      uploaderId,
-      createdAt: new Date().toISOString(),
-    };
-
+  private async insertAttachment(attachment: Attachment): Promise<Attachment> {
+    const { sha256, uploaderId, originalName, mimeType } = attachment;
     try {
       await this.repo.insert(attachment);
     } catch (err) {
-      // 撞唯一索引竞态（并发同内容上传）：返回已有行
       if (err instanceof Error && err.message.includes("Attachment duplicate")) {
-        const dup = await this.repo.findBySha256(sha256, uploaderId);
-        if (dup) return dup;
+        const duplicate = await this.repo.findBySha256(sha256, uploaderId, originalName, mimeType);
+        if (duplicate) return duplicate;
       }
       throw err;
     }
-
-    this.logger.info("Attachment stored", {
-      id: attachment.id, kind: attachment.kind, mimeType: attachment.mimeType,
-      sizeBytes: attachment.sizeBytes, width, height,
-    });
+    this.logger.info("Attachment stored", { id: attachment.id, kind: attachment.kind, mimeType, sizeBytes: attachment.sizeBytes });
     return attachment;
   }
 
-  /** 流式落临时文件：计数 + 上限中止（简单直白的 pipe 实现） */
   private async spoolSimple(stream: Readable, limitBytes: number): Promise<{ tempPath: string; size: number }> {
-    const dir = fs.mkdtempSync(path.join(this.config.storageRoot, ".tmp-"));
+    const dir = await fs.promises.mkdtemp(path.join(this.config.storageRoot, ".tmp-"));
     const tempPath = path.join(dir, "upload.bin");
     let size = 0;
     try {
-      const out = fs.createWriteStream(tempPath);
-      await new Promise<void>((resolve, reject) => {
-        stream.on("data", (chunk: Buffer) => {
+      const file = await fs.promises.open(tempPath, "wx");
+      try {
+        // Leave multipart child streams drainable so one rejected file does not stall other parts.
+        for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
           size += chunk.length;
-          if (size > limitBytes) {
-            stream.destroy();
-            reject(new DomainError(`文件超过大小上限（限 ${limitBytes} 字节）`, "validation"));
-            return;
-          }
-          if (!out.write(chunk)) {
-            stream.pause();
-            out.once("drain", () => stream.resume());
-          }
-        });
-        stream.on("end", () => {
-          out.end(() => resolve());
-        });
-        stream.on("error", reject);
-        out.on("error", reject);
-      });
+          if (size > limitBytes) throw new DomainError(`文件超过大小上限（限 ${limitBytes} 字节）`, "validation");
+          await this.writeChunk(file, chunk);
+        }
+      } finally {
+        await file.close();
+      }
+      return { tempPath, size };
     } catch (err) {
-      try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* 清理失败不掩盖原错误 */ }
+      await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
       throw err;
     }
-    return { tempPath, size };
   }
-
-  /** 落盘：图片 resize 后写最终路径，返回最终字节 sha256；文档/音频/视频直移到最终路径。
-   *  filePath 由 mimeType 决定扩展名（与 upload() 主流程的 buildRelativePath(extForMime) 一致） */
-  private async persist(tempPath: string, kind: "image" | "document" | "audio" | "video", mimeType: string): Promise<string> {
-    const { default: sharp } = await import("sharp");
-    if (kind === "image") {
-      // resize 2048px（fit inside，不放大）；输出保持原格式（gif 动图 resize 会丢帧——sharp 默认取首帧，接受）
-      const resized = sharp(tempPath).resize(IMAGE_MAX_DIMENSION, IMAGE_MAX_DIMENSION, {
-        fit: "inside",
-        withoutEnlargement: true,
-      });
-      // 先算目标 hash：流式输出到 buffer 求哈希再写文件（图片 ≤2048px 后体量可控）
-      const buf: Buffer = await resized.toBuffer();
-      const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-      const ext = extForMimeKind(buf);
-      const finalPath = path.join(this.config.storageRoot, buildRelativePath(sha256, ext));
-      fs.mkdirSync(path.dirname(finalPath), { recursive: true });
-      fs.writeFileSync(finalPath, buf);
-      // 把最终内容写回 tempPath 供后续尺寸读取统一走文件
-      fs.writeFileSync(tempPath, buf);
-      return sha256;
+  private async writeChunk(file: fs.promises.FileHandle, chunk: Buffer): Promise<void> {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const { bytesWritten } = await file.write(chunk, offset, chunk.length - offset);
+      if (bytesWritten === 0) throw new Error("Attachment spool write did not advance");
+      offset += bytesWritten;
     }
-    // document/audio/video：直移（ext 按 mimeType，与 buildRelativePath(extForMime(mimeType)) 同源）
-    const buf = fs.readFileSync(tempPath);
-    const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-    const finalPath = path.join(this.config.storageRoot, buildRelativePath(sha256, extForMime(mimeType)));
-    fs.mkdirSync(path.dirname(finalPath), { recursive: true });
-    fs.copyFileSync(tempPath, finalPath);
-    return sha256;
   }
 
-  /** 图片尺寸（落盘后真实尺寸） */
-  private async imageDimensions(filePath: string): Promise<{ width: number; height: number }> {
-    const { default: sharp } = await import("sharp");
-    const meta = await sharp(filePath).metadata();
-    return { width: meta.width ?? 0, height: meta.height ?? 0 };
-  }
-}
-
-/** 从 buffer 判断图片扩展（resize 后与源格式一致，按 magic bytes 判） */
-function extForMimeKind(buf: Buffer): string {
-  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50) return ".png";
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8) return ".jpg";
-  if (buf.length >= 3 && buf[0] === 0x47 && buf[1] === 0x49) return ".gif";
-  return ".webp";
 }
 
 export { containsNul } from "./upload-validation";

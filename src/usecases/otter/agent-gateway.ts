@@ -20,6 +20,8 @@ export interface AgentContext {
 export type AgentResetChannel = 'normal' | 'handoff';
 
 export interface SteerSessionOptions {
+  /** Context-bound payloads must not be admitted by another conversation's session. */
+  requiredConversationId?: string;
   /** Only trusted user Steer may end an executing wait, and only in the originating conversation. */
   wakeWaitInConversationId?: string;
 }

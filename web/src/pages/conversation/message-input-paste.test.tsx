@@ -8,7 +8,7 @@
  * 构造 ClipboardEvent/DragEvent——不引 @testing-library/user-event（重依赖，两个事件够 stub）。
  */
 import { describe, it, expect, vi } from 'vitest'
-import { render } from '@testing-library/react'
+import { fireEvent, render } from '@testing-library/react'
 import { MessageInput } from './MessageInput'
 import type { StagedAttachment, UploadErrorInfo } from './hooks/useAttachmentStaging'
 
@@ -70,6 +70,15 @@ describe('MessageInput 粘贴/拖拽附件（多模态 Phase 2）', () => {
     expect(ev.defaultPrevented).toBe(true)
   })
 
+  it('文件选择器没有类型过滤，原样提交通用文件', () => {
+    const { container, onPickFiles } = renderInput()
+    const input = container.querySelector('input[type=file]')!
+    expect(input.hasAttribute('accept')).toBe(false)
+    const sheet = new File(['demo'], 'report.xlsx', { type: 'application/octet-stream' })
+    fireEvent.change(input, { target: { files: [sheet] } })
+    expect(onPickFiles.mock.calls[0][0]).toEqual([sheet])
+  })
+
   it('粘贴纯文本：不打断（onPickFiles 不触发，默认行为保留）', () => {
     const { textarea, onPickFiles } = renderInput()
 
@@ -79,12 +88,12 @@ describe('MessageInput 粘贴/拖拽附件（多模态 Phase 2）', () => {
     expect(ev.defaultPrevented).toBe(false)
   })
 
-  it('拖拽文件进输入框：走上传管线', () => {
+  it('拖拽通用文件进输入框：走上传管线', () => {
     const { textarea, onPickFiles } = renderInput()
 
-    const ev = fireDrop(textarea, makeDataTransfer([pngFile('drag.png')]))
+    const ev = fireDrop(textarea, makeDataTransfer([new File(['demo'], 'drag.log')]))
 
-    expect(onPickFiles).toHaveBeenCalledWith([expect.objectContaining({ name: 'drag.png' })])
+    expect(onPickFiles).toHaveBeenCalledWith([expect.objectContaining({ name: 'drag.log' })])
     expect(ev.defaultPrevented).toBe(true)
   })
 
@@ -97,7 +106,7 @@ describe('MessageInput 粘贴/拖拽附件（多模态 Phase 2）', () => {
     expect(ev.defaultPrevented).toBe(false)
   })
 
-  it('粘贴多文件（图+文档混合）：全部走管线（校验由 pickValidFiles 统一做）', () => {
+  it('粘贴多文件（图+文档混合）：全部走管线', () => {
     const { textarea, onPickFiles } = renderInput()
 
     firePaste(textarea, makeDataTransfer([
@@ -109,7 +118,7 @@ describe('MessageInput 粘贴/拖拽附件（多模态 Phase 2）', () => {
     expect(onPickFiles.mock.calls[0][0]).toHaveLength(2)
   })
 
-  it('粘贴非白名单文件也进管线（拒绝原因由 pickValidFiles 反馈，不在事件层预判）', () => {
+  it('粘贴压缩包也进管线', () => {
     const { textarea, onPickFiles } = renderInput()
 
     firePaste(textarea, makeDataTransfer([new File([new ArrayBuffer(5)], 'v.zip', { type: 'application/zip' })]))

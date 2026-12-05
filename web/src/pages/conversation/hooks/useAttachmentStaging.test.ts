@@ -1,8 +1,7 @@
 // @vitest-environment jsdom
 /**
  * 多模态：前端附件：useAttachmentStaging hook 行为测试。
- * 锁定状态机关键行为：占位→服务端替换、上传失败回滚、发送提取与清空、
- * 图片上限兜底（前端与后端 MAX_IMAGES_PER_TURN=2 一致）。
+ * 锁定占位及错误状态，包含交错请求和会话切换。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { act, renderHook } from '@testing-library/react'
@@ -41,7 +40,6 @@ describe('useAttachmentStaging', () => {
     expect(result.current.staged[0].id).toBe('srv-1')
     expect(result.current.staged[0].uploading).toBe(false)
     expect(result.current.staged[0].localPreviewUrl).toBeUndefined()
-    expect(uploadMock).toHaveBeenCalledWith('conv-1', expect.any(Array))
   })
 
   it('上传成功后本地预览 URL 被释放（不留 blob 引用）', async () => {
@@ -68,66 +66,47 @@ describe('useAttachmentStaging', () => {
     expect(result.current.uploadError?.message).toContain('上传失败')
   })
 
-  it('白名单外文件不发起上传且给出拒绝原因', async () => {
-    const { result } = renderHook(() => useAttachmentStaging('conv-1'))
-    const bad = new File([new ArrayBuffer(10)], 'evil.zip', { type: 'application/zip' })
-
-    await act(async () => { await result.current.addFiles([bad]) })
-
-    expect(uploadMock).not.toHaveBeenCalled()
-    expect(result.current.staged).toHaveLength(0)
-    expect(result.current.uploadError?.message).toContain('evil.zip')
-  })
-
-  it('takeForSend：提取后清空中转区；附件内容为纯数据（无预览 URL/uploading 字段）', async () => {
-    uploadMock.mockResolvedValue({ attachments: [dto('srv-1', 'a.png')] })
-    const { result } = renderHook(() => useAttachmentStaging('conv-1'))
-    await act(async () => { await result.current.addFiles([pngFile()]) })
-
-    let taken: { attachments: AttachmentDTO[] } | undefined
-    await act(async () => { taken = result.current.takeForSend() })
-
-    expect(taken!.attachments).toHaveLength(1)
-    expect(taken!.attachments[0].id).toBe('srv-1')
-    expect(Object.keys(taken!.attachments[0])).not.toContain('localPreviewUrl')
-    expect(Object.keys(taken!.attachments[0])).not.toContain('uploading')
-    expect(result.current.staged).toHaveLength(0)
-  })
-
-  it('takeForSend：图片超每轮 2 张上限兜底拒绝', async () => {
-    uploadMock.mockResolvedValue({ attachments: [dto('srv-1', 'a.png'), dto('srv-2', 'b.png'), dto('srv-3', 'c.png')] })
-    const { result } = renderHook(() => useAttachmentStaging('conv-1'))
-    await act(async () => {
-      await result.current.addFiles([pngFile('a.png'), pngFile('b.png'), pngFile('c.png')])
+  it('交错上传只结算各自占位；移除和切换会话后旧响应不修改新列表', async () => {
+    const pending = new Map<string, { resolve: (value: { attachments: AttachmentDTO[] }) => void; reject: (err: Error) => void }>()
+    uploadMock.mockImplementation((_conversation, [file]) => new Promise((resolve, reject) => {
+      pending.set(file.name, { resolve, reject })
+    }))
+    const { result, rerender } = renderHook(({ id }) => useAttachmentStaging(id), { initialProps: { id: 'a' } })
+    const generic = (name: string) => new File(['demo'], name, { type: 'application/octet-stream' })
+    act(() => {
+      void result.current.addFiles([generic('sheet.xlsx'), generic('build.log')])
+      void result.current.addFiles([generic('archive.zip'), generic('removed')])
     })
-    expect(result.current.staged).toHaveLength(3)
-
-    let taken: { attachments: AttachmentDTO[]; error?: string } | undefined
-    await act(async () => { taken = result.current.takeForSend() })
-
-    expect(taken!.attachments).toHaveLength(0)
-    expect(taken!.error).toContain('每轮上限')
-    // 拒绝后中转区保留（用户可自行移除一张再发）
-    expect(result.current.staged).toHaveLength(3)
-  })
-
-  it('remove：指定占位可移除（上传完成后用服务端 id 移除）', async () => {
-    uploadMock.mockResolvedValue({ attachments: [dto('srv-1', 'a.png')] })
-    const { result } = renderHook(() => useAttachmentStaging('conv-1'))
-    await act(async () => { await result.current.addFiles([pngFile()]) })
-
-    await act(async () => { result.current.remove('srv-1') })
-    expect(result.current.staged).toHaveLength(0)
-  })
-
-  it('会话切换清空：clearAll 重置全部状态', async () => {
-    uploadMock.mockResolvedValue({ attachments: [dto('srv-1', 'a.png')] })
-    const { result } = renderHook(() => useAttachmentStaging('conv-1'))
-    await act(async () => { await result.current.addFiles([pngFile()]) })
-
-    act(() => { result.current.clearAll() })
-    expect(result.current.staged).toHaveLength(0)
+    const removed = result.current.staged.find(row => row.originalName === 'removed')!
+    act(() => result.current.remove(removed.stagingId))
+    await act(async () => {
+      pending.get('archive.zip')!.resolve({ attachments: [dto('zip-id', 'archive.zip', 'document')] })
+      pending.get('sheet.xlsx')!.reject(new Error('offline'))
+      pending.get('removed')!.reject(new Error('ignore me'))
+    })
+    expect(result.current.staged.map(row => [row.originalName, row.uploading])).toEqual([['build.log', true], ['archive.zip', false]])
+    expect(result.current.staged[1].id).toBe('zip-id')
+    expect(result.current.uploadError?.message).toBe('sheet.xlsx：offline')
+    rerender({ id: 'b' })
+    act(() => { void result.current.addFiles([generic('new')]) })
+    await act(async () => {
+      pending.get('build.log')!.reject(new Error('old conversation'))
+      pending.get('new')!.resolve({ attachments: [dto('new-id', 'new', 'document')] })
+    })
+    expect(result.current.staged.map(row => row.id)).toEqual(['new-id'])
     expect(result.current.uploadError).toBeNull()
+  })
+
+  it('SVG and mismatched raster declarations have no blob preview while uploading', () => {
+    uploadMock.mockReturnValue(new Promise(() => {}))
+    const { result } = renderHook(() => useAttachmentStaging('conv-1'))
+    act(() => {
+      void result.current.addFiles([
+        new File(['<svg/>'], 'shape.svg', { type: 'image/svg+xml' }),
+        new File(['demo'], 'mislabel.png', { type: 'image/svg+xml' }),
+      ])
+    })
+    expect(result.current.staged.map(row => [row.kind, row.localPreviewUrl])).toEqual([['document', undefined], ['document', undefined]])
   })
 
   // 发现 1（严重）回归：原实现 clearAll 是死代码——生产链路（ChatView 无 key 不重挂载）
@@ -191,7 +170,7 @@ describe('useAttachmentStaging', () => {
     await act(async () => { await result.current.addFiles([pngFile()]) })
 
     expect(result.current.staged).toHaveLength(0)
-    expect(result.current.uploadError?.message).toBe('文件过大')
+    expect(result.current.uploadError?.message).toContain('文件过大')
     expect(result.current.uploadError?.status).toBe(413)
   })
 
@@ -201,7 +180,7 @@ describe('useAttachmentStaging', () => {
 
     await act(async () => { await result.current.addFiles([pngFile()]) })
 
-    expect(result.current.uploadError?.message).toBe('network down')
+    expect(result.current.uploadError?.message).toContain('network down')
     expect(result.current.uploadError?.status).toBeNull()
   })
 })

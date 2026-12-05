@@ -11,6 +11,7 @@
  * 语义（由 session 工厂消费/维护）。2026-11-09 已切 pi-durable：工厂侧适配已落
  * （durable-session），本 port 形态不再随 SDK 直接变化；完整边界见 docs/designs/runtime-contract.md。
  */
+import type { AttachmentFetchService } from "../conversation/attachment-fetch-service";
 import type { YieldCommitted } from "./yield-routing";
 import type { OtterToolClient } from "./otter-tool-client";
 import type { SignalEventRepository } from "@usecases/signal/signal-event-repository";
@@ -182,6 +183,8 @@ export interface ToolContext {
   rhiSignalRepo?: SignalRepository;
   /** 工作账本 binder（track_work 工具注册条件；invoke 级注入） */
   workLedgerBinder?: WorkLedgerBinder;
+  /** Only assembly may grant the contextual attachment fetch service. */
+  attachmentFetch?: Pick<AttachmentFetchService, "fetch">;
   /** 附件上传管线（upload_device_file 工具依赖；装配层注入。缺省 = 工具不注册）。 */
   attachmentUpload?: {
     upload(input: {

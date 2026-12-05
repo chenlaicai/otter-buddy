@@ -24,6 +24,8 @@ export interface GetEntriesOptions {
 }
 
 export interface CreateEntryOptions {
+  /** Bind before committing an entry and its projections. */
+  attachmentIds?: string[];
   /** 用户发送意图中的附件 ID；outbox 不保存附件或消息正文。 */
   attachmentIntentIds?: string[];
 }
