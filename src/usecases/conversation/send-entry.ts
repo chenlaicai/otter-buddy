@@ -206,9 +206,7 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const created = await this.entryRepo.createEntryAtomic(entry, {
-      attachmentIds: input.attachmentIds ?? [],
-    });
+    const created = await this.createUserEntryWithAttachments(entry, input);
 
     // 预抓取钩子（非阻断——发送路径不等待网络）。URL 扫描规则
     // 与前端 bare-url 插件同一口径：行内（含行首）裸 http/https URL，独占一段
@@ -226,6 +224,22 @@ export class SendEntry {
     this.triggerEntryProjection(created.id);
 
     return { entry: created, talkingStonePassedTo, mentionFeedback };
+  }
+
+  private async createUserEntryWithAttachments(entry: Entry, input: SendUserEntryInput): Promise<Entry> {
+    const attachmentIds = input.attachmentIds ?? [];
+    // IM text should still reach the conversation if the attachment binding fails.
+    // No such fallback for Web, where the user must be able to retry the whole send.
+    const allowAttachmentBindingFailure = !!input.body.trim() && attachmentIds.length > 0
+      && (input.source === "feishu" || input.source === "weixin");
+    const created = await this.entryRepo.createEntryAtomic(entry, {
+      attachmentIds,
+      ...(allowAttachmentBindingFailure ? { allowAttachmentBindingFailure: true } : {}),
+    });
+    if (allowAttachmentBindingFailure && !created.attachments?.length) {
+      this.logger.warn("IM entry saved without attachments after binding failure", { entryId: created.id, source: input.source });
+    }
+    return created;
   }
 
   /** 预抓取触发——裸 URL 扫描（纯函数）+ 非阻断分发。

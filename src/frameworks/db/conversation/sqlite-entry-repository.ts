@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
-import { attachEntryAttachment, bindEntryAttachments, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
+import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
   EntryStatus,
@@ -469,7 +469,7 @@ export class SqliteEntryRepository implements EntryRepository {
 
   private indexCreatedEntry(entry: Entry, options?: CreateEntryOptions): void {
     const intent = options?.attachmentIds === undefined ? options?.attachmentIntentIds
-      : bindEntryAttachments(this.db, entry.id, options.attachmentIds);
+      : (options.allowAttachmentBindingFailure ? bindEntryAttachmentsBestEffort : bindEntryAttachments)(this.db, entry.id, options.attachmentIds);
     this.upsertEntryFts(entry.id, entry.body ?? "", intent);
   }
 

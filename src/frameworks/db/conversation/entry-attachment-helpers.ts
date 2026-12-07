@@ -24,6 +24,15 @@ export function bindEntryAttachments(db: Database.Database, entryId: string, ids
   return unique;
 }
 
+export function bindEntryAttachmentsBestEffort(db: Database.Database, entryId: string, ids: string[]): string[] {
+  // Nested transaction is a savepoint: no partial bindings survive an IM fallback.
+  try { return db.transaction(() => bindEntryAttachments(db, entryId, ids))(); }
+  catch (err) {
+    if (!db.inTransaction) throw err;
+    return [];
+  }
+}
+
 interface AttachmentJoinRow { attachment_id: string; sequence_num: number }
 
 export function getEntryAttachments(db: Database.Database, entryId: string): Array<{ attachmentId: string; sequenceNum: number }> {

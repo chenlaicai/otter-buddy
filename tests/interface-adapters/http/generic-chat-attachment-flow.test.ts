@@ -39,6 +39,7 @@ let app: Hono;
 let entries: SqliteEntryRepository;
 let attachmentRepo: SqliteAttachmentRepository;
 let chain: DispatchChainEngine;
+let sendEntry: SendEntry;
 let cold: string[];
 let broadcasting: string[];
 
@@ -59,7 +60,7 @@ beforeEach(async () => {
   db.prepare("UPDATE conversation_participants SET last_read_seq = 0 WHERE id = 'member'").run();
   const queryOtter = new QueryOtter(otters);
   const invokes = new SqliteInvokeRepository(db);
-  const sendEntry = new SendEntry(entries, invokes, otters, convRepo, { logger });
+  sendEntry = new SendEntry(entries, invokes, otters, convRepo, { logger });
   chain = new DispatchChainEngine({ conversationRepo: convRepo, queryOtter, logger, entryRepo: entries });
   cold = []; broadcasting = [];
   const router = new SignalRouter({ conversationRepo: convRepo, queryOtter, logger, entryRepo: entries, dispatchChainEngine: chain,
@@ -193,6 +194,27 @@ it("真实 SQLite 第二个绑定失败时条目、FTS、outbox 与派发都不�
   expect(persisted?.attachments?.map(att => att.id)).toEqual([b, a]);
   expect(broadcasting).toContain("entry.user");
   expect(db.prepare("SELECT attachment_intent_json FROM memory_projection_outbox").get()).toEqual({ attachment_intent_json: JSON.stringify([b, a]) });
+});
+
+it.each(["feishu", "weixin"] as const)("%s：附件按序可见；绑定失败仍送达文字且无部分绑定", async source => {
+  const first = await upload("first.txt");
+  const second = await upload("second.txt");
+  const submit = (body: string, attachmentIds: string[]) => sendEntry.sendUserEntry({
+    conversationId, senderId: "im-user", source, body, attachmentIds, talkingStonePassedTo: [otterId],
+  });
+  const { entry } = await submit("正常附带文件", [second, first, second]);
+  expect(entry.attachments?.map(a => a.id)).toEqual([second, first]);
+  expect((await entries.getEntryById(entry.id))?.attachments?.map(a => a.id)).toEqual([second, first]);
+
+  // The second bind fails after the first insert on a real database.
+  const { entry: text, talkingStonePassedTo } = await submit("附件失败也要送达的文字", [first, "missing-id"]);
+  expect(talkingStonePassedTo).toEqual([otterId]);
+  expect(await entries.getEntryById(text.id)).toMatchObject({ body: "附件失败也要送达的文字", yieldTargets: [otterId], source });
+  expect(text.attachments ?? []).toEqual([]);
+  expect(db.prepare("SELECT attachment_id FROM entry_attachments WHERE entry_id = ?").all(text.id)).toEqual([]);
+  expect(db.prepare("SELECT body FROM entries_fts WHERE entry_id = ?").get(text.id)).toEqual({ body: text.body });
+  expect(db.prepare("SELECT attachment_intent_json FROM memory_projection_outbox WHERE entry_id = ?").get(text.id))
+    .toEqual({ attachment_intent_json: "[]" });
 });
 
 it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome：误认成音频的普通日志仍可下载，真图片和语音保持预览", async () => {

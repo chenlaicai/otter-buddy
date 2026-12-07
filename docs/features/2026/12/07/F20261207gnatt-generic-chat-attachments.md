@@ -57,3 +57,9 @@ intent:
 - S8/S9：真 HTTP 发送同字节但名字不同的两个文件；从隔离的 SQLite 备份和文件根重装真实 HTTP controller，关闭新准入，新的 XLSX 被拒，原本支持的 TXT 仍接收。读取已发消息的两个独立引用，再下载、核对名字、安全下载头和原字节。此演练不访问、不部署现网；不能用全量退回旧二进制替代回退。保留真 SQLite 第二绑定失败时不提交条目/绑定/FTS/outbox、不派发的断言。
 - 双引号修订：`ff5e80ed` 只加 Chrome 断言即复现同名合并；修后同字节的双引号版与字面 `%22` 版分别获得 ID，发送后刷新分别验证链接名、响应头解码和下载字节。真 HTTP 同请求验证多文件配对、无字段兼容、异常编码拒收。此次定向三文件 **50/50**（含 Chrome 和隔离 SQLite）；S7–S9 原回归仍在。旧范围 S5 生产库副本证据 `6af8c356` 仅是历史记录，本轮未重跑生产库。未连模型，最终净差异仍无新增模型行为。
 - 新 HEAD 的独立检视和 GitHub CI 未记为通过。影响限单 feature worktree 的 Web、HTTP 和 SQLite 语义；不动 CI、守卫、工具 manifest 或设备协议。
+
+### 全量检查发现的 IM 回归
+
+`#2124` 的 GitHub run `47742865969` 第二次运行暴露旧 `attachAttachment` mock 断言。真实 SQLite 对照另外证实，原子提交初稿会在飞书/微信附件绑定失败时一并丢掉原先应该送达的文字。本轮只让这两个入口有正文时在附件绑定子事务失败后继续提交文字；撤回全部附件关联，FTS 和 outbox 只记录已提交的正文，保留正常派发目标。Web 仍按完整消息原子提交，附件无效或第二绑定失败仍不提交或派发。
+
+`generic-chat-attachment-flow.test.ts` 对两个 IM 来源真 SQLite 验证按序去重、失败后文字落库无部分绑定，并保留 Chrome 发送/刷新/下载与 Web 拒收的回归；`send-entry-trigger.test.ts` 改为断言当下的 repository 契约。定向 11/11（含 Chrome），`npm run check` 通过，`npm test` 7345 passed、1 skipped（可选 Chrome 另跑）。不代表新 HEAD 的 GitHub 检查或独立复核已过。
