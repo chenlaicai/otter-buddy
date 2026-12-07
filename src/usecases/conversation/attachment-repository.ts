@@ -16,5 +16,4 @@ export interface AttachmentRepository {
   findBySha256(sha256: string, uploaderId: string, originalName: string, mimeType: string): Promise<Attachment | null>;
   getById(id: string): Promise<Attachment | null>;
   getByIds(ids: string[]): Promise<Attachment[]>;
-  getAuthorizedForConversation(attachmentId: string, conversationId: string): Promise<Attachment | null>;
 }

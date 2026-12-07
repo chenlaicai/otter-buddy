@@ -13,7 +13,6 @@ import { SqliteActionLedger } from "@frameworks/execution/ledger/sqlite-action-l
 import { WorkspaceActionExecutor } from "@frameworks/execution/workspace-action-executor";
 import { ConnectorActionDispatcher } from "../../src/connector/action-dispatcher";
 import { ShellActionExecutor } from "../../src/connector/shell-action-executor";
-import { AttachmentStageLeases } from "../../src/connector/attachment-stage-leases";
 import { FileActionExecutor } from "../../src/connector/file-action-executor";
 import { createTestDb } from "./db";
 
@@ -44,7 +43,7 @@ export interface RemoteLoopbackStack {
   cleanup(): Promise<void>;
 }
 
-export async function createRemoteLoopback(opts: { protocolVersion?: 1 | 2; stageAttachments?: boolean } = {}): Promise<RemoteLoopbackStack> {
+export async function createRemoteLoopback(opts: { protocolVersion?: 1 | 2 } = {}): Promise<RemoteLoopbackStack> {
   const version = opts.protocolVersion ?? 2;
   const hubDb = createTestDb();
   const connectorRepo = new SqliteConnectorRegistryRepository(hubDb);
@@ -75,10 +74,7 @@ export async function createRemoteLoopback(opts: { protocolVersion?: 1 | 2; stag
     sendOutput: sendOutputFrame,
     log: () => {},
   });
-  const attachmentStage = opts.stageAttachments ? new AttachmentStageLeases(path.join(deviceDataRoot, "attachment-leases")) : undefined;
-  await attachmentStage?.start();
   const fileExecutor = new FileActionExecutor({
-    attachmentStage,
     ledger: deviceLedger,
     resolveWorkspaceRoot: conversationId => deviceWorkspaceGateway.getWorkspacePath(conversationId),
     log: () => {},
@@ -153,9 +149,7 @@ export async function createRemoteLoopback(opts: { protocolVersion?: 1 | 2; stag
     async cleanup() {
       await shellExecutor.shutdown("test teardown").catch(() => {});
       await fileExecutor.closeAllResources("test teardown").catch(() => {});
-      await attachmentStage?.shutdown();
       deviceLedger.close();
-      hubDb.close();
       await rm(deviceDataRoot, { recursive: true, force: true }).catch(() => {});
     },
   };

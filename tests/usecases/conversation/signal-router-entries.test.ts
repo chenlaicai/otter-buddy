@@ -366,6 +366,7 @@ describe("SignalRouter wait wake intent", () => {
   it.each([
     ["user entry", {}, { wakeWaitInConversationId: "conv-1" }],
     ["system entry", { senderType: "system", entryType: "system" }, undefined],
+    ["another conversation", { conversationId: "conv-other" }, undefined],
   ] as const)("only a same-conversation user entry authorizes wake: %s", async (_label, overrides, expected) => {
     const entry = createEntry({ yieldTargets: ["otter-big"], ...overrides });
     const steerSession = vi.fn(async () => true);
@@ -377,19 +378,6 @@ describe("SignalRouter wait wake intent", () => {
     const result = await router.routeSignals("conv-1", { triggerMessageId: "entry-u1" });
     expect(result[0]!.action).toBe("steered");
     expect(steerSession).toHaveBeenCalledExactlyOnceWith("otter-big", expect.any(String), expected);
-  });
-
-  it("does not inject or invoke a trigger owned by another conversation", async () => {
-    const entry = createEntry({ conversationId: "conv-other", yieldTargets: ["otter-big"] });
-    const steerSession = vi.fn(async () => true);
-    const { router, chainCalls, entryUpdates } = makeDeps({
-      entryRepo: { getEntryById: vi.fn(async () => entry) },
-      factory: { isRunning: () => true, steerSession },
-    });
-    expect(await router.routeSignals("conv-1", { triggerMessageId: "entry-u1" })).toEqual([]);
-    expect(steerSession).not.toHaveBeenCalled();
-    expect(chainCalls).toEqual([]);
-    expect(entryUpdates).toEqual([]);
   });
 
   it("keeps system direct delivery on ordinary Steer without wake intent", async () => {

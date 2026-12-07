@@ -32,7 +32,6 @@ export type ActionSource = "sdk-env" | "workspace" | "internal";
 export type ActionKind =
   | "file.write"
   | "file.append"
-  | "file.stageAttachment"
   | "file.truncate"
   | "file.rename"
   | "file.remove"

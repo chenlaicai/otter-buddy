@@ -126,7 +126,7 @@ export class MessageController {
     return response;
   }
 
-  /** 路由器在位时只校验，后续从已绑定条目投影引用；降级直连入口保留既有内容注入 */
+  /** 路由器在位时只校验；降级直连入口保留既有内容注入 */
   private async validateAttachmentPayload(attachmentIds?: string[]): Promise<Response | Awaited<ReturnType<AttachmentInjectionService["validateAndBuild"]>>> {
     const payload = this.signalRouter
       ? await this.attachmentInjection?.validateForSendOnly(attachmentIds) ?? undefined

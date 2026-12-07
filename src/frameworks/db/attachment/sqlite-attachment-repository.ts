@@ -87,19 +87,6 @@ export class SqliteAttachmentRepository implements AttachmentRepository {
     return row ? rowToAttachment(row) : null;
   }
 
-  async getAuthorizedForConversation(attachmentId: string, conversationId: string): Promise<Attachment | null> {
-    const row = this.db.prepare(`
-      SELECT a.* FROM attachments a WHERE a.id = ? AND EXISTS (
-        SELECT 1 FROM entry_attachments ea
-        JOIN entries e ON e.id = ea.entry_id
-        JOIN conversations c ON c.id = e.conversation_id
-        WHERE ea.attachment_id = a.id AND c.id = ? AND c.status = 'active' AND c.kind = 'normal'
-        AND e.entry_type = 'user' AND e.sender_type = 'user' AND e.status = 'completed'
-      )
-    `).get(attachmentId, conversationId) as AttachmentRow | undefined;
-    return row ? rowToAttachment(row) : null;
-  }
-
   async getByIds(ids: string[]): Promise<Attachment[]> {
     if (ids.length === 0) return [];
     const placeholders = ids.map(() => "?").join(",");

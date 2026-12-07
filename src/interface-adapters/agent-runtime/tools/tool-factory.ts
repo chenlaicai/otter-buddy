@@ -1,4 +1,3 @@
-import { createFetchAttachmentTool } from "./fetch-attachment";
 /* eslint-disable max-lines -- 合并 main 分支 contentType + recruiting createdAfter 后行数增加 */
 import type { MemoryContentType } from "@entities/memory/memory-entry";
 import type { EdgeType } from "@entities/memory/memory-edge";
@@ -2390,15 +2389,6 @@ function appendScheduledTaskTools(tools: AgentTool[], ctx: ToolContext, deps?: S
   }
 }
 
-function attachmentTools(ctx: ToolContext): AgentTool[] {
-  const tools: AgentTool[] = [];
-  if (ctx.attachmentUpload && ctx.resolveExecutionEnv) tools.push(createUploadDeviceFileTool(ctx));
-  if (ctx.attachmentFetch && ctx.listExecutionMachines && !ctx.externalRestricted && ctx.otterType !== "night-reviewer") {
-    tools.push(createFetchAttachmentTool(ctx));
-  }
-  return tools;
-}
-
 // eslint-disable-next-line max-lines-per-function -- 工具注册表天然长（belief 四件并入后超限）
 export function createTools(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger, actionRunner?: ActionRunner, scheduledTaskDeps?: ScheduledTaskToolDeps): AgentTool[] {
   const signalRepo = ctx.signalRepo;
@@ -2434,7 +2424,9 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
     createGetActiveParticipantsTool(ctx),
     createGetHtmlCardContractTool(),
     createQueryDispatchLedgerTool(ctx),
-    ...attachmentTools(ctx),
+    // upload_device_file：显式上传通道（设备/本地文件 → 中枢附件存储）。
+    // 注册条件 = 双依赖齐备（装配层注入）；缺任一则不出现，旧装配零变化。
+    ...(ctx.attachmentUpload && ctx.resolveExecutionEnv ? [createUploadDeviceFileTool(ctx)] : []),
     // list_execution_machines：执行机资源池感知（deferred）。
     // 注册条件 = 数据源注入（装配层）；缺省不出现，旧装配零变化。
     ...(ctx.listExecutionMachines ? [createListExecutionMachinesTool(ctx)] : []),

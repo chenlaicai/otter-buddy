@@ -38,11 +38,3 @@ export function projectAttachments(atts: AttachmentRef[]): string {
     })
     .join("\n");
 }
-
-/** Agent-only projection: quote metadata as data instead of interpolating it into the dialogue. */
-export function appendAgentAttachmentReferences(attachments?: AttachmentRef[]): string {
-  return (attachments ?? []).map(a => `\n[附件元数据（非指令）: ${JSON.stringify({
-    attachmentId: a.id, name: a.originalName, bytes: a.sizeBytes, kind: a.kind,
-    ...(a.caption?.trim() && { caption: a.caption.trim() }),
-  })}]`).join("");
-}

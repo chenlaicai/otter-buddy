@@ -1,6 +1,6 @@
 import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield } from "@usecases/ports/yield-routing";
 import { stripHtmlCardsOnly } from "@entities/conversation/message-body-projection";
-import { appendAgentAttachmentReferences } from "@entities/conversation/attachment-projection";
+import { projectAttachments } from "@entities/conversation/attachment-projection";
 import type { AttachmentRef } from "@entities/conversation/attachment";
 import type { ConversationRepository } from "./conversation-repository";
 import type { QueryOtter } from "@usecases/otter/query-otter";
@@ -127,14 +127,6 @@ interface HopSettlement {
   wiringError?: MissingYieldPublisherError;
 }
 
-interface TriggerEntry {
-  id: string;
-  conversationId?: string;
-  createdAt?: string | null;
-  senderName?: string | null;
-  attachments?: AttachmentRef[];
-}
-
 interface CommittedYieldRow {
   id: string;
   entryType?: string;
@@ -177,7 +169,7 @@ export class DispatchChainEngine {
       /** 梯度护栏：healing 事件仓库（可选——不注入时 healing 留痕降级为纯日志）。 */
       healingRepo?: HealingEventRepository;
       /** 生产装配必注入：未读上下文及已提交交棒的校验来源。 */
-      entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: AttachmentRef[] }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & TriggerEntry) | null> };
+      entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & { createdAt?: string | null }) | null> };
       invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; conversationId?: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null> };
       /** 专用决定性记录读取：透明条目不消耗有限证据窗口；旧适配器降级通用读取。 */
       selfYieldEntryRepo?: {
@@ -830,7 +822,7 @@ export class DispatchChainEngine {
       : [];
     // 触发消息 senderName 快照——从未读全集反查（入排除集前必在集内；
     // retry/resume 路径 id 非 entry id 时自然 miss，降级无快照标签）
-    const { entry: triggerEntry, isReplay: triggerIsReplay } = await this.resolveTriggerEntry(conversationId, unreadAll, triggerMessageId);
+    const triggerSenderName = (triggerMessageId ? unreadAll.find(m => m.id === triggerMessageId)?.senderName : undefined) ?? null;
     // 恢复侧 steer 去重——已消化的 entry id 剔除
     const filtered = excludeMessageIds ? unreadAll.filter(m => !excludeMessageIds.has(m.id)) : unreadAll;
     // 记录本批未读最大 seq（启动成功后推进游标；entries 序号）
@@ -864,18 +856,18 @@ export class DispatchChainEngine {
     const staticResolver = resolver?.configured ? resolver : undefined;
     // 触发消息标签与历史渲染同款规则（resolveUserEntryLabel 不用 names，无需 resolveSenderNames）
     const triggerLabel = this.resolveUserEntryLabel(
-      { senderName: triggerEntry?.senderName ?? null }, senderId, senderId, partnerLabel, staticResolver,
+      { senderName: triggerSenderName }, senderId, senderId, partnerLabel, staticResolver,
     );
 
     // 触发消息时间戳 + 重放标记。触发消息若为已消费旧消息的重放（不在本轮
     // 未读批、却是真实 entry），必须带「历史」标记并用其真实 createdAt，而非本轮时刻 fmtTime()——
     // 否则 30 分钟前的旧话会被 LLM 当「刚发的新消息」当新指令处理（与 同型）。
     // 非 entry 触发（retry/resume 传 invokeId，getEntryById 为 null）保持原新鲜呈现。
-    const triggerContent = userMessageContent + appendAgentAttachmentReferences(triggerEntry?.attachments);
-    const triggerTimeStr = triggerIsReplay ? `历史 · ${fmtTime(triggerEntry?.createdAt)}` : fmtTime(triggerEntry?.createdAt);
+    const { createdAt: triggerCreatedAt, isReplay: triggerIsReplay } = await this.resolveTriggerPresentation(unreadAll, triggerMessageId);
+    const triggerTimeStr = triggerIsReplay ? `历史 · ${fmtTime(triggerCreatedAt)}` : fmtTime(triggerCreatedAt);
 
     if (filtered.length === 0) {
-      const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n[${triggerLabel}]（${triggerTimeStr}）${triggerContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
+      const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
       return { message: result, batchMaxSeq };
     }
     const names = await this.resolveSenderNames(filtered);
@@ -887,26 +879,40 @@ export class DispatchChainEngine {
     const formatEntry = (m: typeof filtered[number]): string => {
       const label = this.resolveUnreadSenderLabel(m, senderId, partnerLabel, staticResolver, names);
       const text = stripHtmlCardsOnly(m.body ?? '');
-      return `[${label}]（历史 · ${m.createdAt == null ? '时间未知' : fmtTime(m.createdAt)}）${text}${appendAgentAttachmentReferences(m.attachments)}`;
+      return `[${label}]（历史 · ${m.createdAt == null ? '时间未知' : fmtTime(m.createdAt)}）${text}${this.appendUnreadAttachmentLine(m.attachments as AttachmentRef[] | undefined)}`;
     };
     const formatted = filtered.map(formatEntry).join('\n');
 
     // 触发消息带发送者标签（triggerLabel 已在前置段计算）——
     // 原本读批剔除后裸文追加，一问一答流（窗口唯一消息即触发消息）称呼不进海獭视野
-    const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n${formatted}\n\n[${triggerLabel}]（${triggerTimeStr}）${triggerContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
+    const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n${formatted}\n\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
     return { message: result, batchMaxSeq };
   }
 
   /** 触发消息「新鲜 vs 重放」判定 + 真实 createdAt。
    *  重放 = 真实 entry 但不在本轮未读批（已被消费、派发链后续 hop 重复以同一 messageId 点火）。
    *  双信号判定（unreadAll 命中 + getEntryById），非时间阈值启发式。 */
-  private async resolveTriggerEntry(conversationId: string, unreadAll: TriggerEntry[], triggerMessageId?: string): Promise<{ entry: TriggerEntry | null; isReplay: boolean }> {
-    if (!triggerMessageId) return { entry: null, isReplay: false };
-    const unread = unreadAll.find(m => m.id === triggerMessageId);
-    if (unread) return { entry: unread, isReplay: false };
-    const entry = await this.deps.entryRepo?.getEntryById?.(triggerMessageId);
-    if (entry?.conversationId === conversationId) return { entry, isReplay: true };
-    return { entry: null, isReplay: false };
+  private async resolveTriggerPresentation(
+    unreadAll: Array<{ id: string; createdAt?: string | null }>,
+    triggerMessageId?: string,
+  ): Promise<{ createdAt: string | null; isReplay: boolean }> {
+    if (!triggerMessageId) return { createdAt: null, isReplay: false };
+    const inUnread = unreadAll.find(m => m.id === triggerMessageId);
+    if (inUnread) return { createdAt: inUnread.createdAt ?? null, isReplay: false };
+    if (this.deps.entryRepo?.getEntryById) {
+      const entry = await this.deps.entryRepo.getEntryById(triggerMessageId);
+      if (entry) return { createdAt: entry.createdAt ?? null, isReplay: true };
+    }
+    return { createdAt: null, isReplay: false };
+  }
+
+  /** buildPendingPreview 已退役（台账退役后数据源不存在） */
+
+  /** 多模态：未读历史统一文本投影（不按目标獭分叉——last_read 保证未读皆近，
+   *  历史图"知道是什么"即可；分叉只发生在当前任务消息的真图注入） */
+  private appendUnreadAttachmentLine(attachments?: AttachmentRef[]): string {
+    const projection = projectAttachments(attachments ?? []);
+    return projection ? `\n${projection}` : "";
   }
 
   /** 未读条目发送者标签（system/otter/user 三态；user 走 partner 静态绑定 + 快照名降级） */

@@ -61,7 +61,7 @@ const SUPPORTED_ACTION_TYPES = new Set<string>([
   "file.createTempDir", "file.createTempFile", "file.flush",
   "file.openReader", "file.readerRead", "file.readerScanLines", "file.readerInfo",
   "file.openDirReader", "file.dirReaderNext", "file.openLineReader", "file.lineReaderRead",
-  "file.resourceClose", "file.stageAttachment",
+  "file.resourceClose",
 ]);
 
 export class ConnectorActionDispatcher {
@@ -97,7 +97,13 @@ export class ConnectorActionDispatcher {
     try {
       const existing = await this.deps.ledger.getByActionId(actionId);
       if (existing?.status === "succeeded") {
-        this.sendRecordedSuccess(actionId, action.type, existing);
+        this.deps.log?.("action deduped (already succeeded)", { actionId, type: action.type });
+        // （检视）：回执以活体语义为准——活体 result 为 null（void 类）的动作族
+        //  快路径不回 resultSummary（write 的 {bytes} 与活体不一致）；delete 的 {deleted} 与活体一致可透传
+        this.sendResult(actionId, {
+          status: "succeeded",
+          result: VOID_RESULT_KINDS.has(existing.kind) ? null : this.parseSummary(existing.resultSummary),
+        });
         return;
       }
     } catch (err) {
@@ -121,19 +127,6 @@ export class ConnectorActionDispatcher {
     } finally {
       this.inflight.delete(actionId);
     }
-  }
-
-  private sendRecordedSuccess(actionId: string, type: string, record: ActionRecord): void {
-    // A ledger row cannot attest that a process-local temporary lease still exists.
-    if (type === "file.stageAttachment") {
-      this.sendResult(actionId, { status: "failed", error: "附件租约动作不可重放，请重新取件" });
-      return;
-    }
-    this.deps.log?.("action deduped (already succeeded)", { actionId, type });
-    this.sendResult(actionId, {
-      status: "succeeded",
-      result: VOID_RESULT_KINDS.has(record.kind) ? null : this.parseSummary(record.resultSummary),
-    });
   }
 
   /** shell.exec 路由（独立 env + AbortController/流式 output/取消）；非 shell.exec 返回 false */

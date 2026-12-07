@@ -4,7 +4,6 @@
  * main.ts 是生产薄入口；bootstrap/* 是零件，本模块按序组装 + 提供测试接缝。
  * 全局副作用（配置/日志/auth/飞书/调度器/静态路由）均可经 options 注入或关闭。
  */
-import { AttachmentFetchService } from "@usecases/conversation/attachment-fetch-service";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -446,7 +445,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     machinePool: () => machinePoolSnapshot(() => connectorRepo.listDeviceOnlineStatus()),
     executionMachines: toolActionRunner,
     toolActionRunner,
-    attachmentFetch: new AttachmentFetchService(repos.attachment, config.attachments?.storageRoot ?? "./data/attachments", toolActionRunner),
     dataDir,
   });
   const uc = initUseCases({
@@ -548,7 +546,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     // 编译期可见，再丢（如合并误删）tsc 直接报错（steerSession 曾被合并丢过，靠运行时才发现）
     factory: {
       isRunning: (otterId: string) => agentGateway.isRunning(otterId),
-      followUp: (otterId, text, conversationId) => agentGateway.followUp(otterId, text, conversationId),
+      followUp: (otterId: string, text: string) => agentGateway.followUp(otterId, text),
       steerSession: (otterId, text, options) => agentGateway.steerSession(otterId, text, options),
     } satisfies SignalRouterSessionFactory,
   });

@@ -1,4 +1,3 @@
-import type { AttachmentStageInput, AttachmentStageResult } from "@entities/execution/attachment-stage";
 import type { ExecutionEnv, FileInfo, LineScan, ShellOutputInfo, TextLine } from "@earendil-works/pi-durable/env";
 import type {
   FileDirReaderNextInput,
@@ -54,7 +53,6 @@ export interface ExecutionActionMap {
   "file.readLines": { input: FileReadLinesInput; result: string[] };
   "file.readBinary": { input: FilePathInput; result: string }; // base64
   "file.write": { input: FileWriteInput; result: void };
-  "file.stageAttachment": { input: AttachmentStageInput; result: AttachmentStageResult };
   "file.append": { input: FileWriteInput; result: void };
   "file.truncate": { input: FileTruncateInput; result: void };
   "file.rename": { input: FileRenameInput; result: void };

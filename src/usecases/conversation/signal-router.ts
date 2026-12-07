@@ -1,5 +1,3 @@
-import { appendAgentAttachmentReferences } from "@entities/conversation/attachment-projection";
-import type { AttachmentRef } from "@entities/conversation/attachment";
 /**
  * 信号路由器（事件驱动终态）。
  *
@@ -86,7 +84,6 @@ export interface SignalView {
   senderId: string;
   senderName?: string | null;
   body: string;
-  attachments?: AttachmentRef[];
   /** 发言石目标（entry.yieldTargets 或 message.talkingStonePassedTo） */
   talkingStonePassedTo: string[] | null;
   /** 销账标记（entry.metadata.signalMeta 或 message.signalMeta） */
@@ -119,7 +116,7 @@ export interface SignalRouterSessionFactory {
   /** otter 是否在热池且正在运行 */
   isRunning(otterId: string): boolean;
   /** 向运行中的 session 队列追加 followUp 消息 */
-  followUp(otterId: string, text: string, conversationId?: string): Promise<boolean>;
+  followUp(otterId: string, text: string): Promise<boolean>;
   /** 向运行中的 session 队列追加 steer（急讯）消息。
    *  方法名 steerSession（对齐 pi-session-factory 实现——原名 steer 与实现不一致，
    *  test14 实测 factory.steer is not a function 崩进程） */
@@ -161,7 +158,7 @@ export class SignalRouter {
    * @throws DirectChainGatedError 消息缺失/目标不可路由
    */
   async routeDirectSignal(conversationId: string, messageId: string, otterId: string): Promise<"invoked"> {
-    const signal = await this.loadSignalView(conversationId, messageId);
+    const signal = await this.loadSignalView(messageId);
     if (!signal) {
       this.deps.logger.warn("[signal-router] 直投信号消息缺失", { conversationId, messageId });
       throw new DirectChainGatedError("skipped_no_signal");
@@ -217,7 +214,7 @@ export class SignalRouter {
     triggerMessageId: string,
     otterIdFilter?: string,
   ): Promise<Array<{ signal: SignalView; action: RouteAction }>> {
-    const msg = await this.loadSignalView(conversationId, triggerMessageId);
+    const msg = await this.loadSignalView(triggerMessageId);
     if (!msg || msg.status !== "completed" || msg.senderType === "otter") return [];
     const targets = (msg.talkingStonePassedTo ?? []).filter(t => t !== "user");
     const results: Array<{ signal: SignalView; action: RouteAction }> = [];
@@ -260,40 +257,37 @@ export class SignalRouter {
     // 既不得走热旁路 steer（绕过 invoke 级档位），也不得在注入文本里带搭档真名。
     const externalProfile = signal.externalProfile
       ?? await resolveExternalConversationProfile(this.deps.conversationRepo, conversationId, this.deps.logger);
+    const externalLabel = externalProfile === "restricted";
 
     // 2. 目标是否在热池且运行中
     if (!externalProfile && this.deps.factory.isRunning(targetId)) {
-      const action = await this.tryHotSignal(conversationId, targetId, signal, steerOptions);
-      if (action) return action;
+      // 实测修复：followUp/steer 注入成功后必须销账（consumed 标记）——
+      // 否则 resume 补扫与历史扫描会把已注入的信号当成「待处理」再次点火（09-09 实测三句回复根因）。
+      // 销账动作与注入动作同事务语义：注入成功即写 consumed，失败则不写（下次重试）。
+
+      /** （test13 拍板 + followUp 按钮）：默认 steer（插话即时生效，打断
+       *  当前生成）；用户显式选 followUp（副按钮「排队」）时排队等当前轮说完再接。
+       *  mode 来自 entry.metadata.injectionMode（sendMessage 请求体透传落库） */
+      if (signal.injectionMode === "followUp") {
+        const followed = await this.deps.factory.followUp(targetId, await this.buildSignalText(signal, externalLabel));
+        if (followed) {
+          this.deps.logger.info("[signal-router] followUp 注入成功（用户显式排队）", { conversationId, messageId: signal.id, targetId });
+          return "followed_up";
+        }
+        this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
+      } else {
+        const steered = await this.deps.factory.steerSession(targetId, await this.buildSteerText(signal, externalLabel), steerOptions);
+        if (steered) {
+          this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
+          return "steered";
+        }
+        // steer 返回 false = 未在池/已停流，降级 invokeFn
+        this.deps.logger.info("[signal-router] steer 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
+      }
     }
 
     // 3. 空闲/不在池 → invokeFn 点火
     return this.invokeTarget(conversationId, targetId, signal, externalProfile);
-  }
-
-  private async tryHotSignal(conversationId: string, targetId: string, signal: SignalView, steerOptions?: SteerSessionOptions): Promise<RouteAction | null> {
-    const attachmentScope = signal.attachments?.length ? conversationId : undefined;
-    // Only SDK admission counts as consumed. Falling back to invoke must not spend the signal.
-    if (signal.injectionMode === "followUp") {
-      const text = await this.buildSignalText(signal);
-      const followed = attachmentScope ? await this.deps.factory.followUp(targetId, text, attachmentScope)
-        : await this.deps.factory.followUp(targetId, text);
-      if (followed) {
-        this.deps.logger.info("[signal-router] followUp 注入成功（用户显式排队）", { conversationId, messageId: signal.id, targetId });
-        return "followed_up";
-      }
-      this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
-    } else {
-      const steered = await this.deps.factory.steerSession(targetId, await this.buildSteerText(signal),
-        attachmentScope ? { ...steerOptions, requiredConversationId: attachmentScope } : steerOptions);
-      if (steered) {
-        this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
-        return "steered";
-      }
-      // steer 返回 false = 未在池/已停流，降级 invokeFn
-      this.deps.logger.info("[signal-router] steer 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
-    }
-    return null;
   }
 
   /**
@@ -313,10 +307,10 @@ export class SignalRouter {
   /** 收尾批2：按 ID 加载信号视图（entries 唯一真相源）。
    *  scheduler 内部信号已切 system entry（原 messages 兜底分支删除——无消费方）。
    *  传入 id 兼容历史调用面：entries 查不到即 null（不回 messages）。 */
-  private async loadSignalView(conversationId: string, messageId: string): Promise<SignalView | null> {
+  private async loadSignalView(messageId: string): Promise<SignalView | null> {
     try {
       const entry = await this.deps.entryRepo.getEntryById(messageId);
-      return entry?.conversationId === conversationId ? this.entryToSignalView(entry) : null;
+      return entry ? this.entryToSignalView(entry) : null;
     } catch {
       return null;
     }
@@ -329,7 +323,6 @@ export class SignalRouter {
       senderId: entry.senderId ?? "",
       senderName: entry.senderName ?? null,
       body: entry.body ?? "",
-      attachments: entry.attachments,
       talkingStonePassedTo: entry.yieldTargets,
       signalMeta: entry.metadata?.signalMeta ?? null,
       status: entry.status ?? "completed",
@@ -360,16 +353,16 @@ export class SignalRouter {
   }
 
   /** 构建信号注入文本（followUp 路径：常规排队） */
-  private async buildSignalText(signal: SignalView): Promise<string> {
-    const sender = await this.resolveSignalLabel(signal, false);
+  private async buildSignalText(signal: SignalView, externalConversation = false): Promise<string> {
+    const sender = await this.resolveSignalLabel(signal, externalConversation);
     const content = this.extractContent(signal);
-    return `[${sender}] ${content}${appendAgentAttachmentReferences(signal.attachments)}`;
+    return `[${sender}] ${content}`;
   }
 
   /** 构建 steer 文本（急讯路径：下一思考点注入） */
-  private async buildSteerText(signal: SignalView): Promise<string> {
-    const sender = await this.resolveSignalLabel(signal, false);
-    return `【急讯 msg:${signal.id}】来自 ${sender}：${this.extractContent(signal)}${appendAgentAttachmentReferences(signal.attachments)}`;
+  private async buildSteerText(signal: SignalView, externalConversation = false): Promise<string> {
+    const sender = await this.resolveSignalLabel(signal, externalConversation);
+    return `【急讯 msg:${signal.id}】来自 ${sender}：${this.extractContent(signal)}`;
   }
 
   /**
@@ -411,9 +404,7 @@ export class SignalRouter {
     signal: SignalView,
     externalProfile: "restricted" | undefined = signal.externalProfile,
   ): Promise<"invoked"> {
-    const sender = await this.resolveSignalLabel(signal, externalProfile === "restricted");
-    // The cold/chain path adds references from the persisted trigger, once.
-    const userMessageContent = `[${sender}] ${this.extractContent(signal)}`;
+    const userMessageContent = await this.buildSignalText(signal, externalProfile === "restricted");
     // fire-and-forget
     void (async () => {
       try {

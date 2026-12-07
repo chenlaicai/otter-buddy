@@ -23,7 +23,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ActionKind } from "@entities/execution/action-record";
 import type { ActionLedger } from "@usecases/ports/action-ledger";
 import { sha256 } from "@frameworks/execution/ledger/sqlite-action-ledger";
-import type { AttachmentStageLeases } from "./attachment-stage-leases";
 import { ReaderHandleTable } from "./file-reader-handles";
 
 /** file.* 动作结局（dispatcher 映射为 action.result 载荷；errorCode=FileError code 直通） */
@@ -39,7 +38,6 @@ export interface FileExecutorLike {
 }
 
 export interface FileActionExecutorDeps {
-  attachmentStage?: AttachmentStageLeases;
   ledger: ActionLedger | null;
   /** conversationId → 设备工作区根（NodeWorkspaceGateway.getWorkspacePath 语义） */
   resolveWorkspaceRoot: (conversationId: string) => string;
@@ -109,28 +107,10 @@ export class FileActionExecutor implements FileExecutorLike {
     if (typeof input?.conversationId !== "string" || input.conversationId.length === 0) {
       return invalidOutcome("file action requires non-empty conversationId");
     }
-    if (type === "file.stageAttachment") return this.stageAttachment(input, options);
     const handler = this.handlers[type];
     if (!handler) return invalidOutcome(`unsupported file action: ${type}`);
     const root = this.deps.resolveWorkspaceRoot(input.conversationId);
     return handler(new NodeExecutionEnv({ cwd: root }), input, options);
-  }
-
-  private async stageAttachment(input: Record<string, unknown>, options: { actionId: string }): Promise<FileActionOutcome> {
-    const stage = this.deps.attachmentStage;
-    if (!stage) return invalidOutcome("unsupported action type: file.stageAttachment");
-    const started = await this.recordStart(input, options.actionId, { kind: "file.stageAttachment", target: "attachment lease" });
-    if (started?.deduped) return invalidOutcome("附件租约动作不可重放，请重新取件");
-    try {
-      const result = await stage.run(input);
-      // The ledger records the effect and available diagnostics, never chunk bytes.
-      await this.settleQuietly(started, options.actionId, { status: "succeeded", resultSummary: { ...result } });
-      return { status: "succeeded", result };
-    } catch (err) {
-      const error = errorMessage(err);
-      await this.settleQuietly(started, options.actionId, { status: "failed", error });
-      return invalidOutcome(error);
-    }
   }
 
   /** 会话更替/进程下线：读器句柄全量关闭（进程内资源随代际释放） */

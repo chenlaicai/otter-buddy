@@ -366,7 +366,7 @@ export class PiSessionFactory implements AgentGateway {
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
   // 匹配时执行（stale steal 后旧 invoke 苏醒不得删新 invoke 的条目）。epoch 缺失 = 铸造点
   // 未执行（真 bug），set 侧拒绝注册 + warn（fail-loud）。
-  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; conversationId?: string }>();
+  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch }>();
   private readonly circuitBreakerConfig: CircuitBreakerConfig;
   private readonly lockManager: SimpleLockManager;
 
@@ -1503,7 +1503,6 @@ export class PiSessionFactory implements AgentGateway {
       return;
     }
     this.activeSessions.set(sessionKey, {
-      conversationId,
       abort: () => session.abort(),
       steer: (text, options) => session.steer(text, BACKGROUND_CONTEXT, {
         wakeWait: conversationId !== undefined && options?.wakeWaitInConversationId === conversationId,
@@ -1719,10 +1718,10 @@ export class PiSessionFactory implements AgentGateway {
    * 双路径设计（终审）：本方法从 poolMeta 取池级 session（idle 期队列追加，
    *  SDK 原生排队）；steerSession 走 activeSessions 前缀扫描（invoke 运行期实时
    *  打断）——两条注入路径的 session 取源不同是设计意图，非遗漏 */
-  followUp(otterId: string, text: string, conversationId?: string): Promise<boolean>;
+  followUp(otterId: string, text: string): Promise<boolean>;
   followUp(otterId: string, text: string, options: { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean>;
-  followUp(otterId: string, text: string, options?: string | { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
-    if (typeof options === "string" || options === undefined) return this.enqueueUserFollowUp(otterId, text, options);
+  followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
+    if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text);
     // 也不向交接旧世排队；false 让链回退锁等待，由 统一处理超时。
     if (this.lockManager.isHandoffMode(`session:${otterId}`)) return Promise.resolve(false);
     return this.enqueueDelegatedFollowUp(otterId, text, options);
@@ -1782,10 +1781,9 @@ export class PiSessionFactory implements AgentGateway {
       lockTimeout ? '等锁超时，消息已转交当前 session 的 followUp 队列。' : '链式派工已注入持有者队列；持有者异常早退时消息随 session 生命周期处理。');
   }
 
-  private async enqueueUserFollowUp(otterId: string, text: string, conversationId?: string): Promise<boolean> {
+  private async enqueueUserFollowUp(otterId: string, text: string): Promise<boolean> {
     const pooled = this.poolMeta.get(otterId);
     if (!pooled || !pooled.session.isStreaming) return false;
-    if (conversationId && pooled.toolContext.conversationId !== conversationId) return false;
     try {
       const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT);
       return disposition === "queued";
@@ -1813,7 +1811,6 @@ export class PiSessionFactory implements AgentGateway {
    *  不再把 fire-and-forget 请求误记为 steered。 */
   async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean> {
     for (const [key, entry] of this.activeSessions) {
-      if (options?.requiredConversationId && entry.conversationId !== options.requiredConversationId) continue;
       if ((key === otterId || key.startsWith(`${otterId}:`)) && entry.steer) {
         try {
           await entry.steer(text, options);

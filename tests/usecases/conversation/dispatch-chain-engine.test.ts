@@ -609,7 +609,7 @@ describe("buildMessageWithContext 触发消息时间戳与重放标记（#1553 /
     const m = makeMocks();
     // 未读批为空：触发消息已被消费（游标已越过它），不在 unreadAll → 重放
     (m.entryRepo.getUnreadEntries as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-    const getEntryById = vi.fn().mockResolvedValue({ id: "e-trigger", conversationId: "conv-1", createdAt: "2026-10-19T01:42:00.000Z" });
+    const getEntryById = vi.fn().mockResolvedValue({ id: "e-trigger", createdAt: "2026-10-19T01:42:00.000Z" });
     (m.entryRepo as unknown as { getEntryById: unknown }).getEntryById = getEntryById;
 
     const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });
@@ -661,7 +661,7 @@ describe("buildMessageWithContext 触发消息时间戳与重放标记（#1553 /
         : [];
     });
     vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => id === "e-trigger"
-      ? { id, conversationId: "conv-1", createdAt: "2026-10-19T01:42:00.000Z" } as never
+      ? { id, createdAt: "2026-10-19T01:42:00.000Z" } as never
       : await m.commits.entry(id) as never);
 
     const engine = new DispatchChainEngine({ conversationRepo: m.conversationRepo, queryOtter: m.queryOtter, logger: m.logger, entryRepo: m.entryRepo, invokeRepo: m.invokeRepo });

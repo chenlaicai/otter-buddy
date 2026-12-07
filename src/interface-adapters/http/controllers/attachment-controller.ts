@@ -49,7 +49,7 @@ export class AttachmentController {
        *  但上传入口的会话隔离语义必须成立（防止向任意 ID 上传垃圾）。 */
       if (this.conversationRepo) {
         const conv = await this.conversationRepo.getById(conversationId);
-        if (!conv || conv.status === "archived") {
+        if (!conv) {
           return c.json({ error: "Conversation not found" }, 404);
         }
       }
