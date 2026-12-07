@@ -94,6 +94,8 @@ export class AttachmentController {
     const errors: Array<{ originalName: string; error: string }> = [];
     const inFlight: Array<Promise<void>> = [];
 
+    // Rollback only the new Web admission. Existing references and downloads are unaffected.
+    const allowOpaque = process.env.OTTER_WEB_GENERIC_ATTACHMENTS !== "0";
     const busboy = Busboy({
       headers: { "content-type": contentType },
       defParamCharset: "utf8",
@@ -109,7 +111,7 @@ export class AttachmentController {
         originalName,
         declaredMimeType: info.mimeType || OPAQUE_ATTACHMENT_MIME,
         uploaderId,
-        allowOpaque: true,
+        allowOpaque,
         isTruncated: () => stream.truncated === true,
       }).then(att => {
         results.push({

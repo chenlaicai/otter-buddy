@@ -35,8 +35,8 @@ const DOCUMENT_EXTENSION_MAP: Record<string, string> = {
   ".json": "application/json",
 };
 
-/** original_name 白名单字符集：Unicode 字母数字和安全标点（清洗路径分隔符与控制字符） */
-const NAME_SAFE_RE = /[^\p{L}\p{M}\p{N}. _-]/gu;
+/** Display-only basename: drop controls, unpaired surrogates and direction overrides. */
+const NAME_UNSAFE_RE = /[\p{Cc}\p{Cs}\p{Bidi_Control}]/gu;
 
 /** PNG: 89 50 4E 47 */
 function isPng(buf: Uint8Array): boolean {
@@ -137,17 +137,12 @@ export function containsNul(buf: Uint8Array): boolean {
   return false;
 }
 
-/**
- * 清洗 original_name：basename（剥任何路径成分）+ 白名单字符集过滤 + 长度截断。
- * 清洗后仅用于展示与 Content-Disposition，禁参与路径拼接。
- * 清洗后为空时给 "file" 兜底名。
- */
+/** Keep safe basename punctuation for display/download; never use it as a storage path. */
 export function sanitizeOriginalName(rawName: string): string {
-  // basename：取最后一段路径成分（兼容 / 与 \）；再剥 Unix 隐藏前缀与 Windows 盘符残留
   const base = rawName.split(/[/\\]/).pop() ?? "";
-  const cleaned = base.replace(NAME_SAFE_RE, "").trim().replace(/^[.]+/, "").trim();
-  if (!cleaned || cleaned === "." || cleaned === "..") return "file";
-  return Array.from(cleaned).slice(0, 190).join("");
+  const cleaned = base.replace(NAME_UNSAFE_RE, "");
+  if (!cleaned.trim() || /^\.+$/.test(cleaned.trim())) return "file";
+  return Array.from(cleaned).slice(0, 255).join("");
 }
 
 /** 按 kind 取大小上限（audio/video 与 document 同限——同为"直通落盘不重编码"类） */

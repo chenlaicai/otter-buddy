@@ -260,14 +260,15 @@ describe("附件 HTTP 端点集成（真管线：busboy→upload→sharp→sqlit
       stream: (await import("node:stream")).Readable.from(Buffer.from("doc content")),
       originalName: "笔记;名.txt", declaredMimeType: "text/plain", uploaderId: "user-2",
     });
-    // 清洗语义：';' 不在白名单字符集内，落库名为清洗后的 "笔记名.txt"
-    expect(up.originalName).toBe("笔记名.txt");
+    // Display punctuation survives storage but is encoded inside the response parameter.
+    expect(up.originalName).toBe("笔记;名.txt");
     const res = await app.request(`/api/attachments/${up.id}`);
     expect(res.status).toBe(200);
     expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
     const cd = res.headers.get("Content-Disposition") ?? "";
     expect(cd).toContain("attachment");
     expect(cd).toContain("filename*=UTF-8''");
+    expect(cd).toContain("%3B");
     expect(decodeURIComponent(cd.split("filename*=UTF-8''")[1] ?? "")).toBe(up.originalName);
     const body = await res.text();
     expect(body).toBe("doc content");

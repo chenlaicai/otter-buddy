@@ -82,12 +82,12 @@ describe("sanitizeOriginalName（路径穿越防御）", () => {
     expect(sanitizeOriginalName("C:\\evil\\x.png")).toBe("x.png");
   });
 
-  it("危险字符被清洗（空格/分号/引号等）", () => {
-    expect(sanitizeOriginalName('a b;c"d.png')).toBe("abcd.png");
+  it("不改写安全显示标点、中文括号和空格", () => {
+    expect(sanitizeOriginalName('预算 (预览）;a"b.xlsx')).toBe('预算 (预览）;a"b.xlsx');
   });
 
   it("控制字符被清洗", () => {
-    expect(sanitizeOriginalName("a\nb\r\tc.png")).toBe("abc.png");
+    expect(sanitizeOriginalName("a\nb\r\t\u202ec.png")).toBe("abc.png");
   });
 
   it("清洗后为空时兜底 file", () => {
@@ -95,8 +95,10 @@ describe("sanitizeOriginalName（路径穿越防御）", () => {
     expect(sanitizeOriginalName("...")).toBe("file");
   });
 
-  it("超长名截断到 190 字符", () => {
-    expect(sanitizeOriginalName("a".repeat(500)).length).toBeLessThanOrEqual(190);
+  it("保留有效长名，异常超长名有上限", () => {
+    const long = "a".repeat(245) + ".xlsx";
+    expect(sanitizeOriginalName(long)).toBe(long);
+    expect(sanitizeOriginalName("a".repeat(500)).length).toBe(255);
   });
 });
 

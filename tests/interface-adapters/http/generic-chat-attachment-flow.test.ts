@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -6,6 +6,7 @@ import type { Server } from "node:http";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
+import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
@@ -90,10 +91,14 @@ afterEach(async () => {
   await rm(storageRoot, { recursive: true, force: true });
 });
 
-async function upload(name: string): Promise<string> {
+async function postFile(name: string): Promise<Response> {
   const fd = new FormData();
   fd.append("files", new File([new Uint8Array(bytes)], name, { type: "application/octet-stream" }));
-  const response = await app.request(`/conversations/${conversationId}/attachments`, { method: "POST", body: fd });
+  return app.request(`/conversations/${conversationId}/attachments`, { method: "POST", body: fd });
+}
+
+async function upload(name: string): Promise<string> {
+  const response = await postFile(name);
   expect(response.status).toBe(201);
   return (await response.json() as UploadAttachmentResponseDTO).attachments[0].id;
 }
@@ -107,16 +112,49 @@ async function send(attachmentIds: string[], mode = "steer", body = "请看资�
   return response;
 }
 
-it("普通文件可随纯附件消息发送，从历史查到引用后按原名下载原字节", async () => {
-  const id = await upload("每日 统计.xlsx");
-  expect((await send([id], "steer", "")).status).toBe(200);
-  const timeline = await app.request(`/conversations/${conversationId}/entries`);
-  const saved = (await timeline.json() as EntriesResponseDTO).entries[0].attachments![0];
-  expect(saved).toMatchObject({ id, originalName: "每日 统计.xlsx", sizeBytes: bytes.length });
-  const download = await app.request(`/attachments/${saved.id}`);
-  expect(download.status).toBe(200);
-  expect(download.headers.get("Content-Disposition")).toContain(encodeURIComponent(saved.originalName));
-  expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
+it("同字节不同原名保留两条引用；关闭通用准入后，已有消息仍能按原名安全下载", async () => {
+  const names = ["预算 (终版).xlsx", "预算 终版.xlsx"];
+  const ids = [await upload(names[0]), await upload(names[1])];
+  expect(ids[0]).not.toBe(ids[1]);
+  expect((await send(ids, "steer", "")).status).toBe(200);
+  const isolated = await mkdtemp(path.join(tmpdir(), "attachment-rollback-"));
+  const copyRoot = path.join(isolated, "files");
+  await cp(storageRoot, copyRoot, { recursive: true });
+  await db.backup(path.join(isolated, "db.sqlite"));
+  const copy = new Database(path.join(isolated, "db.sqlite"));
+  const copyRepo = new SqliteAttachmentRepository(copy);
+  const copyController = new AttachmentController(new AttachmentUploadService(copyRepo, {
+    storageRoot: copyRoot, maxDocumentBytes: 20 * 1024 * 1024, maxImageBytes: 10 * 1024 * 1024,
+  }, logger), copyRepo, copyRoot, logger, new SqliteConversationRepository(copy, logger));
+  const copyTimeline = new EntryController(new SqliteEntryRepository(copy), logger);
+  app = new Hono();
+  app.post("/conversations/:id/attachments", c => copyController.upload(c));
+  app.get("/conversations/:id/entries", c => copyTimeline.list(c));
+  app.get("/attachments/:id", c => copyController.getById(c));
+  vi.stubEnv("OTTER_WEB_GENERIC_ATTACHMENTS", "0");
+  try {
+    expect((await postFile("新附件.xlsx")).status).toBe(400);
+    expect((await postFile("旧支持.txt")).status).toBe(201);
+    expect(copy.prepare("SELECT COUNT(*) AS n FROM attachments").get()).toEqual({ n: 3 });
+    const timeline = await app.request(`/conversations/${conversationId}/entries`);
+    const saved = (await timeline.json() as EntriesResponseDTO).entries[0].attachments!;
+    expect(saved.map(att => [att.id, att.originalName, att.sizeBytes])).toEqual(ids.map((id, i) => [id, names[i], bytes.length]));
+    for (const att of saved) {
+      const download = await app.request(`/attachments/${att.id}`);
+      expect(download.status).toBe(200);
+      expect(download.headers.get("Content-Type")).toBe("application/octet-stream");
+      expect(download.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(download.headers.get("Cache-Control")).toBe("private, no-store");
+      const header = download.headers.get("Content-Disposition")!;
+      expect(header).toMatch(/^attachment; filename\*=UTF-8''/);
+      expect(decodeURIComponent(header.split("''")[1])).toBe(att.originalName);
+      expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    copy.close();
+    await rm(isolated, { recursive: true, force: true });
+  }
 });
 
 it("真实 SQLite 第二个绑定失败时条目、FTS、outbox 与派发都不提交；重试保序去重", async () => {
@@ -138,7 +176,7 @@ it("真实 SQLite 第二个绑定失败时条目、FTS、outbox 与派发都不�
   expect(db.prepare("SELECT attachment_intent_json FROM memory_projection_outbox").get()).toEqual({ attachment_intent_json: JSON.stringify([b, a]) });
 });
 
-it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome 聊天选择同一个文件 → 发言 → 刷新下载", async () => {
+it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome：误认成音频的普通日志仍可下载，真图片和语音保持预览", async () => {
   // This opt-in uses the existing Web dependency and a loopback server scoped to this fixture.
   const loadWeb = createRequire(path.resolve("web/package.json"));
   const { chromium } = loadWeb("@playwright/test");
@@ -170,22 +208,49 @@ it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome 聊天选择同�
     const browser = await chromium.launch({ channel: "chrome", args: ["--use-mock-keychain"] });
     try {
       const page = await browser.newPage({ acceptDownloads: true });
-      const name = "浏览器样本.xlsx";
+      const name = "浏览器日志（归档）.log";
+      const logBytes = Buffer.from("ID3 diagnostic log, not an audio file\n");
       await page.goto(`${origin}/conversation/${conversationId}`);
-      await page.locator('input[type=file]').setInputFiles({ name, mimeType: "application/octet-stream", buffer: bytes }, { timeout: 5000 });
+      const { default: sharp } = await import("sharp");
+      const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "#2266aa" } }).png().toBuffer();
+      const wav = Buffer.alloc(44 + 1600);
+      wav.write("RIFF", 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8);
+      wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+      wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32);
+      wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(1600, 40);
+      await page.locator('input[type=file]').setInputFiles([
+        { name, mimeType: "text/plain", buffer: logBytes },
+        { name: "真图片.png", mimeType: "application/octet-stream", buffer: png },
+        { name: "真语音.wav", mimeType: "application/octet-stream", buffer: wav },
+      ], { timeout: 5000 });
       const sentPromise = page.waitForResponse((response: { request(): { method(): string }; url(): string }) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/messages"), { timeout: 5000 });
       await page.locator('button[title^="发送（steer"]').click({ timeout: 5000 });
       const browserSent = await sentPromise;
       expect(browserSent.status(), browserSent.ok() ? undefined : await browserSent.text()).toBe(200);
-      await vi.waitFor(async () => expect((await entries.getEntries(conversationId))[0]?.attachments?.[0]?.originalName).toBe(name));
+      await vi.waitFor(async () => expect((await entries.getEntries(conversationId))[0]?.attachments?.map(a => a.originalName)).toEqual([name, "真图片.png", "真语音.wav"]));
       await page.reload();
       const link = page.getByRole("link", { name: new RegExp(name) });
       await link.waitFor({ state: "visible", timeout: 5000 });
+      // Legacy magic-byte classification still exposes the player. Download must not depend on it.
+      const saved = (await entries.getEntries(conversationId))[0].attachments!;
+      const audio = page.locator(`audio[controls][src*="${saved[2].id}"]`);
+      await audio.waitFor({ state: "visible" });
+      await audio.evaluate((node: { load(): void }) => node.load());
+      await vi.waitFor(async () => {
+        const duration = await audio.evaluate((node: { duration: number }) => node.duration);
+        expect(Number.isFinite(duration) && duration > 0).toBe(true);
+      }, { timeout: 5000 });
+      const image = page.getByRole("img", { name: "真图片.png", exact: true });
+      await image.waitFor({ state: "visible" });
+      await vi.waitFor(async () => {
+        expect(await image.evaluate((node: { naturalWidth: number }) => node.naturalWidth)).toBeGreaterThan(0);
+      }, { timeout: 5000 });
+      expect(await link.getAttribute("download")).toBe(name);
       const downloadPromise = page.waitForEvent("download", { timeout: 5000 });
       await link.click();
       const download = await downloadPromise;
       expect(download.suggestedFilename()).toBe(name);
-      expect(await readFile(await download.path())).toEqual(bytes);
+      expect(await readFile(await download.path())).toEqual(logBytes);
       const screenshot = process.env.ATTACHMENT_BROWSER_SCREENSHOT;
       if (screenshot) await page.screenshot({ path: screenshot });
     } finally { await browser.close(); }
@@ -193,4 +258,4 @@ it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome 聊天选择同�
     server.closeAllConnections();
     await new Promise<void>(resolve => { server.close(() => resolve()); });
   }
-});
+}, 40_000);
