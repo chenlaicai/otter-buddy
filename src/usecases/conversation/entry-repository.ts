@@ -24,6 +24,10 @@ export interface GetEntriesOptions {
 }
 
 export interface CreateEntryOptions {
+  /** Bind before committing an entry and its projections. */
+  attachmentIds?: string[];
+  /** For IM text delivery only: discard the whole attachment binding on failure. */
+  allowAttachmentBindingFailure?: boolean;
   /** 用户发送意图中的附件 ID；outbox 不保存附件或消息正文。 */
   attachmentIntentIds?: string[];
 }

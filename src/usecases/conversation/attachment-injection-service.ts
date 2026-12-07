@@ -12,8 +12,9 @@
  * 读盘失败的降级语义：附件信息不丢（文本投影占位仍在），仅真图/真文本缺席。
  */
 
-import * as fsp from "node:fs/promises";
-import * as path from "node:path";
+import type { Attachment } from "@entities/conversation/attachment";
+import { openAttachmentFile } from "./attachment-storage";
+import { DOCUMENT_MIME_WHITELIST, IMAGE_MIME_WHITELIST } from "./upload-validation";
 import { MAX_IMAGES_PER_TURN } from "./dispatch-chain-engine";
 import type { AttachmentRepository } from "./attachment-repository";
 import type { Logger } from "@usecases/ports/logger";
@@ -93,6 +94,16 @@ export class AttachmentInjectionService {
     return null;
   }
 
+  /** IM dispatch follows the committed attachment list; read failures preserve text delivery. */
+  async buildCommittedInjection(entry: { id: string; attachments?: { id: string }[] }): Promise<InjectionPayload | undefined> {
+    if (!entry.attachments?.length) return undefined;
+    try { return await this.buildInjectionPayload(entry.attachments.map(attachment => attachment.id)); }
+    catch (err) {
+      this.deps.logger?.warn("Could not build IM attachment injection", { entryId: entry.id, error: String(err) });
+      return undefined;
+    }
+  }
+
   /**
    * 组装注入载荷：image → base64 真图；document → 提取文本块（16KB/文件截断）。
    * 调用前应先过 validateForSend（限制已在入口拒绝，此处不再重复判）。
@@ -111,14 +122,16 @@ export class AttachmentInjectionService {
     const images: InjectionImage[] = [];
     const docLines: string[] = [];
 
-    for (const a of atts) {
-      if (a.kind === "image") {
-        this.pushImage(images, await this.readAttachmentFile(a.filePath), a.mimeType);
+    const byId = new Map(atts.map(attachment => [attachment.id, attachment]));
+    const ordered = [...new Set(attachmentIds)].map(id => byId.get(id)).filter(a => a !== undefined);
+    for (const a of ordered) {
+      if (this.isInlineImage(a)) {
+        this.pushImage(images, await this.readAttachmentFile(a), a.mimeType);
         continue;
       }
-      if (this.shouldSkipInjection(a)) continue; // 音视频/PDF 不注入，见 shouldSkipInjection 注释
+      if (!this.isInlineText(a)) continue;
       // document（纯文本类）：提取注入（白名单 MIME 均为纯文本，直接 utf8 解码）
-      await this.pushDocumentLine(docLines, a, await this.readAttachmentFile(a.filePath));
+      await this.pushDocumentLine(docLines, a, await this.readAttachmentFile(a));
     }
 
     if (images.length === 0 && docLines.length === 0) return undefined;
@@ -128,10 +141,12 @@ export class AttachmentInjectionService {
     };
   }
 
-  /** 非注入类附件判定（音频/视频无法文本化；PDF 二进制 utf8 解码只会产出
-   *  乱码污染上下文——均待后续能力（抽帧/文本提取器）再启用注入，占位投影已可见） */
-  private shouldSkipInjection(a: { kind: string; mimeType: string }): boolean {
-    return a.kind === "audio" || a.kind === "video" || a.mimeType === "application/pdf";
+  private isInlineImage(a: Attachment): boolean {
+    return a.kind === "image" && IMAGE_MIME_WHITELIST.has(a.mimeType);
+  }
+
+  private isInlineText(a: Attachment): boolean {
+    return a.kind === "document" && DOCUMENT_MIME_WHITELIST.has(a.mimeType);
   }
 
   /** 图片入载荷（≤MAX_IMAGES_PER_TURN 防御：validate 已拒，此处兜底截断；读盘失败跳过） */
@@ -152,13 +167,13 @@ export class AttachmentInjectionService {
   }
 
   /** 读盘（async，审视修复 不阻塞事件循环；失败降级 null：占位投影仍在，真图/真文本缺席——warn 留痕） */
-  private async readAttachmentFile(filePath: string): Promise<Buffer | null> {
-    const abs = path.join(this.deps.storageRoot ?? "./data/attachments", filePath);
+  private async readAttachmentFile(attachment: Attachment): Promise<Buffer | null> {
     try {
-      return await fsp.readFile(abs);
+      const { file } = await openAttachmentFile(this.deps.storageRoot ?? "./data/attachments", attachment);
+      try { return await file.readFile(); } finally { await file.close(); }
     } catch (err) {
       this.deps.logger.warn("Attachment file read failed, degrading to text-only projection", {
-        filePath,
+        id: attachment.id,
         error: err instanceof Error ? err.message : String(err),
       });
       return null;

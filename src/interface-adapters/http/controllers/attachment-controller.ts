@@ -12,8 +12,9 @@
 import type { Context } from "hono";
 import Busboy from "busboy";
 import { Readable } from "node:stream";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { pipeline } from "node:stream/promises";
+import { DomainError } from "@entities/errors";
+import { openAttachmentFile, OPAQUE_ATTACHMENT_MIME } from "@usecases/conversation/attachment-storage";
 import type { AttachmentUploadService } from "@usecases/conversation/attachment-upload-service";
 import type { AttachmentRepository } from "@usecases/conversation/attachment-repository";
 import type { ConversationRepository } from "@usecases/conversation/conversation-repository";
@@ -26,6 +27,18 @@ const MAX_FILES_PER_UPLOAD = 5;
 interface UploadOutcome {
   results: Array<Record<string, unknown>>;
   errors: Array<{ originalName: string; error: string }>;
+}
+
+/** Display name bound to this specific file part. Legacy filenames stay literal. */
+function multipartDisplayName(fieldName: string, filename: string | undefined): string {
+  const prefix = "files.name.v1.";
+  if (!fieldName.startsWith(prefix)) return filename || "file";
+  const encoded = fieldName.slice(prefix.length);
+  // A Unicode scalar needs at most 4 UTF-8 bytes, or 12 percent-encoding characters.
+  if (encoded.length > 255 * 12) throw new Error("name too long");
+  const decoded = decodeURIComponent(encoded);
+  if (Array.from(decoded).length > 255 || encodeURIComponent(decoded) !== encoded) throw new Error("invalid name encoding");
+  return decoded || "file";
 }
 
 export class AttachmentController {
@@ -93,49 +106,58 @@ export class AttachmentController {
     const errors: Array<{ originalName: string; error: string }> = [];
     const inFlight: Array<Promise<void>> = [];
 
-    await new Promise<void>((resolve, reject) => {
-      const busboy = Busboy({
-        headers: { "content-type": contentType },
-        limits: { files: MAX_FILES_PER_UPLOAD, fileSize: 25 * 1024 * 1024 },
-      });
-
-      busboy.on("file", (_name, stream, info) => {
-        const originalName = info.filename || "file";
-        // 收集 upload promise（close 后统一 await，防竞态）
-        inFlight.push(
-          this.uploadService
-            .upload({
-              stream: Readable.from(stream),
-              originalName,
-              declaredMimeType: info.mimeType || "application/octet-stream",
-              uploaderId,
-            })
-            .then(att => {
-              results.push({
-                id: att.id, kind: att.kind, mimeType: att.mimeType,
-                originalName: att.originalName, sizeBytes: att.sizeBytes,
-                ...(att.width != null && { width: att.width }),
-                ...(att.height != null && { height: att.height }),
-              });
-            })
-            .catch(err => {
-              errors.push({ originalName, error: err instanceof Error ? err.message : String(err) });
-            }),
-        );
-      });
-
-      busboy.on("error", reject);
-      busboy.on("close", () => { resolve(); });
-
-      // 原始 body 流喂给 busboy（流式，不缓冲）
-      const nodeStream = c.req.raw.body
-        ? Readable.fromWeb(c.req.raw.body as never)
-        : Readable.from([]);
-      nodeStream.pipe(busboy);
+    // Rollback only the new Web admission. Existing references and downloads are unaffected.
+    const allowOpaque = process.env.OTTER_WEB_GENERIC_ATTACHMENTS !== "0";
+    const busboy = Busboy({
+      headers: { "content-type": contentType },
+      defParamCharset: "utf8",
+      limits: { files: MAX_FILES_PER_UPLOAD, fileSize: 25 * 1024 * 1024 },
     });
 
-    // 竞态修复核心：全部文件处理完成（含 sharp resize）后才返回
-    await Promise.all(inFlight);
+    busboy.on("file", (fieldName, stream, info) => {
+      // A disconnect can destroy the child before the spool file opens.
+      stream.on("error", () => {});
+      let originalName: string;
+      try {
+        originalName = multipartDisplayName(fieldName, info.filename);
+      } catch {
+        errors.push({ originalName: "", error: "附件显示名无效" });
+        stream.resume();
+        return;
+      }
+      inFlight.push(this.uploadService.upload({
+        stream,
+        originalName,
+        declaredMimeType: info.mimeType || OPAQUE_ATTACHMENT_MIME,
+        uploaderId,
+        allowOpaque,
+        isTruncated: () => stream.truncated === true,
+      }).then(att => {
+        results.push({
+          id: att.id, kind: att.kind, mimeType: att.mimeType,
+          originalName: att.originalName, sizeBytes: att.sizeBytes,
+          ...(att.width != null && { width: att.width }),
+          ...(att.height != null && { height: att.height }),
+        });
+      }).catch(err => {
+        stream.resume();
+        if (!(err instanceof DomainError)) this.logger.error("Attachment upload failed", err);
+        errors.push({ originalName, error: err instanceof DomainError ? err.message : "无法保存附件（文件损坏或传输未完成）" });
+      }));
+    });
+    busboy.on("filesLimit", () => {
+      errors.push({ originalName: "", error: `单次最多上传 ${MAX_FILES_PER_UPLOAD} 个文件` });
+    });
+
+    const nodeStream = c.req.raw.body ? Readable.fromWeb(c.req.raw.body as never) : Readable.from([]);
+    try {
+      await pipeline(nodeStream, busboy);
+    } catch {
+      throw new DomainError("附件上传请求未完成", "validation");
+    } finally {
+      // Never report success before both the multipart envelope and each uploaded file have settled.
+      await Promise.all(inFlight);
+    }
 
     return { results, errors };
   }
@@ -149,23 +171,23 @@ export class AttachmentController {
         return c.json({ error: "Attachment not found" }, 404);
       }
 
-      const absPath = path.join(this.storageRoot, att.filePath);
-      if (!fs.existsSync(absPath)) {
-        this.logger.error("Attachment file missing on disk", undefined, { id, filePath: att.filePath });
+      const opened = await openAttachmentFile(this.storageRoot, att).catch(() => null);
+      if (!opened) {
+        this.logger.error("Attachment file missing or invalid", undefined, { id });
         return c.json({ error: "Attachment file missing" }, 410);
       }
-
-      const stat = fs.statSync(absPath);
+      const { file, stat } = opened;
+      const opaque = att.mimeType === OPAQUE_ATTACHMENT_MIME;
       const headers: Record<string, string> = {
         "Content-Type": att.mimeType,
         "Content-Length": String(stat.size),
         // nosniff：防 MIME 嗅探把文本/图片渲染成可执行向量
         "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": opaque ? "private, no-store" : "public, max-age=31536000, immutable",
         // document 强制下载（清洗后文件名）；image inline（白名单已排除可执行向量）；
         // audio/video inline（原生控件回放，——mp4/wav/mp3 不在浏览器可执行向量内，与 image 同理）
-        ...(att.kind !== "image" && att.kind !== "audio" && att.kind !== "video" && {
-          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(att.originalName)}`,
+        ...((opaque || (att.kind !== "image" && att.kind !== "audio" && att.kind !== "video")) && {
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(att.originalName).replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
         }),
       };
 
@@ -176,7 +198,7 @@ export class AttachmentController {
       // pull pending 窗口内，close 落在已关闭的 controller 上抛 ERR_INVALID_STATE →
       // uncaughtException → 进程退出。Readable.toWeb() 产生真 WHATWG ReadableStream，
       // undici extractBody 直接透传（不包装），cancel 走 Node 流的 destroy——竞态面消失。
-      const stream = Readable.toWeb(fs.createReadStream(absPath)) as unknown as ReadableStream<Uint8Array>;
+      const stream = Readable.toWeb(file.createReadStream()) as unknown as ReadableStream<Uint8Array>;
       return new Response(stream, { headers });
     } catch (err) {
       return handleError(c, err, this.logger);

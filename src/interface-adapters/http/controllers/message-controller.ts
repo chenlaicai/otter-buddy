@@ -126,7 +126,7 @@ export class MessageController {
     return response;
   }
 
-  /** 多模态附件前置校验（收口：路由器在位时仅校验不组装——路由器消费信号时从 attachments 重建） */
+  /** 路由器在位时只校验；降级直连入口保留既有内容注入 */
   private async validateAttachmentPayload(attachmentIds?: string[]): Promise<Response | Awaited<ReturnType<AttachmentInjectionService["validateAndBuild"]>>> {
     const payload = this.signalRouter
       ? await this.attachmentInjection?.validateForSendOnly(attachmentIds) ?? undefined
@@ -355,7 +355,11 @@ export class MessageController {
         error: 'external sender requires source=external', code: 'external_source_required',
       }, { status: 400 });
     }
-    if (!body.body) {
+    const ids = body.attachmentIds;
+    if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || !id))) {
+      return Response.json({ error: "attachmentIds 必须是附件 ID 数组" }, { status: 400 });
+    }
+    if (typeof body.body !== "string" || (!body.body && !ids?.length)) {
       return Response.json({ error: "body is required" }, { status: 400 });
     }
     return null;

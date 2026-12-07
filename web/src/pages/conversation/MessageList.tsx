@@ -869,16 +869,13 @@ function ImageLightbox({ src, alt, onClose }: { src: string; alt: string; onClos
 }
 
 /** 多模态：消息内附件渲染。图片网格缩略图（点击原位放大——图类
- *  内联 lightbox 取代原新窗口打开）+ document/audio/video 文件卡（点击下载；audio 用原生
- * 控件回放）。
+ * 内联 lightbox）+ 音频原生回放。下载入口独立于预览分类。
  *  同一端点 /api/attachments/:id，image inline / 其他 attachment。
  *  为什么用后端端点而非 base64 内嵌：DTO 只带引用（id/尺寸），消息体积不变，缓存友好（immutable） */
 function AttachmentBlock({ atts, isUser }: { atts: LocalAttachment[]; isUser: boolean }) {
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
   const images = atts.filter(a => a.kind === 'image')
   const audios = atts.filter(a => a.kind === 'audio')
-  // document + video 均为文件卡下载样式（显式命名，未来 video 需特殊渲染时从此处拆出）
-  const documentsAndVideos = atts.filter(a => a.kind !== 'image' && a.kind !== 'audio')
   return (
     <div className="mt-2 space-y-2">
       {images.length > 0 && (
@@ -907,12 +904,14 @@ function AttachmentBlock({ atts, isUser }: { atts: LocalAttachment[]; isUser: bo
           ))}
         </div>
       )}
-      {documentsAndVideos.length > 0 && (
+      {atts.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
-          {documentsAndVideos.map(a => (
+          {atts.map(a => (
             <a
               key={a.id}
               href={withIdentity(`/api/attachments/${a.id}`)}
+              download={a.originalName}
+              aria-label={`下载 ${a.originalName}`}
               className="inline-flex items-center gap-2 glass-card rounded-xl px-3 py-1.5 text-xs text-stone-600 hover:bg-white/50 transition max-w-full"
               title={a.originalName}
             >

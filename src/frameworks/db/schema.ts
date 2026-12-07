@@ -1162,7 +1162,7 @@ function createAttachmentTables(db: Database.Database): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256, uploader_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256, uploader_id, original_name, mime_type);
     CREATE INDEX IF NOT EXISTS idx_attachments_uploader ON attachments(uploader_id);
   `);
 }

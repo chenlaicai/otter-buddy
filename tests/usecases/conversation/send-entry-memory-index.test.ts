@@ -18,7 +18,7 @@ function makeRepos() {
     createEntryAtomic: vi.fn(async (entry: Entry, options?: CreateEntryOptions) => {
       entries.set(entry.id, entry);
       if (entry.entryType === "user" || entry.entryType === "speak") {
-        outbox.set(entry.id, { attachmentIntentIds: options?.attachmentIntentIds ?? [] });
+        outbox.set(entry.id, { attachmentIntentIds: options?.attachmentIds ?? [] });
       }
       return entry;
     }),

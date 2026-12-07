@@ -76,10 +76,10 @@ describe("rebuildAttachmentsKindCheck（#608 存量库迁移）", () => {
       "INSERT INTO attachments (id, sha256, file_path, original_name, mime_type, kind, size_bytes, uploader_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     ).run("att-new-2", "sha-new-2", "attachments/cc/ee/m.mp4", "m.mp4", "video/mp4", "video", 789, "user-1")).not.toThrow();
 
-    // 唯一索引随重建保留（撞 sha256+uploader 抛错）
+    // 唯一索引随重建保留（撞完整键抛错）
     expect(() => db.prepare(
       "INSERT INTO attachments (id, sha256, file_path, original_name, mime_type, kind, size_bytes, uploader_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-    ).run("att-dup", "sha-new-1", "x", "x", "audio/wav", "audio", 1, "user-1")).toThrow();
+    ).run("att-dup", "sha-new-1", "x", "v.wav", "audio/wav", "audio", 1, "user-1")).toThrow();
 
     // 非法 kind 仍被拒（CHECK 语义保留）
     expect(() => db.prepare(
@@ -112,6 +112,28 @@ describe("rebuildAttachmentsKindCheck（#608 存量库迁移）", () => {
     const after = db.prepare("SELECT sql FROM sqlite_master WHERE name='attachments'").get() as { sql: string };
     expect(before.sql).toBe(after.sql); // 新库未触发重建
     expect(after.sql).toContain("audio"); // 新库天然宽约束
+    db.close();
+  });
+
+  it("宽表旧索引升级后，同字节不同名可写，原行和外键保留", () => {
+    const db = new Database(":memory:");
+    db.pragma("foreign_keys = ON");
+    initSchema(db, createTestLogger());
+    db.exec("DROP INDEX idx_attachments_sha; CREATE UNIQUE INDEX idx_attachments_sha ON attachments(sha256, uploader_id)");
+    const ddl = () => db.prepare("SELECT sql FROM sqlite_master WHERE name IN ('attachments', 'entry_attachments') ORDER BY name").all();
+    const before = ddl();
+    const insert = db.prepare(`INSERT INTO attachments (id, sha256, file_path, original_name, mime_type, kind, size_bytes, uploader_id)
+      VALUES (?, 'same', 'blob', ?, ?, 'document', 4, 'user')`);
+    insert.run("legacy", "old.txt", "text/plain");
+    expect(() => insert.run("new", "new.log", "application/octet-stream")).toThrow();
+    migrateDatabase(db, createTestLogger());
+    migrateDatabase(db, createTestLogger());
+    expect(ddl()).toEqual(before);
+    expect(db.prepare("SELECT file_path FROM attachments WHERE id='legacy'").get()).toEqual({ file_path: "blob" });
+    expect(() => insert.run("new", "new.log", "application/octet-stream")).not.toThrow();
+    expect(() => insert.run("different-mime", "old.txt", "application/octet-stream")).not.toThrow();
+    expect(() => insert.run("duplicate", "old.txt", "text/plain")).toThrow();
+    expect(db.pragma("foreign_key_check")).toEqual([]);
     db.close();
   });
 
