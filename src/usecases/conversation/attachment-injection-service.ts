@@ -94,6 +94,16 @@ export class AttachmentInjectionService {
     return null;
   }
 
+  /** IM dispatch follows the committed attachment list; read failures preserve text delivery. */
+  async buildCommittedInjection(entry: { id: string; attachments?: { id: string }[] }): Promise<InjectionPayload | undefined> {
+    if (!entry.attachments?.length) return undefined;
+    try { return await this.buildInjectionPayload(entry.attachments.map(attachment => attachment.id)); }
+    catch (err) {
+      this.deps.logger?.warn("Could not build IM attachment injection", { entryId: entry.id, error: String(err) });
+      return undefined;
+    }
+  }
+
   /**
    * 组装注入载荷：image → base64 真图；document → 提取文本块（16KB/文件截断）。
    * 调用前应先过 validateForSend（限制已在入口拒绝，此处不再重复判）。
@@ -112,7 +122,9 @@ export class AttachmentInjectionService {
     const images: InjectionImage[] = [];
     const docLines: string[] = [];
 
-    for (const a of atts) {
+    const byId = new Map(atts.map(attachment => [attachment.id, attachment]));
+    const ordered = [...new Set(attachmentIds)].map(id => byId.get(id)).filter(a => a !== undefined);
+    for (const a of ordered) {
       if (this.isInlineImage(a)) {
         this.pushImage(images, await this.readAttachmentFile(a), a.mimeType);
         continue;

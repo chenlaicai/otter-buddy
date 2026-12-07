@@ -1,3 +1,5 @@
+import { FeishuMessageProcessor } from "@interface-adapters/feishu/message-processor";
+import { WeixinMessageProcessor } from "@interface-adapters/weixin/message-processor";
 import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -215,6 +217,66 @@ it.each(["feishu", "weixin"] as const)("%s：附件按序可见；绑定失败�
   expect(db.prepare("SELECT body FROM entries_fts WHERE entry_id = ?").get(text.id)).toEqual({ body: text.body });
   expect(db.prepare("SELECT attachment_intent_json FROM memory_projection_outbox WHERE entry_id = ?").get(text.id))
     .toEqual({ attachment_intent_json: "[]" });
+});
+
+it.each(["feishu", "weixin"] as const)("%s 处理器：派发和广播只含实际提交的附件", async source => {
+  const { default: sharp } = await import("sharp");
+  const png = await Promise.all(["#aabbcc", "#223355"].map(background =>
+    sharp({ create: { width: 12, height: 12, channels: 3, background } }).png().toBuffer()));
+  const attachmentUpload = new AttachmentUploadService(attachmentRepo, {
+    storageRoot, maxDocumentBytes: 1024 * 1024, maxImageBytes: 1024 * 1024,
+  }, logger);
+  const attachmentInjection = new AttachmentInjectionService({ attachmentRepo, storageRoot, logger });
+  const dispatch = vi.fn().mockResolvedValue({});
+  const broadcaster = new MessageBroadcaster(logger);
+  const events = vi.fn();
+  broadcaster.subscribeEvents(conversationId, events);
+  const common = {
+    manageConnection: { ensureConnection: async () => ({ id: "test" }), getCurrentConversation: async () => ({ id: conversationId }), noteChatId: async () => {} },
+    sendEntry: { sendUserEntry: (input: Parameters<SendEntry["sendUserEntry"]>[0]) =>
+      sendEntry.sendUserEntry({ ...input, talkingStonePassedTo: [otterId] }) },
+    attachmentUpload, attachmentInjection, messageBroadcaster: broadcaster,
+    agentDispatchService: { dispatch }, logger,
+  };
+  const text = "请看这两张图";
+  const feishu = new FeishuMessageProcessor({ ...common, feishuGateway: {},
+    feishuResource: { downloadMessageResource: async (_id: string, key: string) => ({ fileName: `${key}.png`, buffer: png[Number(key)] }) },
+  } as unknown as ConstructorParameters<typeof FeishuMessageProcessor>[0]);
+  const weixin = new WeixinMessageProcessor({ ...common, botAccountId: "test", partnerResolver: { configured: false },
+    mediaGateway: { downloadMediaItem: async (item: { image_item: { media: { encrypt_query_param: string } } }) => {
+      const key = item.image_item.media.encrypt_query_param;
+      return { fileName: `${key}.png`, mimeType: "image/png", buffer: png[Number(key)] };
+    } },
+  } as unknown as ConstructorParameters<typeof WeixinMessageProcessor>[0]);
+  const submit = () => source === "feishu"
+    ? feishu.process({ chatId: "test", senderId: "im-user", messageId: "fixture", text,
+        media: { type: "post", postItems: ["1", "0"].map(key => ({ kind: "image", key })) } })
+    : weixin.process({ fromUserId: "im-user", body: text, raw: { item_list: ["1", "0"].map(key => ({ type: 2,
+        image_item: { aeskey: Buffer.alloc(16).toString("hex"), media: { encrypt_query_param: key } } })) } });
+
+  for (const fail of [true, false]) {
+    dispatch.mockClear(); events.mockClear();
+    if (fail) db.exec("CREATE TRIGGER fixture_second_attachment_failure BEFORE INSERT ON entry_attachments WHEN NEW.sequence_num = 1 BEGIN SELECT RAISE(IGNORE); END");
+    else db.exec("DROP TRIGGER fixture_second_attachment_failure");
+    await submit();
+    const sent = dispatch.mock.calls[0]?.[0];
+    expect(sent).toMatchObject({ userMessageContent: text, resolvedTargets: [otterId] });
+    const stored = await entries.getEntryById(sent.messageId);
+    expect(stored).toMatchObject({ body: text, yieldTargets: [otterId], source });
+    const event = events.mock.calls[0]?.[0];
+    expect(event).toMatchObject({ event: "entry.user", data: { entryId: sent.messageId, body: text, yieldTargets: [otterId] } });
+    const attachments = stored?.attachments ?? [];
+    expect(event.data.attachments ?? []).toEqual(attachments);
+    if (fail) {
+      expect(attachments).toEqual([]);
+      expect(sent.injection).toBeUndefined();
+    } else {
+      const prefix = source === "feishu" ? "feishu-" : "";
+      expect(attachments.map(a => a.originalName)).toEqual([`${prefix}1.png`, `${prefix}0.png`]);
+      const blobs = await Promise.all(attachments.map(async a => Buffer.from(await (await app.request(`/attachments/${a.id}`)).arrayBuffer()).toString("base64")));
+      expect(sent.injection?.images?.map((im: { data: string }) => im.data)).toEqual(blobs);
+    }
+  }
 });
 
 it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome：误认成音频的普通日志仍可下载，真图片和语音保持预览", async () => {

@@ -32,7 +32,6 @@ interface FeishuAttachmentOutcome {
   /** 降级提示（下载失败/校验拒绝）——以可见文本进消息体，用户能感知 */
   degradeNote: string | null;
   /** 注入载荷（与 Web 路径同一份组装策略：image 真图 + document 文本块） */
-  injection?: Awaited<ReturnType<AttachmentInjectionService["buildInjectionPayload"]>>;
 }
 
 export class FeishuMessageProcessor {
@@ -162,7 +161,7 @@ export class FeishuMessageProcessor {
 
     await this.persistAndFanout(
       { chatId: msg.chatId, senderId, conversationId, connectionId },
-      { bodyText, attachmentIds, injection: outcome.injection },
+      { bodyText, attachmentIds },
       dispatchText,
     );
   }
@@ -197,7 +196,7 @@ export class FeishuMessageProcessor {
   /** 入库 + 广播 + dispatch（自 process 拆出控复杂度；dispatchText 与 bodyText 分离见） */
   private async persistAndFanout(
     ids: { chatId: string; senderId: string; conversationId: string; connectionId: string },
-    payload: { bodyText: string; attachmentIds?: string[]; injection?: FeishuAttachmentOutcome["injection"] },
+    payload: { bodyText: string; attachmentIds?: string[] },
     dispatchText: string,
   ): Promise<void> {
     // 彻底切换：飞书用户消息唯一落点 = entries（messages 表停写 UI 消息）。
@@ -241,14 +240,17 @@ export class FeishuMessageProcessor {
       },
     });
 
+    // Dispatch from committed attachments, not the pre-transaction upload list.
+    const injection = await this.deps.attachmentInjection?.buildCommittedInjection(userEntry);
+
     // 异步触发 Agent 派发（多模态：带附件注入载荷——图片真图 + 文档文本块）
     // dispatchText 为原始正文（降级提示不进 agent 上下文，与微信侧同款）
     // 直连链点火（targets 显式传）——signalRouter 依赖 messages 信号行，
     // IM 入口不再写 messages，改为链引擎直连（目标已由 entries 解析）
-    this.triggerAgentDispatch(ids.conversationId, dispatchText, ids.senderId, payload.injection, { entryId: userEntry.id, resolvedTargets: talkingStonePassedTo });
+    this.triggerAgentDispatch(ids.conversationId, dispatchText, ids.senderId, injection, { entryId: userEntry.id, resolvedTargets: talkingStonePassedTo });
   }
 
-  /** 多模态：媒体消息处理——下载 → 上传管线 → 附件 id + 注入载荷。
+  /** 多模态：媒体消息处理——下载 → 上传管线 → 附件 id。
    * post 混排消息可能含多个媒体项——逐项下载/入库，单项失败单项降级
    *  （其余项照常）；全部媒体项走完后一次性 validateForSend（≤2 图硬限制，与 Web
    *  路径同一份策略）。任何失败都降级为可见文本（消息不丢），不抛错中断主链路。 */
@@ -296,13 +298,11 @@ export class FeishuMessageProcessor {
     // 先 validateForSend 把关（≤2 图硬限制；超限时整组拒绝附件、保留正文，降级提示可见）。
     // attachmentInjection 与 feishuResource/attachmentUpload 在 platforms.ts 同块无条件装配，
     // 早退守卫已挡未装配场景，这里用非空断言统一风格。
-    let injection: FeishuAttachmentOutcome["injection"];
     if (ids.length > 0) {
       const validateErr = await this.deps.attachmentInjection!.validateForSend(ids);
       if (validateErr) {
         return { attachmentIds: [], degradeNote: this.joinNotes(degradeNotes, `[附件被拒：${validateErr}]`) };
       }
-      injection = await this.deps.attachmentInjection!.buildInjectionPayload(ids);
     }
 
     this.deps.logger.info("Feishu media ingested", {
@@ -313,7 +313,7 @@ export class FeishuMessageProcessor {
       successCount: ids.length,
       degradeCount: degradeNotes.length,
     });
-    return { attachmentIds: ids, degradeNote: this.joinNotes(degradeNotes, null), injection };
+    return { attachmentIds: ids, degradeNote: this.joinNotes(degradeNotes, null) };
   }
 
   /** 媒体载荷 → 下载项列表（image/file 单项；post 为段落媒体项列表） */
@@ -396,7 +396,7 @@ export class FeishuMessageProcessor {
     conversationId: string,
     userMessageContent: string,
     senderId: string,
-    injection?: FeishuAttachmentOutcome["injection"],
+    injection?: Awaited<ReturnType<AttachmentInjectionService["buildInjectionPayload"]>>,
     /** 彻底切换：触发锚 entry id + entries 解析目标（直连链点火；无 targets 时交给 dispatch 内部路由） */
     anchor?: { entryId: string; resolvedTargets?: string[] },
   ): void {

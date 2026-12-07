@@ -1,3 +1,4 @@
+import { AttachmentInjectionService as InjectionService } from "@usecases/conversation/attachment-injection-service";
 import { describe, it, expect, vi } from "vitest";
 import { WeixinMessageProcessor } from "@interface-adapters/weixin/message-processor";
 
@@ -24,7 +25,7 @@ function makeProcessor(overrides: Record<string, unknown> = {}) {
   } as any;
   // 收尾批2：微信消息唯一落点 = entries（sendUserEntry）
   const sendEntry = {
-    sendUserEntry: vi.fn(async (input: Record<string, unknown>) => (sentMessages.push(input), { entry: { id: "entry-1", conversationId: "conv-1", sequenceNum: 1, createdAt: "2026-09-12T00:00:00Z" }, talkingStonePassedTo: ["otter-1"], mentionFeedback: undefined })),
+    sendUserEntry: vi.fn(async (input: Record<string, unknown>) => (sentMessages.push(input), { entry: { attachments: (input.attachmentIds as string[] | undefined)?.map(id => ({ id })), id: "entry-1", conversationId: "conv-1", sequenceNum: 1, createdAt: "2026-09-12T00:00:00Z" }, talkingStonePassedTo: ["otter-1"], mentionFeedback: undefined })),
   } as any;
   const entryRepo = { getEntries: vi.fn().mockResolvedValue([]) } as any;
   const weixinGateway = {
@@ -37,11 +38,13 @@ function makeProcessor(overrides: Record<string, unknown> = {}) {
   const messageBroadcaster = { broadcastEvent: vi.fn() } as any;
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as any;
 
+  const injectionDouble = overrides.attachmentInjection as object | undefined;
   const processor = new WeixinMessageProcessor({
     manageConnection,
     // bot 账号锚（bot=对话模型；默认测试值，覆盖可换）
     botAccountId: "bot-acc-1", sendEntry, entryRepo, weixinGateway, partnerResolver,
     agentDispatchService, messageBroadcaster, logger, ...overrides,
+    ...(injectionDouble && { attachmentInjection: { ...injectionDouble, buildCommittedInjection: InjectionService.prototype.buildCommittedInjection } }),
   } as any);
   return { processor, sentMessages, replies, dispatched, manageConnection, logger };
 }

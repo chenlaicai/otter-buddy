@@ -34,7 +34,6 @@ type CommandReply = string;
 interface WeixinMediaOutcome {
   attachmentIds: string[];
   degradeNote: string | null;
-  injection?: Awaited<ReturnType<AttachmentInjectionService["buildInjectionPayload"]>>;
 }
 
 /** 单个入站媒体项（从 item_list 提取；item 为结构兼容协议投影） */
@@ -165,7 +164,7 @@ export class WeixinMessageProcessor {
     // Agent 派发用原始 body（不含降级提示——运维文本不进 agent 上下文，；
     // 飞书同位置存在同样问题，独立 issue 跟踪）
     // 直连链点火（entries 目标显式传）——与飞书同构
-    await this.dispatchAgent(conversation.id, body.trim(), fromUserId, { messageId: userEntry.id, resolvedTargets: talkingStonePassedTo, injection: outcome.injection });
+    await this.dispatchAgent(conversation.id, body.trim(), fromUserId, { entry: userEntry, resolvedTargets: talkingStonePassedTo });
     return true;
   }
 
@@ -265,14 +264,16 @@ export class WeixinMessageProcessor {
     conversationId: string,
     bodyText: string,
     senderId: string,
-    anchor: { messageId: string; resolvedTargets?: string[]; injection?: WeixinMediaOutcome["injection"] },
+    anchor: { entry: { id: string; attachments?: { id: string }[] }; resolvedTargets?: string[] },
   ): Promise<void> {
+    // Dispatch from committed attachments, not the pre-transaction upload list.
+    const injection = await this.deps.attachmentInjection?.buildCommittedInjection(anchor.entry);
     const result = await this.deps.agentDispatchService.dispatch({
       conversationId,
       userMessageContent: bodyText,
       senderId,
-      ...(anchor.injection && { injection: anchor.injection }),
-      messageId: anchor.messageId,
+      ...(injection && { injection }),
+      messageId: anchor.entry.id,
       ...(anchor.resolvedTargets && { resolvedTargets: anchor.resolvedTargets }),
       // IM 用户消息显式声明来源——安全词扫描闸放行
       triggerSenderType: "user",
@@ -303,7 +304,7 @@ export class WeixinMessageProcessor {
     return out;
   }
 
-  /** 媒体处理主流程：下载网关 → 附件管线 → id + 注入载荷。单项失败单项降级（四类全量） */
+  /** 媒体处理主流程：下载网关 → 附件管线 → id。单项失败单项降级（四类全量） */
   private async processMedia(mediaItems: WeixinMediaItemEntry[], senderId: string): Promise<WeixinMediaOutcome> {
     // 管线未装配（旧部署未配 attachments / mediaGateway）：降级提示
     if (!this.deps.mediaGateway || !this.deps.attachmentUpload || !this.deps.attachmentInjection) {
@@ -329,17 +330,15 @@ export class WeixinMessageProcessor {
       }
     }
     // 注入载荷（与飞书/Web 同一份策略）；超限（>2 图）整组拒绝附件、保留正文
-    let injection: WeixinMediaOutcome["injection"];
     if (ids.length > 0) {
       const validateErr = await this.deps.attachmentInjection!.validateForSend(ids);
       if (validateErr) {
         return { attachmentIds: [], degradeNote: this.joinNotes(degradeNotes, `[附件被拒：${validateErr}]`) };
       }
-      injection = await this.deps.attachmentInjection!.buildInjectionPayload(ids);
     }
 
     this.deps.logger.info("Weixin media ingested", { itemCount: mediaItems.length, successCount: ids.length, degradeCount: degradeNotes.length });
-    return { attachmentIds: ids, degradeNote: this.joinNotes(degradeNotes, null), injection };
+    return { attachmentIds: ids, degradeNote: this.joinNotes(degradeNotes, null) };
   }
 
   /** 媒体项标签（降级提示用） */

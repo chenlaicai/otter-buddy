@@ -1,3 +1,4 @@
+import { AttachmentInjectionService as InjectionService } from "@usecases/conversation/attachment-injection-service";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Readable } from "node:stream";
 import { FeishuMessageProcessor } from "@interface-adapters/feishu/message-processor";
@@ -42,7 +43,7 @@ function makeDeps(overrides?: {
     sendEntry: {
       sendUserEntry: async (input: { body: string; senderId: string; attachmentIds?: string[] }) => {
         send({ conversationId: "conv-1", senderId: input.senderId, senderType: "user", talkingStonePassedTo: [], body: input.body, ...(input.attachmentIds ? { attachmentIds: input.attachmentIds } : {}) });
-        return { entry: { id: `entry-${Date.now()}`, sequenceNum: 1, createdAt: new Date().toISOString() }, talkingStonePassedTo: ["otter-1"], mentionFeedback: null };
+        return { entry: { attachments: input.attachmentIds?.map(id => ({ id })), id: `entry-${Date.now()}`, sequenceNum: 1, createdAt: new Date().toISOString() }, talkingStonePassedTo: ["otter-1"], mentionFeedback: null };
       },
       createSystemEntry: async () => ({ entry: { id: "sys-entry", sequenceNum: 2 } }),
     } as unknown as import("@usecases/conversation/send-entry").SendEntry,
@@ -71,6 +72,7 @@ function makeDeps(overrides?: {
       }) as unknown as AttachmentUploadService["upload"]),
     } as unknown as AttachmentUploadService,
     attachmentInjection: {
+      buildCommittedInjection: InjectionService.prototype.buildCommittedInjection,
       validateForSend: overrides?.injectionValidate ?? vi.fn().mockResolvedValue(null),
       buildInjectionPayload: vi.fn().mockResolvedValue({
         images: [{ type: "image", data: FAKE_PNG.toString("base64"), mimeType: "image/png" }],
