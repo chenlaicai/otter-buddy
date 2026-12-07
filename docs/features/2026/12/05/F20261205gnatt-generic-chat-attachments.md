@@ -157,10 +157,6 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 | `tests/connector/attachment-stage-leases.test.ts` | 连续偏移与同会话校验，拒并发写，同长度错字节/短写不发布，独立定时清扫与启动清理，其他目录不动。 |
 | Web Vitest / build | 92 个测试文件 891 通过，`tsc --noEmit` 与 Vite build 通过。真实 `File` 覆盖选择、拖贴、体积限额、移除和会话切换；交错结果不串 ID，SVG 和 MIME 不符不做本地预览。 |
 
-### 未复验与交付门
-
-- [未复验] 真实配置的生产数据库副本启动、跨 OS 设备与真实远端 WSS。本地回环用真实 hub 动作登记、connector 分发和设备临时根，但不是另一台物理机器；旧索引验证用合成存量形态。
-- [未复验] 真模型对 `fetch_attachment` 的工具选择及异体锚点重放。本次新增工具描述有行为语义，A 类测试和 manifest 静态门不能代替该门。
 - 最简检查：复用已有文件选择/下载组件、HTTP 与附件实体、SQLite 事务/outbox、connector v2 文件动作与台账；新机制限于通用定位解析和设备租约，不新增依赖、帧、公开 API 或中枢扫描。
 
 ### 风险、回滚与影响锚点
@@ -172,7 +168,7 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 ### PR 前追加验证（2026-12-05，代码 `90473cf63`）
 
 - **离线 Golden selftest（机器证据）**：按 `.github/workflows/ci.yml:336-348` 跑 capability Golden suite；显式用 `GOLDEN_RESULTS_PATH` 写工作副本 `.attachment-golden.3B5Ul4k1/results.jsonl`，15 条均为 `selftest: true, passed: true`，无模型采样行。`selftest-isolated.log` 记录 Vitest 退出 0，15 条模型采样按无 LLM 配置跳过；同时保留沙箱 Git 探测和原生 teardown 诊断。JSONL SHA-256：`a8e978b89aa0efd635351bca4eaf085b72d97bc02963c1fdbefa531105b2c4b1`。
-- **异模型语义重放（独立报告）**：12:44 附件检视獭，消息 `41d3b62e-f925-40c2-bb6b-543770a5dee2`，以新描述和普通角色 manifest 为材料，A1/A2/B5/C1/D4、A3/B4/D2 共 8/8 未见退化。此项补足上文的异体锚点重放，不代表 Golden 联机通过。
+- **异模型语义重放（独立报告）**：12:44 附件检视獭，消息 `41d3b62e-f925-40c2-bb6b-543770a5dee2`，以新描述和普通角色 manifest 为材料，A1/A2/B5/C1/D4、A3/B4/D2 共 8/8 未见退化。此项记录异体锚点重放，不代表 Golden 联机通过。
 - **真实附件链（机器证据）**：上述 Chrome + SQLite + connector 回环实测独立于两项 Golden 证据；浏览器下载、设备副本与上传测试文件逐字节一致。
 - **联机模型采样：未运行。** 专用测试配置与运行配置存在共享端点，无法确认隔离，未导入配置或凭据，也未发请求。若后续联机核验正常角色暴露，capability 启动沙箱须带当前 `config/tool-manifest.json` 并确认实际加载；现有 helper 默认未复制该文件。
 
@@ -182,10 +178,17 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 - **N1**：Chrome 与 API 回环都把 `fetch_attachment` 实际返回的 `machine + fileUri` 交给 machine-scoped `read`；经 connector 到设备真实读工具，断言设备落点及指定范围的文本。保留 Node 直读的全文件字节对照，它不替代读工具验收。
 - **S3**：PR 加入「测试改动声明」；只放宽 Web 格式拒收预期，权限、事务、体积、注入和下载保护的断言不放松。按 CI 命令 `lint:pr-tests -- --base origin/main` 本地运行通过。
 - **S2 仍开放**：生产者联机采样没有运行，当前无新增联机证据。
-- 当前修订机械验收：`attachment-upload`、`attachment-api`、`generic-chat-attachment-flow` 三文件含 Chrome 共 36/36，`npm run check` 通过（`/tmp/otter-2124-delta-check.log`）。独立 delta 待检视獭，不将实现者自检作审视通过。
+- 初审修订机械验收：`attachment-upload`、`attachment-api`、`generic-chat-attachment-flow` 三文件含 Chrome 共 36/36，`npm run check` 通过（`/tmp/otter-2124-delta-check.log`）。此处仅记录实现者自检；独立复核以 PR review 为准。
 
 ### #2124 第二次复核前补证（2026-12-07）
 
 - **S4（提交声明）**：补齐 `a1d2a1244 → aab9e11a9` (`docs-config`) 和 `daf1e07d8 → a022ce3b8` (`narrow-fix`)。逐一比对 reword 前后 `git rev-parse <commit>^{tree}` 相同；更早的实现提交 `90473cf63` 未改。
 - **S5（生产 SQLite 副本隔离真启动）**：以 SQLite URI `mode=ro`、`PRAGMA query_only=ON` 持读快照并执行 SQLite backup；仅复制 DB 到本机权限 0700 临时目录（DB 0600），不复制现网配置、凭据或会话。`env -i` + 临时 HOME/TMPDIR；`sandbox-exec -f <私有隔离规则> node <临时启动探针>` 只许 loopback 网络与临时目录写入，并拒读生产数据/配置目录。注入无凭据的 faux 模型；关闭调度、自动恢复、RHI、延后 reconcile、auth 同步和外部通道配置。用 worktree 编译产物 `buildApp` 完成迁移与 bootstrap、`serve` 真实监听 `127.0.0.1:0` 后执行 `postListenInit` 和 dispose。`idx_attachments_sha` 从旧两列迁移为四列，`/api/ping` 在 post-listen 初始化前后均返回 HTTP 200，retry worker 已装配，SQLite 错误/启动后错误/retry 初始化错误三个计数均为 0。私有副本及原始临时日志已清理，仅保留脱敏结构断言（执行机 `/tmp/otter-2124-s5-assertions.json`）。此项不验证现网上线、生产身份或会话恢复。
 - **S2 仍开放**：获准隔离测试模型未落实，未运行联机采样；离线行为证据不替代此门。
+
+### 现行验收状态与 S2 最窄复跑
+
+- **已验证**：上文的 Chrome/HTTP、真 SQLite / connector / `read` 回环，以及 S5 生产库副本隔离启动。S4、S5 在 PR review `6214417406` 已按树对象与脱敏启动断言独立核对；未独立重启副本。15/15 离线 selftest 和 8/8 异模型语义重放分别通过，不是联机采样。
+- **已验证（S2 离线准备）**：新建 0700 临时沙箱，以 `git show HEAD:config/tool-manifest.json` 写入、比对 blob `8a358a6f0e1bb69cf3c6d0d251cb3a38f4ac7093`。从沙箱 cwd 启动 `buildApp` 的新 SQLite 和临时会话；空环境、无凭据 faux 模型，进程沙箱只允许本地 SQLite 实例锁监听、禁出站。由真实 session 工厂打开 durable session，检查安装给 SDK 的 `otterExtension.tools`：普通 `small` 含 `fetch_attachment`，`night-reviewer` 与外部 `restricted` 的 `small` 均不含。三条断言通过，未启动推理。脱敏结果见对话产物。
+- **未验证**：S2 生产者联机采样仍未运行；另一台物理设备的远端 WSS、真实跨 OS 传输、现网配置与会话恢复未验证。独立审视总门尚未通过。
+- **将来仅需两次隔离场景采样**：待拿到获准的专用测试模型端点，以场景本地的 capability 启动包装器在临时 cwd 注入当前 manifest（默认 helper 未复制），核对实际 session 工具面；只上传自造无害文件，使用真实普通小獭与已登记测试设备，在各自新会话发送同一类合法附件引用。正例只给原件才含有的随机校验短词，用户要求读取原件并回报该词；断言轨迹调用 `fetch_attachment` 的附件 ID/设备正确，实际 `read` 后回复等于隐藏词。反例给可直接用正文完成的请求，即使同消息带合成附件，也断言任务完成且全程没有 `fetch_attachment`。保留两条联机轨迹与模型/manifest 版本，不记录凭据，不改全局 Golden 门。这组场景是工具选择的最小验证，不替代其他适用 Golden 场景。
