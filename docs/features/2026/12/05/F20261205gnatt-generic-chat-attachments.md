@@ -183,3 +183,9 @@ Web 动作/API 形状兼容；旧 connector 可继续使用原动作，但必须
 - **S3**：PR 加入「测试改动声明」；只放宽 Web 格式拒收预期，权限、事务、体积、注入和下载保护的断言不放松。按 CI 命令 `lint:pr-tests -- --base origin/main` 本地运行通过。
 - **S2 仍开放**：生产者联机采样没有运行，当前无新增联机证据。
 - 当前修订机械验收：`attachment-upload`、`attachment-api`、`generic-chat-attachment-flow` 三文件含 Chrome 共 36/36，`npm run check` 通过（`/tmp/otter-2124-delta-check.log`）。独立 delta 待检视獭，不将实现者自检作审视通过。
+
+### #2124 第二次复核前补证（2026-12-07）
+
+- **S4（提交声明）**：补齐 `a1d2a1244 → aab9e11a9` (`docs-config`) 和 `daf1e07d8 → a022ce3b8` (`narrow-fix`)。逐一比对 reword 前后 `git rev-parse <commit>^{tree}` 相同；更早的实现提交 `90473cf63` 未改。
+- **S5（生产 SQLite 副本隔离真启动）**：以 SQLite URI `mode=ro`、`PRAGMA query_only=ON` 持读快照并执行 SQLite backup；仅复制 DB 到本机权限 0700 临时目录（DB 0600），不复制现网配置、凭据或会话。`env -i` + 临时 HOME/TMPDIR；`sandbox-exec -f <私有隔离规则> node <临时启动探针>` 只许 loopback 网络与临时目录写入，并拒读生产数据/配置目录。注入无凭据的 faux 模型；关闭调度、自动恢复、RHI、延后 reconcile、auth 同步和外部通道配置。用 worktree 编译产物 `buildApp` 完成迁移与 bootstrap、`serve` 真实监听 `127.0.0.1:0` 后执行 `postListenInit` 和 dispose。`idx_attachments_sha` 从旧两列迁移为四列，`/api/ping` 在 post-listen 初始化前后均返回 HTTP 200，retry worker 已装配，SQLite 错误/启动后错误/retry 初始化错误三个计数均为 0。私有副本及原始临时日志已清理，仅保留脱敏结构断言（执行机 `/tmp/otter-2124-s5-assertions.json`）。此项不验证现网上线、生产身份或会话恢复。
+- **S2 仍开放**：获准隔离测试模型未落实，未运行联机采样；离线行为证据不替代此门。
