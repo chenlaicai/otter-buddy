@@ -246,6 +246,71 @@ jobs:
       - name: Package connector app (windows branch)
         run: node scripts/package-connector-app.mjs
 
+      # Temporary gray deployment build only; never publishes an unencrypted app archive.
+      - name: Verify Windows ZIP and extract-to-launch on the native runner
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/F20261207wgbld-gray-windows'
+        shell: pwsh
+        run: |
+          git diff --exit-code 4533534cb804e55d3ff19eb41c87dfb24c5938da HEAD -- . ':(exclude).github/workflows/ci.yml' ':(exclude)deploy/ecs/gray-windows-build-recipient.pem' ':(exclude)docs/features/2026/12/07/F20261207wgbld-gray-windows-build.md'
+          if ($LASTEXITCODE -ne 0) { throw 'Connector source differs from the deployed revision' }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $archives = @(Get-ChildItem 'packages/connector/release/otter-connector-windows-x64-*.zip')
+          if ($archives.Count -ne 1 -or $archives[0].Name -ne "otter-connector-windows-x64-$version.zip") { throw 'Expected one version-matched native Windows x64 ZIP' }
+          $zip = $archives[0].FullName
+          $wantHash = (Get-Content "$zip.sha256" -Raw).Trim()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($wantHash -cne "hash: $zipHash") { throw 'Manifest / ZIP checksum mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP ("Otter ZIP smoke " + [Guid]::NewGuid())
+          $test = Join-Path $root 'extracted distribution'
+          $isolatedHome = Join-Path $root 'isolated home'
+          New-Item -ItemType Directory -Path $isolatedHome -Force | Out-Null
+          Expand-Archive -LiteralPath $zip -DestinationPath $test
+          $env:HOME = $isolatedHome
+          $env:USERPROFILE = $isolatedHome
+          Push-Location -LiteralPath $test
+          try {
+            & .\runtime\node.exe -e 'const D=require("./app/node_modules/better-sqlite3"); const d=new D(":memory:"); if(process.platform!=="win32"||process.arch!=="x64"||d.prepare("SELECT 1 AS ok").get().ok!==1)process.exitCode=1; d.close()'
+            if ($LASTEXITCODE -ne 0) { throw 'Embedded Windows runtime / native SQLite failed' }
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = "$env:SystemRoot\System32\cmd.exe"
+            $start.Arguments = '/d /c call OtterConnector.cmd'
+            $start.WorkingDirectory = $test
+            $start.UseShellExecute = $false
+            $start.RedirectStandardInput = $true
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+              $process.StandardInput.Close()
+              if (-not $process.WaitForExit(20000)) { $process.Kill($true); throw 'Launcher did not finish without interactive input' }
+              if ($process.ExitCode -ne 2) { throw "Unexpected no-arguments launcher exit: $($process.ExitCode)" }
+            } finally { $process.Dispose() }
+          } finally { Pop-Location }
+          Write-Host "WINDOWS_ZIP_SMOKE_OK $zipHash"
+
+      - name: Seal only the Windows ZIP for transfer to the deployment operator
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/F20261207wgbld-gray-windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(packages/connector/release/otter-connector-windows-x64-*.zip)
+          [[ ${#archives[@]} == 1 ]]
+          zip="${archives[0]}"
+          out="$(cygpath -u "$RUNNER_TEMP")/otter-gray-windows-export"
+          mkdir -p "$out"
+          openssl cms -encrypt -binary -aes-256-gcm -in "$zip" -outform DER \
+            -out "$out/${zip##*/}.cms" deploy/ecs/gray-windows-build-recipient.pem
+          cp "$zip.sha256" "$out/SHA256.txt"
+
+      - name: Retain encrypted Windows ZIP and checksum (one-time gray build)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/F20261207wgbld-gray-windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: otter-gray-windows-encrypted-4533534cb
+          path: ${{ runner.temp }}/otter-gray-windows-export/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   # SPA e2e 冒烟闸门——四轮对抗循环三次实证「静态检查绿 ≠ 运行时没崩」
   # （TS 编译过但设置页白屏 断言改了但恒假），真机验证必须进 CI 拦合入。
   # 流水线与本地完全同构：scripts/e2e-server.sh run（起服务→playwright→停服务，trap 始终清理）。
