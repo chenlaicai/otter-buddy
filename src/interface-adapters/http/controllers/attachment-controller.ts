@@ -29,6 +29,18 @@ interface UploadOutcome {
   errors: Array<{ originalName: string; error: string }>;
 }
 
+/** Display name bound to this specific file part. Legacy filenames stay literal. */
+function multipartDisplayName(fieldName: string, filename: string | undefined): string {
+  const prefix = "files.name.v1.";
+  if (!fieldName.startsWith(prefix)) return filename || "file";
+  const encoded = fieldName.slice(prefix.length);
+  // A Unicode scalar needs at most 4 UTF-8 bytes, or 12 percent-encoding characters.
+  if (encoded.length > 255 * 12) throw new Error("name too long");
+  const decoded = decodeURIComponent(encoded);
+  if (Array.from(decoded).length > 255 || encodeURIComponent(decoded) !== encoded) throw new Error("invalid name encoding");
+  return decoded || "file";
+}
+
 export class AttachmentController {
   constructor(
     private readonly uploadService: AttachmentUploadService,
@@ -102,10 +114,17 @@ export class AttachmentController {
       limits: { files: MAX_FILES_PER_UPLOAD, fileSize: 25 * 1024 * 1024 },
     });
 
-    busboy.on("file", (_name, stream, info) => {
-      const originalName = info.filename || "file";
+    busboy.on("file", (fieldName, stream, info) => {
       // A disconnect can destroy the child before the spool file opens.
       stream.on("error", () => {});
+      let originalName: string;
+      try {
+        originalName = multipartDisplayName(fieldName, info.filename);
+      } catch {
+        errors.push({ originalName: "", error: "附件显示名无效" });
+        stream.resume();
+        return;
+      }
       inFlight.push(this.uploadService.upload({
         stream,
         originalName,

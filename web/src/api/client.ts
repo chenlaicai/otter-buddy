@@ -168,7 +168,12 @@ export function sendMessage(conversationId: string, body: SendMessageRequestDTO)
  *  用原生 fetch 不走 request()：multipart 禁止手动设 Content-Type（boundary 由浏览器生成） */
 export function uploadAttachments(conversationId: string, files: File[], uploaderId = 'user'): Promise<UploadAttachmentResponseDTO> {
   const form = new FormData()
-  for (const f of files) form.append('files', f, f.name)
+  // Chrome escapes quotes in multipart filename=, conflating a quote with literal %22.
+  // The versioned field name travels on the same file part (not a separate ordered field).
+  for (const f of files) {
+    const exactName = encodeURIComponent(Array.from(f.name).slice(0, 255).join(''))
+    form.append(`files.name.v1.${exactName}`, f, f.name)
+  }
   return request(`/conversations/${conversationId}/attachments?uploaderId=${encodeURIComponent(uploaderId)}`, {
     method: 'POST',
     body: form,

@@ -157,6 +157,25 @@ it("同字节不同原名保留两条引用；关闭通用准入后，已有消�
   }
 });
 
+it("同一 multipart 按文件部件绑定显示名；旧格式不解码字面转义，异常元数据不落库", async () => {
+  const fd = new FormData();
+  const blob = new Blob([bytes]);
+  fd.append("files", blob, "旧 %22报价%22.xlsx");
+  const names = ['目录/报价 "初稿".xlsx', "报价 %22初稿%22.xlsx"];
+  for (const original of names) fd.append(`files.name.v1.${encodeURIComponent(original)}`, blob, "not-the-original.xlsx");
+  fd.append("files.name.v1.%ZZ", blob, "bad.xlsx");
+  fd.append(`files.name.v1.${"x".repeat(256)}`, blob, "long.xlsx");
+  const response = await app.request(`/conversations/${conversationId}/attachments`, { method: "POST", body: fd });
+  expect(response.status).toBe(201);
+  const { attachments, errors } = await response.json() as {
+    attachments: Array<{ id: string; originalName: string }>; errors: Array<{ error: string }>;
+  };
+  expect(errors.map(x => x.error)).toEqual(["附件显示名无效", "附件显示名无效"]);
+  expect(attachments.map(x => x.originalName).sort()).toEqual(['报价 "初稿".xlsx', "报价 %22初稿%22.xlsx", "旧 %22报价%22.xlsx"].sort());
+  expect(new Set(attachments.map(x => x.id)).size).toBe(3);
+  expect(db.prepare("SELECT COUNT(*) AS n FROM attachments").get()).toEqual({ n: 3 });
+});
+
 it("真实 SQLite 第二个绑定失败时条目、FTS、outbox 与派发都不提交；重试保序去重", async () => {
   const a = await upload("a.log"); const b = await upload("b.zip");
   expect((await send([], "steer", "")).status).toBe(400);
@@ -210,6 +229,8 @@ it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome：误认成音频
       const page = await browser.newPage({ acceptDownloads: true });
       const name = "浏览器日志（归档）.log";
       const logBytes = Buffer.from("ID3 diagnostic log, not an audio file\n");
+      const quoteNames = ['报价 "初稿".xlsx', '报价 %22初稿%22.xlsx'];
+      const quoteBytes = Buffer.from("same bytes, different filenames\n");
       await page.goto(`${origin}/conversation/${conversationId}`);
       const { default: sharp } = await import("sharp");
       const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "#2266aa" } }).png().toBuffer();
@@ -222,12 +243,13 @@ it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome：误认成音频
         { name, mimeType: "text/plain", buffer: logBytes },
         { name: "真图片.png", mimeType: "application/octet-stream", buffer: png },
         { name: "真语音.wav", mimeType: "application/octet-stream", buffer: wav },
+        ...quoteNames.map(name => ({ name, mimeType: "application/octet-stream", buffer: quoteBytes })),
       ], { timeout: 5000 });
       const sentPromise = page.waitForResponse((response: { request(): { method(): string }; url(): string }) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/messages"), { timeout: 5000 });
       await page.locator('button[title^="发送（steer"]').click({ timeout: 5000 });
       const browserSent = await sentPromise;
       expect(browserSent.status(), browserSent.ok() ? undefined : await browserSent.text()).toBe(200);
-      await vi.waitFor(async () => expect((await entries.getEntries(conversationId))[0]?.attachments?.map(a => a.originalName)).toEqual([name, "真图片.png", "真语音.wav"]));
+      await vi.waitFor(async () => expect((await entries.getEntries(conversationId))[0]?.attachments?.map(a => a.originalName)).toEqual([name, "真图片.png", "真语音.wav", ...quoteNames]));
       await page.reload();
       const link = page.getByRole("link", { name: new RegExp(name) });
       await link.waitFor({ state: "visible", timeout: 5000 });
@@ -251,6 +273,18 @@ it.runIf(Boolean(process.env.ATTACHMENT_BROWSER_TEST))("Chrome：误认成音频
       const download = await downloadPromise;
       expect(download.suggestedFilename()).toBe(name);
       expect(await readFile(await download.path())).toEqual(logBytes);
+      const pair = saved.slice(3);
+      expect(pair[0].id).not.toBe(pair[1].id);
+      for (const [i, originalName] of quoteNames.entries()) {
+        const anchor = page.getByRole("link", { name: `下载 ${originalName}`, exact: true });
+        expect(await anchor.getAttribute("download")).toBe(originalName);
+        const href = await anchor.getAttribute("href");
+        expect(href).toContain(pair[i].id);
+        const response = await page.request.get(new URL(href!, origin).href);
+        expect(response.status()).toBe(200);
+        expect(decodeURIComponent(response.headers()["content-disposition"].split("''")[1])).toBe(originalName);
+        expect(await response.body()).toEqual(quoteBytes);
+      }
       const screenshot = process.env.ATTACHMENT_BROWSER_SCREENSHOT;
       if (screenshot) await page.screenshot({ path: screenshot });
     } finally { await browser.close(); }
