@@ -158,6 +158,16 @@ export class SqliteEntryRepository implements EntryRepository {
     });
   }
 
+  async projectRoomResult(entry: Entry, current: () => boolean): Promise<void> {
+    this.db.transaction(() => {
+      if (!current()) throw new Error("Current room authorization denied");
+      const previous = this.readRoomProjectionEntry(entry.id);
+      if (!previous) return this.insertWithSequence(entry);
+      if (previous.conversationId !== entry.conversationId || previous.body !== entry.body
+        || previous.metadata?.roomResultId !== entry.metadata?.roomResultId) throw new Error("Result projection identity conflict");
+    }).immediate();
+  }
+
   private readRoomProjectionEntry(id: string): Entry | undefined {
     const row = this.db.prepare("SELECT * FROM entries WHERE id = ?").get(id) as EntryRow | undefined;
     return row && rowToEntry(row);

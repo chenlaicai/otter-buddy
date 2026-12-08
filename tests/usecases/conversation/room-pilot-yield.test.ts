@@ -32,7 +32,7 @@ function business(acceptRoomYield: (fence: RoomYieldFence) => ReturnType<ReturnT
   db.prepare("INSERT INTO invokes (id,conversation_id,otter_id,status,started_at,metadata) VALUES ('invoke','room','source','running',?,?)")
     .run(at, JSON.stringify({ executionMode: ROOM_PILOT_MODE }));
   const send = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger, acceptRoomYield });
-  return { db, send, active: async (actor: string) => (await repos.conversation.getActiveParticipants("room")).some(p => p.otterId === actor), speak: () => send.createSpeakEntry({ ...origin, body: "synthetic instruction" }),
+  return { db, send, isActive: (actor: string) => Boolean(db.prepare("SELECT 1 FROM conversation_participants WHERE otter_id=? AND status='active'").get(actor)), active: async (actor: string) => (await repos.conversation.getActiveParticipants("room")).some(p => p.otterId === actor), speak: () => send.createSpeakEntry({ ...origin, body: "synthetic instruction" }),
     yieldTo: (speakEntryId: string) => send.createYieldEntry({ ...origin, speakEntryId, yieldTargets: ["target"] }),
     yields: () => db.prepare("SELECT id FROM entries WHERE entry_type = 'yield'").all(),
     cancel: () => send.createInvokeEndEntry({ ...origin, status: "aborted" }),
@@ -64,10 +64,15 @@ it("projects only after Pi commit and recovers a lost acknowledgement without di
   const agent = { model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions: [] };
   const from = await owner.bind({ otterId: "source", generation: 1 }, agent, ctx);
   const target = await owner.bind({ otterId: "target", generation: 1 }, agent, ctx);
-  const resolve = async (actor: string) => (await f.active(actor)) ? ({ source: from, target })[actor] : undefined;
-  const registration = { room: "room", owner, resolve };
+  const resolve = async (actor: string) => {
+    const bound = (await f.active(actor)) ? ({ source: from, target })[actor] : undefined;
+    afterResolve();
+    return bound;
+  };
+  const registration = { room: "room", owner, resolve, current: (actor: string) => f.isActive(actor) };
   const accept = roomPilotYieldAcceptor(registration);
   let submissions = 0;
+  let afterResolve: () => void = () => {};
   let key = "";
   const f = business(async fence => {
     key = fence.key;
@@ -95,6 +100,11 @@ it("projects only after Pi commit and recovers a lost acknowledgement without di
     faux.setResponses([fauxAssistantMessage("target was invoked")]);
     await expect(claimRegisteredAssignment(registration, "target", key, ctx)).rejects.toThrow("binding unavailable");
     f.db.prepare("UPDATE conversation_participants SET status='active' WHERE otter_id='target'").run();
+    afterResolve = () => f.db.prepare("UPDATE conversation_participants SET status='left' WHERE otter_id='target'").run();
+    await expect(claimRegisteredAssignment(registration, "target", key, ctx)).rejects.toThrow("authorization denied");
+    expect(faux.state.callCount).toBe(0);
+    f.db.prepare("UPDATE conversation_participants SET status='active' WHERE otter_id='target'").run();
+    afterResolve = () => {};
     const attempt = await claimRegisteredAssignment(registration, "target", key, ctx);
     await vi.waitFor(async () => expect(await owner.submissionStatus(attempt.submissionId, ctx)).toBe("done"));
     expect(faux.state.callCount).toBe(1);

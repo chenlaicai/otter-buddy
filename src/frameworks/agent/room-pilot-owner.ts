@@ -1,11 +1,11 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { Harness, type HarnessOptions, type SubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
+import { Harness, type Cursor, type HarnessOptions, type SubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, claimRoomAssignment, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, claimRoomAssignment, confirmRoomResult, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -94,11 +94,33 @@ export class RoomPilotOwner {
     return this.#run(() => this.#harness.snapshot(RoomWorkflows, key, context).then(state => state?.accepted ?? null));
   }
 
-  claim(assignee: RoomAssignment["assignee"], key: string, context: Context) {
+  claim(assignee: RoomAssignment["assignee"], key: string, context: Context, current?: PermissionCheck) {
     return this.#run(async () => {
       const target = await this.#harness.conversation(assignee, context);
       if (!target) throw new Error("Assignment target conversation is missing");
-      return this.#harness.commit(tx => claimRoomAssignment(tx, target, key), context);
+      return this.#harness.commit(tx => claimRoomAssignment(tx, target, key, current), context);
+    });
+  }
+
+  settle(key: string, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      return this.#harness.commit(tx => settleRoomAssignment(tx, root.id, key, current), context);
+    });
+  }
+
+  confirm(result: RoomResult, context: Context) {
+    return this.#run(() => this.#harness.commit(tx => confirmRoomResult(tx, result.key, result.entryId), context));
+  }
+
+  workflowPage(context: Context, cursor?: Cursor) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      const page = await root.entries({}, 64, cursor, context);
+      return { keys: page.items.flatMap(({ kind, data }) => {
+        if (kind !== "otter.assignment" || !data || typeof data !== "object" || Array.isArray(data)) return [];
+        return typeof data.key === "string" ? [data.key] : [];
+      }), cursor: page.next };
     });
   }
 
