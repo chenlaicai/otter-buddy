@@ -161,6 +161,21 @@ describe("checkReviewClosure 闭环谓词四条件", () => {
   });
 });
 
+describe("首行审查结论格式兼容", () => {
+  it("首行粗体通过结论 + 处置与署名 → closed", () => {
+    const body = "**审查结论：通过（delta 复核）**\n## 审查者\n检视獭-2137\n## 上轮处置确认\n- 两项均已处置";
+    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [review("aaa1111", body)] });
+    expect(r).toEqual({ ok: true, status: "closed", reasons: [] });
+  });
+
+  it("首行粗体需要修改 → needs_changes", () => {
+    const body = "**审查结论：需要修改**\n## 审查者\n检视獭-2137\n## 上轮处置确认\n- 严重发现待修";
+    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [review("aaa1111", body)] });
+    expect(r.ok).toBe(false);
+    expect(r.status).toBe("needs_changes");
+  });
+});
+
 describe("extractSection 结论段提取", () => {
   it("提取「## 审查结论」到下一个 ## 之间的内容", () => {
     const body = "## 审查者\nreviewer-1\n## 审查结论\n**通过**\n## 上轮处置确认\n- x";

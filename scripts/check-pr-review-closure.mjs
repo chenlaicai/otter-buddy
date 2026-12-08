@@ -57,6 +57,15 @@ export function extractSection(body, titlePattern) {
   return next === -1 ? rest : rest.slice(0, next);
 }
 
+/** 结论提取：兼容旧二级标题段与新首行格式；只取结论本身，不扫整篇回执。 */
+function extractConclusion(body) {
+  const section = extractSection(body, "审查结论");
+  if (section) return section;
+  const firstLine = body.split("\n").find((line) => line.trim());
+  const inline = firstLine?.match(/^\*\*审查结论[：:]\s*([^*]+)\*\*/);
+  return inline ? inline[1] : null;
+}
+
 /** docs-only 豁免集合（与 check-pr-evidence isDocOnlyPath 同源） */
 export function isDocOnlyPath(p) {
   if (/^docs\//.test(p)) return true;
@@ -104,7 +113,7 @@ export function checkReviewClosure(pr) {
   const body = String(last?.body ?? "");
 
   // 2. 通过语义：仅判定「## 审查结论」段（不整篇匹配，避免上轮处置确认的「需要修改」误伤）
-  const conclusion = extractSection(body, "审查结论");
+  const conclusion = extractConclusion(body);
   if (!conclusion) {
     reasons.push("覆盖 head 的回执无「## 审查结论」段——结论段是判定器可解析输入，缺失即断环");
     return { ok: false, status: "no_conclusion", reasons };
