@@ -89,7 +89,7 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
     ]);
   });
 
-  it("同一目标的多个已提交 yield 合并为一次唤醒，归因取最新（F20261208yldmg）", async () => {
+  it("目标忙碌期间的多次同目标回执合并为一次补点，归因取最新", async () => {
     const m = makeMocks();
     const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId">> = [];
     const published: string[] = [];
@@ -114,7 +114,54 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
     expect(calls[2]!.yieldEntryId).toBe(published[2]);
   });
 
-  it("目标空闲时首个 yield 立即唤醒，忙碌期间到达的后续 yield 合并为一次补点", async () => {
+  it("忙碌期间先到的 reviewer 派工不被后到普通回执吞掉（角色保留，归因取最新）", async () => {
+    const m = makeMocks();
+    const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId" | "assignmentRole">> = [];
+    let releaseOwner!: () => void;
+    const ownerGate = new Promise<void>(resolve => { releaseOwner = resolve; });
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["owner-otter", "otter-worker"],
+      invokeFn: async params => {
+        calls.push({ otterId: params.otterId, yieldEntryId: params.yieldEntryId, assignmentRole: params.assignmentRole });
+        if (params.otterId === "owner-otter") await ownerGate;
+        if (params.otterId === "otter-worker") {
+          m.commits.publish(params, "m-reviewer", ["owner-otter"], "reviewer"); // 先到：带角色的独立审视派工
+          m.commits.publish(params, "m-plain", ["owner-otter"]); // 后到：普通回执
+          releaseOwner();
+        }
+        return { messageId: "m-work-final" };
+      },
+    });
+    // 审视轮次按 assignmentRole 结构化记账，不能由「醒后重读对话」补回——合并必须保留角色
+    expect(calls.map(c => c.otterId)).toEqual(["owner-otter", "otter-worker", "owner-otter"]);
+    expect(calls[2]).toMatchObject({ assignmentRole: "reviewer", yieldEntryId: "yield-fixture-2" });
+  });
+
+  it("失败回传 hop 不被后到同目标 yield 覆盖（防重复回传标记独立存活）", async () => {
+    const m = makeMocks();
+    vi.mocked(m.conversationRepo.getActiveParticipants).mockResolvedValue([{ otterId: "owner-otter" } as never]);
+    vi.mocked(m.queryOtter.getById).mockResolvedValue({ id: "owner-otter", status: "active", name: "owner-otter" } as never);
+    const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId">> = [];
+    let releaseOwner!: () => void;
+    const ownerGate = new Promise<void>(resolve => { releaseOwner = resolve; });
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["owner-otter", "worker-bad", "worker-x"],
+      invokeFn: async params => {
+        calls.push({ otterId: params.otterId, yieldEntryId: params.yieldEntryId });
+        if (params.otterId === "owner-otter") await ownerGate; // 失败回传到达时 owner 在忙
+        if (params.otterId === "worker-bad") return { messageId: "ret-bad", failureReturn: { invokeId: "ret-bad", kind: "no-yield-exhausted" } };
+        if (params.otterId === "worker-x") m.commits.publish(params, "m-x", ["worker-good"]); // 绕道：让普通回执在失败回传入队后才路由
+        if (params.otterId === "worker-good") { m.commits.publish(params, "m-good", ["owner-otter"]); releaseOwner(); }
+        return { messageId: `ret-${params.otterId}` };
+      },
+    });
+    // owner-fail 先入队；worker-good 的普通回执到达时不得整项覆盖它——两个 hop 都存活，各自唤醒一次
+    expect(calls.map(c => c.otterId)).toEqual(["owner-otter", "worker-bad", "worker-x", "worker-good", "owner-otter", "owner-otter"]);
+    expect(calls[4]!.yieldEntryId).toBeUndefined(); // 失败回传 hop：无 yield 归因
+    expect(calls[5]!.yieldEntryId).toBe("yield-fixture-2"); // 普通回执 hop：归因独立保留
+  });
+
+  it("不同来源回执对同一目标合并：空闲首接一次 + 忙碌补点一次", async () => {
     const m = makeMocks();
     const invoked: string[] = [];
     await new DispatchChainEngine(m).executeChain({
@@ -125,28 +172,30 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
         return { messageId: `ret-${params.otterId}` };
       },
     });
-    // worker-a 的 yield 到达时 owner 空闲 → 立即唤醒（#2109 语义）；
-    // worker-b 的 yield 到达时 owner 在跑 → 合并保留一次补点（owner 首轮上下文快照先于该 yield）
+    // 本用例只断言调用次数与顺序约束（两次唤醒：首接 + 合并补点）；
+    // 「接棒者在发送者结算前启动」的强时序由 dispatch-committed-yield-e2e 的放行前断言覆盖
     expect(invoked).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
   });
 
   it("目标运行期间到达的新 yield 仍保留一次补点（不被合并吞掉）", async () => {
     const m = makeMocks();
-    const invoked: string[] = [];
+    const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId">> = [];
     let ownerStarted!: () => void;
     const ownerStartedP = new Promise<void>(resolve => { ownerStarted = resolve; });
     await new DispatchChainEngine(m).executeChain({
       conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["worker-a", "worker-b"],
       invokeFn: async params => {
-        invoked.push(params.otterId);
+        calls.push({ otterId: params.otterId, yieldEntryId: params.yieldEntryId });
         if (params.otterId === "worker-a") m.commits.publish(params, "m-a", ["owner-otter"]);
         if (params.otterId === "worker-b") { await ownerStartedP; m.commits.publish(params, "m-b", ["owner-otter"]); }
         if (params.otterId === "owner-otter") ownerStarted();
-        return { messageId: `ret-${params.otterId}-${invoked.length}` };
+        return { messageId: `ret-${params.otterId}-${calls.length}` };
       },
     });
-    // owner 第一次唤醒处理 worker-a 的回执；运行期间 worker-b 的新回执必须再补点一次（含新信息），共两次
-    expect(invoked).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
+    // owner 第一次唤醒处理 worker-a 的回执；运行期间 worker-b 的新回执必须再补点一次，
+    // 且补点 hop 归因正是 worker-b 的新 yield（证明新信息通道没断）
+    expect(calls.map(c => c.otterId)).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
+    expect(calls[3]!.yieldEntryId).toBe("yield-fixture-2");
   });
 
   it("yield to user 不启动模型", async () => {

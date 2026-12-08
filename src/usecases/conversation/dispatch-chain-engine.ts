@@ -309,14 +309,19 @@ export class DispatchChainEngine {
   }
 
   /** 同目标 pending 合并：目标獭已有排队唤醒时，新 yield 只刷新归因不追加 hop——
-   *  被唤醒的 invoke 读当前全量条目上下文，多次排队不带来新信息，只造成
-   *  「yield 交给搭档后仍被旧回执反复补点」的空转（F20261208yldmg）。 */
+   *  被唤醒的 invoke 读当前全量条目上下文，多次排队不带来新信息，只造成旧回执反复补点的空转。
+   *  失败回传 hop（returningFailure）不参与合并：防重复回传标记必须独立存活；
+   *  合并保留已排队 hop 的派工角色（assignmentRole）与自交棒护栏提示（steerText）。 */
   private pushCoalesced(pending: ChainHop[], hops: ChainHop[]): void {
     for (const hop of hops) {
-      const existingIdx = pending.findIndex(h => h.otterId === hop.otterId);
+      const existingIdx = pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure);
       if (existingIdx < 0) { pending.push(hop); continue; }
       const prev = pending[existingIdx]!;
-      pending[existingIdx] = { ...hop, steerText: hop.steerText ?? prev.steerText };
+      pending[existingIdx] = {
+        ...hop,
+        assignmentRole: hop.assignmentRole ?? prev.assignmentRole,
+        steerText: hop.steerText ?? prev.steerText,
+      };
     }
   }
 

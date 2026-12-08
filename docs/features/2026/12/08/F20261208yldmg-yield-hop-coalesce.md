@@ -34,8 +34,9 @@ intent:
 
 ## 设计取舍
 
-- **合并点放在 hop 入队处（`executeChainInner` 的 yield 事件分支）**，不在 `routeCommittedYield` 内部——后者拿不到 pending 队列。同目标已有 pending hop 时整体替换为新 hop（yieldEntryId/深度/角色/链目标取最新），`steerText` 例外取 `新 ?? 旧`（自交棒护栏提示不因被非自交棒合并而丢失）。
+- **合并点放在 hop 入队处（`executeChainInner` 的 yield 事件分支）**，不在 `routeCommittedYield` 内部——后者拿不到 pending 队列。同目标已有 pending hop 时整体替换为新 hop（yieldEntryId/深度/链目标取最新），但 `assignmentRole` 与 `steerText` 取「新 ?? 旧」：角色是审视轮次的结构化记账字段，被普通回执冲掉就丢了一轮审视，不能由「醒后重读对话」补回；护栏提示同理不丢。
 - **只合并 pending，不动 running。** 目标正在运行时到达的 yield 仍需保留一个补点 hop——运行中的 invoke 上下文快照先于新 yield，补点是新信息被看到的唯一保证（有测试钉住）。
+- **失败回传 hop（returningFailure）不参与合并**：它携带防重复回传标记，被普通回执整项覆盖会让失败静默消失且失去防再回传保护；合并匹配时显式跳过，两个 hop 各自存活（有测试钉住）。
 - **归因取最新而非最早**：hop 的 yieldEntryId 只作 track_work 记账锚点，被唤醒的 invoke 读的是当前全量条目上下文，取最新已提交条目更贴近「最后一次叫醒它的原因」。
 - **机制判定：narrow-fix（修法决策树①，既有机制语义内修）。** 不新增通道/守卫/队列，只在既有 pending 结构上加一条去重不变量：「同一目标獭至多一个排队唤醒」。机制预算四问：①决策者不变（路由归属不变，只去重冗余唤醒）；②机械托底（去重在引擎代码内，不靠獭自觉）；③深潜成本下降（搭档不再被「灵异唤醒」干扰，invokes 表归因仍完整）；④无新机制，无退役条件问题。
 
@@ -43,14 +44,16 @@ intent:
 
 | 场景 | 操作（worktree 根运行） | 预期结果 |
 |---|---|---|
-| 忙碌目标多次回执合并（事故回归） | `npx vitest run tests/usecases/conversation/dispatch-chain-engine.test.ts -t "目标忙碌期间"` | 3 次 yield 只补点 1 次；补点 hop 的 yieldEntryId = 最新已提交条目 |
-| 空闲立即唤醒语义不变（#2109） | 同文件 `-t "目标空闲时首个 yield"` | 首个 yield 到达即唤醒；忙碌期后续 yield 合并为一次补点 |
-| 运行期间新 yield 不被吞 | 同文件 `-t "目标运行期间到达"` | 运行中到达的 yield 仍触发一次补点，owner 共唤醒 2 次 |
-| 全量回归 | `npx vitest run tests/usecases/conversation/` | 40 文件 602 用例全绿 |
+| 忙碌目标多次回执合并（事故回归） | `npx vitest run tests/usecases/conversation/dispatch-chain-engine.test.ts -t "目标忙碌期间"` | 3 次回执只补点 1 次；补点 hop 归因 = 最新已提交条目 |
+| reviewer 派工不被普通回执吞掉 | 同文件 `-t "reviewer 派工不被后到普通回执吞掉"` | 合并后 hop 保留 assignmentRole=reviewer |
+| 失败回传不被覆盖 | 同文件 `-t "失败回传 hop 不被"` | returningFailure hop 与普通 hop 各自存活、各醒一次 |
+| 运行期间新 yield 不被吞 | 同文件 `-t "目标运行期间到达"` | owner 共唤醒 2 次，补点归因 = 新 yield |
+| 全量回归 | `npx vitest run tests/usecases/conversation/` | 40 文件 604 用例全绿 |
 
 ## 验证
 
-- 修复前失败证据：stash 业务代码后单测 `目标忙碌期间` 失败——owner 被唤醒 4 次（initial + 3 次积压），期望 2 次；恢复修复后 66/66 通过。
-- 全量 conversation 套件 40 文件 602 用例全绿（2026-12-08 21:23）。
+- 修复前失败证据：stash 业务代码后单测 `目标忙碌期间` 失败——owner 被唤醒 4 次（initial + 3 次积压），期望 2 次。
+- 对抗审视首轮（检视獭-2141，独立红绿对照）确认主事故修复有效，另发现两项合并边界缺陷（reviewer 角色被普通回执吞掉、失败回传 hop 被覆盖）；delta 修复为两者各补回归用例——stash 新业务代码后两例均失败、恢复后通过（红绿对照成立）。
+- 全量 conversation 套件（40 文件）与全仓 vitest（567 文件 7392 用例）绿；`npm run build` 通过。
 - 已过最简检查：合并逻辑为入队处一次 findIndex + 替换，无新数据结构、无新配置项、无新文件。
 - Golden Gate: n/a（硬代码调度逻辑，无 prompt/skill/协议层变更）。
