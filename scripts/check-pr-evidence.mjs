@@ -54,6 +54,9 @@ const TEMPLATE_PROSE_MARKERS = [
   "describe the intent",
   "explain the motivation",
   "user-visible or system-level impact",
+  "验证证据逐项标注分层",
+  "pr 编号 / commit sha / `file:line` / ci run 链接 / 命令输出",
+  "无机器锚点支撑的断言",
 ];
 
 /** 段内是否有实质内容（排除空白、占位词、模板原句残留、单字符占位行） */
@@ -84,13 +87,21 @@ export function checkEvidenceLayering(prBody) {
     return ["「## 证据分层声明」段为空或仅占位——写明两层证据或层内显式「无」"];
   }
   const errors = [];
-  const hasAnchorLayer = section.includes("机器锚点");
-  const hasStatementLayer = section.includes("agent 陈述") || section.includes("未复验");
-  if (!hasAnchorLayer) {
+  const layerHasContent = (label) => section.split("\n").filter((line) => label.test(line)).some((line) => {
+    const separatorIndex = line.search(/[：:]/);
+    return separatorIndex >= 0 && hasSubstance(line.slice(separatorIndex + 1));
+  });
+  const hasAnchorLabel = section.includes("机器锚点");
+  const hasStatementLabel = /agent\s*陈述|未复验/.test(section);
+  if (!hasAnchorLabel) {
     errors.push("证据分层声明段缺「机器锚点」层（层内容可为「无」但层标识必须在；纯文档豁免在路径层已判定，不走 body）");
+  } else if (!layerHasContent(/机器锚点/)) {
+    errors.push("「机器锚点」层为空或仅占位");
   }
-  if (!hasStatementLayer) {
+  if (!hasStatementLabel) {
     errors.push("证据分层声明段缺「agent 陈述」层（层内容可为「无」但层标识必须在）");
+  } else if (!layerHasContent(/agent\s*陈述|未复验/)) {
+    errors.push("「agent 陈述」层为空或仅占位");
   }
   return errors;
 }

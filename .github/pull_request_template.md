@@ -12,15 +12,15 @@
 
 ## Summary
 
-前两段说清「原来什么问题、现在修了什么、影响谁」。不要以审查轮次、旧版本或实现过程开场。
+Summary 是不看上下文也能懂的短导读，开头两段说清「原来什么问题、现在修了什么、影响谁」。不要以审查轮次、旧版本或实现过程开场。
 
 ## Why
 
-Explain the motivation and root cause. 不写只有实现者才懂的简称。
+只补 Summary 没讲清的根本原因，不复述摘要，不写只有实现者才懂的简称。
 
 ## What Changed
 
-- 按系统行为变化组织，不按文件清单或工作时间线组织。
+- 只补充新的行为变化，不按文件清单或工作时间线组织，不复述 Summary。
 
 ## Risks
 
@@ -41,15 +41,15 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 
 ## Verification
 
-只保留结论与可复验锚点；长命令输出、完整日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
+这里写做了哪些验证及结果；可点开的命令、日志、CI 与未复验说明归到下方证据区，跨段引用而不重复抄写。长日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
 
 - [ ] `npm run lint`
 - [ ] `npm run build`
 - [ ] `npm run test`
 - [ ] Manual verification completed
 - [ ] **证据分层已标注**（改系统状态的交付必须）：机器锚点与 agent 陈述（标未复验）分开列，无混排冒充已验证
-- [ ] **Intent 块存在**（软代码改动必须）：特性文档 frontmatter 有 intent 块（problem + verify_by）
-- [ ] **Golden Gate 已跑且 fail 已处置**（软代码改动必须）：results.jsonl 有该 PR 的执行记录，fail 行已复跑通过/修复再跑/申诉留痕
+- [ ] **Intent 块存在**（新特性文档必须）：frontmatter 含 problem + expected_effect + verify_by
+- [ ] **Golden Gate 已执行或合规豁免**（软代码改动必须）：非豁免类型给 results.jsonl 记录及 fail 处置；static_only / human_judge 写明豁免类型与理由，不得虚勾已跑
 
 ### 失败用例证据（bugfix）
 
@@ -69,7 +69,7 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 
 ## Discovered Issues
 
-Issues found but not fixed in this PR. Each must have a GitHub issue link (`#NNN`) — created via `gh issue create`. Verbal "已记录" without a link is not acceptable.
+只列本 PR 未修且已立案的问题，并链接到既有 GitHub issue。确需新建时先满足项目的完成条件、负责人/排期与同根因不拆条要求，不因模板提示重复开单。已修问题写 What Changed，不写在这里；口头「已记录」不算链接。
 If none, write "无".
 
 ## Notes

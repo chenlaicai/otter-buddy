@@ -10,6 +10,14 @@ modules:
   - .github/pull_request_template.md
   - .pi/skills/code-implementation
   - .pi/skills/adversarial-review
+  - .pi/skills/review-protocol
+  - .pi/skills/worktree-isolation
+  - .pi/skills/otter-summon
+  - prompts/identity/BIG_OTTER.md
+  - prompts/skills/manifest.yaml
+  - docs/README.md
+  - scripts/check-pr-evidence.mjs
+  - tests/scripts/check-pr-evidence.test.ts
   - tests/scripts/lint-prompt-size.test.ts
 summary: "发言、文档、派工、协作、审视与 PR 使用同一种清楚表达，只按详略分层；PR 先回答问题、变化与影响，既有异体审视新增 B11 可读性检查。"
 tags: [PR, 可读性, prompt, 审视]
@@ -69,6 +77,8 @@ capability_test: "n/a: 变更针对 PR 写作与人工审视语义，无对应�
 4. **按当前状态重写**：每轮 PR 更新重新组织当前事实；处置历史留在 review comment，旧版本证据用链接或文件留痕，不在正文追加连续时间线。
 5. **新增 B11 可读性审视**：既有 B10「注释编号禁绝」保持不变；B11 检查标题、前两段、内部简称和审查流水账。无法回答问题/变化/影响或当前状态被历史淹没为严重发现，局部措辞问题为建议发现。
 6. **体积闸测试去除贴线假设**：核心 prompt 降体积后，超预算夹具追加明确余量，仍断言超限必须失败，不改变生产预算或放宽断言。
+7. **三路 Codex 文本审查收口**：统一首轮/delta 的标题与正文材料、B11 严重度与不适用边界、审视报告首行结论、feature 文档交付口径；移除旧 PR 正文模板，修正 Golden Gate 豁免和 Discovered Issues 立案指引；证据模板原句不再被机械检查当成已填写。
+8. **共享表述去歧义**：A1 明确已核实与未核实两条路径；语言分层不后移关键风险或对方动作，不省略影响判断的未选方案；术语表面向所有读者，不再分内外翻译。
 
 ## 验收标准
 
@@ -86,12 +96,13 @@ capability_test: "n/a: 变更针对 PR 写作与人工审视语义，无对应�
 
 ## 验证记录
 
-- **异体锚点重放（人工语义判读）**：由未参与实现的 GLM-5.3 检视者读取最终规则，首轮 D3/C1 为 NO；补齐「重要取舍不省、交付前通读实际产出」后，原 8 条锚点完整重跑为 8/8 YES（D5/D1/D3/B5/C1/D2/A3/B1），没有替换失败锚点。
-- **真实样本判读（人工语义判读）**：真实难读 PR 的私有简称与审查流水账被 B11 判为严重不通过；同模型清晰对照 PR 判为 PASS。说明新维度能抓目标问题且不因技术术语或风格朴素误伤。
-- **构建**：`npm run build` 通过，包含 connector 与 app 打包。
-- **结构 lint**：`lint:skills` 通过（仅存量互指/篇幅警告）、`lint:docs` 通过、`lint:intent` 通过（本期文档 intent/verify_by 均在场）、`lint:prompt-size` 通过（0 超预算；SYSTEM 24038B，比基线少 51B）、`git diff --check` 通过。
-- **相关测试**：PR evidence、PR title、模块标签、frontmatter 与 prompt-size 测试均通过。首次全量测试暴露 prompt-size 夹具假设「当前文件恰好贴预算线」；将夹具改为追加明确余量后复跑。
-- **最终全量测试**：`npm test` = 567 个文件全通过，7353 passed / 1 skipped，完整日志见对话工作区 `reports/F20261208prhmn-npm-test.log`。
+- **异体锚点重放（人工语义判读）**：GLM-5.3 与 Codex 两轮独立重放，原 8 条锚点最终均为 8/8 YES（D5/D1/D3/B5/C1/D2/A3/B1）。首轮 D3/C1 的 NO 通过补「重要取舍不省、交付前通读实际产出」关闭，没有替换失败锚点。
+- **真实样本判读（人工语义判读）**：真实难读 PR 的私有简称与审查流水账被 B11 判为严重不通过；同模型清晰对照 PR 判为 PASS。
+- **三路 Codex 仓内审查**：核心提示词、Skills、交付模板共 30 项发现；本特性收口的 17 项经原审查者逐条 delta 均为 RESOLVED。审查中暴露的派工缺标题/head SHA、决策史位置、approve 首轮口径、intent 豁免、证据空栏与误拦等均已修正。其余 13 项独立问题及后续批次见对话产物《三路 Codex 语言审查：30 项发现分诊与后续批次》。
+- **证据检查正反例**：原样模板与空栏会被拒绝；保留模板说明但填入真实证据会通过。检查器改为扫描所有字段行，避免把说明行误当字段；`check-pr-evidence` 27/27 通过。
+- **最终构建**：`npm run build` 通过，包含 connector 与 app 打包；日志见对话工作区 `reports/F20261208prhmn-final-build.log`。
+- **结构 lint**：`lint:skills` 通过（仅存量互指/篇幅警告）、`lint:docs` 通过、`lint:intent` 通过（本期文档 intent/verify_by 均在场）、`lint:prompt-size` 通过（0 超预算；SYSTEM 23967B、BIG_OTTER 16252B，均低于基线）、`git diff --check` 通过。
+- **最终全量测试**：`npm test` = 567 个文件全通过，7356 passed / 1 skipped，日志见对话工作区 `reports/F20261208prhmn-final-test.log`。
 
 语义质量仍为人工判读，上述机器测试只证明结构、既有契约与体积闸未回归；长期行为效果留待后续真实 PR 反馈校准。
 

@@ -81,26 +81,10 @@ Same format as commit message. PR number is appended by GitHub automatically.
 
 ### PR Description Template
 
-> 以 `.github/pull_request_template.md` 为权威模板（GitHub 自动加载），此处仅为格式参考。两版结构差异：`.github` 版面向创建者（含 Why / Risks / Verification 等填空），此处版面面向检视者（突出 Discovered Issues 的 issue 链接要求）。**末尾署名行格式不在本文件定义——唯一真相源见 signature-convention skill 的 PR description 署名行（`.github` 模板中同款行为其平台快照）。**
+以 `.github/pull_request_template.md` 为唯一可复制模板，不在这里另维护 file-by-file 或另一套证据结构。末尾署名行格式的唯一真相源见 signature-convention skill。
 
-```markdown
-## Summary
-- What changed and why
+填写边界：
 
-## Changes
-- File-by-file description
-
-## Opportunistic Fixes
-- List any issues found and fixed outside plan scope (same module/file/function)
-- If none, write "无"
-
-## Discovered Issues
-- Issues found but not fixed in this PR. Each must include a GitHub issue link (`#NNN`) — created via `gh issue create`
-- 口头"已记录"不合规——必须有 issue 链接
-- If none, write "无"
-
-## Test plan
-- [ ] Verification steps
-
-（末尾附 signature-convention skill 的 PR description 署名行）
-```
+- 已顺手修复的问题写入 What Changed 与 Verification，不与未解决事项混放。
+- Discovered Issues 只索引本 PR 未修且已立案的问题；优先链接既有 issue，确需新建时遵守 SYSTEM.md 的立案条件，不因模板要求而重复开单。
+- 每轮按当前状态重写正文，保留仍有效的决定、未解决事项、当前验证和追溯链接；逐轮处置留在 review comment。
