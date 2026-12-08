@@ -59,8 +59,12 @@ export interface ShellActionExecutorDeps {
 
 interface InflightShell {
   controller: AbortController;
-  env: NodeExecutionEnv;
+  env?: NodeExecutionEnv;
 }
+
+const CANCELLED_BEFORE_SPAWN = {
+  status: "interrupted", errorCode: "aborted", error: "shell action cancelled before spawn",
+} as const;
 
 export class ShellActionExecutor implements ShellExecutorLike {
   /** 在途动作：actionId → 独立 env + AbortController（cancel 只杀该动作进程组） */
@@ -71,7 +75,22 @@ export class ShellActionExecutor implements ShellExecutorLike {
 
   async run(input: ShellExecActionInput, options: { actionId: string }): Promise<ShellRunOutcome> {
     const { actionId } = options;
+    if (this.inflight.has(actionId)) {
+      return { status: "failed", errorCode: "duplicate_action", error: "shell action is already in flight" };
+    }
+    const entry: InflightShell = { controller: new AbortController() };
+    // Register synchronously: cancel/shutdown must see actions during workspace and ledger awaits.
+    this.inflight.set(actionId, entry);
+    try {
+      return await this.runRegistered(input, actionId, entry);
+    } finally {
+      this.inflight.delete(actionId);
+    }
+  }
+
+  private async runRegistered(input: ShellExecActionInput, actionId: string, entry: InflightShell): Promise<ShellRunOutcome> {
     const prepared = await this.prepare(input);
+    if (entry.controller.signal.aborted) return CANCELLED_BEFORE_SPAWN;
     if (prepared.early) return prepared.early; // 输入校验/工作区不可用的早期 failed
 
     // 台账记账（actionId=hub 下发值；deduped=已 succeeded → 直接回已记录结果，不重执行）
@@ -85,7 +104,11 @@ export class ShellActionExecutor implements ShellExecutorLike {
         result: { exitCode: summary.exitCode ?? 0, ...(summary.spillPath ? { spillPath: summary.spillPath } : {}) },
       };
     }
-    return this.executeTracked(actionId, input, prepared.cwd, started);
+    if (entry.controller.signal.aborted) {
+      await this.settleQuietly(started, actionId, { status: "interrupted", error: CANCELLED_BEFORE_SPAWN.error });
+      return CANCELLED_BEFORE_SPAWN;
+    }
+    return this.executeTracked(actionId, input, prepared.cwd, started, entry);
   }
 
   /** 输入校验 + 设备工作区根定位 + cwd 映射（早期 failed 结局不经台账——从未开始） */
@@ -109,16 +132,17 @@ export class ShellActionExecutor implements ShellExecutorLike {
     return { cwd, display: displayCommand(valid.command) };
   }
 
-  /** 在途跟踪执行：独立 env + AbortController 进表 → exec → 结局映射；finally 清理进程组 */
+  /** 已注册动作执行：复用准备阶段的 AbortController；finally 清理进程组。 */
   private async executeTracked(
     actionId: string,
     input: ShellExecActionInput,
     cwd: string,
     started: { record: { actionId: string; resultSummary: string | null }; deduped: boolean } | null,
+    entry: InflightShell,
   ): Promise<ShellRunOutcome> {
     const env = new NodeExecutionEnv({ cwd });
-    const controller = new AbortController();
-    this.inflight.set(actionId, { controller, env });
+    entry.env = env;
+    const { controller } = entry;
     const pump = input.window
       ? new WindowedOutputPump(input.window, (text, stream, skipped) => this.emitOutput(actionId, text, stream, skipped))
       : null;
@@ -150,7 +174,6 @@ export class ShellActionExecutor implements ShellExecutorLike {
       await this.settleQuietly(started, actionId, { status: "failed", error: `unknown: ${message}` });
       return { status: "failed", errorCode: "unknown", error: message };
     } finally {
-      this.inflight.delete(actionId);
       // 本动作 env 收尾：杀残留进程组成员（如持有 stdio 的后台子孙——正常完成后是 no-op）
       await env.cleanup(BACKGROUND_CONTEXT).catch(() => undefined);
     }
@@ -207,7 +230,7 @@ export class ShellActionExecutor implements ShellExecutorLike {
   async shutdown(_reason = "connector shutting down"): Promise<void> {
     const entries = [...this.inflight.values()];
     for (const entry of entries) entry.controller.abort();
-    await Promise.all(entries.map(entry => entry.env.cleanup(BACKGROUND_CONTEXT).catch(() => undefined)));
+    await Promise.all(entries.map(entry => entry.env?.cleanup(BACKGROUND_CONTEXT).catch(() => undefined)));
   }
 
   private emitOutput(actionId: string, text: string, stream: "stdout" | "stderr", skipped?: ShellOutputSkipSpec): void {

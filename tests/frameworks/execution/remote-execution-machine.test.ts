@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
 import { SqliteRemoteActionRegistry } from "@frameworks/db/execution/sqlite-remote-action-registry";
 import { RemoteExecutionMachine } from "@frameworks/execution/remote-execution-machine";
@@ -84,6 +84,33 @@ async function seedOnlineSession(repo: SqliteConnectorRegistryRepository, sessio
   await repo.openOnlineSession(session);
   return sessionId;
 }
+
+it("中枢写入请求台账期间取消：记录 interrupted，不下发迟到的 shell 请求", async () => {
+  const h = setup();
+  await seedOnlineSession(h.connectorRepo);
+  h.channel.setVersion(2);
+  const start = h.remoteActions.recordRequest.bind(h.remoteActions);
+  let release!: () => void;
+  let registered!: () => void;
+  const pause = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { registered = resolve; });
+  vi.spyOn(h.remoteActions, "recordRequest").mockImplementation(async request => {
+    const result = await start(request);
+    registered();
+    await pause;
+    return result;
+  });
+  const controller = new AbortController();
+  const pending = h.machine.run({ type: "shell.exec", input: { conversationId: "c1", command: ["node", "--version"] } }, undefined,
+    { actionId: "cancel-before-send", abortSignal: controller.signal });
+  await started;
+  controller.abort();
+  release();
+
+  await expect(pending).rejects.toMatchObject({ errorCode: "aborted" });
+  expect(h.channel.sent).toEqual([]);
+  expect(await h.remoteActions.listByStatuses(["interrupted"])).toMatchObject([{ actionId: "cancel-before-send" }]);
+});
 
 describe("RemoteExecutionMachine（C2 执行通道核心）", () => {
   let h: ReturnType<typeof setup>;

@@ -64,10 +64,14 @@ const SUPPORTED_ACTION_TYPES = new Set<string>([
   "file.resourceClose",
 ]);
 
+interface DispatchedAction {
+  shellPreparing: boolean;
+  cancelled: boolean;
+}
+
 export class ConnectorActionDispatcher {
-  /** 在途执行追踪（SIGTERM 自杀收尾——在途 actionId 立即落 interrupted，
- * 不等完成；第4步「取消本进程 running，台账落 interrupted」语义） */
-  private readonly inflight = new Map<string, true>();
+  /** 在途动作同时覆盖 shell 台账预读；收到取消时不能把预读中的请求当作不存在。 */
+  private readonly inflight = new Map<string, DispatchedAction>();
   get inflightCount(): number { return this.inflight.size; }
 
   constructor(private readonly deps: ConnectorActionDispatcherDeps) {}
@@ -76,8 +80,9 @@ export class ConnectorActionDispatcher {
  *  完成后 executor 的 settle succeeded 被幂等拦住——调用方视角动作已取消，
  *  两侧（中枢/端上）一致 interrupted，消除两面裁决冲突） */
   async markInflightInterrupted(): Promise<void> {
-    const actionIds = [...this.inflight.keys()];
-    await Promise.all(actionIds.map(async actionId => {
+    const entries = [...this.inflight.entries()];
+    await Promise.all(entries.map(async ([actionId, entry]) => {
+      if (entry.shellPreparing) entry.cancelled = true;
       try {
         await this.deps.ledger.settle(actionId, { status: "interrupted", error: "connector shutting down (graceful offline)" });
       } catch { /* 台账缺席/失败：开机清扫兑底 */ }
@@ -93,26 +98,19 @@ export class ConnectorActionDispatcher {
       return;
     }
 
-    // 幂等快路径：actionId 已 succeeded → 直接回已记录结果，不重执行
+    // 单一 actionId 的在途请求已有所有者；重复帧沿用原请求的结算，不覆写其取消状态。
+    if (this.inflight.has(actionId)) return;
+    const entry: DispatchedAction = { shellPreparing: action.type === "shell.exec", cancelled: false };
+    if (entry.shellPreparing) this.inflight.set(actionId, entry);
     try {
-      const existing = await this.deps.ledger.getByActionId(actionId);
-      if (existing?.status === "succeeded") {
-        this.deps.log?.("action deduped (already succeeded)", { actionId, type: action.type });
-        // （检视）：回执以活体语义为准——活体 result 为 null（void 类）的动作族
-        //  快路径不回 resultSummary（write 的 {bytes} 与活体不一致）；delete 的 {deleted} 与活体一致可透传
-        this.sendResult(actionId, {
-          status: "succeeded",
-          result: VOID_RESULT_KINDS.has(existing.kind) ? null : this.parseSummary(existing.resultSummary),
-        });
+      if (await this.sendCachedResult(actionId, action.type)) return;
+      if (entry.cancelled) {
+        this.sendShellOutcome(actionId, { status: "interrupted", errorCode: "aborted", error: "shell action cancelled during ledger lookup" });
         return;
       }
-    } catch (err) {
-      // 台账读失败 → 降级走执行（记账降级语义：台账缺席时动作照常执行）
-      this.deps.log?.("action ledger lookup failed (degraded to execute)", { actionId, error: String(err) });
-    }
-
-    try {
-      this.inflight.set(actionId, true);
+      this.inflight.set(actionId, entry);
+      // No await between clearing the preparation phase and shell.run's own registration.
+      entry.shellPreparing = false;
       // shell.exec / file.* 走专用执行器；六动作走公共 WorkspaceActionExecutor（与中枢 local 同一执行语义）
       if (await this.runShell(actionId, action)) return;
       if (await this.runFile(actionId, action)) return;
@@ -126,6 +124,23 @@ export class ConnectorActionDispatcher {
       this.sendResult(actionId, { status: "failed", error: err instanceof Error ? err.message : String(err) });
     } finally {
       this.inflight.delete(actionId);
+    }
+  }
+
+  /** 幂等快路径；已成功则回活体同形的结果，不重执行。 */
+  private async sendCachedResult(actionId: string, type: string): Promise<boolean> {
+    try {
+      const existing = await this.deps.ledger.getByActionId(actionId);
+      if (existing?.status !== "succeeded") return false;
+      this.deps.log?.("action deduped (already succeeded)", { actionId, type });
+      this.sendResult(actionId, {
+        status: "succeeded",
+        result: VOID_RESULT_KINDS.has(existing.kind) ? null : this.parseSummary(existing.resultSummary),
+      });
+      return true;
+    } catch (error) {
+      this.deps.log?.("action ledger lookup failed (degraded to execute)", { actionId, error: String(error) });
+      return false;
     }
   }
 
@@ -159,6 +174,12 @@ export class ConnectorActionDispatcher {
   handleActionCancel(data: { actionId: string }): void {
     if (!this.deps.shell) {
       this.deps.log?.("action.cancel ignored (no shell executor)", { actionId: data.actionId });
+      return;
+    }
+    const entry = this.inflight.get(data.actionId);
+    if (entry?.shellPreparing) {
+      entry.cancelled = true;
+      this.deps.log?.("action.cancel handled during ledger lookup", { actionId: data.actionId });
       return;
     }
     const cancelled = this.deps.shell.cancel(data.actionId);

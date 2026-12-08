@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from "vitest";
 import type Database from "better-sqlite3";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createServer, type Server } from "node:http";
@@ -20,6 +20,12 @@ import { CONNECTOR_WS_SUBPROTOCOLS, type ConnectorFrame } from "@entities/execut
 import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
 import type { Device } from "@entities/execution/device";
+import { otterInvokeStorage } from "@entities/execution/otter-invoke-context";
+import { SqliteRemoteActionRegistry } from "@frameworks/db/execution/sqlite-remote-action-registry";
+import { RemoteExecutionMachine } from "@frameworks/execution/remote-execution-machine";
+import { buildCustomTools, createInvokeRegister } from "@frameworks/agent/tool-builder";
+import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
+import type { ToolContext } from "@usecases/ports/agent-tools";
 
 /**
  * shell.exec 端到端（协议 v2）：hub 网关 → 真 WSS → connector 真执行栈
@@ -167,6 +173,45 @@ describe("shell.exec 端到端（协议 v2 全链）", () => {
       const row = await runtime.ledger.getByActionId("e2e-sh-1");
       expect(row).toMatchObject({ status: "succeeded", kind: "shell.exec", conversationId: "c1", deviceId: DEVICE_ID });
       expect(JSON.parse(row!.resultSummary!)).toMatchObject({ exitCode: 0 });
+      ws.close();
+    } finally {
+      hub.gateway.dispose();
+      await new Promise<void>(resolve => hub.server.close(() => resolve()));
+    }
+  });
+
+  it("wait 条件探针复用宿主安全门，指定设备和工作区，真正按 argv 执行", async () => {
+    const hub = await startHub(db);
+    const c1 = "wait-tool-c1";
+    const cwd = runtime.workspaceGateway.getWorkspacePath(c1);
+    try {
+      await mkdir(cwd, { recursive: true });
+      await writeFile(path.join(cwd, "probe.cjs"), 'console.log("literal arg =", process.argv[2])');
+      const { ws } = await connectConnector(hub.url, runtime);
+      const remoteActions = new SqliteRemoteActionRegistry(db);
+      const machines = new ExecutionMachineRegistry();
+      machines.register(new RemoteExecutionMachine(DEVICE_ID, "wait e2e", {
+        channel: hub.gateway, remoteActions, connectorRegistry: hub.repo, hubBootEpoch: 45,
+      }));
+      const tools = buildCustomTools({
+        otterId: "wait-e2e", otterType: "big", conversationId: c1, allowedNames: ["wait"],
+        register: createInvokeRegister(), otterToolClient: {} as ToolContext["client"], logger: createTestLogger(),
+        createTools: ctx => {
+          ctx.listExecutionMachines = async () => ({ machines: [{ id: DEVICE_ID, name: "wait e2e", online: true, lastSeenAt: null }] });
+          return createTools(ctx, undefined, undefined, machines);
+        },
+      }).tools;
+      const run = (id: string) => tools[0]!.execute(id, { seconds: 5, until: "node probe.cjs *", machine: DEVICE_ID });
+      const unguarded = await run("no-guard");
+      expect(unguarded.content[0].text).toContain("无可用的 Bash 安全守卫");
+      expect(await remoteActions.listByStatuses(["requested", "succeeded"])).toEqual([]);
+
+      const result = await otterInvokeStorage.run({
+        otterId: "wait-e2e", guardProjectRoot: runtime.dataRoot, currentInvokeId: "wait-e2e-invoke", identityPrefix: "", otterPromptConfig: undefined,
+      }, () => run("wire-wait"));
+      expect(result.content[0].text).toContain("literal arg = *"); // shell glob would resolve probe.cjs
+      const rows = await runtime.ledger.listByInvoke("wait-e2e-invoke");
+      expect(rows).toMatchObject([{ kind: "shell.exec", toolCallId: "wire-wait", conversationId: c1, status: "succeeded" }]);
       ws.close();
     } finally {
       hub.gateway.dispose();

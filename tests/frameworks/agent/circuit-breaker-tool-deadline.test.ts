@@ -102,6 +102,38 @@ describe("attachCircuitBreaker - 工具显式 deadline 对齐（#1838）", () =>
     expect(abortOverride.mock.calls[0][0]).toBe("circuit_break:event_timeout");
   });
 
+  it.each([{ seconds: 600 }, { seconds: 600, until: " " }, { seconds: "600" }])("合法纯计时 wait(600) 有收尾窗口（%j），清理后不误 abort", args => {
+    const { session, abortOverride } = setup();
+    session.emit(start("wait-boundary", "wait", args));
+
+    vi.advanceTimersByTime(600_001);
+    expect(abortOverride).not.toHaveBeenCalled();
+    session.emit(end("wait-boundary", "wait"));
+    vi.advanceTimersByTime(30_000);
+    expect(abortOverride).not.toHaveBeenCalled();
+  });
+
+  it("纯计时到达合法上限但未收尾时，外层最多多留 30 秒", () => {
+    const { session, abortOverride } = setup();
+    session.emit(start("wait-no-result", "wait", { seconds: 600 }));
+    vi.advanceTimersByTime(629_999);
+    expect(abortOverride).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(abortOverride).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { config: 599_999, args: { seconds: 600 } },
+    { config: 600_000, args: { seconds: 601 } },
+    { config: 600_000, args: { seconds: 600, until: "node --version" } },
+    { config: 600_000, args: { seconds: 600, reason: 123 } },
+  ])("wait 不越过更紧配置、无效参数或条件模式的等待 cap（%j）", ({ config, args }) => {
+    const { session, abortOverride } = setup(config);
+    session.emit(start("wait-no-grace", "wait", args));
+    vi.advanceTimersByTime(config);
+    expect(abortOverride).toHaveBeenCalledOnce();
+  });
+
   it("wait 不读取 bash timeout 语义，不能成为看门狗逃逸通道", () => {
     const { session, abortOverride } = setup();
     session.emit(start("wait-long", "wait", { seconds: 3600, timeout: 1800 }));

@@ -155,6 +155,42 @@ describe("ShellActionExecutor", () => {
     expect(ctx.executor.cancel("never-seen")).toBe(false);
   });
 
+  it("工作区准备阶段取消，未启动子进程也没有 running 台账", async () => {
+    const input = { conversationId: "c1", command: [process.execPath, "--version"] };
+    const pending = ctx.executor.run(input, { actionId: "cancel-during-prepare" });
+    expect(ctx.executor.cancel("cancel-during-prepare")).toBe(true);
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", errorCode: "aborted" });
+    expect(ctx.outputFrames).toEqual([]);
+    expect(await ctx.ledger!.getByActionId("cancel-during-prepare")).toBeNull();
+    expect(ctx.executor.inflightCount).toBe(0);
+  });
+
+  it("台账 start 返回前收到取消，已登记动作按 interrupted 结算，不启动子进程", async () => {
+    const ledger = ctx.ledger!;
+    const start = ledger.start.bind(ledger);
+    let release!: () => void;
+    let registered!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const startRecorded = new Promise<void>(resolve => { registered = resolve; });
+    vi.spyOn(ledger, "start").mockImplementation(async input => {
+      const result = await start(input);
+      registered();
+      await pause;
+      return result;
+    });
+
+    const pending = ctx.executor.run({ conversationId: "c1", command: [process.execPath, "--version"] }, { actionId: "cancel-during-start" });
+    try {
+      await startRecorded;
+      expect(ctx.executor.cancel("cancel-during-start")).toBe(true);
+    } finally {
+      release();
+    }
+    await expect(pending).resolves.toMatchObject({ status: "interrupted", errorCode: "aborted" });
+    expect(await ledger.getByActionId("cancel-during-start")).toMatchObject({ status: "interrupted", pid: null });
+    expect(ctx.outputFrames).toEqual([]);
+  });
+
   it("超时：timeout 杀进程组 → interrupted + errorCode=timeout", async () => {
     const outcome = await ctx.executor.run(
       { conversationId: "c1", command: ["node", "-e", "setTimeout(() => {}, 30000)"], timeout: 1 },
