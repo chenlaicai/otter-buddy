@@ -97,7 +97,10 @@ category: technique
    - **目的**：让评测机制知道这个变更需要什么验证方式，是 golden gate 的输入信号
 
 8. **提交**：特性 ID 生成纪律（先跑 `date` 取日期 + 新 ID 查重复用）见 worktree-isolation 步骤 4（真相源，本步不重复）。按 `references/commit-convention.md` 格式 commit，署名按 signature-convention skill。
-9. **推送 PR**：`git push -u origin <branch>` + `gh pr create`——body 尾部带署名行（照抄身份段「你的署名行」，无需另行查表）。
+9. **推送 PR**：`git push -u origin <branch>` + `gh pr create`——body 尾部带署名行（照抄身份段「你的署名行」，无需另行查表）。PR 是给未参与实现和审视的同事看的，不是内部工作记录的直接转储：
+   - 标题描述脱离内部上下文也能看懂；编号服务检索，不代替人话。内部简称须换成具体行为或在首次出现时解释。
+   - 正文按模板分两层：Summary 至 Rollback 先回答问题、变化与影响；测试、证据和追溯信息放验证/审计层。审查轮次、旧 head、rebase 与命令长日志不得占据阅读层。
+   - 自检时只读标题与前两段，确认不读 diff 也能回答「原来什么问题、现在修了什么、影响谁」；是否真正可懂由后续异体审视判读，作者自述不算独立证据。
 
 > ⚠️ PR 创建 ≠ 交付完成。步骤 9 完成后必须立即进入步骤 10。
 
@@ -112,8 +115,8 @@ category: technique
    - 处置完成后，更新 PR review comment，追加处置结果（含更好/更差判断 + 四分类响应）
    - 更新命令：`gh pr comment <PR_NUMBER> --body "## 处置结果
 [逐条处置，含更好/更差判断]"
-   - 修复后更新 PR，重新审视。第 2 轮起是 delta 审视（附上轮发现清单 + 处置（含更好/更差判断）+ 修复 diff + 更新后的 PR 描述，核对 Discovered Issues 节 issue 落实）
-   - 收敛判据：修复验证全部通过 + 无严重发现未处置 + 无阻断回归 → 通过；对立僵局 / 移动靶 / 僵尸循环 → 呈搭档裁决
+   - 修复后更新 PR，重新审视。每次更新都按当前状态重新组织标题与正文，不向正文追加审查时间线：逐轮处置留在 review comment，正文保留仍有效的决定、未解决事项、当前验证及追溯链接。第 2 轮起是 delta 审视（附上轮发现清单 + 处置（含更好/更差判断）+ 修复 diff + 同一 head 的当前标题与完整 PR 描述，核对 Discovered Issues 节 issue 落实）
+   - 收敛判据：修复验证全部通过 + 无任何发现未处置（含建议级）+ 无阻断回归 → 通过；对立僵局 / 移动靶 / 僵尸循环 → 呈搭档裁决
    - 审视通过 → 呈搭档终审（**必须附决策简报**，模板见 `../review-protocol/references/decision-briefing.md`，SYSTEM.md R8——只抛问题清单 = 裸奔拍板 = 违规）
 
 ### 问题处理
@@ -122,9 +125,9 @@ category: technique
 
 1. 问题在方案范围内？ → 立即修复，不问"要不要修"
 2. 问题与当前变更相关（同一模块/文件/函数）？
-   - 相关 + 数量 ≤ 5 → 顺手修复，PR 描述 Discovered Issues 节记录（格式见 `references/commit-convention.md`）
-   - 相关 + 数量 > 5 → PR 描述 Discovered Issues 节记录，审查者决定是否拆分 PR
-3. 问题与当前变更无关？ → 不能静默丢失：执行 `gh issue create`，按 SYSTEM.md R2 Issue 标签与标题规范打标（type=bug 或 tech-debt + priority P0/P1/P2，标题 `[模块] 摘要`），issue 链接写入 PR 描述 Discovered Issues 节（格式见 `references/commit-convention.md`）
+   - 相关 + 数量 ≤ 5 → 顺手修复，写入 What Changed 与 Verification，不塞进 Discovered Issues
+   - 相关 + 数量 > 5 → 先说明范围并评估拆分；已修项仍写 What Changed，未修且已立案的问题才进入 Discovered Issues
+3. 问题与当前变更无关？ → 不能静默丢失：优先复用既有 issue 链接；确需新建时先过 SYSTEM.md R2 的完成条件与负责人/排期两问，再按标签与标题规范创建。已立案但未修的问题写入 Discovered Issues；不满足立案条件的观察项进入日报候选池，不为了填模板而开 issue
 
 检视獭报上来的发现不适用上述规则 → 走 review-protocol 作者处置协议（`../adversarial-review/references/author-response-protocol.md`），带证据的反驳是合法处置。走「建 issue」子路径前必须过**关联度前置闸**：与本 PR 语义强关联的发现（守护本 PR 行为不回退 / 澄清本 PR 刚改的口径 / 修本 PR 变更直接引入或暴露的问题）默认当场修——原 PR 未合入修在原 PR，已合入立即开补充 PR；建 issue 的举证责任在作者，须论证为什么**不能**现在修且理由命中合法清单（依赖未就绪 / 需产品决策 / 增量 >300 行或 >3 个新模块），「需搭 fixture」「非本 PR 文件」不构成承载障碍。
 

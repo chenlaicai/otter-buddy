@@ -17,7 +17,7 @@
 ### 路径格式（ID 中的日期与目录必须对应）
 
 > **定稿改名（F20260914prdb 定稿模型）**：创建 PR 用创建日 ID；审视闭环后定稿，统一改名（PR 标题 + 文档路径 + frontmatter id/created_at）为**合入当天日期**，文档随新 ID 迁至合入日目录（如 `docs/features/2026/11/03/F20261103xxxxx-*.md`），再 squash 合入。当日开当日合无需改名。CI edited 触发自动重验新标题（双基准：创建日/当前日任一在窗口内即过）。（规则定型于 F20260914prdb，#789 首个实践，#1660 曾漏检被搭档抓出后补入本节）
-> **审视报告不进仓（F20261201rvclr，2026-12-01 搭档拍板）**：对抗审视报告一律不 commit 进仓库——落对话（可检索）+ worktree 本地（untracked）；PR 页面仅保留检视闸要求的简短结构化回执。`.review/` 已 gitignore。
+> **审视报告不进仓（F20261201rvclr，2026-12-01 搭档拍板）**：完整对抗审视报告不 commit——留对话（可检索）或 worktree 本地 untracked；逐轮处置留 PR review comment，PR 最终只留简短结构化回执。`.review/` 已 gitignore。
 
 ```
 docs/features/YYYY/MM/DD/F<date><suffix>-<slug>.md
@@ -59,7 +59,7 @@ capability_test: "n/a: 纯代码逻辑改动（A 类），无 LLM 参与行为"
 
 ### intent 块约定（F20261005imfg，#839，lint-intent.mjs 校验）
 
-`change_type` 为 `feature` 或 `prompt` 的 F 文档，frontmatter 必须声明 `intent` 块（`change_type` 缺失/空值（null/''）/非字符串一律按 `feature` 判定，灰色绕过窗口已收口）：
+`feature` / `prompt` 文档必须声明 `intent`；自 2026-11-03 起，新文档不论 `change_type` 都必须声明（`fix` / `refactor` 等也包含）。`change_type` 缺失、空值或非字符串按 `feature` 判定。每块都要有 `problem`、`expected_effect` 和对象形式的 `verify_by`：
 
 ```yaml
 change_type: feature
@@ -71,7 +71,7 @@ intent:
 ```
 
 - 缺 `intent` 块 → **error（阻断 commit）**；2026-10-05 前的存量文档在豁免清单 `scripts/intent-exempt-list.txt` 内降为 warning（ratchet 地板，只减不增——补齐 intent 后从清单移除，新增路径不进清单；清单键 = 仓库根相对路径）
-- `intent.problem` / `expected_effect` 缺失或空 → error（feature/prompt）
+- `intent.problem` / `expected_effect` 缺失或空 → error（上述全部适用文档）
 - `verify_by` 必须是对象且 type 在合法枚举内；`capability_test`/`golden_replay` 要求 expected_effect 可判定（含模糊词 → error）
 - 顶层 `verify_by` 是非法位置（schema 已统一为 intent 块内嵌套式，#1158）
 
@@ -108,7 +108,7 @@ summary: |
 2. **为什么**：核心动机 / 根因（一个最关键的，不要列全）
 3. **怎么做**：主机制（一句话），不要展开验证细节
 
-详细根因分析、修复方案分点、验证命令、对抗审视记录——全部写进 body 对应章节。
+详细根因、修复方案和验证命令写进 body。对抗审视只在 body 留最终结论与 PR 链接；完整报告留对话，逐轮处置留 PR review comment，均不进仓。
 
 ## Acceptance Test 怎么写
 
@@ -166,7 +166,7 @@ summary: |
 ```markdown
 ---
 id: F20260804xxxx
-title: kebab-case-title
+title: 用人类可读的中文说明这项改动
 doc_type: feature          # 信息性字段，validator 不校验；用于区分 feature/research
 
 summary: |
@@ -179,6 +179,11 @@ causal_links:
     - F20260803m9q2   # 因果上游（sync 读取，存入 DB metadata）
 
 change_type: feature     # feature / refactor / fix / prompt / feature-update（真相源 src/entities/document/known-values.ts）
+intent:
+  problem: "要解决的具体问题"
+  expected_effect: "可判定的预期效果"
+  verify_by:
+    type: behavior_check   # metric_probe | behavior_check | human_judge | capability_test | golden_replay | static_only
 # status 已退役（#2050）：不要写 status 字段（文档状态由系统管理，归档由 sync 自动标记）
 tags: [area, concept]
 modules:
@@ -248,8 +253,8 @@ created_in_conversation: <conversation-id>   # 可选：本文档产出自哪段
 |------|---------|------|
 | [需求1] | 证明完成 / 矛盾 / 未完成 / 证据不足 / 缺失 | ✅ / ❓ / ❌ |
 
-## 对抗审视记录
-[审视阶段填写]
+## 对抗审视结论与证据入口
+[填最终结论与 PR review 链接；完整报告留对话，逐轮处置留 PR review comment，均不进仓]
 
 ## 设计决策
 [可选，记录关键选择的 rationale]
