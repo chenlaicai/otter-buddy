@@ -5,7 +5,7 @@ import { Harness, type ConversationId, type EntryId, type Cursor, type HarnessOp
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { markColdTask, readColdInventory, type ColdMark } from "./room-cold-open";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, acknowledgeToolCleanup, recordRoomProgress, registerToolEffect, type EffectIdentity, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, hasUndrainedRoomInputs, savedAnswerText, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, acknowledgeToolCleanup, recordRoomProgress, registerToolEffect, type EffectIdentity, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, holdRoomReceiver, hasUndrainedRoomInputs, savedAnswerText, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -148,7 +148,7 @@ export class RoomPilotOwner {
     return this.#run(async () => {
       const target = await this.#harness.conversation(actor, context);
       if (!target) throw new Error("Ordinary target conversation is missing");
-      return this.#harness.commit(tx => admitOrdinaryRoomInput(tx, target, content, requestId, current), context);
+      return this.#harness.commit(tx => admitOrdinaryRoomInput(tx, target, { content, requestId }, current), context);
     });
   }
 
@@ -231,6 +231,32 @@ export class RoomPilotOwner {
     return this.#run(() => this.#harness.commit(tx => confirmRoomResult(tx, result.key, result.entryId), context));
   }
 
+  receiverRecovery(key: string, context: Context) {
+    return this.#run(async () => {
+      const state = await this.#harness.snapshot(RoomWorkflows, key, context);
+      return { done: Boolean(state?.receiverInvoke), held: Boolean(state?.receiverHeld) };
+    });
+  }
+
+  holdReceiver(key: string, invokeId: string, reason: string, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      await this.#harness.commit(tx => holdRoomReceiver(tx, root.id, key, invokeId, reason), context);
+    });
+  }
+
+  startReceiverInput(actor: ConversationId, input: { content: string; requestId: string }, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const target = await this.#harness.conversation(actor, context);
+      if (!target) throw new Error("Receiver conversation is missing");
+      return this.#harness.commit(tx => admitOrdinaryRoomInput(tx, target, { ...input, allowQueue: false }, current), context);
+    });
+  }
+
+  receiverInputStatus(actor: ConversationId, request: string, context: Context) {
+    return this.#run(() => this.#harness.commit(async tx => (await tx.submissionByRequest(actor, `otter.ordinary:${request}`))?.status, context));
+  }
+
   confirmReceiver(key: string, result: EntryId, invokeId: string, verify: () => boolean, context: Context) {
     return this.#run(async () => {
       const root = await this.#harness.root(context);
@@ -245,6 +271,7 @@ export class RoomPilotOwner {
     if (state.personWait && !state.personWait.reply) return "waiting_person";
     if (!state.result) return "workflow_unsettled";
     if (!state.result.projected) return "result_unprojected";
+    if (state.receiverHeld && !state.receiverInvoke) return "receiver_needs_review";
     if (!state.receiverInvoke) return "receiver_unverified";
   }
 

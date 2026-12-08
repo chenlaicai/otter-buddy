@@ -13,7 +13,7 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
-type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait; receiverInvoke?: string; effects?: Record<string, CleanupEffect>; };
+type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait; receiverInvoke?: string; receiverHeld?: boolean; effects?: Record<string, CleanupEffect>; };
 type CleanupEffect = { submissionId: SubmissionId; provider: string; receipt?: string };
 export type EffectIdentity = { key: string; submissionId: SubmissionId; call: string; provider: string };
 export type PersonWait = { person: string; promptId: string; reply?: { id: string; text: string } };
@@ -193,7 +193,7 @@ export async function recordRevocationCleanup(tx: Tx, anchor: ConversationId, ke
 export async function drainOrdinaryRoomInput(tx: Tx, target: Conversation, current: PermissionCheck) {
   const first = (await tx.doc(Ordinary, target.id)).items[0];
   if (!first || await ordinaryBusy(tx, target.id)) return;
-  return admitOrdinaryRoomInput(tx, target, first.content, first.requestId, current);
+  return admitOrdinaryRoomInput(tx, target, first, current);
 }
 
 type OrdinaryQueue = { items: Array<{ requestId: string; content: string }> };
@@ -208,7 +208,8 @@ async function ordinaryBusy(tx: Tx, actor: ConversationId): Promise<boolean> {
 }
 
 /** Waiting ordinary inputs are durable but outside the SDK inbox of a formal Run. */
-export async function admitOrdinaryRoomInput(tx: Tx, target: Conversation, content: string, requestId: string, current: PermissionCheck) {
+export async function admitOrdinaryRoomInput(tx: Tx, target: Conversation, input: { content: string; requestId: string; allowQueue?: boolean }, current: PermissionCheck) {
+  const { content, requestId, allowQueue } = input;
   const id = await tx.submissionByRequest(target.id, `otter.ordinary:${requestId}`);
   if (id?.type === "input") { assertCurrent(current); return { submissionId: id.id }; }
   const queue = await tx.doc(Ordinary, target.id);
@@ -217,6 +218,8 @@ export async function admitOrdinaryRoomInput(tx: Tx, target: Conversation, conte
   const busy = await ordinaryBusy(tx, target.id);
   assertCurrent(current);
   if (busy || (queue.items.length && queue.items[0].requestId !== requestId)) {
+    // The receiver already has a durable discovery hint; an ordinary queue must never run it later.
+    if (allowQueue === false) throw new ConversationBusy(target.id);
     if (!existing) {
       if (queue.items.length >= 64) throw new Error("Room ordinary queue is full");
       queue.items.push({ requestId, content });
@@ -369,4 +372,11 @@ export async function recordRoomProgress(tx: Tx, anchor: ConversationId, key: st
   if (!state.attempt || state.hold || state.result || !text.trim()) throw new Error("No live task for this progress");
   assertCurrent(current);
   await tx.appendEntry(anchor, { kind: "otter.progress", data: { key, submissionId: state.attempt.submissionId, text } });
+}
+
+export async function holdRoomReceiver(tx: Tx, anchor: ConversationId, key: string, invokeId: string, reason: string) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.result?.projected || state.receiverInvoke || state.receiverHeld) return;
+  state.receiverHeld = true;
+  await tx.appendEntry(anchor, { kind: "otter.receiver-held", data: { key, invokeId, reason } });
 }

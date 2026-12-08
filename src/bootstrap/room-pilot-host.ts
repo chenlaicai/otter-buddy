@@ -8,6 +8,7 @@ type HostOptions = Pick<HarnessOptions, "models" | "registry"> & { intervalMs: n
 /** The isolated host discovers work using only its persisted directory. It never creates missing registrations. */
 export async function runSyntheticRoomHost(directory: RoomPilotDirectory, options: HostOptions, context: Context, host: {
   open: (file: string, context: Context) => Promise<RoomPilotOwner>;
+  receive?: (hint: DiscoveryHint, owner: RoomPilotOwner, context: Context) => Promise<void>;
   execute: (hint: DiscoveryHint, owner: RoomPilotOwner, context: Context) => Promise<void>;
 }) {
   const owners = new Map<string, Promise<RoomPilotOwner>>();
@@ -26,7 +27,11 @@ export async function runSyntheticRoomHost(directory: RoomPilotDirectory, option
       const owner = await opening;
       signal.throwIfAborted();
       options.signal.throwIfAborted();
-      await host.execute(hint, owner, withAbortSignal(signal, lifecycle));
+      const operation = withAbortSignal(signal, lifecycle);
+      if (hint.kind === "receive") {
+        if (!host.receive) throw new Error("No receiver recovery route registered");
+        await host.receive(hint, owner, operation);
+      } else await host.execute(hint, owner, operation);
     });
   } finally {
     await Promise.all([...owners.values()].map(opening => opening.then(owner => owner.close(), () => undefined)));

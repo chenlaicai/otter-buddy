@@ -33,7 +33,9 @@ export async function twoStoreRoom(db: Database.Database, file: string, hook?: (
     await hook?.("pi");
     return receipt;
   } });
-  return { pilot, faux, target, send,
+  const registration = { room: "room", generation: 1, owner: pilot, resolve: async (actor: string) => ({ source: from, target })[actor],
+    current: (actor: string, binding: typeof from) => ({ source: from, target })[actor] === binding };
+  return { pilot, faux, from, target, send, registration, entries: repos.entry, sdk: { models, registry },
     yieldTo: (invokeId: string, speakEntryId: string) => send.createYieldEntry({ ...identity, invokeId, speakEntryId, yieldTargets: ["target"] }),
   };
 }
@@ -41,7 +43,7 @@ export async function twoStoreRoom(db: Database.Database, file: string, hook?: (
 export async function createRoomSpeech(db: Database.Database, send: SendEntry) {
   db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES ('room','fixture','active','now','now')").run();
   for (const actor of ["source", "target"]) {
-    db.prepare("INSERT INTO otters(id,name,type,created_at) VALUES (?,?,'small','now')").run(actor, actor);
+    db.prepare("INSERT INTO otters(id,name,type,created_at) VALUES (?,?,?,'now')").run(actor, actor, actor === "source" ? "big" : "small");
     db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES (?,'room',?)").run(actor, actor);
   }
   const attempt = await send.createInvoke({ ...identity, metadata: { executionMode: ROOM_PILOT_MODE } });

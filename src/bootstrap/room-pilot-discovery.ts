@@ -6,7 +6,7 @@ import { Harness, type Cursor, type HarnessOptions } from "@earendil-works/pi-du
 import { openExistingDurableStorageReadOnly } from "@frameworks/agent/durable-slice-source";
 import { RoomRetirement, RoomWorkflows } from "@frameworks/agent/room-task-commit";
 
-export type DiscoveryHint = { room: string; generation: number; key: string; kind: "claim" | "reconcile" };
+export type DiscoveryHint = { room: string; generation: number; key: string; kind: "claim" | "reconcile" | "receive" };
 type Registration = { seq: number; room: string; generation: number; file: string; cursor: string | null; version: number };
 
 /** Synthetic host directory, never installed by normal app schema migration. File registration is host-only. */
@@ -76,8 +76,14 @@ function isWaiting(state: NonNullable<Awaited<ReturnType<typeof snapshotWorkflow
   return state.personWait !== undefined && state.personWait.reply === undefined;
 }
 
+function reportHint(state: NonNullable<Awaited<ReturnType<typeof snapshotWorkflow>>>): DiscoveryHint["kind"] | undefined {
+  if (state.receiverHeld || state.receiverInvoke) return;
+  return state.result?.projected ? "receive" : "reconcile";
+}
+
 function discoveryKind(state: Awaited<ReturnType<typeof snapshotWorkflow>>): DiscoveryHint["kind"] | undefined {
-  if (!state?.accepted || state.result?.projected || state.hold === "needs_review") return;
+  if (!state?.accepted || state.hold === "needs_review") return;
+  if (state.result) return reportHint(state);
   if (state.hold === "revoked") return state.cleanup === "settled" || state.cleanup === "aborted" || state.cleanup === "unclaimed" ? undefined : "reconcile";
   if (isWaiting(state)) return;
   return state.attempt ? "reconcile" : "claim";

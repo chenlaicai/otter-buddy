@@ -343,7 +343,9 @@ intent:
 
 🤖 Generated with [Otter Buddy](https://github.com/chenlaicai/otter-buddy) by 大獭
 
-## 10 隔离试点 · 实施检查点（未交付）
+## 10 隔离试点 · 首检查点（历史快照）
+
+本节保留首检查点当时的取舍和证据，不代表当前状态；后续对账见各检查点和下节。
 
 **授权与底本。** 本文前部保留冻结 v4.6 正文；frontmatter 的验证口径随实现转为行为验收。冻结原件 SHA-256 `79af39908d7818b708eba8d68873da732d9f5cdb255e7e71d105ebecff0e2eda`。实施基线 `40393d9b2ae66f872c3b8f847bda6d1b87872c26`，依赖及本地 SDK 校验均为 Pi Durable 1.7.0。只使用合成房间、SQLite 临时库和假模型/工具；无生产启动、迁移、启用、外部效果或合入许可。
 
@@ -354,7 +356,7 @@ intent:
 - **代价不隐去**：增加每个 `(otterId, generation)` 绑定、每份派工的持久状态和每目标会话的槽记录；会话关闭不能顺手关房；后续需管理单写所有权、投影/停写、失权和受理未确认。现有 `acquireInstanceLock` 只按中枢业务库路径在同一宿主做互斥，目前未接进试点房 owner，不拿 SQLite 串行提交冒充房间单 owner。
 - **机制识别**：净增房间身份/任务寿命与恢复机制，判定为 `mechanism-addition`；机制预算四问及准入三问见 §07，正式接管前须用 §08 的正反例证明保护等价。此步不替换现行路径，没有生产接管或旧契约移除。
 
-### 当前验证
+### 首检查点验证（历史）
 
 | 验证 | 行为断言 | 边界 |
 |---|---|---|
@@ -362,6 +364,19 @@ intent:
 | 接受与认领 | 在真实 SDK commit 回调中注入回滚：接受失败不留 Entry/Task，认领失败不留 submission/槽；两路并发认领得到同一 submission；错目标查领拒绝；重开读取同一提交，scheduler 仍 paused、无新增模型请求 | 对用例注入的回调回滚成立，不等于新房硬杀进程、无人进房发现或正式回报验收 |
 | 回归与静态 | `vitest run tests/frameworks/agent/room-task-commit.test.ts tests/frameworks/agent/durable-runtime.test.ts tests/usecases/conversation/dispatch-committed-yield-e2e.test.ts`：3 文件、59 条通过；`tsc --noEmit` 及新增文件 ESLint 通过 | 旧 runtime 有真实 SIGKILL 回归；新房的 SIGKILL 矩阵尚未执行 |
 
-**下一步**：将能力仅授予已登记合成新房的现任 owner，接 `SendEntryUseCase.createYieldEntry` 的业务条件与派工分流，接房间级 `DurableSession` 装配及逐会话守卫。接线前必须切断该模式旧 `DispatchChainEngine` 和 startup retry 的接管，不把当前 SDK 测试入口当应用运行入口。§08 其余条目均未证。
+**当时计划（非当前待办）**：将能力仅授予已登记合成新房的现任 owner，接 `SendEntryUseCase.createYieldEntry` 的业务条件与派工分流，接房间级 `DurableSession` 装配及逐会话守卫。接线前必须切断该模式旧 `DispatchChainEngine` 和 startup retry 的接管，不把当前 SDK 测试入口当应用运行入口。§08 其余条目均未证。
+
+### 首审整改：回报已投影后的接收恢复
+
+- 普通的结果投影不代表接收轮已经结束。合成目录按原工作键提示接收；仅当前登记 room/generation 的 owner 处理，检查稳定接收者、当前成员与角色、暂停和回报投影。没有其他队列兜底。已核实接收终态只补 Pi 确认；不确定的接收效果记 `otter.receiver-held` 并保留退役阻断，不自动重跑或解除。
+- 最简检查：复用目录扫描、既有业务 invoke/终态和 Pi 提交 request key，不增加 SQLite 表、独立调度或重试队列。代价是每次发现多读接收状态，并对证据不足的旧接收轮停在待核；待核解除不在试点内。
+
+| 场景 | 操作 | 预期结果 |
+|---|---|---|
+| 已投影未建轮 / 已建轮未提交 Pi | `room-pilot-receiver-recovery.test.ts`：在相应边界 SIGKILL，重开两库，由合成宿主按登记目录恢复 | 原键唯一接收 invoke，模型一次，确认后扫描不再提示，可通过该工作键的退役门 |
+| 已运行，外部效果未知 | 同上，杀在接收假模型已进入 | 假模型零重跑，仍一条接收 invoke，标待核，不进旧执行路，拒绝退役 |
+| 业务接收轮已完成未确认 | 同上，杀在业务终态落盘后 | 原终态只补确认，假模型零重跑，不重复派工 |
+
+只验证合成宿主和独立双库；不构成真实房启动、存量迁移、真实工具清理或合入许可。
 
 🤖 Generated with [Otter Buddy](https://github.com/chenlaicai/otter-buddy) by Pi 实施獭
