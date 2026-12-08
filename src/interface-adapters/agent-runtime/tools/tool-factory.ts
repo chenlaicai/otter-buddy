@@ -386,34 +386,40 @@ async function emitYieldEvent(
 
 type PresentedPrTarget = { prNumber: number; repo?: string };
 
+function collectExplicitPrTargets(text: string, targets: Map<string, PresentedPrTarget>): void {
+  if (!hasPrReference(text)) return;
+  for (const match of text.matchAll(/https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
+    const repo = `${match[1]}/${match[2]}`;
+    const prNumber = Number(match[3]);
+    targets.set(`${repo}#${prNumber}`, { prNumber, repo });
+  }
+  for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) {
+    const prNumber = Number(match[1]);
+    targets.set(`#${prNumber}`, { prNumber });
+  }
+}
+
+function collectBarePrTargets(text: string, targets: Map<string, PresentedPrTarget>): void {
+  if (!hasPrReference(text)) return;
+  for (const match of text.matchAll(/#(\d{3,})/g)) {
+    const prNumber = Number(match[1]);
+    targets.set(`#${prNumber}`, { prNumber });
+  }
+}
+
 /** 只有「交给搭档 + PR 引用 + 请求决策」才查闭环；獭间回传、普通答疑与已合入通报不受影响。 */
 function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): PresentedPrTarget[] {
   if (!(params.to as string[]).includes("user")) return [];
   const texts = [...(ctx.speakBodiesThisTurn ?? []), String(params.reason ?? "")];
   if (!hasDecisionRequestWide(texts.join("\n"))) return [];
   const targets = new Map<string, PresentedPrTarget>();
-  for (const text of texts) {
-    if (!hasPrReference(text)) continue;
-    let explicitPrAnchor = false;
-    for (const match of text.matchAll(/https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
-      explicitPrAnchor = true;
-      const repo = `${match[1]}/${match[2]}`;
-      const prNumber = Number(match[3]);
-      targets.set(`${repo}#${prNumber}`, { prNumber, repo });
-    }
-    for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) {
-      explicitPrAnchor = true;
-      const prNumber = Number(match[1]);
-      targets.set(`#${prNumber}`, { prNumber });
-    }
-    // 有显式 PR 锚点时，其余井号编号默认是 issue（例如 fixes 后的编号），不得误查成 PR；
-    // 只有完全采用无 PR 前缀的纯编号简写时，才把这段里的井号编号都当 PR。
-    if (explicitPrAnchor) continue;
-    for (const match of text.matchAll(/#(\d{3,})/g)) {
-      const prNumber = Number(match[1]);
-      targets.set(`#${prNumber}`, { prNumber });
-    }
-  }
+  // 第一级：整轮只要有显式 PR 链接或「PR + 编号」，就只核这些交付对象；
+  // 其余井号编号无论在同一还是后续文本段，都按 issue/参考处理，避免跨段误伤。
+  for (const text of texts) collectExplicitPrTargets(text, targets);
+  if (targets.size > 0) return [...targets.values()];
+
+  // 第二级：整轮没有显式 PR 锚点时，才兼容纯编号简写；未复核仍会被拒。
+  for (const text of texts) collectBarePrTargets(text, targets);
   return [...targets.values()];
 }
 
