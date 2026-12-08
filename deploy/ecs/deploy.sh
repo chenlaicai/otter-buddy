@@ -74,11 +74,15 @@ tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='
       && [ \"\$(readlink ${REMOTE_CODE}/data)\" = \"/var/lib/otter-buddy/data\" ] \
       && sudo -u otter test -w /var/lib/otter-buddy/data \
       && { if [ ! -f /var/lib/otter-buddy/config.yaml ] && [ -f /etc/otter-buddy/config.yaml ]; then \
-             sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy/config.yaml \
+             sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy/.config.yaml.migrate \
+             && sudo mv /var/lib/otter-buddy/.config.yaml.migrate /var/lib/otter-buddy/config.yaml \
              && echo '已把配置迁到 /var/lib/otter-buddy/config.yaml（旧 /etc 文件保留作备份）'; \
            fi; } \
+      && sudo chown otter:otter /var/lib/otter-buddy/config.yaml \
+      && sudo chmod 600 /var/lib/otter-buddy/config.yaml \
+      && sudo -u otter test -w /var/lib/otter-buddy \
       && sudo -u otter test -w /var/lib/otter-buddy/config.yaml \
-      || { echo \"FATAL: data symlink 建链/属主校验失败，或配置文件缺失/otter 不可写（设置保存会 500）\" >&2; exit 1; }"
+      || { echo \"FATAL: data symlink 建链/属主校验失败，或配置缺失/父目录或文件对 otter 不可写（设置保存会 500）\" >&2; exit 1; }"
 
 # 远端：装生产依赖 → 依赖闭包校验 → 重启 → 探活。
 # npm ci 在这台机的 onnxruntime-node 安装脚本上会因二进制源不可达而失败（云端本就关闭嵌入），
@@ -93,6 +97,10 @@ $SSH "cd ${REMOTE_CODE} \
          || { echo \"中枢生产依赖缺失：\$dep\" >&2; exit 1; }; \
      done \
   && echo '中枢依赖闭包完整' \
+  && { sudo install -m 644 ${REMOTE_CODE}/deploy/ecs/otter-buddy.service /etc/systemd/system/otter-buddy.service \
+       && sudo systemctl daemon-reload \
+       && sudo systemctl show otter-buddy -p ExecStart --value | grep -q '/var/lib/otter-buddy/config.yaml'; } \
+  || { echo 'FATAL: unit 安装/daemon-reload 失败，或 ExecStart 未指向 /var/lib/otter-buddy/config.yaml（会出现「部署成功但设置仍 500」）' >&2; exit 1; } \
   && sudo systemctl restart otter-buddy \
   && for i in \$(seq 1 45); do curl -fsS http://127.0.0.1:3000/api/ping && echo && exit 0; sleep 2; done \
   && echo 'health check failed: /api/ping not ready in 90s' >&2; exit 1"

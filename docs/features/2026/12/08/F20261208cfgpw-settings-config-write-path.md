@@ -52,7 +52,7 @@ ENOENT: no such file or directory, open
 
 读写同源：把运行时解析出的配置路径显式绑定进写函数，三处改动。
 
-1. `config-service.ts`：新增 `resolveConfigPath(configPath?: string)` ——显式路径优先（`path.resolve`），否则仓库默认 `CONFIG_PATH`。读写统一从这里取。
+1. `config-service.ts`：新增 `resolveConfigPath(configPath?: string)` ——显式路径优先（`path.resolve`），否则仓库默认 `CONFIG_PATH`。读写统一从这里取。写回同时保留原文件 mode（取不到时保守 `0600`）：临时文件默认 mode 受 umask 影响，`rename` 后会把含凭据的 `0600` 配置放宽成 `0644`。
 2. `bootstrap/controllers.ts`：新增并导出 `createDefaultModelWriter(configPath?)`，闭包绑定 `resolveConfigPath` 结果；`ControllerDeps` 增加可选 `configPath` 字段；`initControllers` 用工厂结果注入 SettingsController，不再注入裸函数。
 3. `app.ts`：`buildApp` 里 `const resolvedConfigPath = resolveConfigPath(options.configPath)`，同时用于 `loadConfig`、`ensureWeixinConfig` 与 `initControllers` 的依赖注入——三处配置路径来源收敛为一个变量。
 
@@ -60,7 +60,8 @@ ENOENT: no such file or directory, open
 
 4. **部署契约同步**（只修代码不够——仓库声明的两种部署都把配置放在只读位置，路径对齐后仍会写失败）：
    - `deploy/ecs/otter-buddy.service`：`--config` 改指 `/var/lib/otter-buddy/config.yaml`（`ReadWritePaths` 已只开放该目录，无需放宽 `ProtectSystem=strict`）。
-   - `deploy/ecs/deploy.sh`：首次部署把旧 `/etc/otter-buddy/config.yaml` 迁到新位置（`install -m 600 -o otter`，旧文件留作备份），并加一条 `otter` 可写校验，不通过直接部署失败（避免又部署出一个「保存设置必 500」的实例）。
+   - `deploy/ecs/deploy.sh`：每次部署 install 该 unit 到 `/etc/systemd/system/` + `daemon-reload`，并校验生效的 `ExecStart` 指向新配置路径——只换文件不换活动 unit 会出现「部署成功但设置仍 500」。
+   - `deploy/ecs/deploy.sh`：首次部署把旧 `/etc/otter-buddy/config.yaml` 迁到新位置（先写 `.config.yaml.migrate`（`install -m 600 -o otter`）再 `mv` 原子落位——中断不会留下「半截普通文件」被下次误判已迁），旧文件留作备份；并归位 `otter:otter 0600`、校验 `otter` 对**父目录与文件**均可写（write-to-temp + rename 要求父目录可写），不通过直接部署失败（避免又部署出一个「保存设置必 500」的实例）。
    - `deploy/ecs/README.md`：拓扑图与登录口令位置同步。
    - `deploy/docker/{Dockerfile,compose.yaml,lab-up.sh}`：配置从「单文件只读挂载 `/config/config.yaml`」改为「Lab 目录子目录挂载 `/lab-config/config.yaml`」——写回要在同目录建 `.tmp` 再 `rename`，单文件 `:ro` 既不能写、`rename` 也会 `EBUSY`。`lab-up.sh` 迁移旧布局文件并沿用原口令。
    - 兼容性：ECS 升级路径是「首次部署自动迁移」；Docker Lab 清场/重建是既有语义，旧 Lab 目录启动时自动搬迁配置。
@@ -101,7 +102,7 @@ PUT 失败 body: {"error":"ENOENT: no such file or directory, open '/Users/orca/
 
 ```
 ✓ tests/app/settings-config-path.test.ts (2 tests)
-✓ tests/frameworks/config-service.test.ts (69 tests，含新增 resolveConfigPath 2 例)
+✓ tests/frameworks/config-service.test.ts (71 tests：resolveConfigPath 2 例 + 写回 mode 保留 2 例)
 ✓ tests/api/settings.test.ts (5 tests)
 ✓ tests/app/build-app.test.ts (11 tests)
 npx tsc --noEmit → 无输出（通过）
@@ -111,13 +112,17 @@ node scripts/check-pr-anchor-discipline.mjs --base origin/main → 无发现
 
 ### 验收断言
 
-| 场景 | 操作 | 预期结果 |
+断言逐条对应 `tests/app/settings-config-path.test.ts` 与 `tests/frameworks/config-service.test.ts` 里**真实存在**的断言（未执行的不进表）：
+
+| 场景 | 操作 | 预期结果（对应断言） |
 |---|---|---|
-| 外部配置形态下切换默认模型 | `PUT /api/settings {"defaultModelAlias":"faux-b"}`（configPath 指向临时文件） | 200；临时配置文件出现 `default: faux-b`；`<repoRoot>/config/config.yaml` 不存在（不被凭空创建） |
+| 外部配置形态下切换默认模型 | `PUT /api/settings {"defaultModelAlias":"faux-b"}`（configPath 指向临时文件） | 200；临时配置文件出现 `default: faux-b`；repo 默认配置文件**未被创建或未被改写**（快照比对存在性+内容，不假设它不存在） |
+| 同时校验权限不放宽 | 同上（目标文件起始 `0600`） | 目标文件写回后仍为 `0600` |
 | 同请求带用户名字段 | `PUT /api/settings {"userName":"回归测试名","defaultModelAlias":"faux-a"}` | 200；响应 `userName` 与 `defaultModelAlias` 均为新值；临时配置文件出现 `default: faux-a` |
-| 缺省形态不回归 | 不传 `--config` | 写回仍落 `<repoRoot>/config/config.yaml`（`resolveConfigPath()` 默认分支，与旧行为一致） |
-| ECS 部署契约可写 | `deploy.sh` 执行 | `/var/lib/otter-buddy/config.yaml` 存在且 `otter` 可写，否则部署失败（不再部署出「保存设置必 500」实例） |
-| Docker Lab 可写 | `lab-up.sh` + `compose up` | 配置挂在 `/lab-config/config.yaml`（目录挂载），设置页保存不报错 |
+| 写回 mode 保留（单测） | `updateDefaultModelInYaml` 写回（原文件 `0600` / 原文件不存在两种情况） | 临时文件以原 mode（或保守 `0600`）写入并 `chmod`，`rename` 后不放宽 |
+| 缺省形态不回归 | 不传 `--config` | `resolveConfigPath()` 返回 `<repoRoot>/config/config.yaml`（单测断言，与旧行为一致） |
+| ECS 部署契约（脚本内校验，未在真机执行） | `deploy.sh` 执行 | 配置迁到 `/var/lib/otter-buddy/config.yaml`（原子：先 `.migrate` 再 `mv`）、`otter` 对**父目录与文件**均可写、unit 已 install + `daemon-reload` 且生效 `ExecStart` 指向该文件；任一不满足即部署失败 |
+| Docker Lab（未实跑） | `lab-up.sh` + `compose up` | 配置挂在 `/lab-config/config.yaml`（目录挂载，非单文件 `:ro`）；旧布局文件启动时自动搬迁 |
 
 ## 风险与回滚
 

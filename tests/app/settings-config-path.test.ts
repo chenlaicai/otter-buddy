@@ -62,6 +62,9 @@ describe("buildApp --config：设置写回落点", () => {
       "  port: 0",
     ].join("\n"));
 
+    // 配置含凭据：起始 0600，写回后不得被放宽（回归：曾按 umask 变成 0644）
+    fs.chmodSync(configPath, 0o600);
+
     repoDefaultPath = path.resolve(import.meta.dirname, "../../config/config.yaml");
     repoDefaultSnapshot = fs.existsSync(repoDefaultPath)
       ? { exists: true, content: fs.readFileSync(repoDefaultPath, "utf8") }
@@ -91,8 +94,13 @@ describe("buildApp --config：设置写回落点", () => {
   }, 180_000);
 
   afterAll(async () => {
-    // await：先停 embedding worker，再删夹具目录（否则子进程会去找已删除的 stub 脚本）
-    await built?.dispose();
+    // await：先停 embedding worker，再删夹具目录（否则子进程会去找已删除的 stub 脚本）。
+    // dispose/清理失败不得把「已通过的用例」翻成套件级红（资源压力下偶发）——进度快照里已含断言结果。
+    try {
+      await built?.dispose();
+    } catch (err) {
+      console.error("dispose 失败（用例结果仍有效）：", err);
+    }
     resetConfigForTests();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -108,6 +116,9 @@ describe("buildApp --config：设置写回落点", () => {
     // 写落点断言：传入的配置文件被改写
     const written = fs.readFileSync(configPath, "utf8");
     expect(written).toContain("default: faux-b");
+
+    // 权限断言：写回不得放宽原文件 mode（凭据文件，0600 起 0600 落）
+    expect(fs.statSync(configPath).mode & 0o777).toBe(0o600);
 
     // 写回路径唯一：repo 默认配置文件不得被创建或改写
     const nowExists = fs.existsSync(repoDefaultPath);

@@ -264,7 +264,16 @@ export function updateDefaultModelInYaml(
   // Why: write-to-temp + rename —— rename 在同文件系统下是原子的，
   // 避免 truncate+write 模式下进程崩溃导致配置文件损坏
   const tmpPath = configPath + ".tmp";
-  fs.writeFileSync(tmpPath, content, "utf8");
+  // Why：配置文件可能含凭据（API key / ownerPassword）。writeFileSync 新建临时文件走默认 mode
+  // （受 umask 影响，常见 0644），rename 后原 0600 就被放宽了。沿用原文件 mode，取不到时保守 0600。
+  let fileMode = 0o600;
+  try {
+    fileMode = fs.statSync(configPath).mode & 0o777;
+  } catch {
+    // 目标文件尚不存在：保留保守默认
+  }
+  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: fileMode });
+  fs.chmodSync(tmpPath, fileMode);
   fs.renameSync(tmpPath, configPath);
 
   if (logger) {
