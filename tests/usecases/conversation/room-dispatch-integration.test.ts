@@ -66,10 +66,15 @@ it("dispatches a real room chain through independent otter sessions and one room
   registerModelSource(modelPool, models);
   const configProvider = new SqliteOtterConfigProvider(db);
   let factory!: PiSessionFactory;
+  let crashAfterRoomAccept = false;
   const progressCalls: Array<{ input: unknown; error?: string }> = [];
   const sendEntry = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, {
     logger,
-    acceptRoomYield: fence => factory.acceptRoomYield(fence),
+    acceptRoomYield: async fence => {
+      const receipt = await factory.acceptRoomYield(fence);
+      if (crashAfterRoomAccept) throw new Error("injected crash after Pi accept");
+      return receipt;
+    },
     recordRoomProgress: async input => {
       try {
         await factory.recordRoomProgress(input);
@@ -157,10 +162,14 @@ it("dispatches a real room chain through independent otter sessions and one room
     const interruptedSpeak = await sendEntry.createSpeakEntry({
       conversationId: "conv", invokeId: interrupted.invoke.id, otterId: "big", body: "重启后继续原核验",
     });
-    await sendEntry.createYieldEntry({
+    crashAfterRoomAccept = true;
+    await expect(sendEntry.createYieldEntry({
       conversationId: "conv", invokeId: interrupted.invoke.id, otterId: "big",
       speakEntryId: interruptedSpeak.entry.id, yieldTargets: ["small"],
-    });
+    })).rejects.toThrow("injected crash after Pi accept");
+    crashAfterRoomAccept = false;
+    expect(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE invoke_id = ? AND entry_type = 'yield'")
+      .get(interrupted.invoke.id)).toEqual({ n: 0 });
     await factory.close();
 
     smallProvider.setResponses([
@@ -189,17 +198,23 @@ it("dispatches a real room chain through independent otter sessions and one room
       selfYieldEntryRepo: repos.entry, isRunning: (id, conversationId) => factory.isRunning(id, conversationId),
       followUp: (id, text, options) => factory.followUp(id, text, { ...options, delegated: true as const }),
     });
+    const rejectedRecovery = await factory.recoverRoomAssignments(input => recoveredEngine.executeChain({
+      ...input, invokeFn: async () => { throw new Error("injected recovery invoke failure"); },
+    }));
+    expect(rejectedRecovery).toEqual({ found: 1, dispatched: 0, failed: 1 });
     const recovery = await factory.recoverRoomAssignments(input => recoveredEngine.executeChain({
       ...input, invokeFn: params => recoveredInvoker.invokeConversation(params),
     }));
-    expect(recovery).toEqual({ found: 1, dispatched: 1 });
-    const failedRecovery = db.prepare("SELECT otter_id, status, metadata FROM invokes WHERE status != 'completed'").all();
+    expect(recovery).toEqual({ found: 1, dispatched: 1, failed: 0 });
+    const failedRecovery = db.prepare("SELECT otter_id, status, metadata FROM invokes WHERE status != 'completed' AND id != ?")
+      .all(interrupted.invoke.id);
     const recoveryEnds = db.prepare("SELECT body FROM entries WHERE entry_type = 'invoke_end' ORDER BY sequence_num DESC LIMIT 2").all();
     expect(failedRecovery, JSON.stringify(recoveryEnds)).toEqual([]);
     const recoveredSpeaks = (await repos.entry.getEntries("conv", { entryType: "speak" }))
       .sort((a, b) => a.sequenceNum - b.sequenceNum).map(entry => entry.body);
     expect(recoveredSpeaks.slice(-2)).toEqual(["重启后完成原核验，回交大獭", "原任务已恢复并收尾"]);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM invokes WHERE status != 'completed'").get()).toEqual({ n: 0 });
+    // The injected crash intentionally leaves the source invocation unfinished; recovery must not fake its completion.
+    expect(db.prepare("SELECT id FROM invokes WHERE status != 'completed'").all()).toEqual([{ id: interrupted.invoke.id }]);
   } finally {
     await factory.close();
     db.close();

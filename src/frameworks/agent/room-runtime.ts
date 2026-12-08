@@ -263,8 +263,6 @@ function recoverableState(state: {
   attempt?: unknown;
   result?: unknown;
   hold?: unknown;
-  personWait?: { reply?: unknown };
 } | null | undefined): boolean {
-  if (!state?.accepted || state.attempt || state.result || state.hold) return false;
-  return !state.personWait || Boolean(state.personWait.reply);
+  return Boolean(state?.accepted && !state.attempt && !state.result && !state.hold);
 }

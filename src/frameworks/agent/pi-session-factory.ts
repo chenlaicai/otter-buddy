@@ -538,10 +538,13 @@ export class PiSessionFactory implements AgentGateway {
     initialTargets: string[];
     triggerMessageId: string;
     initialYieldEntryId: string;
+    initialRoomAssignmentKey: string;
+    failOnInvokeError: true;
     triggerSenderType: 'otter';
-  }) => Promise<unknown>): Promise<{ found: number; dispatched: number }> {
+  }) => Promise<unknown>): Promise<{ found: number; dispatched: number; failed: number }> {
     const assignments = await this.roomRuntime.recoverableAssignments();
     let dispatched = 0;
+    let failed = 0;
     for (const assignment of assignments) {
       const { conversationId, assigneeOtterId, fromOtterId, yieldEntryId, key, instruction } = assignment;
       if (!assigneeOtterId || !fromOtterId || !yieldEntryId || this.#roomRecoveryInFlight.has(key)) continue;
@@ -554,10 +557,12 @@ export class PiSessionFactory implements AgentGateway {
         await dispatch({
           conversationId, userMessageContent: instruction, senderId: fromOtterId,
           initialTargets: [assigneeOtterId], triggerMessageId: yieldEntryId,
-          initialYieldEntryId: yieldEntryId, triggerSenderType: 'otter',
+          initialYieldEntryId: yieldEntryId, initialRoomAssignmentKey: key,
+          failOnInvokeError: true, triggerSenderType: 'otter',
         });
         dispatched++;
       } catch (error) {
+        failed++;
         this.logger.warn('Room assignment cold recovery failed; durable assignment retained', {
           conversationId, key, error: error instanceof Error ? error.message : String(error),
         });
@@ -565,7 +570,7 @@ export class PiSessionFactory implements AgentGateway {
         this.#roomRecoveryInFlight.delete(key);
       }
     }
-    return { found: assignments.length, dispatched };
+    return { found: assignments.length, dispatched, failed };
   }
 
   async close(): Promise<void> {

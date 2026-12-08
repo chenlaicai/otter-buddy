@@ -46,6 +46,8 @@ export interface InvokeConversationParams {
   assignmentRole?: "reviewer";
   onYieldCommitted?: PublishCommittedYield;
   yieldEntryId?: string;
+  /** 冷开从 Pi 权威记录带出的派工键；仅在业务 yield 尚未投影时使用。 */
+  roomAssignmentKey?: string;
   requiredExecutionMachineIds?: string[];
 }
 

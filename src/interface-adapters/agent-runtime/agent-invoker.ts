@@ -544,9 +544,14 @@ export class AgentInvoker implements AgentTurnPort {
     const roomRoute = externalProfile ? undefined : this.agentInvoke.getExecutionRoute?.(conversationId);
     const sourceYield = roomRoute && params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
     const roomReceipts = sourceYield?.metadata?.roomAssignments;
+    // Why: Pi accept can commit before the application yield projection. Only that
+    // cold-recovery gap may use the key carried from Pi; an existing projection must agree.
     const assignedRoomKey = roomRoute && params.yieldEntryId
-      ? committedRoomAssignmentKey(roomReceipts, otterId)
+      ? sourceYield ? committedRoomAssignmentKey(roomReceipts, otterId) : params.roomAssignmentKey
       : undefined;
+    if (roomRoute && params.roomAssignmentKey && params.roomAssignmentKey !== assignedRoomKey) {
+      throw new DomainError('房间派工恢复键与业务投影 receipt 不一致，拒绝执行。', 'validation');
+    }
     if (roomRoute && params.yieldEntryId && !assignedRoomKey) {
       throw new DomainError('房间派工缺少已提交的 assignment receipt，拒绝走未入账执行。', 'validation');
     }
