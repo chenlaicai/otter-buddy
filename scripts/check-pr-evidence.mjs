@@ -87,9 +87,16 @@ export function checkEvidenceLayering(prBody) {
     return ["「## 证据分层声明」段为空或仅占位——写明两层证据或层内显式「无」"];
   }
   const errors = [];
-  const layerHasContent = (label) => section.split("\n").filter((line) => label.test(line)).some((line) => {
+  const lines = section.split("\n");
+  const layerHasContent = (label) => lines.some((line, index) => {
+    if (!label.test(line)) return false;
     const separatorIndex = line.search(/[：:]/);
-    return separatorIndex >= 0 && hasSubstance(line.slice(separatorIndex + 1));
+    if (separatorIndex >= 0 && hasSubstance(line.slice(separatorIndex + 1))) return true;
+    const continuation = [];
+    for (let i = index + 1; i < lines.length && !/机器锚点|agent\s*陈述|^##\s/.test(lines[i]); i += 1) {
+      continuation.push(lines[i]);
+    }
+    return hasSubstance(continuation.join("\n"));
   });
   const hasAnchorLabel = section.includes("机器锚点");
   const hasStatementLabel = /agent\s*陈述|未复验/.test(section);

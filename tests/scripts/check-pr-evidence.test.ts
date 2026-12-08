@@ -4,7 +4,7 @@
  * 覆盖检视獭-mech 审视 （模板原文/TBD/Summary 关键词假绿）与 
  * （豁免双向错分：运行时 prompt 漏放、README.ts 误放、中文路径 quoting 误伤）的实测用例，
  * 及 good/bad/no-body 主路径与 回归（非文档「纯文档豁免」话术绕过、合法回滚句误杀）。
- * 27 个测试用例（27 tests）由 vitest run（npm test）执行，CI test step 即机器锚点。
+ * 28 个测试用例（28 tests）由 vitest run（npm test）执行，CI test step 即机器锚点。
  */
 import { describe, it, expect } from "vitest";
 import * as fs from "node:fs";
@@ -118,6 +118,11 @@ describe("证据分层两层判定（S3：Summary 关键词假绿回归）", () 
       .replace("PR 编号 / commit sha / `file:line` / CI run 链接 / 命令输出", "CI run #123")
       .replace("无机器锚点支撑的断言，标注 [未复验]", "手动界面未复验");
     expect(checkEvidenceLayering(filled)).toEqual([]);
+  });
+
+  it("字段名单独成行、证据写后续列表也通过", () => {
+    const body = "## 证据分层声明\n**机器锚点（可复验）**\n- CI run #123\n\n**agent 陈述（显式标未复验）**\n- 手动界面未复验\n## Rollback\nrevert\n";
+    expect(checkEvidenceLayering(body)).toEqual([]);
   });
 
   it("只有栏目名或跨段指引不算两层已填", () => {

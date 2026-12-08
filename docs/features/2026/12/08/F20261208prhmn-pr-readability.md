@@ -99,7 +99,7 @@ capability_test: "n/a: 变更针对 PR 写作与人工审视语义，无对应�
 - **异体锚点重放（人工语义判读）**：GLM-5.3 与 Codex 两轮独立重放，原 8 条锚点最终均为 8/8 YES（D5/D1/D3/B5/C1/D2/A3/B1）。首轮 D3/C1 的 NO 通过补「重要取舍不省、交付前通读实际产出」关闭，没有替换失败锚点。
 - **真实样本判读（人工语义判读）**：真实难读 PR 的私有简称与审查流水账被 B11 判为严重不通过；同模型清晰对照 PR 判为 PASS。
 - **三路 Codex 仓内审查**：核心提示词、Skills、交付模板共 30 项发现；本特性收口的 17 项经原审查者逐条 delta 均为 RESOLVED。审查中暴露的派工缺标题/head SHA、决策史位置、approve 首轮口径、intent 豁免、证据空栏与误拦等均已修正。其余 13 项独立问题及后续批次见对话产物《三路 Codex 语言审查：30 项发现分诊与后续批次》。
-- **证据检查正反例**：原样模板与空栏会被拒绝；保留模板说明但填入真实证据会通过。检查器改为扫描所有字段行，避免把说明行误当字段；`check-pr-evidence` 27/27 通过。
+- **证据检查正反例**：原样模板与空栏会被拒绝；保留模板说明但填入真实证据会通过；字段名单独成行、证据写后续列表也通过。检查器扫描所有字段行并兼容同行/后续列表，避免说明行误当字段或真实填写被误拦；`check-pr-evidence` 28/28 通过，且用本 PR 正文复跑 CI 同款命令通过。
 - **最终构建**：`npm run build` 通过，包含 connector 与 app 打包；日志见对话工作区 `reports/F20261208prhmn-final-build.log`。
 - **结构 lint**：`lint:skills` 通过（仅存量互指/篇幅警告）、`lint:docs` 通过、`lint:intent` 通过（本期文档 intent/verify_by 均在场）、`lint:prompt-size` 通过（0 超预算；SYSTEM 23967B、BIG_OTTER 16252B，均低于基线）、`git diff --check` 通过。
 - **最终全量测试**：`npm test` = 567 个文件全通过，7356 passed / 1 skipped，日志见对话工作区 `reports/F20261208prhmn-final-test.log`。
