@@ -56,7 +56,7 @@ const TEMPLATE_PROSE_MARKERS = [
   "user-visible or system-level impact",
   "验证证据逐项标注分层",
   "pr 编号 / commit sha / `file:line` / ci run 链接 / 命令输出",
-  "无机器锚点支撑的断言",
+  "无机器锚点支撑的断言，标注 [未复验]",
 ];
 
 /** 段内是否有实质内容（排除空白、占位词、模板原句残留、单字符占位行） */
