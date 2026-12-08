@@ -73,13 +73,17 @@ it.each(["before-accept", "after-accept", "before-claim", "after-claim", "after-
       expect(faux.state.callCount).toBe(0);
       return;
     }
+    if (attempt) {
+      expect(await owner.readAttempt(assignment.key, ctx)).toMatchObject({ ...attempt, hold: "needs_review" });
+      await expect(owner.claim(assignment.assignee, assignment.key, ctx, () => true)).rejects.toThrow("held");
+      expect(faux.state.callCount).toBe(0);
+      return;
+    }
     const claim = await owner.claim(assignment.assignee, assignment.key, ctx, () => true);
     expect(await owner.claim(assignment.assignee, assignment.key, ctx, () => true)).toEqual(claim);
-    if (!attempt) {
-      const executionOwner = owner;
-      await vi.waitFor(async () => expect(await executionOwner.submissionStatus(claim.submissionId, ctx)).toBe("done"));
-    } else expect(claim).toEqual(attempt);
-    expect(faux.state.callCount).toBe(attempt ? 0 : 1);
+    const executionOwner = owner;
+    await vi.waitFor(async () => expect(await executionOwner.submissionStatus(claim.submissionId, ctx)).toBe("done"));
+    expect(faux.state.callCount).toBe(1);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exited;

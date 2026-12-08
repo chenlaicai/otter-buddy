@@ -88,7 +88,9 @@ it("takes ownership after SIGKILL and prevents replay of the interrupted tool wh
       model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions: [],
     }, ctx);
     faux.setResponses([fauxAssistantMessage("fresh result")]);
-    const oldAttempt = await owner.claim(assignee, "killed", ctx);
+    await expect(owner.claim(assignee, "killed", ctx)).rejects.toThrow("held");
+    const oldAttempt = (await owner.readAttempt("killed", ctx))!;
+    expect(oldAttempt.hold).toBe("needs_review");
     await owner.accept({ key: "fresh", from, assignee: newTarget, instruction: "fresh fixture" }, ctx);
     const freshAttempt = await owner.claim(newTarget, "fresh", ctx);
     const executingOwner = owner;

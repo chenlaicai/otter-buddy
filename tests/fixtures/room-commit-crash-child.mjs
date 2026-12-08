@@ -2,8 +2,8 @@
 import { writeFileSync } from "node:fs";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
-import { Harness, createRegistry, defineExtension } from "@earendil-works/pi-durable";
+import { fauxAssistantMessage, fauxToolCall, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { Harness, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { acquireInstanceLock } from "../../dist/src/bootstrap/instance-lock.js";
 import { acceptRoomAssignment, claimRoomAssignment, markRoomRevoked, RoomWorkflowTask } from "../../dist/src/frameworks/agent/room-task-commit.js";
@@ -15,10 +15,12 @@ const models = createModels();
 models.setProvider(faux.provider);
 const registry = createRegistry();
 registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
+const extension = defineExtension({ name: "boundary-tool", tools: [defineTool({ name: "hold", description: "Park the synthetic Run", parameters: { type: "object" }, execute: async () => new Promise(() => {}) })] });
+registry.install(extension);
 const harness = await Harness.open(await openNodeSqliteStorage(file), { models, registry }, ctx);
 const root = await harness.root(ctx);
 const model = { provider: faux.getModel().provider, modelId: faux.getModel().id };
-const actor = () => harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model, extensions: [] } }, ctx);
+const actor = () => harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model, extensions: boundary === "after-claim" ? [extension] : [] } }, ctx);
 const source = await actor();
 const target = await actor();
 const assignment = { key: "same-dispatch", from: source.id, assignee: target.id, instruction: "synthetic" };
@@ -33,6 +35,7 @@ const accepted = await harness.commit(async tx => {
   return result;
 }, ctx);
 if (boundary === "after-accept") await paused({ accepted });
+if (boundary === "after-claim") faux.setResponses([fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" })]);
 if (boundary === "after-revoke") faux.setResponses([fauxAssistantMessage("old answer must not report")]);
 const attempt = await harness.commit(async tx => {
   const claim = await claimRoomAssignment(tx, target, assignment.key);

@@ -1,11 +1,11 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { Harness, type ConversationId, type Cursor, type HarnessOptions, type SubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
+import { Harness, type ConversationId, type Cursor, type HarnessOptions, type SubmissionRecord } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
+import { markColdTask, readColdInventory, type ColdMark } from "./room-cold-open";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -14,23 +14,9 @@ type OpenOptions = {
   registeredFile: string;
   acquireLocalLock(file: string): Promise<Lock>;
   harness: Pick<HarnessOptions, "models" | "registry">;
+  /** Synthetic crash fixture observes a completed mark; receives no execution capability. */
+  afterColdMark?(mark: ColdMark): Promise<void>;
 };
-
-async function inventoryUnknown(file: string, { models, registry }: OpenOptions["harness"], context: Context): Promise<TaskId[]> {
-  const storage = await openExistingDurableStorageReadOnly(file);
-  const reader = await Harness.open(storage, { models, registry, readOnly: true }, context).catch(async error => {
-    await storage.close(BACKGROUND_CONTEXT);
-    throw error;
-  });
-  try {
-    // Only this pilot's effect-free parked workflow is eligible to survive cold open.
-    return (await reader.inspect(context)).tasks.flatMap(({ record }) =>
-      record.kind === RoomWorkflowTask.definition.name && record.version === RoomWorkflowTask.definition.version ? [] : [record.id],
-    );
-  } finally {
-    await reader.close(BACKGROUND_CONTEXT);
-  }
-}
 
 /** Sole local execution capability for the synthetic room. Never exports SDK handles. */
 export class RoomPilotOwner {
@@ -54,14 +40,20 @@ export class RoomPilotOwner {
         if (error.code !== "ENOENT") throw error;
       });
       if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Room store must be a regular, unaliased file");
-      const unknown = stat ? await inventoryUnknown(file, options.harness, context) : [];
+      const unknown = stat ? await readColdInventory(file, options.harness, context) : [];
       const { models, registry } = options.harness;
       const storage = await openNodeSqliteStorage(file);
       writable = await Harness.open(storage, { models, registry, readOnly: false }, context).catch(async error => {
         await storage.close(BACKGROUND_CONTEXT);
         throw error;
       });
-      for (const id of unknown) await writable.abortTask(id, context);
+      for (const finding of unknown) {
+        const mark = await markColdTask(writable, finding, context);
+        await options.afterColdMark?.(mark);
+      }
+      if ((await writable.inspect(context)).scheduling !== "paused") {
+        throw new Error("Room scheduler started before cold-open verification finished");
+      }
       return new RoomPilotOwner(writable, lock);
     } catch (error) {
       // If closing fails, retain the lock. A second writer is more dangerous than refusing the room.
@@ -92,6 +84,13 @@ export class RoomPilotOwner {
 
   readAssignment(key: string, context: Context) {
     return this.#run(() => this.#harness.snapshot(RoomWorkflows, key, context).then(state => state?.accepted ?? null));
+  }
+
+  readAttempt(key: string, context: Context) {
+    return this.#run(async () => {
+      const state = await this.#harness.snapshot(RoomWorkflows, key, context);
+      return state?.attempt ? { ...state.attempt, hold: state.hold } : undefined;
+    });
   }
 
   claim(assignee: RoomAssignment["assignee"], key: string, context: Context, current?: PermissionCheck) {
