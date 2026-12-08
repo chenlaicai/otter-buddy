@@ -12,7 +12,7 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
-type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult };
+type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked" };
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
 export type PermissionCheck = () => boolean;
 
@@ -67,6 +67,7 @@ export async function claimRoomAssignment(tx: Tx, target: Conversation, key: str
   const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
   const requestId = `otter.formal:${key}`;
+  if (state.hold) throw new Error("Assignment is held; no submission may be admitted");
   if (state.attempt) {
     assertCurrent(current);
     const submission = await tx.submission(state.attempt.submissionId);
@@ -124,16 +125,19 @@ async function settledAnswer(tx: Tx, actor: ConversationId, attempt: FormalAttem
 export async function settleRoomAssignment(tx: Tx, anchor: ConversationId, key: string, current: PermissionCheck): Promise<RoomResult | undefined> {
   const state = await tx.doc(RoomWorkflows, key, null);
   if (state.result) return { ...state.result };
-  if (!state.accepted || !state.attempt) return;
+  if (state.hold || !state.accepted || !state.attempt) return;
   const actor = state.accepted.assignee;
   const answer = await settledAnswer(tx, actor, state.attempt);
   if (!answer) return;
   const slot = await tx.doc(RoomFormalSlot, actor);
   if (slot.key !== key) throw new Error("Settled submission has no matching formal slot");
-  if (!await hasNaturalAnswer(tx, actor, answer)) return;
-  const text = await savedAnswerText(tx, actor, answer);
-  if (!text?.trim()) return;
+  const text = await hasNaturalAnswer(tx, actor, answer) ? await savedAnswerText(tx, actor, answer) : undefined;
   assertCurrent(current);
+  if (!text?.trim()) {
+    state.hold = "needs_review";
+    await tx.appendEntry(anchor, { kind: "otter.result-held", data: { key, reason: "natural_answer_unproven", answer } });
+    return;
+  }
   const entry = await tx.appendEntry(anchor, { kind: "otter.result", data: { key, answer, text } });
   const result = { key, answer, entryId: entry.id, text, projected: false };
   state.result = result;
@@ -145,4 +149,15 @@ export async function confirmRoomResult(tx: Tx, key: string, id: EntryId): Promi
   const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.result || state.result.entryId !== id) throw new Error("Projection receipt is not for the committed room result");
   state.result.projected = true;
+}
+
+export async function markRoomRevoked(tx: Tx, anchor: ConversationId, key: string, current: PermissionCheck): Promise<FormalAttempt | null> {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.accepted || state.result || state.hold === "needs_review") throw new Error("Assignment cannot be revoked in this state");
+  assertCurrent(current);
+  if (!state.hold) {
+    state.hold = "revoked";
+    await tx.appendEntry(anchor, { kind: "otter.assignment-revoked", data: { key } });
+  }
+  return state.attempt && { ...state.attempt };
 }

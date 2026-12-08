@@ -47,7 +47,7 @@ it("restores a completed answer after SIGKILL and confirms one business report d
       if (child.exitCode !== null) throw new Error(stderr);
       await access(marker);
     }, { timeout: 5000 });
-    const { from, assignee } = JSON.parse(await readFile(marker, "utf8")) as { from: ConversationId; assignee: ConversationId };
+    const { from, assignee, key } = JSON.parse(await readFile(marker, "utf8")) as { from: ConversationId; assignee: ConversationId; key: string };
     expect(child.kill("SIGKILL")).toBe(true);
     expect((await exited)[1]).toBe("SIGKILL");
     const { models, registry, faux, replay } = restartRegistry();
@@ -60,8 +60,10 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     const project = repo.projectRoomResult.bind(repo);
     await recoverRoomResultPage(registration, project, ctx);
     expect(reports()).toEqual([]);
+    expect(await owner.retirementBlocker(key, ctx)).toBe("workflow_unsettled");
     active = true;
     await expect(recoverRoomResultPage(registration, async (entry, current) => {
+      expect(await owner?.retirementBlocker(key, ctx)).toBe("result_unprojected");
       await project(entry, current);
       throw new Error("lost projection receipt");
     }, ctx)).rejects.toThrow("lost projection receipt");
@@ -70,6 +72,7 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     expect(reports()).toEqual([{ body: "persisted final answer" }]);
     expect(faux.state.callCount).toBe(0);
     expect(replay).not.toHaveBeenCalled();
+    expect(await owner.retirementBlocker(key, ctx)).toBe("receiver_unverified");
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exited;

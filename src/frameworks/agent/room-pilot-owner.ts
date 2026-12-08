@@ -1,11 +1,11 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { Harness, type Cursor, type HarnessOptions, type SubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
+import { Harness, type ConversationId, type Cursor, type HarnessOptions, type SubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, claimRoomAssignment, confirmRoomResult, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -102,6 +102,26 @@ export class RoomPilotOwner {
     });
   }
 
+  authorizeFormalTool(actor: ConversationId, current: PermissionCheck, context: Context) {
+    return this.#run(() => this.#harness.commit(async tx => {
+      const key = (await tx.doc(RoomFormalSlot, actor)).key;
+      if (!key) return false;
+      const state = await tx.doc(RoomWorkflows, key, null);
+      if (state.accepted?.assignee !== actor || !state.attempt || state.hold || state.result) return false;
+      const attempt = await tx.submission(state.attempt.submissionId);
+      return attempt?.status === "placed" && attempt.conversationId === actor && current();
+    }, context));
+  }
+
+  revoke(key: string, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      const attempt = await this.#harness.commit(tx => markRoomRevoked(tx, root.id, key, current), context);
+      // A crash after the irrevocable business fence leaves the formal task revoked; never re-admit it.
+      return attempt ? this.#harness.abortSubmission(attempt.submissionId, context) : "unclaimed";
+    });
+  }
+
   settle(key: string, current: PermissionCheck, context: Context) {
     return this.#run(async () => {
       const root = await this.#harness.root(context);
@@ -111,6 +131,19 @@ export class RoomPilotOwner {
 
   confirm(result: RoomResult, context: Context) {
     return this.#run(() => this.#harness.commit(tx => confirmRoomResult(tx, result.key, result.entryId), context));
+  }
+
+  /** A negative-only preflight: no directory removal or conversion capability is exposed. */
+  retirementBlocker(key: string, context: Context) {
+    return this.#run(async () => {
+      const state = await this.#harness.snapshot(RoomWorkflows, key, context);
+      if (!state?.accepted) return "task_unverified";
+      if (state.hold) return state.hold;
+      if (!state.result) return "workflow_unsettled";
+      if (!state.result.projected) return "result_unprojected";
+      // A visible report is not proof the receiving invoke and cursor have durably closed.
+      return "receiver_unverified";
+    });
   }
 
   workflowPage(context: Context, cursor?: Cursor) {
