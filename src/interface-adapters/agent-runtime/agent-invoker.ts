@@ -29,6 +29,16 @@ import { runWithTrace, getTraceContext, newTraceId } from "@usecases/ports/trace
 /** invoke 创建时的确定性 metadata（traceId + source）。
  *  只取 trace scope 内的稳定字段（不携业务对象）——与 PinoLogger 的 traceLogFields 同源。
  *  工作账本归属链：work_item_traces.trace_id ← invokes.metadata.traceId（JSON_EXTRACT 派生）。 */
+function committedRoomAssignmentKey(receipts: unknown, otterId: string): string | undefined {
+  if (!Array.isArray(receipts)) return undefined;
+  for (const receipt of receipts) {
+    if (typeof receipt !== 'object' || receipt === null) continue;
+    const candidate = receipt as { target?: unknown; key?: unknown };
+    if (candidate.target === otterId && typeof candidate.key === 'string') return candidate.key;
+  }
+  return undefined;
+}
+
 function buildInvokeCreationMetadata(assignmentRole?: "reviewer"): Record<string, unknown> | null {
   const trace = getTraceContext();
   if (trace.traceId === undefined && trace.source === undefined && !assignmentRole) return null;
@@ -171,6 +181,7 @@ import type { InvokeRepository } from "@usecases/conversation/invoke-repository"
 import type { AgentTurnPort, AgentTurnResult, InvokeConversationParams } from "@usecases/ports/agent-turn-port";
 import type { AgentDispatchService } from "@usecases/conversation/agent-dispatch-service";
 import { externalTokenBudgetExceeded, shanghaiDayRange } from "@usecases/conversation/external-token-budget";
+import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
 
 export interface ExternalTokenBudgetConfig {
   dailyTokenBudgetPerConversation: number;
@@ -530,6 +541,15 @@ export class AgentInvoker implements AgentTurnPort {
 
     this.logger.debug('Creating invoke (timeline model)', { otterId, conversationId });
     const otter = invokedOtter;
+    const roomRoute = externalProfile ? undefined : this.agentInvoke.getExecutionRoute?.(conversationId);
+    const sourceYield = roomRoute && params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
+    const roomReceipts = sourceYield?.metadata?.roomAssignments;
+    const assignedRoomKey = roomRoute && params.yieldEntryId
+      ? committedRoomAssignmentKey(roomReceipts, otterId)
+      : undefined;
+    if (roomRoute && params.yieldEntryId && !assignedRoomKey) {
+      throw new DomainError('房间派工缺少已提交的 assignment receipt，拒绝走未入账执行。', 'validation');
+    }
 
     // 彻底切换：不再创建 streaming 主 message（messages 表停写 UI 消息）。
     // invoke 开始 = createInvoke + invoke_start entry + invoke.start SSE（唯一路径，失败硬抛）
@@ -544,6 +564,8 @@ export class AgentInvoker implements AgentTurnPort {
         ...(params.yieldEntryId && { yieldEntryId: params.yieldEntryId }),
         ...(externalProfile ? { externalProfile } : {}),
         ...(params.requiredExecutionMachineIds?.length ? { requiredExecutionMachineIds: params.requiredExecutionMachineIds } : {}),
+        ...(roomRoute ? { executionMode: ROOM_EXECUTION_MODE, roomEpoch: roomRoute.epoch } : {}),
+        ...(assignedRoomKey ? { roomAssignmentKey: assignedRoomKey } : {}),
       },
     });
     const currentInvokeId = invoke.id;
@@ -563,7 +585,7 @@ export class AgentInvoker implements AgentTurnPort {
 
       // 创建 AttemptDriver 和 TurnCallbacks
       const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds,
-        onYieldCommitted: publish && ((entryId) => publish(entryId, currentInvokeId)),
+        onYieldCommitted: publish && ((entryId) => publish(entryId, currentInvokeId)), roomAssignmentKey: assignedRoomKey,
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
@@ -654,7 +676,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; onYieldCommitted?: YieldCommitted },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -676,6 +698,7 @@ export class AgentInvoker implements AgentTurnPort {
           requiredExecutionMachineIds: opts.requiredExecutionMachineIds,
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
+          roomAssignmentKey: opts.roomAssignmentKey,
           isHostAborted: () => this.userAbortedMessages.has(input.invokeId),
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,
@@ -1081,7 +1104,7 @@ export class AgentInvoker implements AgentTurnPort {
     const ctx: DynamicContext = {};
 
     // 首轮判定。entries 门面缺失（mock/旧装配）或读取失败 → 保守视为首轮（宁重复不丢失）
-    const isFirstTurn = await this.probeFirstTurn(otterId);
+    const isFirstTurn = await this.probeFirstTurn(otterId, conversationId);
 
     try {
       let session = await this.manageSession.getActiveSession(otterId);
@@ -1267,7 +1290,7 @@ export class AgentInvoker implements AgentTurnPort {
         this.resolveHandoffLineage(otterId),
         this.collectInventoryText(conversationId, otterId, workspacePath),
         this.buildSynthesisPrefetch(conversationId, otterId),
-        this.collectJsonlSlice(otterId),
+        this.collectJsonlSlice(otterId, conversationId),
         this.queryOtter.getById(otterId),
         // 机械供料 handoff_open_matters——本对话未闭环 matters 清单。
         // 确定性字段不进叙事合成（matter 表活在 session 之外，獭生封存 ≠ 事情失传）。
@@ -1321,7 +1344,7 @@ export class AgentInvoker implements AgentTurnPort {
       // 附在保留段末尾（叙事/机械两种档案形态都在此处渲染保留段；谱系节在机械档案中
       // 不存在、叙事档案里由 LLM 生成且 gen 代数推导对行数敏感，均不适合承载）。
       // 必须在 restartSession 之前收集——此后 agent_sessions 账本已翻到新世。
-      const recencyWindow = recencyBase ? await this.appendSessionFileAnchor(otterId, recencyBase) : recencyBase;
+      const recencyWindow = recencyBase ? await this.appendSessionFileAnchor(otterId, recencyBase, conversationId) : recencyBase;
       const fileTrail = workspacePath
         ? this.engine!.renderFileTrail({ modified: [], readOnly: [], workspaceFiles: this.engine!.scanWorkspaceFiles(workspacePath) })
         : '';
@@ -1605,9 +1628,9 @@ export class AgentInvoker implements AgentTurnPort {
    *  排查被引向完全相反方向。现拆成显式分支对齐。
    *  entries 读取门面缺失（mock/旧装配）归入 jsonl-read-fail；切片异常亦同。 */
   // 原料不可得时的降级 reason 上抛结构（含 compactionOnly 判定标记，供 hasMaterial 分支细分归因）
-  private async collectJsonlSlice(otterId: string): Promise<{ slice: EngineJsonlSlice | undefined; degradeReason: HandoffDegradeReason | undefined; compactionOnly: boolean }> {
+  private async collectJsonlSlice(otterId: string, conversationId: string): Promise<{ slice: EngineJsonlSlice | undefined; degradeReason: HandoffDegradeReason | undefined; compactionOnly: boolean }> {
     try {
-      const entries = await this.agentInvoke.readCurrentSessionEntries?.(otterId);
+      const entries = await this.agentInvoke.readCurrentSessionEntries?.(otterId, conversationId);
       if (!entries) {
         // 读失败 / 门面缺失——不是真空 session（真空是 [] 有结构），归入 jsonl-read-fail
         return { slice: undefined, degradeReason: 'jsonl-read-fail', compactionOnly: false };
@@ -1636,9 +1659,9 @@ export class AgentInvoker implements AgentTurnPort {
   /** 保留段末尾附旧世 session 文件路径锚（截断标记「原文见前世
    *  session jsonl」的落点，新世獭 read/bash 可直接定位）。门面缺失/读取失败降级
    *  无锚，不阻塞交接。 */
-  private async appendSessionFileAnchor(otterId: string, recencyWindow: string): Promise<string> {
+  private async appendSessionFileAnchor(otterId: string, recencyWindow: string, conversationId: string): Promise<string> {
     try {
-      const sessionFile = await this.agentInvoke.getCurrentSessionFile?.(otterId);
+      const sessionFile = await this.agentInvoke.getCurrentSessionFile?.(otterId, conversationId);
       return sessionFile ? `${recencyWindow}\n（前世 session 文件：${sessionFile}）` : recencyWindow;
     } catch (err) {
       this.logger.warn('[handoff] old session file anchor failed, continuing without', {
@@ -2041,9 +2064,9 @@ export class AgentInvoker implements AgentTurnPort {
 
   /** 换世首轮判定探针（抽离独立方法守 buildDynamicContext 复杂度门禁）。
    *  门面缺失（mock/旧装配）或读取失败 → 保守视为首轮（宁重复不丢失前情） */
-  private async probeFirstTurn(otterId: string): Promise<boolean> {
+  private async probeFirstTurn(otterId: string, conversationId: string): Promise<boolean> {
     try {
-      const entries = await this.agentInvoke.readCurrentSessionEntries?.(otterId);
+      const entries = await this.agentInvoke.readCurrentSessionEntries?.(otterId, conversationId);
       return entries ? shouldInjectSessionPreamble(entries) : true;
     } catch (preambleErr) {
       this.logger.warn('Session preamble probe failed, injecting conservatively', {

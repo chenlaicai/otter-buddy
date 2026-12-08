@@ -1,0 +1,82 @@
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { Harness, LiveDoc, defineDocFamily, type HarnessOptions, type TaskId } from "@earendil-works/pi-durable";
+import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
+import { RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask } from "./room-task-commit";
+
+type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
+type Inventory = Awaited<ReturnType<OpenHarness["inspect"]>>;
+type Record = Inventory["tasks"][number]["record"];
+type Finding = { taskId: TaskId; classification: "owned_effect_unknown" | "ownership_unknown"; key: string | null };
+export type ColdMark = Finding & { sdkMark: "marked" | "terminal"; cleanup: "unconfirmed" };
+
+const Marks = defineDocFamily<{ classification: Finding["classification"] | null; key: string | null; sdkMark: ColdMark["sdkMark"] | null }, null>({
+  kind: "otter.cold-open-mark", scope: "session", family: true, version: 1,
+  initial: () => ({ classification: null, key: null, sdkMark: null }), checkpointWhen: () => true,
+});
+
+async function boundWorkflow(reader: OpenHarness, record: Record, inventory: Inventory, chain: ReadonlyMap<TaskId, Record>, context: Context) {
+  const key = (await reader.snapshot(RoomFormalSlot, record.conversationId, context))?.key;
+  if (!key) return null;
+  const workflow = await reader.snapshot(RoomWorkflows, key, context);
+  if (workflow?.accepted?.assignee !== record.conversationId || !workflow.attempt) return null;
+  const id = workflow.attempt.submissionId;
+  if (!inventory.submissions.some(row => row.id === id && row.conversationId === record.conversationId && row.status === "placed")) return null;
+  const run = (await reader.snapshot(LiveDoc, record.conversationId, context))?.run;
+  if (!run?.inputs.includes(id)) return null;
+  return ownsRun(record, run.taskId, chain) ? key : null;
+}
+
+function ownsRun(record: Record, generation: TaskId, chain: ReadonlyMap<TaskId, Record>) {
+  let entry: Record | undefined = record;
+  for (let depth = 0; entry && depth <= chain.size; depth++) {
+    if (entry.conversationId !== record.conversationId) return false;
+    if (entry.id === generation) return true;
+    entry = entry.owner === undefined ? undefined : chain.get(entry.owner);
+  }
+  return false;
+}
+
+export async function readColdInventory(file: string, { models, registry }: Pick<HarnessOptions, "models" | "registry">, context: Context): Promise<Finding[]> {
+  const storage = await openExistingDurableStorageReadOnly(file);
+  const reader = await Harness.open(storage, { models, registry, readOnly: true }, context).catch(async error => {
+    await storage.close(BACKGROUND_CONTEXT);
+    throw error;
+  });
+  try {
+    if ((await reader.snapshot(RoomRetirement, context))?.retired) throw new Error("Room is retired; historical reads only");
+    const root = await reader.root(context);
+    const inventory = await reader.inspect(context);
+    const chain = new Map(inventory.tasks.map(({ record }) => [record.id, record]));
+    const findings: Finding[] = [];
+    for (const record of chain.values()) {
+      if (record.conversationId === root.id && record.background && !record.owner
+        && record.kind === RoomWorkflowTask.definition.name && record.version === RoomWorkflowTask.definition.version) continue;
+      const key = await boundWorkflow(reader, record, inventory, chain, context);
+      findings.push({ taskId: record.id, classification: key ? "owned_effect_unknown" : "ownership_unknown", key });
+    }
+    return findings;
+  } finally {
+    await reader.close(BACKGROUND_CONTEXT);
+  }
+}
+
+/** Durable classification before SDK mark; marks never count as cleanup acknowledgement. */
+export async function markColdTask(harness: OpenHarness, finding: Finding, context: Context): Promise<ColdMark> {
+  const key = String(finding.taskId);
+  const root = await harness.root(context);
+  await harness.commit(async tx => {
+    const mark = await tx.doc(Marks, key, null);
+    if (!mark.classification) {
+      await tx.appendEntry(root.id, { kind: "otter.cold-open-held", data: { ...finding, cleanup: "unconfirmed" } });
+      mark.classification = finding.classification;
+      mark.key = finding.key;
+    }
+    if (mark.key) {
+      const workflow = await tx.doc(RoomWorkflows, mark.key, null);
+      if (!workflow.hold && !workflow.result) workflow.hold = "needs_review";
+    }
+  }, context);
+  const sdkMark = await harness.abortTask(finding.taskId, context);
+  await harness.commit(async tx => { (await tx.doc(Marks, key, null)).sdkMark = sdkMark; }, context);
+  return { ...finding, sdkMark, cleanup: "unconfirmed" };
+}

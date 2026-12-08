@@ -15,6 +15,12 @@ export interface SuccessfulInvokeEnd {
   yieldEntry?: Entry;
 }
 
+export type RoomYieldReservation = SuccessfulInvokeEnd & { key: string; yieldEntry: Entry };
+export type RoomYieldFence = RoomYieldReservation & { instruction: string };
+export type RoomAssignmentReceipt = { key: string; taskId: string; entryId: string; target: string };
+export type RoomYieldReceipt = { key: string; assignments: RoomAssignmentReceipt[] };
+export type RoomYieldProjection = { invoke: Invoke; invokeEndEntry: Entry; yieldEntry: Entry };
+
 export interface GetEntriesOptions {
   limit?: number;
   before?: string;
@@ -44,6 +50,8 @@ export interface EntryRepository {
   createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry>;
   /** 原子序号批量插入（事务内逐条 MAX+1，天然连续递增）；返回携带真实序号的 Entry 列表 */
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
+  reserveRoomYield?(input: RoomYieldReservation): Promise<RoomYieldFence | null>;
+  projectRoomYield?(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection>;
   /** 正常终态唯一事务；已复核的发言仍开放时，原子写 invoke 与该次终结条目。 */
   completeInvokeAtomic(input: SuccessfulInvokeEnd): Promise<{ invoke: Invoke; invokeEndEntry: Entry; yieldEntry?: Entry } | null>;
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */

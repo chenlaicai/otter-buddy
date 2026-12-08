@@ -1,69 +1,23 @@
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
-import type {
-  Entry,
-  EntryStatus,
-  EntryType,
-  EntrySource,
-  EntryMetadata,
-  SenderType,
-} from "@entities/conversation/entry";
+import type { Entry, EntryMetadata, EntryStatus } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
 import type {
   CreateEntryOptions,
   EntryRepository,
   GetEntriesOptions,
   SuccessfulInvokeEnd,
+  RoomYieldFence,
+  RoomYieldProjection,
+  RoomYieldReceipt,
+  RoomYieldReservation,
 } from "@usecases/conversation/entry-repository";
 import { enqueueProjectionOutbox } from "../memory/projection-outbox-repository";
 import { assertUpdated } from "../assert-updated";
 import { escapeFtsQuery } from "../fts-utils";
 
-/** Entry 表行类型 */
-interface EntryRow {
-  id: string;
-  conversation_id: string;
-  sequence_num: number;
-  entry_type: string;
-  sender_type: string | null;
-  sender_id: string | null;
-  body: string | null;
-  invoke_id: string | null;
-  yield_targets: string | null;
-  status: string;
-  source: string | null;
-  metadata: string | null;
-  sender_name: string;
-  context_tokens: number | null;
-  context_tokens_max: number | null;
-  created_at: string;
-  completed_at: string | null;
-}
-
-function rowToEntry(row: EntryRow): Entry {
-  return {
-    id: row.id,
-    conversationId: row.conversation_id,
-    sequenceNum: row.sequence_num,
-    entryType: row.entry_type as EntryType,
-    senderType: row.sender_type as SenderType | null,
-    senderId: row.sender_id,
-    body: row.body,
-    invokeId: row.invoke_id,
-    yieldTargets: row.yield_targets
-      ? (JSON.parse(row.yield_targets) as string[])
-      : null,
-    status: row.status as EntryStatus,
-    source: (row.source ?? null) as EntrySource,
-    metadata: row.metadata ? (JSON.parse(row.metadata) as EntryMetadata) : null,
-    senderName: row.sender_name ?? "",
-    contextTokens: row.context_tokens,
-    contextTokensMax: row.context_tokens_max,
-    createdAt: row.created_at,
-    completedAt: row.completed_at,
-  };
-}
+import { rowToEntry, type EntryRow } from "./sqlite-entry-row";
 
 /** 批量填充 entries 的发送者身份（读路径 join otters，不入库）。
  * 同批带出 type，名册外历史发言不再靠名册猜 small。 */
@@ -184,6 +138,20 @@ export class SqliteEntryRepository implements EntryRepository {
         ...(yieldEntry && { yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow) }),
       };
     })();
+  }
+
+  async reserveRoomYield(input: RoomYieldReservation): Promise<RoomYieldFence | null> {
+    return reserveRoomYield(this.db, input);
+  }
+
+  async projectRoomYield(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection> {
+    return projectRoomYield(this.db, fence, receipt, {
+      read: id => {
+        const row = this.db.prepare("SELECT * FROM entries WHERE id = ?").get(id) as EntryRow | undefined;
+        return row ? rowToEntry(row) : undefined;
+      },
+      insert: entry => this.insertWithSequence(entry),
+    });
   }
 
   async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {

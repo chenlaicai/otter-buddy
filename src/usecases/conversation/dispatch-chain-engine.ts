@@ -84,6 +84,8 @@ interface ChainInput {
   triggerSenderName?: string | null;
   ledgerSource?: "chain" | "router" | "retry";
   excludeMessageIds?: Set<string>;
+  /** Cold-open recovery resumes the original assignment, not a new user turn. */
+  initialYieldEntryId?: string;
   requiredExecutionMachineIds?: string[];
 }
 
@@ -177,7 +179,7 @@ export class DispatchChainEngine {
       };
       /** 链式派工的目标忙碌判定与同 session followUp 注入。
        *  factory 与 session 保持架构边界；旧测试/装配缺省时维持直接 invoke。 */
-      isRunning?: (otterId: string) => boolean;
+      isRunning?: (otterId: string, conversationId?: string) => boolean;
       followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string; requiredExecutionMachineIds?: string[] }) => Promise<boolean>;
       /** 系统条目写入（单飞行拒绝的人话通知）。
        *  可选——未注入时通知降级为纯日志，拒绝仍由 rejected 结果通道承载。 */
@@ -234,7 +236,7 @@ export class DispatchChainEngine {
     const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(conversationId) ? "restricted" as const : undefined) };
     const reminder = this.buildStopWordReminder(input);
     const inbox = new ChainInbox();
-    const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({ otterId, depth: 1 }));
+    const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({ otterId, depth: 1, yieldEntryId: input.initialYieldEntryId }));
     const running = new Set<string>();
     const seen = new Set<string>();
     const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as MissingYieldPublisherError | undefined };
@@ -421,7 +423,7 @@ export class DispatchChainEngine {
 
   /** 忙碌目标转 SDK 队列；仅真实 queued 才返回 delegated 进程内结果。 */
   private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, requiredExecutionMachineIds?: string[]): Promise<InvokeFnResult | null> {
-    if (!this.deps.isRunning?.(otterId) || !this.deps.followUp) return null;
+    if (!this.deps.isRunning?.(otterId, conversationId) || !this.deps.followUp) return null;
     let delegated = false;
     try {
       delegated = await this.deps.followUp(otterId, `## 链式派工\n${fullMessage}`, { delegated: true, conversationId, ...(requiredExecutionMachineIds && { requiredExecutionMachineIds }) });

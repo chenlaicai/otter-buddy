@@ -1,0 +1,270 @@
+import { lstat, realpath } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import {
+  Harness, createRegistry, defineExtension, type AgentChange, type Conversation,
+  type EntryId, type HarnessOptions, type Registry, type SubmissionId,
+} from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import type Database from "better-sqlite3";
+import type { Logger } from "@usecases/ports/logger";
+import type { Models } from "@earendil-works/pi-ai";
+import { bindRoomSession } from "./room-session-binding";
+import { markColdTask, readColdInventory } from "./room-cold-open";
+import {
+  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, claimRoomAssignment, recordRoomProgress,
+  settleRoomAssignment, type PermissionCheck, type RoomAssignment, type RoomResult,
+} from "./room-task-commit";
+import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
+
+type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
+type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; closing?: Promise<void> };
+
+export interface RoomSessionAttachment {
+  readonly harness: OpenHarness;
+  readonly conversation: Conversation;
+  accept(assignment: Omit<RoomAssignment, "from">, context: Context): Promise<unknown>;
+  claim(key: string, content: unknown, context: Context): Promise<SubmissionId>;
+  settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context): Promise<RoomResult | undefined>;
+  progress(key: string, text: string, context: Context): Promise<void>;
+  release(): Promise<void>;
+}
+
+export type RecoverableRoomAssignment = RoomAssignment & { taskId: unknown; entryId: EntryId };
+
+/**
+ * Owns one writable Harness per application room. Every attached otter gets a
+ * separate ownerless Conversation and keeps its own registry/model configuration.
+ */
+export class RoomRuntimeManager {
+  readonly #entries = new Map<string, Promise<RuntimeEntry>>();
+
+  constructor(
+    private readonly db: Database.Database,
+    private readonly roomFile: (conversationId: string) => string,
+    private readonly models: Models,
+    private readonly logger: Logger,
+  ) {}
+
+  route(conversationId: string | undefined): { mode: "room"; epoch: number } | undefined {
+    if (!conversationId) return undefined;
+    const row = this.db.prepare(
+      "SELECT epoch FROM conversation_runtime_routes WHERE conversation_id = ? AND mode = 'room'",
+    ).get(conversationId) as { epoch?: number } | undefined;
+    return row?.epoch === undefined ? undefined : { mode: "room", epoch: row.epoch };
+  }
+
+  isRoom(conversationId: string | undefined): boolean {
+    return this.route(conversationId) !== undefined;
+  }
+
+  async attach(input: {
+    conversationId: string;
+    otterId: string;
+    generation: string;
+    harness: Pick<HarnessOptions, "registry" | "env" | "settings">;
+    agent: AgentChange;
+    context: Context;
+  }): Promise<RoomSessionAttachment> {
+    const file = this.roomFile(input.conversationId);
+    const entry = await this.#acquire(file, input);
+    try {
+      this.#installActor(entry.registry, input.agent);
+      const conversation = await bindRoomSession(entry.harness, {
+        otterId: input.otterId, generation: input.generation,
+      }, input.agent, input.context);
+      const current = this.#authorization(input.conversationId, input.otterId, input.generation);
+      return {
+        harness: entry.harness,
+        conversation,
+        accept: (assignment, context) => this.#run(entry, async () => {
+          const root = await entry.harness.root(context);
+          return entry.harness.commit(tx => acceptRoomAssignment(tx, root.id, {
+            ...assignment, from: conversation.id,
+          }), context);
+        }),
+        claim: (key, content, context) => this.#run(entry,
+          async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, current, content), context)).submissionId),
+        settle: (key, projection, context) => this.#run(entry, async () => {
+          const root = await entry.harness.root(context);
+          return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, current, projection), context);
+        }),
+        progress: (key, text, context) => this.#run(entry, async () => {
+          const root = await entry.harness.root(context);
+          await entry.harness.commit(tx => recordRoomProgress(tx, root.id, key, text, current), context);
+        }),
+        release: () => this.#release(file, entry),
+      };
+    } catch (error) {
+      await this.#release(file, entry);
+      throw error;
+    }
+  }
+
+  #authorization(conversationId: string, otterId: string, generation: string): PermissionCheck {
+    return () => this.db.prepare(`SELECT 1 FROM conversation_participants p
+      JOIN otters o ON o.id = p.otter_id AND o.status = 'active'
+      JOIN conversations c ON c.id = p.conversation_id AND c.status = 'active'
+      JOIN otter_sessions s ON s.otter_id = p.otter_id AND s.status = 'active' AND s.id = ?
+      WHERE p.conversation_id = ? AND p.otter_id = ? AND p.status = 'active'`)
+      .get(generation, conversationId, otterId) !== undefined;
+  }
+
+  async #acquire(file: string, input: {
+    harness: Pick<HarnessOptions, "registry" | "env" | "settings">;
+    agent: AgentChange;
+    context: Context;
+  }): Promise<RuntimeEntry> {
+    for (;;) {
+      let opening = this.#entries.get(file);
+      if (!opening) {
+        opening = this.#open(file, input);
+        this.#entries.set(file, opening);
+      }
+      let entry: RuntimeEntry;
+      try {
+        entry = await opening;
+      } catch (error) {
+        if (this.#entries.get(file) === opening) this.#entries.delete(file);
+        throw error;
+      }
+      if (entry.closing) {
+        await entry.closing;
+        continue;
+      }
+      entry.refs++;
+      return entry;
+    }
+  }
+
+  #installActor(registry: Registry, agent: AgentChange): void {
+    const extensions = Array.isArray(agent.extensions)
+      ? agent.extensions
+      : agent.extensions && "add" in agent.extensions ? agent.extensions.add ?? [] : [];
+    for (const extension of extensions) registry.install(extension);
+  }
+
+  async #open(file: string, input: {
+    harness: Pick<HarnessOptions, "registry" | "env" | "settings">;
+    agent: AgentChange;
+    context: Context;
+  }): Promise<RuntimeEntry> {
+    const registry = createRegistry();
+    registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
+    this.#installActor(registry, input.agent);
+    const canonical = join(await realpath(dirname(file)), basename(file));
+    const stat = await lstat(canonical).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Room store must be a regular, unaliased file");
+    const unknown = stat ? await readColdInventory(canonical, {
+      models: this.models, registry,
+    }, input.context) : [];
+    const storage = await openNodeSqliteStorage(canonical);
+    let harness: OpenHarness | undefined;
+    try {
+      harness = await Harness.open(storage, {
+        models: this.models, ...input.harness, registry, readOnly: false,
+      }, input.context);
+      await harness.root(input.context, { agent: input.agent });
+      for (const finding of unknown) await markColdTask(harness, finding, input.context);
+      if ((await harness.inspect(input.context)).scheduling !== "paused") {
+        throw new Error("Room scheduler started before cold-open verification finished");
+      }
+      this.logger.info("Room harness opened", { file: canonical, coldFindings: unknown.length });
+      return { harness, registry, refs: 0 };
+    } catch (error) {
+      if (harness) await harness.close(BACKGROUND_CONTEXT);
+      else await storage.close(BACKGROUND_CONTEXT);
+      throw error;
+    }
+  }
+
+  async #run<T>(entry: RuntimeEntry, operation: () => Promise<T>): Promise<T> {
+    if (entry.closing) throw new Error("Room execution owner is closed");
+    return operation();
+  }
+
+  async #release(file: string, entry: RuntimeEntry): Promise<void> {
+    entry.refs = Math.max(0, entry.refs - 1);
+    if (entry.refs > 0 || entry.closing) return entry.closing;
+    entry.closing = entry.harness.close(BACKGROUND_CONTEXT).finally(() => {
+      if (this.#entries.get(file)) this.#entries.delete(file);
+    });
+    await entry.closing;
+  }
+
+  async close(): Promise<void> {
+    const entries = await Promise.allSettled([...this.#entries.values()]);
+    await Promise.allSettled(entries.flatMap(result => result.status === "fulfilled"
+      ? [result.value.closing ?? result.value.harness.close(BACKGROUND_CONTEXT)] : []));
+    this.#entries.clear();
+  }
+
+  /** Read-only discovery never opens a writer and never resumes a room. */
+  async recoverableAssignments(): Promise<Array<RecoverableRoomAssignment & { conversationId: string }>> {
+    const routes = this.db.prepare(
+      "SELECT conversation_id FROM conversation_runtime_routes WHERE mode = 'room' ORDER BY conversation_id",
+    ).all() as Array<{ conversation_id: string }>;
+    const out: Array<RecoverableRoomAssignment & { conversationId: string }> = [];
+    for (const route of routes) {
+      const file = this.roomFile(route.conversation_id);
+      const assignments = await readRecoverableAssignments(file, this.models).catch(error => {
+        this.logger.warn("Room recovery scan failed; retaining it for a later restart", {
+          conversationId: route.conversation_id, error: error instanceof Error ? error.message : String(error),
+        });
+        return [];
+      });
+      out.push(...assignments.map(assignment => ({ ...assignment, conversationId: route.conversation_id })));
+    }
+    return out;
+  }
+}
+
+async function readRecoverableAssignments(file: string, models: Models): Promise<RecoverableRoomAssignment[]> {
+  const storage = await openExistingDurableStorageReadOnly(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (!storage) return [];
+  const reader = await Harness.open(storage, { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
+  try {
+    const root = await reader.root(BACKGROUND_CONTEXT);
+    const found: RecoverableRoomAssignment[] = [];
+    let cursor: Parameters<typeof root.entries>[2];
+    do {
+      const page = await root.entries({}, 64, cursor, BACKGROUND_CONTEXT);
+      for (const entry of page.items) {
+        const assignment = await recoverableFromEntry(reader, entry);
+        if (assignment) found.push(assignment);
+      }
+      cursor = page.next;
+    } while (cursor);
+    return found;
+  } finally {
+    await reader.close(BACKGROUND_CONTEXT);
+  }
+}
+
+async function recoverableFromEntry(
+  reader: OpenHarness,
+  entry: { kind: string; data?: unknown },
+): Promise<RecoverableRoomAssignment | undefined> {
+  if (entry.kind !== "otter.assignment" || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) return;
+  const candidate = entry.data as unknown as RecoverableRoomAssignment;
+  if (typeof candidate.key !== "string") return;
+  const state = await reader.snapshot(RoomWorkflows, candidate.key, BACKGROUND_CONTEXT);
+  if (!recoverableState(state)) return;
+  return { ...state!.accepted!, key: candidate.key };
+}
+
+function recoverableState(state: {
+  accepted?: RecoverableRoomAssignment | null;
+  attempt?: unknown;
+  result?: unknown;
+  hold?: unknown;
+  personWait?: { reply?: unknown };
+} | null | undefined): boolean {
+  if (!state?.accepted || state.attempt || state.result || state.hold) return false;
+  return !state.personWait || Boolean(state.personWait.reply);
+}
