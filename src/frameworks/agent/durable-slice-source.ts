@@ -137,13 +137,21 @@ export function projectDurableSessionEntries(entries: readonly EntryRecord[]): S
   return out;
 }
 
+export async function openExistingDurableStorageReadOnly(file: string): Promise<Storage> {
+  const database = new ReadonlySqliteDatabase(new Database(file, { readonly: true, fileMustExist: true }));
+  try {
+    return await SqliteStorage.open(database);
+  } catch (error) {
+    await database.close();
+    throw error;
+  }
+}
+
 /** 既有 durable 库的零 Harness 只读入口；schema 检查失败响亮抛给工厂降级归因。 */
 export async function readDurableActiveSessionEntries(file: string): Promise<SessionEntryShape[] | undefined> {
   const resolved = path.resolve(file);
   if (!existsSync(resolved)) return undefined;
-  const storage = await SqliteStorage.open(
-    new ReadonlySqliteDatabase(new Database(resolved, { readonly: true, fileMustExist: true })),
-  );
+  const storage = await openExistingDurableStorageReadOnly(resolved);
   try {
     return projectDurableSessionEntries(await readDurableActiveEntries(storage));
   } finally {

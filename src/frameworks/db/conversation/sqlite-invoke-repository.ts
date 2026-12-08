@@ -1,3 +1,4 @@
+import { ROOM_PILOT_MODE } from "@entities/conversation/execution-mode";
 import type Database from "better-sqlite3";
 import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
 import type {
@@ -257,8 +258,8 @@ export class SqliteInvokeRepository implements InvokeRepository {
     // 判据拼装（OR 关系，见 FailRunningInvokesGuard）：清理 = 非本 pid（NULL 亦属旧世界——列引入前存量）
     // OR 写入早于 boot（pid 复用兜底）。唯一豁免 = 本 pid 且晚于 boot（本进程活跃）。
     // pid 参数保持数字类型绑定，避免字符串比较导致判据永假。
-    let where = "WHERE status = 'running'";
-    const params: unknown[] = [];
+    let where = "WHERE status = 'running' AND json_extract(metadata, '$.executionMode') IS NOT ?";
+    const params: unknown[] = [ROOM_PILOT_MODE];
     if (guard) {
       where += " AND (pid IS NULL OR pid != ? OR started_at < ?)";
       params.push(guard.excludePid, guard.beforeTs);

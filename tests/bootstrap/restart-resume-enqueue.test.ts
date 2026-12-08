@@ -1,3 +1,4 @@
+import { ROOM_PILOT_MODE } from "../../src/entities/conversation/execution-mode";
 /**
  * reconcile 入队测试：postInitDatabase 的 failRunningInvokes + 入队逻辑。
  *
@@ -120,6 +121,22 @@ describe("postInitDatabase 重启 reconcile 入队（F20260916b1ea）", () => {
     await postInitDatabase(db, repos, createTestLogger());
     expect(queueRows().find(row => row.invoke_id === "recovery-grandchild")?.attempts).toBe(5);
     expect(await repos.resumePending.claimPendingResume("recovery-grandchild", { token: "chain-6", bootEpoch: 200, pid: 200 })).toBe(false);
+  });
+
+  it("room pilot owns the marked invoke; legacy reconcile, enqueue and stale claim do not take it", async () => {
+    insertRunningInvoke("pilot", null);
+    insertRunningInvoke("legacy", null);
+    await repos.invoke.updateInvokeMetadata("pilot", { executionMode: ROOM_PILOT_MODE });
+    await postInitDatabase(db, repos, createTestLogger());
+    expect((await repos.invoke.getInvokeById("pilot"))?.status).toBe("running");
+    expect(queueRows().map(row => row.invoke_id)).toEqual(["legacy"]);
+    db.prepare(`INSERT INTO restart_pending_resumes
+      (invoke_id, conversation_id, otter_id, status, attempts, created_at)
+      VALUES ('pilot', 'conv-1', 'otter-1', 'pending', 0, ?)`).run(T0);
+    const claim = { token: "legacy-owner", bootEpoch: 1, pid: 1 };
+    expect(await repos.resumePending.claimPendingResume("pilot", claim)).toBe(false);
+    expect((await repos.resumePending.getByInvokeId("pilot"))?.attempts).toBe(0);
+    expect(await repos.resumePending.claimPendingResume("legacy", claim)).toBe(true);
   });
 
   it("无 running invoke：空转零副作用", async () => {

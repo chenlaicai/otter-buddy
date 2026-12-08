@@ -1,3 +1,4 @@
+import { isRoomPilotInvoke } from "@entities/conversation/execution-mode";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -148,6 +149,7 @@ export async function reconcileRunningInvokes(db: Database.Database, repos: Repo
   let queued = 0;
   let restrictedSkipped = 0;
   for (const invoke of failedInvokes) {
+    if (isRoomPilotInvoke(invoke)) continue;
     // 受限外部 invoke 没有新事件对应的在线 bearer/授权，重启后只允许保持失败终态。
     if (invoke.metadata?.externalProfile === 'restricted') {
       restrictedSkipped++;

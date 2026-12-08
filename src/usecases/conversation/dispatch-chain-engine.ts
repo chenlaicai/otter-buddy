@@ -1,3 +1,4 @@
+import { isRoomPilotInvoke } from "@entities/conversation/execution-mode";
 import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield } from "@usecases/ports/yield-routing";
 import { stripHtmlCardsOnly } from "@entities/conversation/message-body-projection";
 import { projectAttachments } from "@entities/conversation/attachment-projection";
@@ -311,15 +312,16 @@ export class DispatchChainEngine {
   private async routeCommittedYield(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>): Promise<ChainHop[]> {
     if (seen.has(event.entryId)) return [];
     const { hop, entryId } = event;
-    const entry = await this.readCommittedYield(input.conversationId, event);
-    if (!entry) {
+    const committed = await this.readCommittedYield(input.conversationId, event);
+    if (!committed) {
       // An unverified notice is not proof that this hop had no committed yield.
       hop.yieldVerificationFailed = true;
       return [];
     }
     seen.add(entryId);
     hop.committedYield = true; // Includes user; a later failure cannot take back a committed yield.
-    if (input.externalProfile) return [];
+    if (input.externalProfile || committed.roomPilot) return [];
+    const { entry } = committed;
     const targets = [...new Set(entry.yieldTargets)].filter(id => id !== "user");
     const guard = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
@@ -331,13 +333,15 @@ export class DispatchChainEngine {
     }));
   }
 
-  private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {
+  private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<{ entry: CommittedYieldRow; roomPilot: boolean } | undefined> {
     const { entryId, invokeId, hop: { otterId } } = event;
     try {
       const [entry, owner] = await Promise.all([
         this.deps.entryRepo?.getEntryById?.(entryId), this.deps.invokeRepo?.getInvokeById(invokeId),
       ]);
-      if (owner && owner.id === invokeId && owner.conversationId === conversationId && owner.otterId === otterId && this.matchesCommittedYield(entry, event, conversationId)) return entry;
+      if (owner && owner.id === invokeId && owner.conversationId === conversationId && owner.otterId === otterId && this.matchesCommittedYield(entry, event, conversationId)) {
+        return { entry, roomPilot: isRoomPilotInvoke(owner) };
+      }
       this.deps.logger.error("Committed yield ownership did not match its publishing hop", new Error("Invalid yield ownership"), { conversationId, otterId, entryId, invokeId });
     } catch (error) {
       this.deps.logger.error("Committed yield lookup failed", error instanceof Error ? error : new Error(String(error)), { conversationId, otterId, entryId, invokeId });

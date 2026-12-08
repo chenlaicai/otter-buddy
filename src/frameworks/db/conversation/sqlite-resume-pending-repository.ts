@@ -1,3 +1,4 @@
+import { ROOM_PILOT_MODE } from "@entities/conversation/execution-mode";
 import type Database from "better-sqlite3";
 import type {
   PendingResume,
@@ -65,8 +66,10 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     const result = this.db.prepare(
       "UPDATE restart_pending_resumes SET attempts = attempts + 1, claim_token = ?, boot_epoch = ?, claim_pid = ? "
       + "WHERE invoke_id = ? AND status = 'pending' AND attempts < ? "
-      + "AND (claim_token IS NULL OR boot_epoch IS NULL OR boot_epoch != ?)",
-    ).run(claim.token, claim.bootEpoch, claim.pid, invokeId, SqliteResumePendingRepository.MAX_RESUME_ATTEMPTS, claim.bootEpoch);
+      + "AND (claim_token IS NULL OR boot_epoch IS NULL OR boot_epoch != ?) "
+      + "AND NOT EXISTS (SELECT 1 FROM invokes i WHERE i.id = restart_pending_resumes.invoke_id "
+      + "AND json_extract(i.metadata, '$.executionMode') = ?)",
+    ).run(claim.token, claim.bootEpoch, claim.pid, invokeId, SqliteResumePendingRepository.MAX_RESUME_ATTEMPTS, claim.bootEpoch, ROOM_PILOT_MODE);
     return result.changes > 0;
   }
 

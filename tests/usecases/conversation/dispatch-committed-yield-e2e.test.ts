@@ -1,3 +1,4 @@
+import { ROOM_PILOT_MODE } from "@entities/conversation/execution-mode";
 import { Hono } from "hono";
 import { InvokeController } from "@interface-adapters/http/controllers/invoke-controller";
 import type { InvokeEpoch } from "@frameworks/agent/invoke-epoch";
@@ -61,6 +62,7 @@ function recordPresentedEnd(event: { event: string; data: Record<string, unknown
 }
 
 interface Scenario {
+  roomPilot?: boolean;
   abortBeforeYield?: boolean;
   abortAfterYield?: "C" | "user";
   noYield?: boolean;
@@ -328,6 +330,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
     epochs.push(invokeEpochStorage.getStore());
     profiles.push(options.externalProfile);
     const invokeId = options.currentInvokeId!;
+    if (id === "a" && scenario.roomPilot) await repos.invoke.updateInvokeMetadata(invokeId, { executionMode: ROOM_PILOT_MODE });
     const epoch = invokeEpochStorage.getStore();
     const sessionKey = `${id}:${invokeId}`;
     // The scripted SDK replaces _invokeInternal, so model its real exact-key registration.
@@ -488,6 +491,13 @@ describe("已提交交棒与旧队列排空独立", () => {
     expect(result.results.filter(({ id }) => id === "a")).toEqual([{ id: "a", error: false }, { id: "a", error: false }]);
     expect([...result.starts].sort()).toEqual(["a", "c", "p4"]);
   });
+});
+
+it("marked room invoke may finish, but its projected yield cannot start a legacy target", async () => {
+  const result = await runDrainScenario({ roomPilot: true });
+  expect(result.sourceTargets).toEqual([["c"], ["p4"]]);
+  expect(result.starts).toEqual(["a"]);
+  expect(result.sourceInvoke?.status).toBe("completed");
 });
 
 it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被重复唤醒", async () => {

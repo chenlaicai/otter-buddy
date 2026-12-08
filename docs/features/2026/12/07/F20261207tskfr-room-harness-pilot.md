@@ -229,6 +229,13 @@ intent:
 - **v4.5 三个收口（#1618 复核后，10:12）**：① 按能力关闸，不按六类接口点名——`compact`（`harness.js:48-51`）、显式 `resume`/`wake`（`harness.js:182-189`）、`reset`（`harness.js:55-59`）都是漏网唤醒入口，可写句柄只在现任所有者适配层内、关闸期不发放，宿主所有权/版本围栏由海獭提供（`types.d.ts:1162-1168`，SDK 不排除第二所有者）；DS 中途崩效果未知停在可查待核态、不跳正式结果。② 占槽与 admit 同笔（首写前一起成立），消掉「已占槽 Pi 还没收到」的持久中间态；释放/结算看整次 Run 结束无带原输入下一代（`generation.js:1050-1066,1093-1096`），不看某代 settle。③ 投影只读直到文件层（`durable-slice-source.ts:145` 的 ReadonlySqliteDatabase+fileMustExist，不调会迁表的 openNodeSqliteStorage）；退役清账——「待发已处理」是退役前置，游标不越过无处置记录。④ §08 补「SDK idle 后台未结只能休眠不能退役」验收。删净旧业务 intent 合同残留（:72 推荐段、§08 第6条④）。
 - **v4.6 结算证据 + 三处收口（Kimi fresh-eyes 首审 02244947 后，11:30）**：① 严重项——补「执行已结束、业务未结算」的恢复边：`inspect` 只列 live 任务与 `queued`/`placed` 提交（`harness.js:201-206`），`done` 提交被排除、且 raw `done` 不等于业务完成（yield 中止也结 `done`，`generation.js:327-332`；一代 `completed` 可能是 handOver 交下一代，`generation.js:1050-1066`）。落地为自然终结证据——`done.answer` 唯一对上 `pi.generation` `terminal`+`completed` 且 `result.entryId == answer`（`Storage.scanTasks` 找结果入口，不靠首代 telemetry `submissionIds`），不发明第二个凭据写入者；稳定键 `(roomEpoch, attemptId, submissionId)`，查提交单选 `Storage.submission`/`Tx.submission`（`types.d.ts:1229,957`）读原始 `SubmissionRecord`，不用 `Session.submission` 活句柄（`harness/types.d.ts:944`）。② 建议三项——校准打开语义（readOnly 不回拨不增 restarts，可写 open 才回拨，`scheduler.js:230-232,245-265`）、统一计数（取消清理另计）、补冷房发现（目录扫描器为发现游标唯一写者、房间 owner 才认领/写 Pi/唤醒；业务库进度记录 + 单扫描器持有者/CAS 围栏，不跳段、不需空房打开才可推进）。同时收窄两处到与 :80 认领行一致：4.3 formal 条从「先占槽再 admit」改「同一次 Pi commit 内占槽+admit」，三条时序旁路唤醒从 `signal`/`wait` 收窄为 `compact`/`resume`/迟到回调；DS 例子⑤ readOnly 表述校准为只读不回拨。
 
+### 第二检查点：唯一房间 owner 与旧链防重派（仍未交付）
+
+- `RoomPilotOwner` 先按规范化本地路径获取唯一锁；已有库以文件级只读列活任务，关只读句柄后才可写开库。对旧版或无法在本试点证明安全的活任务先放 abort mark，之后才发放房间操作能力。对象不泄露可写 SDK 句柄；close 先拒新作业、等已受理操作、再关库并释放互斥。此锁只覆盖同一宿主和同一受控目录，不能用于宣称跨宿主接管；本实现仅在合成夹具被构造。
+- `room-pilot-v1` 为宿主写入的 invoke 所有权标记，不从工具参数取。旧 reconcile 不置失败；旧入队不消费该标记；对残存队列行，旧 CAS 认领原地拒绝且不增加尝试次数。旧 `DispatchChainEngine` 读已验证的来源 invoke 后，只认已提交事实、不按投影派发下一跳。当前没有应用入口写这个标记或启动新模式。
+- `room-pilot-owner.test.ts` 的真实 SIGKILL 夹具：派工、认领均已落盘，假工具执行写临时标记后杀子进程；接管时以原键取回派工，第一次新认领后只跑新的模型请求，未重放旧工具。正常 close 的互斥/拒迟到请求、同路径重开与文件别名拒绝也已验证。这里只证一个 SIGKILL 场景；SDK 结束状态未用于业务结算，不是正式回报证据。带取消能力的效果清理授权、接管审计、无人进房扫描仍是后续工作。
+- 应用交棒不能用「做一次 read-only SQL 查验，再直连 Pi」伪装为原有原子终结鉴权。现有 `claimSuccessfulInvokeEnd` 将 invoke/room/actor、speak 最新性、终态和受限角色条件与旧 SQLite 写终态相绑；新房必须让业务授权和取消走同一个有持久来源的仲裁点，再让 Pi 提交决定能否展示「已派」，且在跨库回执未知时仍能按原键对账。没有改动真实 `createYieldEntry` 的分流；已关闭的只有标记 invoke 误走旧路的支线，不能据此称已通业务端到端。
+
 🤖 Generated with [Otter Buddy](https://github.com/chenlaicai/otter-buddy) by 大獭
 
 ## 10 隔离试点 · 实施检查点（未交付）

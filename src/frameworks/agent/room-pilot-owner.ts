@@ -1,0 +1,115 @@
+import { lstat, realpath } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { Harness, type HarnessOptions, type SubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
+import { bindRoomSession } from "./room-session-binding";
+import { acceptRoomAssignment, claimRoomAssignment, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+
+type Lock = { release(): void };
+type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
+type OpenOptions = {
+  /** Issued only by the host's registered synthetic room directory, not by any tool. */
+  registeredFile: string;
+  acquireLocalLock(file: string): Promise<Lock>;
+  harness: Pick<HarnessOptions, "models" | "registry">;
+};
+
+async function inventoryUnknown(file: string, { models, registry }: OpenOptions["harness"], context: Context): Promise<TaskId[]> {
+  const storage = await openExistingDurableStorageReadOnly(file);
+  const reader = await Harness.open(storage, { models, registry, readOnly: true }, context).catch(async error => {
+    await storage.close(BACKGROUND_CONTEXT);
+    throw error;
+  });
+  try {
+    // Only this pilot's effect-free parked workflow is eligible to survive cold open.
+    return (await reader.inspect(context)).tasks.flatMap(({ record }) =>
+      record.kind === RoomWorkflowTask.definition.name && record.version === RoomWorkflowTask.definition.version ? [] : [record.id],
+    );
+  } finally {
+    await reader.close(BACKGROUND_CONTEXT);
+  }
+}
+
+/** Sole local execution capability for the synthetic room. Never exports SDK handles. */
+export class RoomPilotOwner {
+  #state: "open" | "closing" | "closed" = "open";
+  #pending = new Set<Promise<unknown>>();
+  #closing?: Promise<void>;
+  #harness: OpenHarness;
+  #lock: Lock;
+
+  private constructor(harness: OpenHarness, lock: Lock) {
+    this.#harness = harness;
+    this.#lock = lock;
+  }
+
+  static async open(options: OpenOptions, context: Context): Promise<RoomPilotOwner> {
+    const file = join(await realpath(dirname(options.registeredFile)), basename(options.registeredFile));
+    const lock = await options.acquireLocalLock(file);
+    let writable: OpenHarness | undefined;
+    try {
+      const stat = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Room store must be a regular, unaliased file");
+      const unknown = stat ? await inventoryUnknown(file, options.harness, context) : [];
+      const { models, registry } = options.harness;
+      const storage = await openNodeSqliteStorage(file);
+      writable = await Harness.open(storage, { models, registry, readOnly: false }, context).catch(async error => {
+        await storage.close(BACKGROUND_CONTEXT);
+        throw error;
+      });
+      for (const id of unknown) await writable.abortTask(id, context);
+      return new RoomPilotOwner(writable, lock);
+    } catch (error) {
+      // If closing fails, retain the lock. A second writer is more dangerous than refusing the room.
+      if (writable) await writable.close(BACKGROUND_CONTEXT);
+      lock.release();
+      throw error;
+    }
+  }
+
+  #run<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.#state !== "open") return Promise.reject(new Error("Room execution owner is closed"));
+    const pending = operation().finally(() => this.#pending.delete(pending));
+    this.#pending.add(pending);
+    return pending;
+  }
+
+  bind(actor: Parameters<typeof bindRoomSession>[1], agent: Parameters<typeof bindRoomSession>[2], context: Context) {
+    return this.#run(async () => (await bindRoomSession(this.#harness, actor, agent, context)).id);
+  }
+
+  /** Host boundary: caller must first authenticate the invoke and resolve target and dispatch key. */
+  accept(assignment: RoomAssignment, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      return this.#harness.commit(tx => acceptRoomAssignment(tx, root.id, assignment), context);
+    });
+  }
+
+  claim(assignee: RoomAssignment["assignee"], key: string, context: Context) {
+    return this.#run(async () => {
+      const target = await this.#harness.conversation(assignee, context);
+      if (!target) throw new Error("Assignment target conversation is missing");
+      return this.#harness.commit(tx => claimRoomAssignment(tx, target, key), context);
+    });
+  }
+
+  submissionStatus(id: SubmissionRecord["id"], context: Context) {
+    return this.#run(() => this.#harness.commit(async tx => (await tx.submission(id))?.status, context));
+  }
+
+  close(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    this.#state = "closing";
+    return this.#closing = (async () => {
+      await Promise.allSettled([...this.#pending]);
+      await this.#harness.close(BACKGROUND_CONTEXT);
+      this.#lock.release();
+      this.#state = "closed";
+    })();
+  }
+}
