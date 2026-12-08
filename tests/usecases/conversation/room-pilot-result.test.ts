@@ -18,6 +18,9 @@ import { recoverRoomResultPage, type RoomPilotRegistration } from "../../../src/
 import { RoomPilotOwner } from "../../../src/frameworks/agent/room-pilot-owner";
 import { RoomWorkflowTask } from "../../../src/frameworks/agent/room-task-commit";
 import { SqliteEntryRepository } from "../../../src/frameworks/db/conversation/sqlite-entry-repository";
+import { initRepositories } from "../../../src/bootstrap/repositories";
+import { SendEntry } from "../../../src/usecases/conversation/send-entry";
+import { createTestLogger } from "../../helpers/logger";
 import { createTestDb } from "../../helpers/db";
 
 function restartRegistry() {
@@ -33,6 +36,24 @@ function restartRegistry() {
   registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
   return { models, registry, faux, replay };
 }
+
+it("fails closed when a pilot receiver tries the existing closeInvoke path without a pilot terminal route", async () => {
+  const db = createTestDb();
+  try {
+    db.prepare("INSERT INTO conversations (id,title,status,created_at,updated_at) VALUES ('room','synthetic','active','now','now')").run();
+    db.prepare("INSERT INTO otters (id,name,type,created_at) VALUES ('source','source','big','now')").run();
+    const logger = createTestLogger();
+    const repos = initRepositories(db, logger);
+    const send = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger });
+    const identity = { conversationId: "room", otterId: "source" };
+    const created = await send.createInvoke({ ...identity, metadata: { executionMode: ROOM_PILOT_MODE } });
+    const params = { ...identity, invokeId: created.invoke.id };
+    const spoken = await send.createSpeakEntry({ ...params, body: "I received the synthetic report" });
+    await expect(send.closeInvoke({ ...params, speakEntryId: spoken.entry.id, closedWith: ["user"] })).rejects.toThrow("当前回合不能终结");
+    expect((await repos.invoke.getInvokeById(created.invoke.id))?.status).toBe("running");
+    expect(db.prepare("SELECT 1 FROM entries WHERE invoke_id=? AND entry_type='invoke_end'").get(created.invoke.id)).toBeUndefined();
+  } finally { db.close(); }
+});
 
 async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registration: RoomPilotRegistration, key: string) {
   const { owner } = registration;
