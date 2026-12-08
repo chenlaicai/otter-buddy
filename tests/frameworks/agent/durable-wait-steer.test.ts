@@ -16,7 +16,11 @@ import { createTestExecutionMachineRegistry } from "../../helpers/execution-mach
 
 const ctx = BACKGROUND_CONTEXT;
 const logger: Logger = { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } };
-const wait = { label: "wait", ...createTools({ client: {} as ToolContext["client"], otterId: "test", conversationId: "test", currentMessageId: "test" }).find(tool => tool.name === "wait")! };
+const waitForRole = (otterType: "big" | "small") => ({
+  label: "wait",
+  ...createTools({ client: {} as ToolContext["client"], otterId: "test", otterType, conversationId: "test", currentMessageId: "test" }).find(tool => tool.name === "wait")!,
+});
+const wait = waitForRole("big");
 
 type Responses = Parameters<ReturnType<typeof fauxProvider>["setResponses"]>[0];
 
@@ -39,7 +43,12 @@ async function open(responses: Responses, customTools: DurableSessionOptions["to
   });
 }
 
-it.each([undefined, "  "])("lets accepted user Steer end a timer wait and reach the original run (until=%j)", async (until) => {
+it.each([
+  { otterType: "big", until: undefined },
+  { otterType: "big", until: "  " },
+  { otterType: "small", until: undefined },
+] as const)("lets accepted user Steer end a timer wait and reach the original run ($otterType, until=$until)", async ({ otterType, until }) => {
+  const roleWait = waitForRole(otterType);
   const started = deferred<void>();
   const reply = deferred<boolean>();
   const session = await open([
@@ -50,8 +59,8 @@ it.each([undefined, "  "])("lets accepted user Steer end a timer wait and reach 
       return fauxAssistantMessage("reply to Steer");
     },
     fauxAssistantMessage("reply to FollowUp"),
-  ], [{ ...wait, execute: (...args) => {
-    const running = wait.execute(...args);
+  ], [{ ...roleWait, execute: (...args) => {
+    const running = roleWait.execute(...args);
     started.resolve();
     return running;
   } }]);
@@ -83,6 +92,24 @@ const longWait = (id: string, until?: string) => fauxAssistantMessage(
 async function transcript(session: DurableSession) {
   return JSON.stringify((await session.rawContext(ctx)).entries);
 }
+
+it("returns timer-only guidance through the SDK if small supplies an unadvertised until", async () => {
+  const session = await open([
+    fauxAssistantMessage(fauxToolCall("wait", { seconds: 5, until: "" }, { id: "small-until" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("received the tool result"),
+  ], [waitForRole("small")]);
+  try {
+    await session.prompt("start", undefined, new DurableEventStream(), ctx);
+    const entries = (await session.rawContext(ctx)).entries;
+    const toolResult = entries.flatMap(entry => entry.model ?? []).find(message => message.role === "toolResult");
+    expect(toolResult).toMatchObject({
+      isError: true,
+      content: [{ type: "text", text: expect.stringContaining("条件探针仅大獭可用") }],
+    });
+  } finally {
+    await session.close(ctx);
+  }
+});
 
 it("notices Steer queued before wait starts, then does not reuse it for a later wait", async () => {
   const firstGeneration = deferred<void>();
