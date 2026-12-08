@@ -12,7 +12,7 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
-type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait };
+type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait; receiverInvoke?: string };
 export type PersonWait = { person: string; promptId: string; reply?: { id: string; text: string } };
 export type Cleanup = "unclaimed" | "aborted" | "already_placed" | "settled" | "not_found";
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
@@ -294,4 +294,30 @@ export async function resumeRoomAfterReply(tx: Tx, anchor: ConversationId, key: 
   await tx.appendEntry(anchor, { kind: "otter.waiting-resumed", data: { key, promptId: reply.promptId, replyId: reply.id } });
   waiting.reply = { id: reply.id, text: reply.text };
   return reply.id;
+}
+
+export const RoomRetirement = defineDoc<{ retired: boolean }>({
+  scope: "session", kind: "otter.room-retirement", version: 1,
+  initial: () => ({ retired: false }), checkpointWhen: () => true,
+});
+
+export async function confirmReceiverEnd(tx: Tx, anchor: ConversationId, key: string, { expected, invokeId }: { expected: EntryId; invokeId: string }, verify: () => boolean) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.result?.projected || state.result.entryId !== expected || !invokeId || !verify()) throw new Error("Receiver completion is unverified");
+  if (state.receiverInvoke === invokeId) return;
+  if (state.receiverInvoke) throw new Error("A different receiver already acknowledged this result");
+  await tx.appendEntry(anchor, { kind: "otter.receiver-ended", data: { key, result: expected, invokeId } });
+  state.receiverInvoke = invokeId;
+}
+
+export async function hasUndrainedRoomInputs(tx: Tx): Promise<boolean> {
+  let cursor: Cursor | undefined;
+  do {
+    const actors = await tx.scanConversations({}, 64, cursor);
+    for (const actor of actors.items) {
+      if ((await tx.doc(Ordinary, actor.id)).items.length > 0 || await ordinaryBusy(tx, actor.id)) return true;
+    }
+    cursor = actors.next;
+  } while (cursor);
+  return false;
 }

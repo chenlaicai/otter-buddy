@@ -6,8 +6,13 @@ import { join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineExtension, defineTool, type ConversationId } from "@earendil-works/pi-durable";
+import { Harness, createRegistry, defineExtension, defineTool, type ConversationId } from "@earendil-works/pi-durable";
 import { expect, it, vi } from "vitest";
+import { RoomPilotDirectory } from "../../../src/bootstrap/room-pilot-discovery";
+import { routeSyntheticRoom } from "../../../src/bootstrap/room-pilot-host";
+import { confirmSyntheticReceiver } from "../../../src/bootstrap/room-pilot-receipt";
+import { ROOM_PILOT_MODE } from "../../../src/entities/conversation/execution-mode";
+import { openExistingDurableStorageReadOnly } from "../../../src/frameworks/agent/durable-slice-source";
 import { acquireInstanceLock } from "../../../src/bootstrap/instance-lock";
 import { recoverRoomResultPage, type RoomPilotRegistration } from "../../../src/bootstrap/room-pilot-yield";
 import { RoomPilotOwner } from "../../../src/frameworks/agent/room-pilot-owner";
@@ -27,6 +32,24 @@ function restartRegistry() {
   })] }));
   registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
   return { models, registry, faux, replay };
+}
+
+async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registration: RoomPilotRegistration, key: string) {
+  const { owner } = registration;
+  const result = (await owner.settle(key, () => true, ctx))!;
+  const receipt = db.prepare("SELECT id FROM entries WHERE json_extract(metadata,'$.eventType')='room_result'").get() as { id: string };
+  db.prepare("INSERT INTO otters (id,name,type,created_at) VALUES ('source','source','big','now')").run();
+  db.prepare(`INSERT INTO invokes (id,conversation_id,otter_id,status,trigger_entry_id,started_at,metadata)
+    VALUES ('receiver','room','source','running',?,'now',?)`).run(receipt.id, JSON.stringify({ executionMode: ROOM_PILOT_MODE }));
+  const acknowledge = () => confirmSyntheticReceiver(db, registration, result, { invokeId: "receiver", otterId: "source", current: () => true }, ctx);
+  await expect(acknowledge()).rejects.toThrow("completion is unverified");
+  await expect(owner.retire(() => true, ctx)).rejects.toThrow("receiver_unverified");
+  db.prepare("UPDATE invokes SET status='completed', ended_at='now' WHERE id='receiver'").run();
+  await expect(acknowledge()).rejects.toThrow("completion is unverified");
+  db.prepare(`INSERT INTO entries (id,conversation_id,sequence_num,entry_type,sender_type,sender_id,invoke_id,status,created_at)
+    VALUES ('receiver-end','room',999,'invoke_end','otter','source','receiver','completed','now')`).run();
+  await acknowledge();
+  await acknowledge();
 }
 
 it("restores a completed answer after SIGKILL and confirms one business report despite a lost projection receipt", async () => {
@@ -53,7 +76,7 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     const { models, registry, faux, replay } = restartRegistry();
     owner = await RoomPilotOwner.open({ registeredFile, acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
     let active = false;
-    const registration: RoomPilotRegistration = { room: "room", owner, resolve: async () => undefined, current: () => false,
+    const registration: RoomPilotRegistration = { room: "room", owner, resolve: async actor => actor === "source" ? from : undefined, current: (actor, bound) => actor === "source" && bound === from,
       resultCurrent: (_key, source, target) => active && source === from && target === assignee };
     const reports = () => db.prepare("SELECT body FROM entries WHERE json_extract(metadata,'$.eventType')='room_result'").all();
     expect(reports()).toEqual([]);
@@ -64,6 +87,7 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     active = true;
     await expect(recoverRoomResultPage(registration, async (entry, current) => {
       expect(await owner?.retirementBlocker(key, ctx)).toBe("result_unprojected");
+      await expect(owner?.retire(() => true, ctx)).rejects.toThrow("result_unprojected");
       await project(entry, current);
       throw new Error("lost projection receipt");
     }, ctx)).rejects.toThrow("lost projection receipt");
@@ -73,6 +97,22 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     expect(faux.state.callCount).toBe(0);
     expect(replay).not.toHaveBeenCalled();
     expect(await owner.retirementBlocker(key, ctx)).toBe("receiver_unverified");
+    await acknowledgeReceiver(db, registration, key);
+    await expect(owner.retire(() => false, ctx)).rejects.toThrow("authorization denied");
+    await owner.retire(() => true, ctx);
+    await expect(owner.accept({ key: "late", from, assignee, instruction: "late" }, ctx)).rejects.toThrow("owner is closed");
+    const options = { registeredFile, acquireLocalLock: acquireInstanceLock, harness: { models, registry } };
+    const directory = new RoomPilotDirectory(db);
+    directory.register("room", registeredFile);
+    const handlers = { pilot: async (file: string) => RoomPilotOwner.open({ ...options, registeredFile: file }, ctx), legacy: async () => "legacy" };
+    await expect(routeSyntheticRoom<RoomPilotOwner | string>(directory, { room: "room", generation: 1 }, handlers)).rejects.toThrow("historical reads only");
+    await expect(routeSyntheticRoom<RoomPilotOwner | string>(directory, { room: "room", generation: 2 }, handlers)).rejects.toThrow("Unknown generation");
+    await expect(routeSyntheticRoom<RoomPilotOwner | string>(directory, { room: "legacy", generation: 1 }, handlers)).resolves.toBe("legacy");
+    const history = await Harness.open(await openExistingDurableStorageReadOnly(registeredFile), { models, registry, readOnly: true }, ctx);
+    try {
+      const entries = (await (await history.root(ctx)).entries({}, 16, undefined, ctx)).items;
+      expect(entries.map(entry => entry.kind)).toEqual(expect.arrayContaining(["otter.assignment", "otter.result", "otter.receiver-ended", "otter.room-retired"]));
+    } finally { await history.close(ctx); }
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exited;

@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Harness, LiveDoc, defineDocFamily, type HarnessOptions, type TaskId } from "@earendil-works/pi-durable";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
-import { RoomFormalSlot, RoomWorkflows, RoomWorkflowTask } from "./room-task-commit";
+import { RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask } from "./room-task-commit";
 
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
 type Inventory = Awaited<ReturnType<OpenHarness["inspect"]>>;
@@ -43,6 +43,7 @@ export async function readColdInventory(file: string, { models, registry }: Pick
     throw error;
   });
   try {
+    if ((await reader.snapshot(RoomRetirement, context))?.retired) throw new Error("Room is retired; historical reads only");
     const root = await reader.root(context);
     const inventory = await reader.inspect(context);
     const chain = new Map(inventory.tasks.map(({ record }) => [record.id, record]));

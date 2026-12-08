@@ -1,11 +1,11 @@
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { Harness, type ConversationId, type Cursor, type HarnessOptions, type SubmissionRecord } from "@earendil-works/pi-durable";
+import { Harness, type ConversationId, type EntryId, type Cursor, type HarnessOptions, type SubmissionRecord } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { markColdTask, readColdInventory, type ColdMark } from "./room-cold-open";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, hasUndrainedRoomInputs, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -20,7 +20,7 @@ type OpenOptions = {
 
 /** Sole local execution capability for the synthetic room. Never exports SDK handles. */
 export class RoomPilotOwner {
-  #state: "open" | "closing" | "closed" = "open";
+  #state: "open" | "retiring" | "closing" | "closed" = "open";
   #pending = new Set<Promise<unknown>>();
   #closing?: Promise<void>;
   #harness: OpenHarness;
@@ -194,17 +194,63 @@ export class RoomPilotOwner {
     return this.#run(() => this.#harness.commit(tx => confirmRoomResult(tx, result.key, result.entryId), context));
   }
 
-  /** A negative-only preflight: no directory removal or conversion capability is exposed. */
-  retirementBlocker(key: string, context: Context) {
+  confirmReceiver(key: string, result: EntryId, invokeId: string, verify: () => boolean, context: Context) {
     return this.#run(async () => {
-      const state = await this.#harness.snapshot(RoomWorkflows, key, context);
-      if (!state?.accepted) return "task_unverified";
-      if (state.hold) return state.hold;
-      if (!state.result) return "workflow_unsettled";
-      if (!state.result.projected) return "result_unprojected";
-      // A visible report is not proof the receiving invoke and cursor have durably closed.
-      return "receiver_unverified";
+      const root = await this.#harness.root(context);
+      await this.#harness.commit(tx => confirmReceiverEnd(tx, root.id, key, { expected: result, invokeId }, verify), context);
     });
+  }
+
+  async #blocker(key: string, context: Context) {
+    const state = await this.#harness.snapshot(RoomWorkflows, key, context);
+    if (!state?.accepted) return "task_unverified";
+    if (state.hold) return state.hold;
+    if (state.personWait && !state.personWait.reply) return "waiting_person";
+    if (!state.result) return "workflow_unsettled";
+    if (!state.result.projected) return "result_unprojected";
+    if (!state.receiverInvoke) return "receiver_unverified";
+  }
+
+  retirementBlocker(key: string, context: Context) {
+    return this.#run(() => this.#blocker(key, context));
+  }
+
+  /** No conversion: the file remains readable, while this generation becomes permanently non-executable. */
+  async retire(current: PermissionCheck, context: Context): Promise<void> {
+    if (this.#state !== "open" || this.#pending.size) throw new Error("Room has operations in flight");
+    this.#state = "retiring";
+    try {
+      const root = await this.#harness.root(context);
+      let cursor: Cursor | undefined;
+      do {
+        const page = await root.entries({}, 64, cursor, context);
+        for (const entry of page.items) await this.#verifyRetirementEntry(entry, context);
+        cursor = page.next;
+      } while (cursor);
+      const inventory = await this.#harness.inspect(context);
+      if (inventory.tasks.some(({ record }) => record.kind !== RoomWorkflowTask.definition.name) || inventory.submissions.length) {
+        throw new Error("Room has active SDK work");
+      }
+      await this.#harness.commit(async tx => {
+        if (await hasUndrainedRoomInputs(tx)) throw new Error("Room has undrained inputs");
+        if (!current()) throw new Error("Current room authorization denied");
+        (await tx.doc(RoomRetirement)).retired = true;
+        await tx.appendEntry(root.id, { kind: "otter.room-retired" });
+      }, context);
+    } catch (error) {
+      this.#state = "open";
+      throw error;
+    }
+    this.#state = "closing";
+    await this.close();
+  }
+
+  async #verifyRetirementEntry(entry: { kind: string; data?: unknown }, context: Context) {
+    if (entry.kind === "otter.cold-open-held") throw new Error("Room has unconfirmed cold-open cleanup");
+    if (entry.kind !== "otter.assignment") return;
+    const key = (entry.data as { key?: string } | undefined)?.key;
+    const blocker = key ? await this.#blocker(key, context) : "task_unverified";
+    if (blocker) throw new Error(`Room retirement blocked: ${blocker}`);
   }
 
   workflowPage(context: Context, cursor?: Cursor) {
@@ -224,6 +270,7 @@ export class RoomPilotOwner {
 
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
+    if (this.#state === "retiring") return Promise.reject(new Error("Room retirement is in progress"));
     this.#state = "closing";
     return this.#closing = (async () => {
       await Promise.allSettled([...this.#pending]);

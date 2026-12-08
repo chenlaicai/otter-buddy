@@ -96,6 +96,7 @@ it("persists a review hold for a done submission without a reportable natural an
     await vi.waitFor(async () => expect(await owner.submissionStatus(attempt.submissionId, ctx)).toBe("done"));
     expect(await owner.settle("empty-answer", () => true, ctx)).toBeUndefined();
     expect(await owner.retirementBlocker("empty-answer", ctx)).toBe("needs_review");
+    await expect(owner.retire(() => true, ctx)).rejects.toThrow("needs_review");
     await expect(start("empty-answer")).rejects.toThrow("held");
     expect(faux.state.callCount).toBe(1);
   });

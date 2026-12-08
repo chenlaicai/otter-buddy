@@ -32,3 +32,14 @@ export async function runSyntheticRoomHost(directory: RoomPilotDirectory, option
     await Promise.all([...owners.values()].map(opening => opening.then(owner => owner.close(), () => undefined)));
   }
 }
+
+/** A generation stays registered even after retirement. Failure to acquire it cannot select legacy execution. */
+export async function routeSyntheticRoom<T>(directory: RoomPilotDirectory, identity: { room: string; generation: number }, handlers: {
+  pilot(file: string): Promise<T>;
+  legacy(): Promise<T>;
+}) {
+  const row = directory.lookup(identity.room, identity.generation);
+  if (row) return handlers.pilot(row.file);
+  if (directory.containsRoom(identity.room)) throw new Error("Unknown generation for a registered pilot room");
+  return handlers.legacy();
+}

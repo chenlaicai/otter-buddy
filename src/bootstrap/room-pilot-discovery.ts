@@ -4,7 +4,7 @@ import type Database from "better-sqlite3";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import { Harness, type Cursor, type HarnessOptions } from "@earendil-works/pi-durable";
 import { openExistingDurableStorageReadOnly } from "@frameworks/agent/durable-slice-source";
-import { RoomWorkflows } from "@frameworks/agent/room-task-commit";
+import { RoomRetirement, RoomWorkflows } from "@frameworks/agent/room-task-commit";
 
 export type DiscoveryHint = { room: string; generation: number; key: string; kind: "claim" | "reconcile" };
 type Registration = { seq: number; room: string; generation: number; file: string; cursor: string | null; version: number };
@@ -28,6 +28,10 @@ export class RoomPilotDirectory {
   lookup(room: string, generation: number) {
     return this.db.prepare("SELECT seq, room, generation, file, cursor, version FROM pilot_rooms WHERE room=? AND generation=?")
       .get(room, generation) as Registration | undefined;
+  }
+
+  containsRoom(room: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM pilot_rooms WHERE room=? LIMIT 1").get(room);
   }
 
   page(limit: number) {
@@ -90,6 +94,7 @@ async function readRoom(row: Registration, { models, registry, openStorage = ope
     throw error;
   });
   try {
+    if ((await reader.snapshot(RoomRetirement, context))?.retired) return { hints: [], cursor: undefined };
     const root = await reader.root(context);
     const cursor = row.cursor ? JSON.parse(row.cursor) as Cursor : undefined;
     const page = await root.entries({}, 64, cursor, context);
