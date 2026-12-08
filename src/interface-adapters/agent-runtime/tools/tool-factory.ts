@@ -44,7 +44,7 @@ import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
-import { checkSpeakGate, checkYieldGate, decisionCardPresent } from "@usecases/conversation/pr-card-gate";
+import { checkSpeakGate, checkYieldGate, decisionCardPresent, hasDecisionRequestWide, hasPrReference } from "@usecases/conversation/pr-card-gate";
 
 
  
@@ -384,6 +384,64 @@ async function emitYieldEvent(
   });
 }
 
+type PresentedPrTarget = { prNumber: number; repo?: string };
+
+function collectExplicitPrTargets(text: string, targets: Map<string, PresentedPrTarget>): void {
+  if (!hasPrReference(text)) return;
+  for (const match of text.matchAll(/https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
+    const repo = `${match[1]}/${match[2]}`;
+    const prNumber = Number(match[3]);
+    targets.set(`${repo}#${prNumber}`, { prNumber, repo });
+  }
+  for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) {
+    const prNumber = Number(match[1]);
+    targets.set(`#${prNumber}`, { prNumber });
+  }
+}
+
+function collectBarePrTargets(text: string, targets: Map<string, PresentedPrTarget>): void {
+  if (!hasPrReference(text)) return;
+  for (const match of text.matchAll(/#(\d{3,})/g)) {
+    const prNumber = Number(match[1]);
+    targets.set(`#${prNumber}`, { prNumber });
+  }
+}
+
+/** 只有「交给搭档 + PR 引用 + 请求决策」才查闭环；獭间回传、普通答疑与已合入通报不受影响。 */
+function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): PresentedPrTarget[] {
+  if (!(params.to as string[]).includes("user")) return [];
+  const texts = [...(ctx.speakBodiesThisTurn ?? []), String(params.reason ?? "")];
+  if (!hasDecisionRequestWide(texts.join("\n"))) return [];
+  const targets = new Map<string, PresentedPrTarget>();
+  // 第一级：整轮只要有显式 PR 链接或「PR + 编号」，就只核这些交付对象；
+  // 其余井号编号无论在同一还是后续文本段，都按 issue/参考处理，避免跨段误伤。
+  for (const text of texts) collectExplicitPrTargets(text, targets);
+  if (targets.size > 0) return [...targets.values()];
+
+  // 第二级：整轮没有显式 PR 锚点时，才兼容纯编号简写；未复核仍会被拒。
+  for (const text of texts) collectBarePrTargets(text, targets);
+  return [...targets.values()];
+}
+
+/** 交棒闭环机械校验：有决策卡只证明「呈递形态齐」，不证明当前 head 已被独立复核。 */
+async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
+  const targets = presentedPrTargets(ctx, params);
+  if (targets.length === 0) return null;
+  const checker = ctx.reviewClosureChecker ?? (async (prNumber: number, repo?: string) => {
+    const result = await checkReviewClosureOnPr(prNumber, repo, "呈递");
+    return result.terminal?.content[0]?.text ?? null;
+  });
+  for (const target of targets) {
+    try {
+      const error = await checker(target.prNumber, target.repo);
+      if (error) return error;
+    } catch (err) {
+      return `[错误] PR #${target.prNumber} 的独立检视闭环查询失败，按 fail-closed 拒绝呈递：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  return null;
+}
+
 /** 同回合累计而非只看末条：close 不能消解本轮新呈递，獭间检视回传仍不走拍板闸。 */
 function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>): string | null {
   const closing = params.outcome === "close";
@@ -528,7 +586,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       ? "交棒工具——先 speak 再单独 yield；本受限档只能交回 to: ['user']。"
       : routedOnly
         ? "交棒工具——先 speak 再单独 yield。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时用 outcome: request_user，to 含 user，reason 非空，正文说清具体动作；L2 保持原审批流程。獭间交棒只填实际收件人。"
-        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭用 {to: ['user'], outcome: 'close'}——交回搭档，但不标记需要动作。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
+        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭用 {to: ['user'], outcome: 'close'}——交回搭档，但不标记需要动作。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。呈 PR 拍板时当前 head 必须有独立检视通过回执，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -542,6 +600,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, conversationId, otterId, emitEvent, onYieldCommitted, isHostAborted } = ctx;
       const prCardGateError = runYieldPrCardGate(ctx, params);
       if (prCardGateError) return errorResponse(prCardGateError);
+      const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
+      if (reviewClosureError) return errorResponse(reviewClosureError);
 
       // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
       const prRemind = await runYieldPrRemindGate(ctx, logger);
@@ -1330,7 +1390,7 @@ function checkApprovalGates(
  *  dist/interface-adapters（实际是 dist/src/interface-adapters，深一层），
  *  拼出不存在的 dist/scripts 路径，首次真实合入即崩且被 fail-closed
  *  包装成「无有效检视回执」误导排障方向。 */
-async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
+async function checkReviewClosureOnPr(prNumber: number, repo?: string, action: "合入" | "呈递" = "合入"): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
   try {
     const scriptPath = resolve(getRepoRoot(), "scripts", "check-pr-review-closure.mjs");
     await execFileAsync(
@@ -1348,7 +1408,7 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<
     const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
     return {
       terminal: errorResponse(
-        `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
+        `[错误] 检视闭环闸拒绝${action}（fail-closed），子进程退出码 ${exitCode}。\n` +
         `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
         `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
         `补 delta 复核（检视者覆盖当前 head 的通过回执）或搭档显式豁免后重试；` +
@@ -2260,7 +2320,7 @@ function createDeleteContextTool(ctx: ToolContext): AgentTool {
 function createGetActiveParticipantsTool(ctx: ToolContext): AgentTool {
   return {
     name: "get_active_participants",
-    description: "获取当前对话所有活跃参与者. When: 需要知道场上有谁、可用什么名字传行动权. Output: otterId / otterName / status 列表. BOUNDARY: 只读不修改状态. conversationId 由系统注入. TIP: speak 的 talkingStonePassedTo 用 otterName; invite/dissolve 用 otterId.",
+    description: "获取当前对话所有活跃参与者. When: 需要知道场上有谁、可用什么名字传行动权. Output: otterId / otterName / status 列表. BOUNDARY: 只读不修改状态. conversationId 由系统注入. TIP: yield 的 to 用 otterName; invite/dissolve 用 otterId.",
     parameters: {
       type: "object",
       properties: {},

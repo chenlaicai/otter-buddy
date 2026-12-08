@@ -22,14 +22,13 @@ export async function ensureRecruitingScheduler(deps: {
 }): Promise<void> {
   const tasks = await deps.scheduledTaskRepo.getByConversationId(deps.recruitingConversationId);
   const existing = tasks.find(t => t.name === RECRUITING_SUMMARY_TASK_NAME);
-  if (existing && existing.status === 'active') return;
-
-  // body 在创建时计算 today，但任务每天触发都用同一个 body——所以 today 是创建日的日期
-  // 大獭在 invoke 时会按当前日期理解（"今日"），实际查询时用 created_after = 当日 0 点
-  // 这是已知的微小偏差：body 里的日期是创建日，但语义上大獭按"今日"理解。
-  // 如果未来要精确，再扩展 SchedulerService 支持 body 模板渲染。
   const todayIso = new Date().toISOString().slice(0, 10);
   const body = buildRecruitingSummaryBody(todayIso);
+  if (existing && existing.status === 'active') {
+    // 启动对账必须更新存量 body，否则新 prompt 只服务新建任务，旧任务仍从首次接触推算邀请和待回复。
+    if (existing.body !== body) await deps.manageScheduledTask.update(existing.id, { body });
+    return;
+  }
 
   await deps.manageScheduledTask.create({
     conversationId: deps.recruitingConversationId,

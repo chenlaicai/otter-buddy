@@ -266,7 +266,7 @@ function appendPromptHeader(lines: string[], ctx: PromptContext): void {
 function appendRuleLines(lines: string[], selfSummary: string | undefined, previousSummary: string | undefined): void {
   lines.push('## 规则');
   lines.push('1. 机械供料区（§④/⑤/⑥ 与「本对话未闭环事情」段）的枚举事实已在下方提供——用这些，不要自行回忆或编造');
-  lines.push('2. 锚点优于复制——引用 ID（PR#/F文档/entry_id）而非复述内容');
+  lines.push('2. 当前决定保留一句人话理由并附锚点（PR#/F文档/entry_id）；历史细节用锚点替换，不机械复制，也不只留 ID 让继任者拼上下文');
   lines.push('3. 搭档指令用原话引用（引号内）——从下方预取的搭档消息里挑');
   lines.push('4. 谱系继承旧摘要的谱系行并追加一代，不得重置');
   lines.push('5. 「为什么这么定」和「什么试过不行」必须保留——防止后代重蹈覆辙');
@@ -360,9 +360,10 @@ function appendTemplateSection(lines: string[], ctx: PromptContext, input: Narra
   lines.push('- 任务：{一句话}');
   lines.push('- 完成标准：{可判定的标准，尽量引用搭档原话}');
   lines.push('- 状态：in_progress / awaiting_review / awaiting_user / blocked');
-  lines.push('### ③ 关键决策与理由（最多5条，只增不删）');
-  lines.push('- {决策} ← 因为 {一句话理由} 〔锚点: Fxxx/msg/entry_id〕');
+  lines.push('### ③ 当前有效决策与理由（最多5条，按重要性保留）');
+  lines.push('- {当前仍有效的决策} ← 因为 {一句话理由} 〔追溯锚点: Fxxx/msg/entry_id〕');
   lines.push('- ⚠️ 已排除路径：{试过什么、为什么不行}');
+  lines.push('- 超出5条时用一句话归并旧决定并保留锚点，不机械追加，也不只留 ID');
   lines.push('### ④ 产物与锚点');
   lines.push('- PR: {#号 状态} ｜ 文档: {F-ID 标题} ｜ 记忆: {entry_id 一句话}');
   lines.push('- otter_context keys: {key 名列表，不含值——新 session 用 get_context 自取}');

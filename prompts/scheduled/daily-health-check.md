@@ -77,11 +77,11 @@ guard_intercept 样本 = 修复-回归循环原料：
 
 ## healing events 消费即处置（分析过的必须本次产出内处置完毕）
 
-- **无需修复**（自愈按设计/单次偶发）：立即 `resolve`，notes 写判定依据
-- **需要修复**：证据写进 issue body 后**立即 resolve**（notes 引用 issue 号）
-- **同族批量归口**：同 ruleId 族 >10 条 → `batch_bind`（issueNumber + filterErrorType/filterRuleId）；修复合入后 `batch_resolve`+`filterBoundIssue=<N>` 收尾，逐条仅限异质
-- **处置权**：首个消费任务拥有，后续不得推翻，存疑在 issue 评论
-- **覆盖核实**：query 默认 50 条 + 单 status，errorType 逐类排查；处置完重跑验证无遗漏，产出「昨日 N → resolved M / open K」
+- **无需修复**（非 high 的自愈/偶发）：立即 `resolve`，notes 写依据；high 不走此捷径
+- **需要修复**：证据入 issue 并 bind。high 修复合入后 resolve；其余证据齐全后 resolve（notes 引用 issue）。已记录≠已修复
+- **同族批量归口**：同 ruleId 族 >10 条 → `batch_bind`；修复合入后 `batch_resolve`+`filterBoundIssue=<N>`，异质逐条
+- **处置权**：首个任务处置，存疑在 issue 评论；high 不得提前关闭
+- **覆盖核实**：query 默认 50 条 + 单 status，逐类排查；处置完重跑，产出「昨日 N → resolved M / open K」
 
 ## signal 对账段（獭间信号协议消费方闭环）
 `query_signals(status=pending)` 逐项：objection/blocked 超 24h 未裁决 → 提 issue；同小獭单日 ≥3 dismissed 列发起者，连续两日提 issue；抽 2-3 条已裁决核 resolution 有理由且锚点成立，不成立提 issue；query_signals(type=halt) 核「谁停了谁」，无理由 halt 提 issue。无异常写「signal 对账：无异常」。

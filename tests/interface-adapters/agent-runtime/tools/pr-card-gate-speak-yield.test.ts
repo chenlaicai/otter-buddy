@@ -56,6 +56,7 @@ function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>
     currentMessageId: "msg-1",
     currentInvokeId: "invoke-1",
     speakBodiesThisTurn: [] as string[],
+    reviewClosureChecker: async () => null,
   } as unknown as ToolContext;
   return { ctx, speakCalls, yieldCalls };
 }
@@ -141,6 +142,80 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
     const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "PR #1960 待拍板" });
 
     expect(res.isError).toBeUndefined();
+    expect(yieldCalls).toHaveLength(1);
+  });
+
+  it("B5：决策卡齐全但当前 head 未获独立复核 → 仍拒绝呈搭档", async () => {
+    const { ctx, yieldCalls } = makeCtx();
+    const checkedPrs: number[] = [];
+    ctx.reviewClosureChecker = async (prNumber) => {
+      checkedPrs.push(prNumber);
+      return "[错误] PR #1960 当前 head 未持有有效独立检视通过回执";
+    };
+    const tools = createTools(ctx);
+    const speak = findTool(tools, "speak");
+    const yieldTool = findTool(tools, "yield");
+
+    await speak.execute("c1", { body: "#1960 已修，原检视者未复核，可以合入了" });
+    await speak.execute("c2", { body: DECISION_CARD.replace("PR #1952", "本 PR") });
+    const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "待拍板" });
+
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain("未持有有效独立检视通过回执");
+    expect(checkedPrs).toEqual([1960]);
+    expect(yieldCalls).toHaveLength(0);
+  });
+
+  it("PR 拍板正文顺带修复 issue 时只核 PR，不误拒 issue 编号", async () => {
+    const { ctx, yieldCalls } = makeCtx();
+    const checkedPrs: number[] = [];
+    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
+    const tools = createTools(ctx);
+    const speak = findTool(tools, "speak");
+    const yieldTool = findTool(tools, "yield");
+
+    await speak.execute("c1", { body: "PR #2139 已修并复核，fixes #2206，可以合入了" });
+    await speak.execute("c2", { body: DECISION_CARD.replaceAll("#1952", "#2139") });
+    const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "PR #2139 待拍板" });
+
+    expect(res.isError).toBeUndefined();
+    expect(checkedPrs).toEqual([2139]);
+    expect(yieldCalls).toHaveLength(1);
+  });
+
+  it("同一 PR 跨多条发言重复出现时，后续 issue 仍不进入闭环查询", async () => {
+    const { ctx, yieldCalls } = makeCtx();
+    const checkedPrs: number[] = [];
+    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
+    const tools = createTools(ctx);
+    const speak = findTool(tools, "speak");
+    const yieldTool = findTool(tools, "yield");
+
+    await speak.execute("c1", { body: "PR #2139 已完成独立复核" });
+    await speak.execute("c2", { body: "PR #2139 修复 issue #2206，可以合入了" });
+    await speak.execute("c3", { body: DECISION_CARD.replaceAll("#1952", "#2139") });
+    const res = await yieldTool.execute("c4", { to: ["user"], outcome: "request_user", reason: "PR #2139 待拍板" });
+
+    expect(res.isError).toBeUndefined();
+    expect(checkedPrs).toEqual([2139]);
+    expect(yieldCalls).toHaveLength(1);
+  });
+
+  it("后续发言只写 issue 时，整轮显式 PR 优先级仍避免误查", async () => {
+    const { ctx, yieldCalls } = makeCtx();
+    const checkedPrs: number[] = [];
+    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
+    const tools = createTools(ctx);
+    const speak = findTool(tools, "speak");
+    const yieldTool = findTool(tools, "yield");
+
+    await speak.execute("c1", { body: "PR #2139 已完成独立复核" });
+    await speak.execute("c2", { body: "另：修复 issue #2206" });
+    await speak.execute("c3", { body: DECISION_CARD.replaceAll("#1952", "#2139") });
+    const res = await yieldTool.execute("c4", { to: ["user"], outcome: "request_user", reason: "PR #2139 待拍板" });
+
+    expect(res.isError).toBeUndefined();
+    expect(checkedPrs).toEqual([2139]);
     expect(yieldCalls).toHaveLength(1);
   });
 

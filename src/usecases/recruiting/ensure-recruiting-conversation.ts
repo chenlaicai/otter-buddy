@@ -10,6 +10,7 @@ import type { SendEntry } from '@usecases/conversation/send-entry';
 import type { OtterRepository } from '@usecases/otter/otter-repository';
 import type { CreateOtter } from '@usecases/otter/create-otter';
 import type { Logger } from '@usecases/ports/logger';
+import type { OtterConfigProvider } from '@usecases/ports/otter-config-provider';
 import { acquireDistributedLock } from '@usecases/common/distributed-lock';
 import {
   RECRUITING_CONVERSATION_KEY,
@@ -117,7 +118,7 @@ async function sendWelcomeMessage(
 - 起草回复供搭档参考（绝不替搭档发送）
 - 把新公司/HR 入库到 memory，便于后续追溯
 
-**定时摘要**：每天 9:07 自动触发，用 search_memory 的 created_after 参数查今日新接触。
+**定时摘要**：每天 9:07 自动触发，分别查询新增接触 fact、当日邀请原文和回复状态；查不到回复状态时标未核实。
 
 **桥接状态**：扩展会把异常（反爬、登录失效等）也推到这里，critical 事件需要你立即通知搭档。
 
@@ -175,26 +176,40 @@ export async function ensureRecruitingConversation(deps: {
   logger: Logger;
   /** 覆盖 prompt 文件路径（测试用） */
   promptPathOverride?: string;
+  /** 启动时刷新存量助理 prompt；可选用于保持旧测试与嵌入调用兼容 */
+  otterConfigProvider?: OtterConfigProvider;
 }): Promise<RecruitingConversationResult> {
-  // 1. 检查已有
+  const systemPrompt = readSystemPrompt(deps.promptPathOverride);
+  const refreshExistingPrompt = (result: RecruitingConversationResult): RecruitingConversationResult => {
+    const provider = deps.otterConfigProvider;
+    if (!provider) return result;
+    const current = provider.getConfig(result.bigOtterId);
+    if (current?.systemPrompt !== systemPrompt) {
+      provider.setConfig(result.bigOtterId, {
+        ...current,
+        otterType: current?.otterType ?? 'big',
+        systemPrompt,
+      });
+    }
+    return result;
+  };
+
+  // 1. 检查已有；复用不代表沿用旧 prompt，文件是角色指令的真相源。
   const existing = await tryReuseExisting(deps.manageConversation, deps.settings, deps.convRepo, deps.logger);
-  if (existing) return existing;
+  if (existing) return refreshExistingPrompt(existing);
 
   // 2. 获取分布式锁
   const lockResult = await acquireDistributedLock(deps.settings, RECRUITING_CONVERSATION_KEY, deps.logger);
   if (!lockResult.acquired) {
     // 另一个进程已完成，重新检查已有
     const recheck = await tryReuseExisting(deps.manageConversation, deps.settings, deps.convRepo, deps.logger);
-    if (recheck) return recheck;
+    if (recheck) return refreshExistingPrompt(recheck);
     throw new Error('Failed to acquire lock for Recruiting conversation creation');
   }
 
   // 3. 创建对话（失败时清理 pending 值，避免阻塞其他进程）
   try {
-    // 3.1 读 systemPrompt
-    const systemPrompt = readSystemPrompt(deps.promptPathOverride);
-
-    // 3.2 创建带角色 prompt 的大獭
+    // 3.1 创建带角色 prompt 的大獭
     const bigOtter = await deps.createOtter.execute({
       name: '大獭',
       type: 'big',

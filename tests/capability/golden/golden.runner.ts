@@ -305,7 +305,7 @@ export function registerGoldenScenarios(modules: GoldenModule[]): void {
           appendResult({
             ts: new Date().toISOString(),
             golden_id: golden.id,
-            model: golden.modelTag,
+            model: process.env.OTTER_TEST_LLM_MODEL ?? golden.modelTag,
             n: golden.sampling.n,
             successes: null,
             pr: currentPr(),
@@ -330,7 +330,7 @@ export function registerGoldenScenarios(modules: GoldenModule[]): void {
           appendResult({
             ts: new Date().toISOString(),
             golden_id: golden.id,
-            model: golden.modelTag,
+            model: process.env.OTTER_TEST_LLM_MODEL ?? golden.modelTag,
             n: golden.sampling.n,
             successes,
             pr: currentPr(),
@@ -344,7 +344,7 @@ export function registerGoldenScenarios(modules: GoldenModule[]): void {
         appendResult({
           ts: new Date().toISOString(),
           golden_id: golden.id,
-          model: golden.modelTag,
+          model: process.env.OTTER_TEST_LLM_MODEL ?? golden.modelTag,
           n: golden.sampling.n,
           successes,
           pr: currentPr(),

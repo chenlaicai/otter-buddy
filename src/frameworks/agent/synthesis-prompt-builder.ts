@@ -96,7 +96,7 @@ export function buildSynthesisPrompt(options: SynthesisPromptOptions): string {
 规则：
 1. §④/⑥ 的机械预取数据已在下方提供——枚举型事实用这些，不要自行调工具重查（查错了没有完据）
 2. 需要补充细节时可用只读工具（search_memory / search_messages 等），但优先用已提供数据
-3. 锚点优于复制——引用 ID 而非复述内容
+3. 当前决定必须保留一句人话理由，历史追溯用锚点——不能只给 ID 让继任者自己拼上下文
 4. 搭档指令用原话引用（引号内）——从下方预取的搭档消息里挑
 5. 谱系继承旧 summary 并追加一行
 6. §⑤ 协作状态必须使用下方提供的机械数据，不要自行回忆
@@ -117,9 +117,10 @@ meta: ${otterName} | gen ${genN} | ${shortId} → 新session | ${ts} | 触发: $
 - 完成标准：{{可判定的标准，尽量引用搭档原话}}
 - 状态：in_progress / awaiting_review / awaiting_user / blocked
 
-### ③ 关键决策与理由（最多5条，只增不删）
-- {{决策}} ← 因为 {{一句话理由}} 〔锚点: Fxxx/msg/entry_id〕
+### ③ 当前有效决策与理由（最多5条，按重要性保留）
+- {{当前仍有效的决策}} ← 因为 {{一句话理由}} 〔追溯锚点: Fxxx/msg/entry_id〕
 - ⚠️ 已排除路径：{{试过什么、为什么不行}} ← 防止后代重蹈
+- 超出 5 条时用一句话归并旧决定并保留锚点，不机械追加，也不只留 ID
 
 ### ④ 产物与锚点
 - PR: {{#号 状态}} ｜ 文档: {{F-ID 标题}} ｜ 记忆: {{entry_id 一句话}}

@@ -78,10 +78,10 @@ return errorResponse("[错误] 未知的模型别名「${alias}」。可用模�
 
 **改写**：description 只留指针，详细规则移到工具或 SYSTEM.md：
 ```
-✅ description: "结束发言并指定下一位发言者。发言内容全部放在 body 里...
+✅ description: "发言内容全部放在 body 里；本调用不结束回合...
    GOTCHA: 卡片必须完整写在 body 参数内（写在 speak 之外的卡片搭档看不到）——
    卡片规则详见 get_html_card_contract 工具。
-   WORKFLOW: 调用成功后回合立即终止（terminate=true），系统调度下一位发言者。"
+   WORKFLOW: 先 speak 正式发言，再单独调用 yield 移交行动权。"
 ```
 
 ### 反例 2：无 When / GOTCHA
@@ -110,7 +110,7 @@ return errorResponse("[错误] 未知的模型别名「${alias}」。可用模�
 ```
 ✅ description: "获取当前对话所有活跃参与者.
    When: 需要知道场上有谁、可用什么名字传行动权.
-   Output: otterId / otterName / status / joinedAtTurnNumber 列表.
-   BOUNDARY: 只读，不修改状态. speak 的 talkingStonePassedTo 用 otterName;
+   Output: otterId / otterName / status 列表.
+   BOUNDARY: 只读，不修改状态. yield 的 to 用 otterName;
    invite/dissolve 用 otterId."
 ```

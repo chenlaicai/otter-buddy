@@ -96,6 +96,19 @@ describe('MatterSweep（F20261008mlp3 P3——未闭环扫描升格）', () => {
     expect(result.stalled[0].stalledHours).toBe(48);
   });
 
+  it('停滞扫描：已有认领者的 OPEN 即使超过 24h 也不冒充无人认领', async () => {
+    seedMatter(repo, {
+      id: 'm-owned-open',
+      title: '已认领但尚未迁移状态',
+      state: 'OPEN',
+      ownerOtterId: 'otter-1',
+      updatedAt: isoDaysAgo(2),
+    });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.stalled).toHaveLength(0);
+  });
+
   it('停滞扫描：WAITING_PARTNER 积压（>24h）命中', async () => {
     seedMatter(repo, {
       id: 'm-2',
@@ -112,7 +125,7 @@ describe('MatterSweep（F20261008mlp3 P3——未闭环扫描升格）', () => {
     expect(result.stalled[0].stalledHours).toBe(72);
   });
 
-  it('停滞扫描：新登记的 OPEN（<24h）也命中——OPEN 即积压（无人认领）', async () => {
+  it('停滞扫描：新登记的 OPEN（<24h）不命中——与提示词的 24h 口径一致', async () => {
     seedMatter(repo, {
       id: 'm-3',
       title: '刚登记的事',
@@ -121,9 +134,7 @@ describe('MatterSweep（F20261008mlp3 P3——未闭环扫描升格）', () => {
     });
     const sweep = new MatterSweep(repo);
     const result = await sweep.execute(NOW);
-    expect(result.stalled).toHaveLength(1);
-    expect(result.stalled[0].id).toBe('m-3');
-    expect(result.stalled[0].stalledHours).toBe(2);
+    expect(result.stalled).toHaveLength(0);
   });
 
   it('停滞扫描：新 WAITING_PARTNER（<24h）不命中', async () => {

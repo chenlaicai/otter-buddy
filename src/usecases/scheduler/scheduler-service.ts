@@ -2410,11 +2410,11 @@ export const HEALING_FALLBACK_PROMPT = `## Self-Healing 定期分析任务
 
 ## 处置权检查（前置，口径协议）
 
-**high severity 硬规则**：severity 为 high 的 open 事件**必须** bind_issue 归口到 GitHub issue（逐条处置、按 R2 规范写明案发现场与影响；方案仅在排查后给出，未经排查须标假设），不得直接 dismiss/resolve——high 是升级信号（守卫变体重试计数升级产出），静默处置会让「正当诉求无出路」的信号消失。确属误报时须先建 issue 说明误判理由、bind 后才能在 issue 内讨论关闭。
+**high severity 硬规则**：severity 为 high 的 open 事件**必须** bind_issue 归口到 GitHub issue（按 R2 写明案发现场与影响；方案仅在排查后给出，未经排查标假设），并保持 open 到修复合入后才能 resolve。不得直接 dismiss，也不得把「证据已写入 issue」当成已修复。确属误报时须先建 issue 说明误判理由，由搭档在 issue 内判断后再处置事件。
 
 处置任何 open 事件前，先检查其是否已被其他任务处置过口径：
-- 事件关联了 daily-review issue（resolutionNotes 引用 issue 编号 / issue body 内含该事件证据）→ **不重复处置、不推翻**——首个消费它的任务（通常是 9:00 健康检查）拥有处置权；发现其处置存疑时，在对应 issue 评论说明，**不改事件状态**
-- **原子性兑底**：若事件仍 open 但 \`created_at\` 时间早于今日 09:00 且无 resolutionNotes，先查今日 daily-review open issue 的 body 是否含该事件的 messageId（事件证据）→ 命中说明 9:00 任务已写入证据但 resolve 失败，在对应 issue 评论注明后**由本任务代为 resolve**（resolutionNotes 引用 issue 编号 + 代resolve说明）→ 无命中则按下方步骤正常处置
+- 事件已通过 resolutionNotes 或绑定关系关联 daily-review issue → **不重复处置、不推翻**——首个消费它的任务（通常是 9:00 健康检查）拥有处置权；发现其处置存疑时，在对应 issue 评论说明，**不改事件状态**。**只在 issue body 找到事件证据不算已绑定、已完成处置**，仍须按本条下一款补齐后续动作
+- **原子性兑底**：若事件仍 open、\`created_at\` 早于今日 09:00 且无 resolutionNotes，先查今日 daily-review issue body 是否含该事件的 messageId。命中说明 9:00 已写入证据但未完成后续动作：非 high 可由本任务代为 resolve（notes 引用 issue + 代处置说明）；**high 只补 bind，仍须等修复合入后 resolve**。无命中则按下方步骤正常处置
 - 无关联 issue 的 open 事件 → 按下方步骤正常处置
 
 请执行以下步骤：
@@ -2429,8 +2429,8 @@ error_type 为 \`tool_use_feedback\` 的事件是海獭主动报的工具痛点�
 
 - 按 \`[tool:<name>]\` 前缀聚合
 - **独立判定**：不同 otter_id 的反馈视为独立；同一 otter 对同一工具的多条反馈取最新一条参与判定
-- 同工具 **≥2 条独立反馈** → 自动建 GitHub issue（标签 tool-feedback），body 引用事件证据（messageId/description），并在 resolutionNotes 引用 issue 编号后 resolve 对应事件
-- 单条/低质量反馈（如把任务失败归咎工具）→ 可 dismiss（resolutionNotes 写明驳回理由）或保留 open 等更多证据`;
+- 同工具 **≥2 条独立反馈** → 自动建 GitHub issue（标签 tool-feedback），body 引用事件证据（messageId/description）；非 high 在 resolutionNotes 引用 issue 编号后 resolve，high 只补绑定并保持 open 到修复合入
+- 单条/低质量反馈（如把任务失败归咎工具）→ 非 high 可 dismiss（resolutionNotes 写明驳回理由）或保留 open 等更多证据；high 不得直接 dismiss，按本节顶部硬规则处理`;
 
 /** 读取模板文件，去掉 frontmatter。文件缺失时返回 null（调用方回退到内置文案）。 */
 function loadHealingTemplate(): string | null {

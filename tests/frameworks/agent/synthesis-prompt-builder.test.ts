@@ -30,7 +30,7 @@ describe("buildSynthesisPrompt", () => {
     // 六分区标题都应出现
     expect(prompt).toContain("### ① 下一步");
     expect(prompt).toContain("### ② 当前任务与完成标准");
-    expect(prompt).toContain("### ③ 关键决策与理由");
+    expect(prompt).toContain("### ③ 当前有效决策与理由");
     expect(prompt).toContain("### ④ 产物与锚点");
     expect(prompt).toContain("### ⑤ 协作状态");
     expect(prompt).toContain("### ⑥ 搭档上下文");
@@ -106,14 +106,17 @@ describe("buildSynthesisPrompt", () => {
     expect(prompt).toContain("在场: 无数据");
   });
 
-  it("prompt 包含规则指令（锚点优于复制、预算约束等）", () => {
+  it("prompt 保留当前决定的人话理由与历史锚点、预算约束", () => {
     const prompt = buildSynthesisPrompt({
       otterName: "mimo2",
       oldSessionId: "abc12345-def6-7890",
       trigger: "70%阈值",
     });
 
-    expect(prompt).toContain("锚点优于复制");
+    expect(prompt).toContain("当前决定必须保留一句人话理由");
+    expect(prompt).toContain("当前有效决策与理由（最多5条，按重要性保留）");
+    expect(prompt).toContain("不机械追加，也不只留 ID");
+    expect(prompt).not.toContain("只增不删");
     expect(prompt).toContain("≤1200 token");
     expect(prompt).toContain("§⑤ 协作状态必须使用下方提供的机械数据");
     expect(prompt).toContain("不要自行回忆");

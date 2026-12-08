@@ -30,7 +30,7 @@ function toTask(row: ProjectionOutboxRow): ProjectionOutboxTask {
   };
 }
 
-/** 与 entries 同事务调用；SQL SELECT 保证只给真实 user/speak 源行建投递凭据。 */
+/** 与 entries 同事务调用；SQL SELECT 只给 user/speak 与招聘桥接原文建投递凭据。 */
 export function enqueueProjectionOutbox(
   db: Database.Database,
   entryId: string,
@@ -43,7 +43,10 @@ export function enqueueProjectionOutbox(
       status, attempts, next_retry_at, last_error, created_at, updated_at
     )
     SELECT id, conversation_id, ?, ?, 'pending', 0, created_at, NULL, created_at, ?
-    FROM entries WHERE id = ? AND entry_type IN ('user', 'speak')
+    FROM entries WHERE id = ? AND (
+      entry_type IN ('user', 'speak')
+      OR (entry_type = 'system' AND sender_name = 'boss-zhipin-bridge')
+    )
     ON CONFLICT(entry_id) DO UPDATE SET
       attachment_intent_json = COALESCE(excluded.attachment_intent_json, memory_projection_outbox.attachment_intent_json),
       policy_version = excluded.policy_version,
@@ -66,7 +69,10 @@ export function recordProjectionOutboxTerminal(
       status, attempts, next_retry_at, last_error, created_at, updated_at
     )
     SELECT id, conversation_id, ?, ?, ?, 0, created_at, NULL, created_at, ?
-    FROM entries WHERE id = ? AND entry_type IN ('user', 'speak')
+    FROM entries WHERE id = ? AND (
+      entry_type IN ('user', 'speak')
+      OR (entry_type = 'system' AND sender_name = 'boss-zhipin-bridge')
+    )
     ON CONFLICT(entry_id) DO UPDATE SET
       status = excluded.status, last_error = NULL, updated_at = excluded.updated_at
   `).run(JSON.stringify(attachmentIntentIds), ENTRY_MEMORY_POLICY_VERSION, status, nowIso, entryId);
