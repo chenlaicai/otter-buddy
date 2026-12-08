@@ -308,20 +308,19 @@ export class DispatchChainEngine {
     );
   }
 
-  /** 同目标 pending 合并：目标獭已有排队唤醒时，新 yield 只刷新归因不追加 hop——
-   *  被唤醒的 invoke 读当前全量条目上下文，多次排队不带来新信息，只造成旧回执反复补点的空转。
-   *  失败回传 hop（returningFailure）不参与合并：防重复回传标记必须独立存活；
-   *  合并保留已排队 hop 的派工角色（assignmentRole）与自交棒护栏提示（steerText）。 */
+  /** 同目标 pending 合并（仅普通回执）：目标獭已有排队的普通回执 hop 时，新回执只刷新
+   *  归因不追加 hop——被唤醒的 invoke 读当前全量条目上下文，多次排队不带来新信息，
+   *  只造成旧回执反复补点的空转。两类 hop 不参与合并、各自存活各醒一次：
+   *  带 assignmentRole 的独立派工（审视轮次按启动实例记账，归因各归各的交棒条目）；
+   *  returningFailure 失败回传（防重复回传标记必须独立存活）。 */
   private pushCoalesced(pending: ChainHop[], hops: ChainHop[]): void {
     for (const hop of hops) {
-      const existingIdx = pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure);
+      const existingIdx = hop.assignmentRole
+        ? -1
+        : pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure && !h.assignmentRole);
       if (existingIdx < 0) { pending.push(hop); continue; }
       const prev = pending[existingIdx]!;
-      pending[existingIdx] = {
-        ...hop,
-        assignmentRole: hop.assignmentRole ?? prev.assignmentRole,
-        steerText: hop.steerText ?? prev.steerText,
-      };
+      pending[existingIdx] = { ...hop, steerText: hop.steerText ?? prev.steerText };
     }
   }
 
