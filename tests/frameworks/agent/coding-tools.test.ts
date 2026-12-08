@@ -164,9 +164,10 @@ describe("getOtterToolNamesForType", () => {
   // 原路径多算一级（../../../../ 落在 .claude/worktrees/ 上，无 config/ 目录），
   // 导致本组「生产路径」断言实际从未走过 manifest，一直在测 fallback（碰巧也绿）。
   // 修正为 3 级，现在真正走 worktree 根的 config/tool-manifest.json。
-  it("生产路径（manifest）：small 型不得含 halt_otter/resolve_signal（编排/裁决仅 big）", () => {
+  it("生产路径（manifest）：small 型有 wait，但不含 big 型的编排/裁决工具", () => {
     const projectRoot = join(import.meta.dirname, "../../../"); // worktree 根
     const tools = getOtterToolNamesForType("small", undefined, projectRoot);
+    expect(tools).toContain("wait");
     expect(tools).toContain("query_signals"); // 信号台账查询开放给 small
     // stock_data/paper_trade 随炒股能力移除，small 展开不得再含
     expect(tools).not.toContain("stock_data");

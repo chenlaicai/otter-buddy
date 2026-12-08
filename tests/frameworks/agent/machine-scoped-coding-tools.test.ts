@@ -98,6 +98,17 @@ describe("machine-scoped-coding-tools", () => {
     }
   });
 
+  it("只有 bash 的描述提醒阻塞会话，并指向可中断的 wait", () => {
+    const bash = findTool("bash");
+    expect(bash.description).toContain("queued user messages are not processed until the command returns");
+    expect(bash.description).toContain("use the `wait` tool instead — it is interruptible");
+    expect(bash.description).toContain("(where available) supports condition polling (`until`)");
+    expect(bash.description).toContain("Use `sleep` only as a short sub-step inside a larger command.");
+    for (const name of ["read", "write", "edit"]) {
+      expect(findTool(name).description).not.toContain("Long-running blocking commands");
+    }
+  });
+
   it("bash 保留原工具的结构化输出 schema 与 tail 输出上限", () => {
     const bash = findTool("bash") as unknown as { structuredOutputSchema?: object; outputLimits?: { retain?: string } };
     expect(bash.structuredOutputSchema).toBeDefined();

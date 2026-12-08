@@ -40,6 +40,7 @@ const machineParam = opt(str({
 }));
 
 const MACHINE_NOTE = " The `machine` parameter names the execution machine this tool runs on (required; see list_execution_machines for the pool).";
+const BASH_WAIT_NOTE = " Long-running blocking commands (e.g. `sleep`) keep this session unresponsive: queued user messages are not processed until the command returns. To wait for time to pass, use the `wait` tool instead — it is interruptible and (where available) supports condition polling (`until`). Use `sleep` only as a short sub-step inside a larger command.";
 
 /** 代理 api 必须保住的关键面（inner execute 链会用到的 api 成员；以 SDK tool.js 的 api 字面量为基准）。 */
 const PROXY_API_REQUIRED_KEYS = [
@@ -116,7 +117,7 @@ function machineScopedTool(inner: ToolRegistration<any>, deps: MachineScopedCodi
   );
   return defineTool<any>({
     name: inner.name,
-    description: `${inner.description}${MACHINE_NOTE}`,
+    description: `${inner.description}${MACHINE_NOTE}${inner.name === "bash" ? BASH_WAIT_NOTE : ""}`,
     parameters,
     ...(inner.structuredOutputSchema !== undefined ? { structuredOutputSchema: inner.structuredOutputSchema } : {}),
     ...(inner.outputLimits !== undefined ? { outputLimits: inner.outputLimits } : {}),
@@ -147,7 +148,7 @@ function machineScopedTool(inner: ToolRegistration<any>, deps: MachineScopedCodi
   });
 }
 
-/** 同构重建 SDK 四工具（bash/read/write/edit）——原字段 description 照抄，附加 machine。 */
+/** 同构重建 SDK 四工具（bash/read/write/edit）——保留上游描述，附加执行机及 bash 专属等待提示。 */
 export function createMachineScopedCodingTools(deps: MachineScopedCodingToolsDeps): Extension {
   const bash = createBashTool();
   const read = createReadTool();

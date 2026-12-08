@@ -7,6 +7,7 @@ describe("F20261022wtpr wait 真实子进程输出边界", () => {
     const tool = createTools({
       client: {},
       otterId: "otter-1",
+      otterType: "big",
       conversationId: "conv-1",
       currentMessageId: "msg-1",
     } as unknown as ToolContext).find((candidate) => candidate.name === "wait");

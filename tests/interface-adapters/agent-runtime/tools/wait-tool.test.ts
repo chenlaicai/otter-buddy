@@ -26,23 +26,27 @@ vi.mock("node:child_process", () => ({
 
 import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
 
-function makeCtx(): ToolContext {
+function makeCtx(otterType: ToolContext["otterType"]): ToolContext {
   return {
     client: {},
     otterId: "otter-1",
+    otterType,
     conversationId: "conv-1",
     currentMessageId: "msg-1",
   } as unknown as ToolContext;
 }
 
-function findWait() {
-  const tool = createTools(makeCtx(), undefined, undefined).find((t) => t.name === "wait");
+function findWait(ctx = makeCtx("big")) {
+  const tool = createTools(ctx).find((t) => t.name === "wait");
   expect(tool, "wait 应注册进全獭工具集").toBeDefined();
   return tool!;
 }
 
 it("工具描述引导等 CI / 服务 / 状态使用 until，并明确一次调用内轮询", () => {
   const tool = findWait();
+  expect(tool.description).toMatch(/^等待的原语：/);
+  expect(tool.description).toContain("Steer 原轮生效");
+  expect(tool.description).toContain("超过 600 秒的长等待可多次调用续接");
   expect(tool.description).toContain("等 CI 变绿、服务启动、状态就绪");
   expect(tool.description).toContain("每 10 秒重试");
   expect(tool.parameters).toMatchObject({
@@ -115,17 +119,47 @@ describe("F20260928slan wait 工具", () => {
     expect(text).toContain("已等待 5 秒");
   });
 
-  it("seconds=3 拒绝（<5 搭档无感）", async () => {
+  it("seconds=3 拒绝，指向命令内的短等待", async () => {
     const tool = findWait();
     const result = await tool.execute("t1", { seconds: 3 });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("5-600");
+    expect(result.content[0].text).toContain("数秒内的短等待无需本工具，可在命令内直接用 sleep");
   });
 
   it("seconds=601 拒绝（>600 per-event 熔断窗）", async () => {
     const tool = findWait();
     const result = await tool.execute("t1", { seconds: 601 });
     expect(result.isError).toBe(true);
+  });
+
+  it("small 型只看到计时参数和逐次检查提示，不被引导使用 until", () => {
+    const tool = findWait(makeCtx("small"));
+    expect(tool.description).toContain("用 bash 做一次短检查");
+    expect(tool.description).not.toContain("带 until 时");
+    expect(tool.parameters).not.toHaveProperty("properties.until");
+    expect(tool.parameters).toHaveProperty("properties.seconds");
+  });
+
+  it.each(["small", undefined])("非 big 类型（%s）显式传 until 会立即报错，不启动子进程", async (otterType) => {
+    const tool = findWait(makeCtx(otterType));
+    // 安全失败用例：即便角色校验丢失，也只会命中受控 mock。
+    mockProbeSequence(1, "pending", "ready", 0);
+    const result = await tool.execute("t1", { seconds: 5, until: "test -d ." });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("条件探针仅大獭可用");
+    expect(result.content[0].text).toContain("纯计时 wait");
+    expect(execFileMock).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("small 型纯计时保留等待和 reason 回显，不启动子进程", async () => {
+    const tool = findWait(makeCtx("small"));
+    const result = await runWait(tool, { seconds: 5, reason: "等服务启动" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain("等待原因：等服务启动");
+    expect(result.content[0].text).toContain("已等待 5 秒");
+    expect(execFileMock).not.toHaveBeenCalled();
   });
 
   it("带 until 时 seconds=561 拒绝（D6 预算裕量：>560）", async () => {

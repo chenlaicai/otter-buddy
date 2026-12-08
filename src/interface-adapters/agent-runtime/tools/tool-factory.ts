@@ -1051,40 +1051,50 @@ function buildWaitEcho(reason: string | undefined, seconds: number, untilResultT
   return textResponse(`${reasonEcho}\n${timingEcho}${untilResultText}`);
 }
 
-/** wait 工具——等待指定时长（替代裸 sleep），理由自证 + 可选苏醒检查。
- *  定位：感知问题的正道工具（非安全授权闸）。reason 可选靠描述+回显引导；until 可选苏醒检查
- *  命令（禁元字符，execFileAsync 无 shell 展开）——终结「sleep 完再查一次」两拍心智。
- * 详见方案文档 */
-function createWaitTool(): AgentTool {
+const WAIT_DESCRIPTION = "等待的原语：凡意图是让时间流逝或等某条件就绪（超过数秒），用本工具而非 bash sleep——本工具可被用户即时打断（Steer 原轮生效），bash sleep 会阻塞会话直到命令返回. When: 等 CI 变绿、服务启动、状态就绪或退避重试时——先调 speak(body) 告诉搭档在等什么、为什么，再调用本工具；超过 600 秒的长等待可多次调用续接. Not for: 5 秒以下的短等待（直接在命令内用 sleep）. 等待即黑盒——reason 参数是你对搭档的交代. Output: 等待完成确认";
+const WAIT_PROBE_UNAVAILABLE = "条件探针仅大獭可用。请先用 bash 做一次短检查，未就绪再用纯计时 wait 续等；不要在 bash 内轮询。";
+
+function createWaitTool(otterType: ToolContext["otterType"]): AgentTool {
+  // 条件探针在中枢执行子进程；只有明确的 big 类型保留既有权限，缺省或未识别类型不可用。
+  const canProbe = otterType === "big";
+  const longWaitAdvice = canProbe ? "请拆多次 wait 或改用 create_scheduled_task 定时任务。" : "请拆成多次纯计时 wait。";
   return {
     name: "wait",
-    description: "等待指定时长或条件就绪（替代裸 sleep）. When: 等 CI 变绿、服务启动、状态就绪或退避重试时——先调 speak(body) 告诉搭档在等什么、为什么，再调用本工具. Not for: 5 秒以下的短等待. 等待即黑盒——reason 参数是你对搭档的交代. Output: 等待完成确认；带 until 时在一次调用内立即探测，未就绪每 10 秒重试，直到条件为真或 seconds 总预算耗尽；gh pr checks 确认 CI 失败（真实业务应答）时提前终止（带 until 才轮询，不要写 bash 轮询）.",
+    description: WAIT_DESCRIPTION + (canProbe
+      ? "；带 until 时在一次调用内立即探测，未就绪每 10 秒重试，直到条件为真或 seconds 总预算耗尽；gh pr checks 确认 CI 失败（真实业务应答）时提前终止（带 until 才轮询，不要写 bash 轮询）."
+      : `. ${WAIT_PROBE_UNAVAILABLE}`),
     parameters: {
       type: "object",
       properties: {
         seconds: {
           type: "number",
-          description: "等待秒数，必填，范围 5-600；带 until 时为条件等待总预算，上限 560（预留单次检查时间窗）。<5 拒绝；>600 超过 per-event 熔断窗，长周期任务改用 create_scheduled_task。",
+          description: canProbe
+            ? "等待秒数，必填，范围 5-600；带 until 时为条件等待总预算，上限 560（预留单次检查时间窗）。<5 拒绝；>600 超过 per-event 熔断窗，长周期任务改用 create_scheduled_task。"
+            : "等待秒数，必填，范围 5-600。<5 拒绝；>600 请拆成多次纯计时 wait。",
         },
         reason: {
           type: "string",
           description: "可选——「为什么在等 + 为什么是这个时长」，如「等 CI 跑完，平均 3 分钟，取 2 分钟首轮轮询」。不强制，但搭档能看到这个理由：填了 = 交代，不填 = 黑盒。工具返回会回显你填的理由；缺省时附一句轻提示。",
         },
-        until: {
+        ...(canProbe ? { until: {
           type: "string",
           description: "可选——条件检查命令（单命令，禁管道/重定向/分号/引号等 shell 元字符）。等 CI / 服务 / 状态就用它：exit 0=就绪，立即探测；非零每 10 秒重试，直到通过或 seconds 总预算耗尽。等 CI 就用裸命令 gh pr checks 123（三态已内建：0=全绿、1=有失败、8=有 pending；gh ≥2.89 无需 --exit-status，勿加 --json——JSON 模式恒 exit 0 会假绿；也不可加 --watch——单次探测上限 30 秒，watch 会超时被杀）；确认 CI 失败（真实业务应答，非网络错误）时提前终止不盲等；网络错误/未就绪会继续重试。其他命令（test/grep/curl 等）exit 1 表示未就绪或未匹配，不会提前终止，继续预算内重试。超时返回最后一次退出码与 stderr，不在后台继续轮询。",
-        },
+        } } : {}),
       },
       required: ["seconds"],
     },
     execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+      // schema 不展示 until 只是引导；旧调用或模型仍传入时，必须在探测之前明确拒绝。
+      if (!canProbe && params.until !== undefined) {
+        return errorResponse(`[错误] ${WAIT_PROBE_UNAVAILABLE}`);
+      }
       const seconds = params.seconds as number;
       const reason = (params.reason as string | undefined)?.trim();
       const until = params.until as string | undefined;
 
       // 1. 参数校验：seconds ∈ [5,600]；带 until 时 ≤ 560（预算闭合留裕量）
       if (typeof seconds !== "number" || Number.isNaN(seconds) || seconds < WAIT_SECONDS_MIN || seconds > WAIT_SECONDS_MAX) {
-        return errorResponse(`[错误] seconds 必须是 ${WAIT_SECONDS_MIN}-${WAIT_SECONDS_MAX} 的数字。<5 的等待搭档无感，请直接 bash sleep；>600 超过 per-event 熔断窗（10 分钟），请拆多次轮询（带 until 的 wait 循环）或改用 create_scheduled_task 定时任务。`);
+        return errorResponse(`[错误] seconds 必须是 ${WAIT_SECONDS_MIN}-${WAIT_SECONDS_MAX} 的数字。数秒内的短等待无需本工具，可在命令内直接用 sleep；>600 超过 per-event 熔断窗（10 分钟），${longWaitAdvice}`);
       }
       if (until && seconds > WAIT_SECONDS_MAX_WITH_UNTIL) {
         return errorResponse(`[错误] 带 until 时 seconds 上限 ${WAIT_SECONDS_MAX_WITH_UNTIL}（预算闭合：seconds + until 30s + 余量 ≤ 600s per-event 熔断窗）。请把等待拆短，或去掉 until 用满 600s 后另行检查。`);
@@ -2397,7 +2407,7 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
   const tools: AgentTool[] = [
     createSpeakTool(ctx, healingRepo, logger),
     createYieldTool(ctx, healingRepo, logger),
-    createWaitTool(),
+    createWaitTool(ctx.otterType),
     createSearchMemoryTool(ctx),
     createCreateOtterTool(ctx, healingRepo),
     createDissolveOtterTool(ctx),

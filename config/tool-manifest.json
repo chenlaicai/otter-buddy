@@ -116,7 +116,8 @@
       "tools": [
         "speak",
         "yield",
-        "restart_otter"
+        "restart_otter",
+        "wait"
       ]
     },
     "night-reviewer": {
