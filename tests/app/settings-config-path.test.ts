@@ -100,9 +100,13 @@ describe("buildApp --config：设置写回落点", () => {
       await built?.dispose();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      // 只容忍已知的退场竞态（夹具 stub worker 在清理阶段已被回收）；其它异常必须冒出来，
-      // 否则会掩盖真实的资源泄漏/关闭失败。
-      if (!/stub-worker|ENOENT|Worker.*(terminated|exited|stopped)/i.test(message)) throw err;
+      // 只容忍**已知夹具错误**：本夹具 stub worker 的路径（otter-cfgpath-*/stub-worker.cjs）在清理阶段
+      // 已被回收，或 worker 已按预期退出/终止。其它异常必须冒出来，否则会掩盖真实的关闭失败。
+      const benign =
+        /otter-cfgpath-[^/\s]*\/stub-worker\.cjs/.test(message) ||
+        /(stub-worker\.cjs.*ENOENT|ENOENT.*stub-worker\.cjs)/.test(message) ||
+        /Worker.*(terminated|exited|stopped)/i.test(message);
+      if (!benign) throw err;
       console.error("dispose 已知退场竞态（忽略）：", message);
     }
     resetConfigForTests();

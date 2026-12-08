@@ -4,6 +4,10 @@
 # 传输统一走 .otter/deploy-keys/ecs-ssh.sh（ssh 管道 + 远端 sudo tar 解包）——
 # 单一路径单一身份（admin），不做 rsync 直连双分支。
 #
+# 落点确定性（配置迁移）：用 `mv -T` 强制把目标当普通文件（目标是遗留目录时直接失败，而不是把文件挪进
+# 目录里），迁移后用 `cmp -s` 比对源目标内容、并要求最终落点是普通文件（`-f` 且非 symlink）——
+# 避免「打印了迁移成功，实际并不在预期文件」。
+#
 # 权限边界（配置迁移）：root 的写/改名只作用在 root 控制的路径上（/var/lib/otter-buddy.config.import），
 # 最后一步 rename 进服务可写目录——rename 替换目录项、不跟随 symlink，服务账号无法借目录内条目把 root
 # 的写引向别处；迁移后权限归位（chmod 0600）以服务账号身份执行，失败只告警不阻断（避免服务账号制造 DoS）。
@@ -79,11 +83,13 @@ tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='
       && sudo -u otter test -w /var/lib/otter-buddy/data \
       && { if [ ! -f /var/lib/otter-buddy/config.yaml ] && [ -f /etc/otter-buddy/config.yaml ]; then \
              sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy.config.import \
-             && sudo mv /var/lib/otter-buddy.config.import /var/lib/otter-buddy/config.yaml \
-             && echo '已把配置迁到 /var/lib/otter-buddy/config.yaml（旧 /etc 文件保留作备份）'; \
+             && sudo mv -T /var/lib/otter-buddy.config.import /var/lib/otter-buddy/config.yaml \
+             && sudo cmp -s /etc/otter-buddy/config.yaml /var/lib/otter-buddy/config.yaml \
+             && echo '已把配置迁到 /var/lib/otter-buddy/config.yaml（旧 /etc 文件留备份；内容已比对一致）'; \
            fi; } \
       && { sudo -u otter chmod 600 /var/lib/otter-buddy/config.yaml 2>/dev/null \
            || echo 'WARN: 配置权限未能归位 0600（条目异常，请人工检查；不阻断部署）' >&2; } \
+      && { [ -f /var/lib/otter-buddy/config.yaml ] && [ ! -L /var/lib/otter-buddy/config.yaml ]; } \
       && sudo -u otter test -r /var/lib/otter-buddy/config.yaml \
       && sudo -u otter test -w /var/lib/otter-buddy \
       && sudo -u otter test -w /var/lib/otter-buddy/config.yaml \

@@ -76,11 +76,14 @@
 
 ## 回退
 
-- 代码回退：重跑 deploy.sh（上一版 git commit 检出后构建）——deploy.sh 会重新 install 上一版的 unit 并 `daemon-reload`，**启动参数随之一并回退**（不要只手工 copy 配置：unit 不会自己回退）。
-- 配置位置回退（`--config` 从 `/etc/otter-buddy/config.yaml` 迁到 `/var/lib/otter-buddy/config.yaml` 之后）：回退旧版代码前先把**当前**配置带回旧位置，避免用可能过期的 `/etc` 备份覆盖掉较新的设置——
-  1. `sudo cp -p /var/lib/otter-buddy/config.yaml /etc/otter-buddy/config.yaml`
-  2. 检出上一版 git commit，重跑 deploy.sh
-  3. 核对生效启动参数：`sudo systemctl show otter-buddy -p ExecStart --value` 应含 `--config /etc/otter-buddy/config.yaml`
+- 代码回退（通用）：重跑 `deploy.sh`（上一版 git commit 检出后构建）。
+  **注意版本差异**：`deploy.sh` 是「自动安装 unit + daemon-reload + 校验 ExecStart」这个能力**新增之后**版本才有的行为；回退到更早的版本（如 `4533534cb`）时，那版脚本只 `systemctl restart`，**不会**恢复 unit——unit 会停留在新版本装的那份，回退后仍指向 `/var/lib` 配置，而旧代码写的是 `<代码根>/config/config.yaml`，保存设置会重新变成 500。
+- 配置位置回退（`--config` 从 `/etc/otter-buddy/config.yaml` 迁到 `/var/lib/otter-buddy/config.yaml` 之后）——**顺序不能调换**：
+  1. 先把**当前**配置带回旧位置（用 `/var/lib` 的那份，不要用可能过期的 `/etc` 备份覆盖）：`sudo cp -p /var/lib/otter-buddy/config.yaml /etc/otter-buddy/config.yaml`
+  2. 检出上一版 git commit，重跑 `deploy.sh`（换代码）
+  3. **手工恢复该版本的 unit**（若该版脚本不装 unit）：`sudo install -m 644 deploy/ecs/otter-buddy.service /etc/systemd/system/otter-buddy.service && sudo systemctl daemon-reload && sudo systemctl restart otter-buddy`
+  4. 核验两件事：`sudo systemctl show otter-buddy -p ExecStart --value` 的 argv 段应为 `--config /etc/otter-buddy/config.yaml`；`sudo cmp -s /etc/otter-buddy/config.yaml /var/lib/otter-buddy/config.yaml` 通过（回退后跑的就是第 1 步带回的最新设置）
+  5. 不要把第 3 步省掉：只重跑旧脚本 + 核验会发现路径没切回，但**核验本身修不了它**。
 - App 扩展回退：`sudo rm -rf /opt/colink-agent-app && sudo cp -a /opt/colink-agent-app.bak-<时间戳> /opt/colink-agent-app && sudo systemctl restart colink-agent-app`（deploy.sh 每次部署留备份，只保留最近 3 份）
 - 生产依赖面红线：`npm ci --omit=dev` 要求 `dependencies` 与 `devDependencies` 零重叠——同一个包两边都写时 npm 取 dev 那份，生产安装直接跳过，服务启动即 `ERR_MODULE_NOT_FOUND`（2026-11-19 实证：`hono`）。机械闸 `scripts/check-dependency-sections.mjs` 在 CI `check` 段守着。
 - 数据回退：迁移快照保留在本机（本方案下中枢数据迁移前仍在本地——ECS 上部署阶段是空库新起）
