@@ -308,15 +308,20 @@ intent:
 | §08 | 当前证据 | 仍未证或范围限定 |
 |---|---|---|
 | 1 同房独立会话 | `room-task-commit`：独立模型、工具、会话和重开绑定；`room-pilot-owner`：唯一 owner。 | 未做应用级单獭停止而非整房停写的组合。 |
-| 2 两次提交 | `room-pilot-boundaries`：两笔 SDK 事务各在提交前后硬杀，原键和槽可回查；`room-pilot-yield`：业务/SDK 回执丢失。 | 未把两个库每个提交窗口都改成真实硬杀。 |
+| 2 两次提交 | `room-pilot-boundaries`：两笔 SDK 事务各在提交前后硬杀，原键和槽可回查；`room-pilot-yield`：业务/SDK 回执丢失。 | `room-pilot-two-store` 实际从应用入口在业务授权、Pi 接受、时间线提交后逐次硬杀并重开两个文件库；更细的提交内断点仍由 SDK 回滚/硬杀试例覆盖。 |
 | 3 双房与权限 | `room-pilot-isolation`：同獭跨两房，SDK 局部 ID 相同；合成输入入口用 owner 作用域拒交叉，一房关闭不影响另一房。受限绑定不选择特权扩展，假模型强行请求也零特权效果；同代不能换 profile。现有合成夹具另有撤权、等待和显式改派。 | 仅合成普通输入入口使用新作用域句柄，现行其它端口仍需在宿主保证解析归属；不能拿局部 ID 当跨房身份。实际受限注册、暂停、自重启、进度契约未齐。 |
 | 4 老房隔离/降级 | `room-pilot-result`：无派工接收终结、重开只确认一次；合成代际退役保历史且不回落旧路。 | 未测共享獭的真实存量库转回；也未获授权。 |
 | 5 边界 | 已有旧执行隔离、普通队列隔离、无人补投影。 | 源獭单独停时原任务继续、旧 A/B 共獭组合仍缺完整案例。 |
 | 6 撤销 | 真实 SDK queued/placed，业务未领撤销、前后顺序和已存答案回执分别有合成证据。 | 非全应用清理和故障矩阵。 |
-| 7 房间闸、会话闸 | `room-cold-partial`：只读 `compact`、`resume` 都拒绝；部分标记期迟到的第二 owner 拒绝；重接管后新轮可跑、旧模型与假工具不启动；formal/ordinary、自然终结和接收闭环均有独立试例。 | 第二 owner 只是迟到重新取权，不是持原应用回调的完整竞态；取消仍未得到清理提供方回执。 |
+| 7 房间闸、会话闸 | `room-cold-partial`：只读 `compact`、`resume` 都拒绝；部分标记期迟到的第二 owner 拒绝；重接管后新轮可跑、旧模型与假工具不启动；formal/ordinary、自然终结和接收闭环均有独立试例。 | `room-pilot-isolation` 新覆盖已持旧输入句柄的迟到回调；`room-pilot-tool-cancel` 单独证假提供方有/无清理回执而 SDK 均终结。尚未把假提供方清理回执接入业务待核解除，也未对其他旧应用回调端口逐个装配。 |
 | 8 自然终结、发现和只读 | 自然结果复原/待核；有界目录。`room-pilot-discovery`：不支持的 SQLite schema 版本标待重试，不迁移；`room-cold-partial`：只读前后精确比较 task record 和库内容；SQLite backup 的可写对照 `running→pending` 且逐任务 `restarts+1`，调度仍暂停。 | 外部真实房无验证；本阶段不启用。 |
 
 表内合成证据不是全应用或迁移结论；缺项仍在，不开 PR。
+
+### 第十四检查点：双库硬杀与清理口径
+
+- `room-pilot-two-store` 用独立文件业务库和 Pi 库跑真实 `SendEntry.createYieldEntry`，分别在授权 fence、Pi 接受、时间线投影提交后硬杀。重开查询原键；已落派工保留原 Task，未落仅接受一次，投影始终唯一，重放模型请求为零。此测试发现「只有会话绑定、还没 root」的冷库无法只读盘点（SDK `root()` 会尝试创建）；新 owner 现在先在持锁状态初始化 root 才发放执行能力。已存在的无根/异常文件仍按失效关闭，不伪装为空库。
+- `room-pilot-isolation` 捕获旧 owner 绑定的输入闭包，关旧 owner，并在新 owner 只读库存结束、尚未打开写库时调用；旧闭包被拒，零新增模型请求。`room-pilot-tool-cancel` 在假工具持久 park 后调用真实 SDK 取消；正常执行、清理回调及模拟外部回执独立计数。有回执和抛错无回执都能得到 SDK `unanswered`，所以业务不能拿终态当外部成功。测试没有把模拟回执接入正式改派或退役开闸。
 
 🤖 Generated with [Otter Buddy](https://github.com/chenlaicai/otter-buddy) by 大獭
 

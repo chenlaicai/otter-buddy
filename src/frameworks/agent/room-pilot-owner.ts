@@ -15,6 +15,7 @@ type OpenOptions = {
   acquireLocalLock(file: string): Promise<Lock>;
   harness: Pick<HarnessOptions, "models" | "registry">;
   /** Synthetic crash fixture observes a completed mark; receives no execution capability. */
+  afterColdInventory?(): Promise<void>;
   afterColdMark?(mark: ColdMark): Promise<void>;
 };
 
@@ -41,12 +42,14 @@ export class RoomPilotOwner {
       });
       if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Room store must be a regular, unaliased file");
       const unknown = stat ? await readColdInventory(file, options.harness, context) : [];
+      await options.afterColdInventory?.();
       const { models, registry } = options.harness;
       const storage = await openNodeSqliteStorage(file);
       writable = await Harness.open(storage, { models, registry, readOnly: false }, context).catch(async error => {
         await storage.close(BACKGROUND_CONTEXT);
         throw error;
       });
+      await writable.root(context);
       for (const finding of unknown) {
         const mark = await markColdTask(writable, finding, context);
         await options.afterColdMark?.(mark);

@@ -46,8 +46,13 @@ it("keeps the same actor confined to each room and disallows calls to tools abse
     const said = await sendSyntheticActorInput(a, high, { content: "private instruction", requestId: "same", current: () => true }, ctx);
     await vi.waitFor(async () => expect(await a.submissionStatus(said.submissionId!, ctx)).toBe("done"));
     expect(effects).toEqual([String(high.id)]);
+    const oldCallback = () => sendSyntheticActorInput(a, high, { content: "stale callback", requestId: "next", current: () => true }, ctx);
     await a.close();
-    await expect(sendSyntheticActorInput(a, high, { content: "stopped", requestId: "next", current: () => true }, ctx)).rejects.toThrow("owner is closed");
+    const replacement = await RoomPilotOwner.open({ ...options, registeredFile: join(dir, "a.sqlite"), afterColdInventory: async () => {
+      await expect(oldCallback()).rejects.toThrow("owner is closed");
+      expect(standard.state.callCount).toBe(2);
+    } }, ctx);
+    await replacement.close();
     await expect(sendSyntheticActorInput(b, high, { content: "cross-room", requestId: "next", current: () => true }, ctx)).rejects.toThrow("different room owner");
     restricted.setResponses([transcript => {
 
