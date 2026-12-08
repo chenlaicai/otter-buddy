@@ -19,7 +19,7 @@ function gate() {
 
 async function scopedFixture(run: (f: {
   owner: RoomPilotOwner; faux: ReturnType<typeof fauxProvider>; assign(key: string): ReturnType<RoomPilotOwner["accept"]>;
-  start(key: string): ReturnType<RoomPilotOwner["claim"]>; toolStarted: Promise<void>; finish(): void; effects: string[];
+  start(key: string): ReturnType<RoomPilotOwner["claim"]>; toolStarted: Promise<void>; finish(): void; effects: string[]; actor: ConversationId; alternate: ConversationId;
 }) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-negative-"));
   const faux = fauxProvider();
@@ -48,8 +48,9 @@ async function scopedFixture(run: (f: {
     const model = { provider: faux.getModel().provider, modelId: faux.getModel().id };
     const from = await owner.bind({ otterId: "origin", generation: 1 }, { model, extensions: [] }, ctx);
     const assignee = await owner.bind({ otterId: "target", generation: 1 }, { model, extensions: [extension] }, ctx);
+    const alternate = await owner.bind({ otterId: "alternate", generation: 1 }, { model, extensions: [] }, ctx);
     bound = assignee;
-    await run({ owner, faux, effects, assign: key => owner.accept({ key, from, assignee, instruction: "synthetic" }, ctx),
+    await run({ owner, faux, effects, actor: assignee, alternate, assign: key => owner.accept({ key, from, assignee, instruction: "synthetic" }, ctx),
       start: key => owner.claim(assignee, key, ctx, () => true), toolStarted: toolStarted.promise, finish: finishTool.resolve });
   } finally {
     finishTool.resolve();
@@ -86,5 +87,49 @@ it("persists a review hold for a done submission without a reportable natural an
     expect(await owner.retirementBlocker("empty-answer", ctx)).toBe("needs_review");
     await expect(start("empty-answer")).rejects.toThrow("held");
     expect(faux.state.callCount).toBe(1);
+  });
+});
+
+it("keeps ordinary input out of a competing formal Run and admits it only after the slot clears", async () => {
+  await scopedFixture(async ({ owner, faux, actor, assign, start }) => {
+    await assign("formal");
+    await assign("separate-pending");
+    faux.setResponses([fauxAssistantMessage("formal answer"), fauxAssistantMessage("next ordinary")]);
+    const ordinary = () => owner.ordinary(actor, "ordinary input", "one", () => true, ctx);
+    const attempts = await Promise.allSettled([start("formal"), ordinary()]);
+    expect(attempts[0].status).toBe("fulfilled");
+    expect(attempts[1]).toEqual({ status: "fulfilled", value: { queued: true } });
+    expect(await owner.revoke("separate-pending", () => true, ctx)).toBe("unclaimed");
+    await expect(start("separate-pending")).rejects.toThrow("held");
+    await vi.waitFor(async () => expect(await owner.settle("formal", () => true, ctx)).toMatchObject({ text: "formal answer" }));
+    const next = await ordinary();
+    expect(next.submissionId).toBeDefined();
+    await vi.waitFor(async () => expect(await owner.submissionStatus(next.submissionId!, ctx)).toBe("done"));
+    expect(faux.state.callCount).toBe(2);
+  });
+});
+
+it("only a separately authorized reassignment can move unclaimed work without changing its identity", async () => {
+  await scopedFixture(async ({ owner, faux, alternate, assign, start }) => {
+    const old = await assign("move");
+    await expect(owner.reassignUnclaimed("move", alternate, () => false, ctx)).rejects.toThrow("authorization denied");
+    const moved = await owner.reassignUnclaimed("move", alternate, () => true, ctx);
+    expect(moved).toMatchObject({ key: old.key, taskId: old.taskId, assignee: alternate, originalAssignee: old.assignee });
+    expect(await assign("move")).toEqual(moved);
+    await expect(start("move")).rejects.toThrow("not bound");
+    faux.setResponses([fauxAssistantMessage("new assignee answer")]);
+    const attempt = await owner.claim(alternate, "move", ctx, () => true);
+    await vi.waitFor(async () => expect(await owner.submissionStatus(attempt.submissionId, ctx)).toBe("done"));
+    await expect(owner.reassignUnclaimed("move", old.assignee, () => true, ctx)).rejects.toThrow("requires explicit resolution");
+  });
+});
+
+it("withdraws unclaimed work without issuing any model request", async () => {
+  await scopedFixture(async ({ owner, faux, assign, start }) => {
+    await assign("not-started");
+    expect(await owner.revoke("not-started", () => true, ctx)).toBe("unclaimed");
+    await expect(start("not-started")).rejects.toThrow("held");
+    expect(await owner.settle("not-started", () => true, ctx)).toBeUndefined();
+    expect(faux.state.callCount).toBe(0);
   });
 });

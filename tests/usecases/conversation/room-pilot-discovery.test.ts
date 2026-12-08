@@ -52,11 +52,37 @@ it("persists discovery across empty rooms and retries a missing room without blo
         async hint => { hints.push(hint); stop.abort(); });
     } finally { clearTimeout(timer); }
     expect(await readFile(file("z"))).toEqual(before);
-    expect(hints).toEqual([{ room: "z", key: accepted.key, kind: "claim" }]);
+    expect(hints).toEqual([{ room: "z", generation: 1, key: accepted.key, kind: "claim" }]);
     expect(faux.state.callCount).toBe(0);
     const next = await seed("missing");
     for (let page = 0; page < 3; page++) await scan();
-    expect(hints).toContainEqual({ room: "missing", key: next.key, kind: "claim" });
+    expect(hints).toContainEqual({ room: "missing", generation: 1, key: next.key, kind: "claim" });
+
+    const secondDb = new Database(":memory:");
+    const firstSweep = new RoomPilotDirectory(secondDb);
+    firstSweep.register("renamed-last", file("a"));
+    firstSweep.register("notify", file("z"));
+    firstSweep.register("slow-read", file("slow"));
+    firstSweep.register("already-registered", file("missing"));
+    const watermark = firstSweep.page(1);
+    firstSweep.advance(watermark.version, watermark.next);
+    firstSweep.register("renamed-last", file("new-generation"), 2);
+    const nextGeneration = await seed("new-generation");
+    const seen: string[] = [];
+    const { openExistingDurableStorageReadOnly } = await import("../../../src/frameworks/agent/durable-slice-source");
+    await discoverRoomPilotPage(firstSweep, { ...sdk, budgetMs: 80, openStorage: filename => {
+      if (filename === file("slow")) return new Promise(() => {});
+      return openExistingDurableStorageReadOnly(filename);
+    } }, 64, ctx, async ({ room }, signal) => {
+      if (room === "notify") await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      else seen.push(room);
+    });
+    expect(seen).toEqual(["already-registered"]);
+    expect(firstSweep.page(64).rooms.at(-1)).toMatchObject({ room: "renamed-last", generation: 2 });
+    const following: DiscoveryHint[] = [];
+    await discoverRoomPilotPage(firstSweep, sdk, 64, ctx, async hint => { following.push(hint); });
+    expect(following).toContainEqual({ room: "renamed-last", key: nextGeneration.key, generation: 2, kind: "claim" });
+    secondDb.close();
 
     // Host notification rechecks the room and actor; the scanner never receives this execution capability.
     faux.setResponses([fauxAssistantMessage("once")]);

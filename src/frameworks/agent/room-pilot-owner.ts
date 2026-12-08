@@ -5,7 +5,7 @@ import { Harness, type ConversationId, type Cursor, type HarnessOptions, type Su
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -111,6 +111,21 @@ export class RoomPilotOwner {
       const attempt = await tx.submission(state.attempt.submissionId);
       return attempt?.status === "placed" && attempt.conversationId === actor && current();
     }, context));
+  }
+
+  reassignUnclaimed(key: string, next: ConversationId, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      return this.#harness.commit(tx => reassignUnclaimedRoomTask(tx, root.id, key, next, current), context);
+    });
+  }
+
+  ordinary(actor: ConversationId, content: string, requestId: string, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const target = await this.#harness.conversation(actor, context);
+      if (!target) throw new Error("Ordinary target conversation is missing");
+      return this.#harness.commit(tx => admitOrdinaryRoomInput(tx, target, content, requestId, current), context);
+    });
   }
 
   revoke(key: string, current: PermissionCheck, context: Context) {

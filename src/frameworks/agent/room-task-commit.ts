@@ -10,7 +10,7 @@ export type RoomAssignment = {
   instruction: string;
 };
 
-type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId };
+type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
 type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked" };
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
@@ -48,7 +48,7 @@ export async function acceptRoomAssignment(tx: Tx, anchor: ConversationId, assig
   const state = await tx.doc(RoomWorkflows, assignment.key, null);
   if (state.accepted) {
     const { accepted } = state;
-    if (accepted.from !== assignment.from || accepted.assignee !== assignment.assignee || accepted.instruction !== assignment.instruction) {
+    if (accepted.from !== assignment.from || (accepted.originalAssignee ?? accepted.assignee) !== assignment.assignee || accepted.instruction !== assignment.instruction) {
       throw new Error("Assignment key already identifies different work");
     }
     return { ...accepted };
@@ -160,4 +160,50 @@ export async function markRoomRevoked(tx: Tx, anchor: ConversationId, key: strin
     await tx.appendEntry(anchor, { kind: "otter.assignment-revoked", data: { key } });
   }
   return state.attempt && { ...state.attempt };
+}
+
+type OrdinaryQueue = { items: Array<{ requestId: string; content: string }> };
+const Ordinary = defineDoc<OrdinaryQueue>({
+  kind: "otter.ordinary-queue", scope: "conversation", version: 1, history: "latest", fork: "initial",
+  initial: () => ({ items: [] }), checkpointWhen: () => true,
+});
+
+async function ordinaryBusy(tx: Tx, actor: ConversationId): Promise<boolean> {
+  return (await tx.doc(RoomFormalSlot, actor)).key !== null || (await tx.doc(LiveDoc, actor)).run !== undefined
+    || (await tx.doc(InboxDoc, actor)).items.length > 0;
+}
+
+/** Waiting ordinary inputs are durable but outside the SDK inbox of a formal Run. */
+export async function admitOrdinaryRoomInput(tx: Tx, target: Conversation, content: string, requestId: string, current: PermissionCheck) {
+  const id = await tx.submissionByRequest(target.id, `otter.ordinary:${requestId}`);
+  if (id?.type === "input") { assertCurrent(current); return { submissionId: id.id }; }
+  const queue = await tx.doc(Ordinary, target.id);
+  const existing = queue.items.find(item => item.requestId === requestId);
+  if (existing && existing.content !== content) throw new Error("Ordinary request content conflict");
+  const busy = await ordinaryBusy(tx, target.id);
+  assertCurrent(current);
+  if (busy || (queue.items.length && queue.items[0].requestId !== requestId)) {
+    if (!existing) {
+      if (queue.items.length >= 64) throw new Error("Room ordinary queue is full");
+      queue.items.push({ requestId, content });
+    }
+    return { queued: true as const };
+  }
+  const submissionId = await target.admit(tx, { type: "input", content, requestId: `otter.ordinary:${requestId}`, whenBusy: "reject" });
+  if (existing) queue.items.shift();
+  return { submissionId };
+}
+
+/** The former claimant has no submission to inherit. A new target remains on the original work key. */
+export async function reassignUnclaimedRoomTask(tx: Tx, anchor: ConversationId, key: string, next: ConversationId, current: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.accepted || state.attempt || state.hold || state.result) throw new Error("Assignment requires explicit resolution before reassignment");
+  const prior = state.accepted.assignee;
+  if (next === anchor || next === state.accepted.from || !await tx.conversation(next)) throw new Error("Invalid reassignment target");
+  assertCurrent(current);
+  if (prior !== next) {
+    await tx.appendEntry(anchor, { kind: "otter.reassignment", data: { key, prior, next } });
+    state.accepted = { ...state.accepted, assignee: next, originalAssignee: state.accepted.originalAssignee ?? prior };
+  }
+  return { ...state.accepted };
 }
