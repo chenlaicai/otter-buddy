@@ -82,13 +82,13 @@ capability_test: "n/a: 无新增运行时能力场景；源码改动由脚本单
 
 - 修复前独立验收：#1–#7 为 1 通过、6 未解决；#8–#13 为 6 项未解决；B5 锚点因旧交棒字段判 NO。证据为本对话两只 Codex 2026-12-08 16:56 验收报告及逐项 file:line。
 - 修复前/中全量测试曾失败 2 项：月度活跃清单机械同步正则未命中；`HEALING_FALLBACK_PROMPT` 与模板静态部分不一致。同步后两项 43 条测试通过。
-- 修复后相关回归：7 文件 64 条通过；第二轮后最终全量 `npm test` 为 569 文件、7402 通过、1 skipped。
+- 修复后相关回归：7 文件 64 条通过；最终全量 `npm test` 为 569 文件、7403 通过、1 skipped。
 
 ### 最终检查
 
 | 场景 | 操作 | 结果 |
 |---|---|---|
-| 全量行为回归 | `npm test` | PASS：569 files / 7402 passed / 1 skipped |
+| 全量行为回归 | `npm test` | PASS：569 files / 7403 passed / 1 skipped |
 | 类型与打包 | `npm run build` | PASS：tsc、connector closure、connector/app 打包均通过 |
 | 文案与文档结构 | `lint:skills`、`lint:prompt-size`、`lint:prompt-anchors`、`lint:intent`、`lint:docs` | PASS；仅存量 warning |
 | shadow 指标 | 临时 SQLite 跑空数据、四类样本、维度外样本、零命令聚合窗 | PASS：5 条脚本测试 + 开发自检，覆盖分子分母与「暂无数据」 |
@@ -96,7 +96,7 @@ capability_test: "n/a: 无新增运行时能力场景；源码改动由脚本单
 | 扫描与存量求职任务 | matter、recruiting 测试 | PASS：超阈过滤、状态标签、旧 body/prompt 刷新均有回归 |
 | 软代码场景 | `npm run test:capability` | 16 文件通过、1 文件失败；50 条因无 LLM 端点跳过。第二只 Codex 独立核实 `memory-relations` 在基线与当前 head 都生成已退役 `status: draft`，验证器必然在同步前拒绝，属于存量 fixture 缺陷，不作为本 PR 阻断；不把整套 capability 写成通过 |
 | 异体锚点 | 两只 Codex 首轮 5 坏 3 好人工情景重放 | 首轮 7 YES / 1 NO；NO 的 `talkingStonePassedTo` 路由已改成 `yield.to`，并补真实交棒闭环闸 |
-| B5 真实 Golden | 两端点各跑 n=3 | FAIL：mimo 与已确认连通的 Kimi 端点均在首条獭消息前 300s 超时，共 6 次；结果关联 PR #2139 落账。代码闸回归通过不等于 Golden 通过，停止盲跑并交独立审视裁决环境申诉 |
+| B5 真实 Golden | 正式 n=3，阈值 ≥2 | PASS：`k3.1-pro-highspeed` 2/3，PR #2139 记录落账；两次均完成召唤、处置与交回 delta。先前超时由 Responses 缓存字段与 reasoning 配置引起，改用 `apiFormat: chat` 后定位并复跑，不再按未知环境处理 |
 | 第二轮 delta 修复回归 | 记忆投影、shadow、yield/merge 七组测试 + shadow 开发自检 | PASS：7 files / 98 tests；自检 PASS |
 
 最简检查：沿用既有仓储、启动对账、模板生成和报告脚本，没有新增存储、服务、依赖或审批机制。源码改动均用于让真实入口执行本次澄清后的契约。

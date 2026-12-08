@@ -404,8 +404,8 @@ function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): 
       const prNumber = Number(match[1]);
       targets.set(`#${prNumber}`, { prNumber });
     }
-    // 有显式 PR 锚点时，其余 #N 默认是 issue（如 fixes #2206），不得误查成 PR；
-    // 只有完全采用「#1960 已修，请合入」这种无 PR 前缀的简写时，才把全部 #N 当 PR。
+    // 有显式 PR 锚点时，其余井号编号默认是 issue（例如 fixes 后的编号），不得误查成 PR；
+    // 只有完全采用无 PR 前缀的纯编号简写时，才把这段里的井号编号都当 PR。
     if (targets.size > before) continue;
     for (const match of text.matchAll(/#(\d{3,})/g)) {
       const prNumber = Number(match[1]);
