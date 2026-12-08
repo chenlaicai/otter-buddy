@@ -7,6 +7,7 @@ import type { SettingsRepository } from '@usecases/settings/settings-repository'
 import type { SendEntry } from '@usecases/conversation/send-entry';
 import type { CreateOtter } from '@usecases/otter/create-otter';
 import type { Logger } from '@usecases/ports/logger';
+import type { OtterConfig, OtterConfigProvider } from '@usecases/ports/otter-config-provider';
 import type { Otter } from '@entities/otter/otter';
 import { createTestLogger, createCapturingLogger } from "../../helpers/logger";
 
@@ -112,6 +113,45 @@ describe('ensureRecruitingConversation', () => {
     expect(result.created).toBe(false);
     expect(createOtter.execute).not.toHaveBeenCalled();
     expect(manageConversation.pin).toHaveBeenCalled();
+  });
+
+  it('复用存量助理时刷新 systemPrompt，旧实例也按三类数据汇总', async () => {
+    vi.mocked(settings.get)
+      .mockResolvedValueOnce('conv-existing')
+      .mockResolvedValueOnce('otter-big-001');
+    vi.mocked(convRepo.getById).mockResolvedValue({
+      id: 'conv-existing',
+      title: '💼 求职助手',
+      status: 'active',
+      summary: null,
+      pinned: false,
+      kind: 'normal',
+      workspaceDir: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      completedAt: null,
+      archivedAt: null,
+    });
+    let savedPrompt = '';
+    const otterConfigProvider = {
+      getConfig: vi.fn(() => ({ otterType: 'big', systemPrompt: '查今日新接触记录后推算全部指标' })),
+      setConfig: vi.fn((_otterId: string, config: OtterConfig) => { savedPrompt = String(config.systemPrompt); }),
+    } as unknown as OtterConfigProvider;
+
+    const result = await ensureRecruitingConversation({
+      manageConversation,
+      convRepo,
+      otterRepo,
+      createOtter,
+      settings,
+      sendEntry,
+      logger,
+      otterConfigProvider,
+    });
+
+    expect(result.created).toBe(false);
+    expect(savedPrompt).toContain('面试邀请 Y');
+    expect(savedPrompt).toContain('待回复 Z');
   });
 
   it('锁获取失败后 recheck 成功', async () => {

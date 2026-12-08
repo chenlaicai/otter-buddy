@@ -69,20 +69,13 @@
 
 权限开通后需**创建版本并发布**（或按提示发布生效），部分权限需管理员审批。
 
-## 五、获取凭证并配置
+## 五、确认接入状态
 
-1. 应用详情 → **凭证与基础信息** → 复制 **App ID** 和 **App Secret**
-2. 编辑 otter-buddy 的 `config/config.yaml`：
+不要在 `config/config.yaml` 手写 App ID、App Secret 或 Encrypt Key，解析器不会读取旧的 `feishu:` 段。
 
-```yaml
-feishu:
-  appId: "cli_xxxxxxxxxxxxxxxx"
-  appSecret: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-  # 事件加密密钥（可选，事件订阅页配置了 Encrypt Key 才需要）
-  encryptKey: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-```
-
-3. 重启 otter-buddy，日志出现 `Feishu long connection started` 即接入成功
+1. 回到 Web IM 页，确认应用已出现在飞书区块；需要换应用或删除接入时也在此管理。
+2. 若之前选择「创建新应用」，开放平台只为权限排查提供后台；凭证由扫码流程自动保存，不需要手工复制。
+3. 给机器人发一条测试消息，服务日志出现 `Feishu long connection started` 且消息进入对话即接入成功。
 
 ## 六、建立对话绑定
 
@@ -114,30 +107,20 @@ IM 消息分两种模式，由消息来源自动区分：
 
 - **机器人入群**：把机器人拉进群后，群里任意成员发消息即触发（需已开 `im:message` 权限并发布生效）
 - **多人识别**：开通 `contact:contact.base:readonly` 后，海獭能识别群成员姓名（如 `[张三] 你好`）；未开通时以匿名 open_id 区分
-- **搭档身份绑定**：配置 `feishu.partnerOpenId` 后，海獭的「搭档」静态锚定为配置的主人（见下节），群内其他成员发言时海獭知道「这是访客，不是我的搭档」
-- **命令权限**：配置 partnerOpenId 后，`/list` `/in` `/out` `/history` `/help` 等命令仅搭档可用——访客发命令会收到友好提示，普通聊天不受影响
+- **搭档身份**：扫码成功的人会成为该应用的 owner；全局首个扫码成功的人还会登记为全局搭档。系统会把应用 owner 的 open_id 写入 Connection 元数据，用于称呼与身份展示
+- **命令权限**：`/list` `/in` `/out` `/history` `/help` 等命令按扫码登记的应用 owner 与全局首个 owner 判定，**不读取 Connection 元数据里的 owner 作权限判断**；其他成员发命令会收到友好提示，普通聊天不受影响
 - **一人一绑定**：每个飞书会话（群或私聊）对应一个 Connection，同一时间进入一个对话
 - **Web 同步**：飞书侧发的消息会实时同步到 Web 端（含发送者姓名显示）
 
-### 搭档身份绑定（F20260826fpbd）
+### 搭档身份如何确定
 
-海獭系统的「搭档/主人」是部署级概念——谁部署的实例，谁是一生不变的搭档。多人群聊场景下需要把这个身份静态绑定，否则海獭会把「当前说话的人」误当成搭档。
+飞书搭档锚不再从配置文件读取：
 
-**配置方法**：`config.yaml` 的 `feishu` 段加：
+- 每个应用扫码成功的人登记为该应用 owner；全局首个扫码成功的人额外登记为全局搭档。这两个扫码身份才是命令门禁的依据。
+- 新会话建立时，系统也会把应用 owner 的 open_id 写入 Connection 元数据，但这份元数据用于称呼链和展示，修改它不会改变命令权限。
+- 多人场景里，不在上述扫码身份中的成员是访客。访客可以正常聊天，但不能使用会话管理命令。
 
-```yaml
-feishu:
-  appId: "cli_xxx"
-  appSecret: "xxx"
-  partnerOpenId: "ou_xxx"   # 你的飞书 open_id
-```
-
-**获取 open_id 的三种途径**：
-1. **开放平台调试器**：飞书开放平台 → 开发调试 → API 调试台，用 `contact:contact.base:readonly` 权限查自己
-2. **系统日志**：给机器人发一条消息，服务日志 `Feishu message parsed` 条目的 senderId 字段
-3. **数据库**：`sqlite3 otter-buddy.db "SELECT DISTINCT sender_id FROM messages WHERE source='feishu' AND sender_type='user';"`（多人已发过消息时需结合日志甄别）
-
-**未配置时的降级行为**：海獭按「当前说话者=搭档」动态推断（历史行为）；命令不拦。单机自用可不开，多人场景建议必配。
+排查身份时，可从服务日志 `Feishu message parsed` 的 `senderId` 或数据库消息发送者字段核对 open_id，并与扫码应用登记的 owner、全局首个 owner 对照；不需要把 open_id 写回 `config.yaml`。Connection owner 与扫码记录不一致时，以扫码登记为权限真相源，不要新增 `feishu.partnerOpenId`，也不要靠改 Connection 元数据放权。
 
 ## 八、常见问题
 
@@ -148,5 +131,5 @@ feishu:
 | 开了权限仍不显示姓名 | 权限开通后未发布版本，或开错权限名（注意是 `contact:contact.base:readonly`，不是 `contact:user.base:readonly`） | 权限管理页核对权限名 → 发布版本 → 新发一条飞书消息验证；服务日志搜 `Feishu user name resolved`（成功）或 `Feishu user info query failed`（失败，附飞书错误码，99991672=权限拒绝） |
 | 完全收不到消息 | 事件未订阅或长连接未建立 | 检查事件订阅含 `im.message.receive_v1`；看服务日志 `Feishu long connection started` |
 | 发消息机器人无回复但提示"未进入对话" | Connection 未绑定对话 | 群里发 `/list` + `/in <对话ID>`，或 Web 端绑定 |
-| 配置了 partnerOpenId 后自己的命令也被拒 | open_id 填错（被判为访客） | 按上文三途径核对；检查有无多余空格 |
-| 群里非搭档成员能用命令 | 未配置 partnerOpenId（降级模式不拦） | 配置 `feishu.partnerOpenId` 并重启服务 |
+| 扫码本人的命令也被拒 | 当前消息 senderId 与该应用扫码 owner、全局首个 owner 都不一致，或运行时仍持有旧登记 | 核对消息日志 senderId 与扫码应用 owner；重启运行时后再验证，不要手写 partnerOpenId 或修改 Connection 元数据放权 |
+| 群里非搭档成员能用命令 | 该应用与全局都还没有扫码 owner，命令门禁处于未配置降级状态 | 先完成扫码绑定并核对扫码登记；未绑定前不要依赖命令门禁 |

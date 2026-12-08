@@ -66,7 +66,7 @@ task_name: 每日 issue 处理
 1. **已修复但未关闭的 issue（语义级）**：扫描**近 7 天合入的 PR**，对其标题/正文与 open issue 做语义匹配——「issue #N」「修复了 #N」等非关键词行文也要抓到（历史案例）。命中即留评论说明后关闭。工具：`gh pr list --state merged --search "merged:>YYYY-MM-DD"` + `gh issue list --state open` 逐条比对
 1b. **认领回收**（孤儿检出段的执行动作）：扫描 open issue 的 otter-claim 认领（搜评论 `otter-claim` 标记）——认领超 48h 无后续 PR、无评论更新且对应对话无活动的（与孤儿检出同口径），留问询评论；再过 24h 无响应发 `otter-claim-release` 解除认领（防锁孤儿：对话冻结/挂死时释放锁，阈值基准留 10 倍余量）。回收记录写进当日产出
 2. **daily-review issue 超期关闭**：超过 3 天的 daily-review issue，如果对应问题已在 main 修复，留评论后关闭
-3. **stale issue**：非 daily-review issue 实质静默超 14 天 → 留 stale 评论后关闭。口径：初筛用最后评论时间（例行 ping 不重置时钟），关前必查认领标记与关联 open PR——任一存在即不关转剪枝候选。例外：daily-review 走第 2 条；tech-debt 不走 stale 关闭，实质静默超 14 天进月度剪枝候选
+3. **stale issue**：非 daily-review issue 实质静默超 14 天 → 留 stale 评论并转月度剪枝候选，**本任务不自动关闭**；有认领标记或关联 open PR 时直接跳过。daily-review 仅在问题已在 main 修复时按第 2 条关闭；tech-debt 同样只转候选
 
 ## 断言方向例行 lint
 

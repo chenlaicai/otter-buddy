@@ -319,7 +319,7 @@ export function createMatterSweepTool(ctx: ToolContext, matterRepo: MatterReposi
   };
   return {
     name: "matter_sweep",
-    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」. Output: 停滞 matter 列表（短锚+标题+状态+等待方+等待时长）+ 候选漏登记 yield 列表（近 7 天超阈未登记 matter 的 yield 条目）. GOTCHA: ①停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压（24h 基准）；②提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；③跨对话查询权仅大獭型持有（small 型白名单不含本工具）；④yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
+    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」. Output: 停滞 matter 列表（短锚+标题+状态+等待方+等待时长）+ 候选漏登记 yield 列表（近 7 天超阈未登记 matter 的 yield 条目）. GOTCHA: ①停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；②提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；③跨对话查询权仅大獭型持有（small 型白名单不含本工具）；④yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
     parameters: {
       type: "object",
       properties: {
@@ -334,7 +334,11 @@ export function createMatterSweepTool(ctx: ToolContext, matterRepo: MatterReposi
 /** 停滞 matter 单行格式化（短锚+标题+状态+等待方+等待时长） */
 function formatStallLine(m: MatterSweepStall): string {
   const anchor = matterShortAnchor(m.id);
-  const stateLabel = m.state === 'OPEN' ? 'OPEN（无人认领）' : 'WAITING_PARTNER（积压）';
+  const stateLabel = m.state === 'OPEN'
+    ? 'OPEN（无人认领）'
+    : m.state === 'WAITING_PARTNER'
+      ? 'WAITING_PARTNER（等搭档）'
+      : 'WAITING_OTTER（等协作獭）';
   const waitDesc = m.waitingOn
     ? `等待 ${m.waitingOn}${m.waitingFor ? `（${m.waitingFor}）` : ''}`
     : '无明确等待方';

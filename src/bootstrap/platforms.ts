@@ -811,7 +811,7 @@ export function ensureWeixinConfig(opts: { configPath?: string; stateDir?: strin
   }
 }
 
-export async function initPlatforms(options: { appConfig: AppConfig; repos: Repositories; uc: UseCases; agentInvoker: AgentInvoker; dispatchChainEngine: DispatchChainEngine; messageBroadcaster: MessageBroadcaster; logger: Logger; signalRouter?: SignalRouter }): Promise<PlatformBootstrapResult> {
+export async function initPlatforms(options: { appConfig: AppConfig; repos: Repositories; uc: UseCases; agentInvoker: AgentInvoker; dispatchChainEngine: DispatchChainEngine; messageBroadcaster: MessageBroadcaster; logger: Logger; signalRouter?: SignalRouter; otterConfigProvider?: OtterConfigProvider }): Promise<PlatformBootstrapResult> {
   const { appConfig, repos, uc, agentInvoker, dispatchChainEngine, logger, signalRouter } = options;
 
   // 功能开关门控（三态：显式配置 > DB 存量推断 > 缺省值）。
@@ -866,6 +866,7 @@ export async function initPlatforms(options: { appConfig: AppConfig; repos: Repo
       settings: repos.settings,
       sendEntry: uc.sendEntry,
       logger,
+      otterConfigProvider: options.otterConfigProvider,
     })
       .then(({ conversationId, bigOtterId }) => ensureRecruitingScheduler({
         manageScheduledTask: uc.manageScheduledTask,

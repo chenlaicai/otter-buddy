@@ -142,6 +142,20 @@ describe("buildNarrativeSynthesisPrompt（V2 golden：三源原料 + 叠加）",
     expect(prompt).toContain("触发: 手动");
   });
 
+  it("真实重启入口使用当前决策模板：保留理由，不机械只增不删", () => {
+    const prompt = buildNarrativeSynthesisPrompt({
+      otterName: "大獭",
+      oldSessionId: "sess-12345678",
+      trigger: "手动",
+      messagesToSummarize: [{ role: "user", content: "继续交接" }],
+    });
+    expect(prompt).toContain("当前有效决策与理由（最多5条，按重要性保留）");
+    expect(prompt).toContain("当前决定保留一句人话理由并附锚点");
+    expect(prompt).toContain("超出5条时用一句话归并旧决定并保留锚点");
+    expect(prompt).not.toContain("最多5条，只增不删");
+    expect(prompt).not.toContain("引用 ID（PR#/F文档/entry_id）而非复述内容");
+  });
+
   it("previousSummary 走合并式更新（谱系继承，不重置）", () => {
     const prompt = buildNarrativeSynthesisPrompt({
       otterName: "大獭",

@@ -30,7 +30,7 @@ export const RECRUITING_SUMMARY_TIMEZONE = 'Asia/Shanghai';
  * 用 today 变量替换占位符（在 ensure 时计算）。
  */
 export function buildRecruitingSummaryBody(todayIso: string): string {
-  return `请汇总今日（${todayIso}）新收到的招聘消息：哪些公司/HR、哪些是面试邀请（高优）、哪些待你回复。用 search_memory 工具加 created_after 参数（设为今日 0 点的 ISO 时间，即 ${todayIso}T00:00:00Z）查今日新接触记录，然后整理输出。`;
+  return `请汇总今日（${todayIso}；执行时以当前日期重算，不沿用本日期）的招聘消息，分三类取数并分别注明来源：\n1. 新增接触：用 search_memory 查 created_after=今日0点的「求职接触」fact，按公司+HR去重。\n2. 面试邀请：查当日桥接消息原文（message + created_after），统计分类为「面试邀请」的消息；不要从首次接触 fact 推算。\n3. 待回复：在当日需要搭档回复的消息中核对截至汇总是否已有搭档回复；查不到就标「未核实」，不猜成未回复。\n最后列出三类数量、对应消息来源和建议处理顺序。`;
 }
 
 /**

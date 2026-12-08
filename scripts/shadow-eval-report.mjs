@@ -14,8 +14,8 @@
  * 判据口径（预注册，特性文档「观察期判据」节 + 处置）：
  * - ① 红线（真误放）：miss_block_candidate 人工裁 BLOCK > 0 → 建议停止切换回炉
  * ——仅 main_write 维度拦截进候选池（维度过滤，sleep/kill 别族拦截不进）
- * - ② 族内成功率：same_block / (same_block + miss_block_candidate + family_fallback)
- *   ≥ 90%（个体记录口径）
+ * - ② 已比较样本的一致率：same_block / (same_block + miss_block_candidate + eval_gain)
+ *   ≥ 90%；family_fallback 未进入求值，不塞进一致率分母，另计入全量回落率
  * - ③ 全量回落率：Σ unevaluated / Σ total（聚合记录口径）≤ 50%
  * - ④ EVAL_GAIN：按 oldRuleId 聚合（none = 旧链无规则可拦），收益量化不设线
  */
@@ -74,21 +74,25 @@ const aggUneval = aggregates.reduce((s, r) => s + (Number(r.ctx.unevaluated) || 
 const aggDimMismatch = aggregates.reduce((s, r) => s + (Number(r.ctx.dimensionMismatchBlocked) || 0), 0);
 const fallbackRate = aggTotal > 0 ? ((aggUneval / aggTotal) * 100).toFixed(1) : "n/a";
 
-// ── 族内成功率（判据②，个体口径） ──
-const familyDenom = sameBlock.length + missBlock.length + familyFallback.length;
-const familyRate = familyDenom > 0 ? ((sameBlock.length / familyDenom) * 100).toFixed(1) : "n/a";
+// ── 新旧判定一致率（判据②，只统计真正完成新旧比较的个体记录） ──
+// family_fallback 表示没有进入求值，不属于「判定不一致」；eval_gain 则已完成比较且结论不同，必须进分母。
+const comparedCount = sameBlock.length + missBlock.length + evalGain.length;
+const agreementRate = comparedCount > 0 ? ((sameBlock.length / comparedCount) * 100).toFixed(1) : "n/a";
 
-console.log(`[shadow-eval-report] 近 ${days} 天观察记录 ${parsed.length} 条（个体 ${individuals.length} + 聚合窗 ${aggregates.length}；db=${dbPath}）`);
+console.log(`[shadow-eval-report] 近 ${days} 天新旧守卫结果对比：${parsed.length} 条记录（逐条 ${individuals.length} + 聚合窗 ${aggregates.length}；db=${dbPath}）`);
 
-console.log(`\n── 判据四项（预注册口径，r1 处置后）──`);
-console.log(`  ① 红线（真误放，人工裁 BLOCK）= ${trueMissPlaced.length} ${trueMissPlaced.length > 0 ? "⚠️ >0 —— 建议停止切换回炉（F20261010gshw 判据）" : "✅（判据 0）"}`);
-console.log(`  ② 族内成功率 = ${familyRate}%（${sameBlock.length}/${familyDenom}，判据 ≥90%${familyDenom > 0 && Number(familyRate) >= 90 ? " ✅" : familyDenom > 0 ? " ❌" : "（暂无数据）"}）`);
-console.log(`  ③ 全量回落率 = ${fallbackRate}%（Σ${aggUneval}/Σ${aggTotal} 聚合口径，判据 ≤50%${aggTotal > 0 && Number(fallbackRate) <= 50 ? " ✅" : aggTotal > 0 ? " ❌" : "（暂无数据）"}）`);
-console.log(`  ④ EVAL_GAIN = ${evalGain.length} 条（收益量化，不设线）`);
+console.log(`\n── 四项结果（先看该拦未拦，再看一致性与覆盖率）──`);
+const missSafety = missAdjudicated.length === 0
+  ? "暂无人工裁决（不能据此确认无误放）"
+  : `${trueMissPlaced.length} ${trueMissPlaced.length > 0 ? "⚠️ >0 —— 建议停止切换回炉（F20261010gshw 判据）" : "✅（目标为 0）"}`;
+console.log(`  ① 该拦未拦（人工确认）= ${missSafety}`);
+console.log(`  ② 已完成比较的样本中新旧判定一致率 = ${comparedCount > 0 ? `${agreementRate}%（${sameBlock.length}/${comparedCount}，目标 ≥90%${Number(agreementRate) >= 90 ? " ✅" : " ❌"}；分子=新旧都拦，分母=新旧都拦+旧拦新放+新规则额外拦截）` : "暂无数据（完成新旧比较的样本 0 条）"}`);
+console.log(`  ③ 未进入新规则评估的命令占比 = ${aggTotal > 0 ? `${fallbackRate}%（Σ${aggUneval}/Σ${aggTotal}，目标 ≤50%${Number(fallbackRate) <= 50 ? " ✅" : " ❌"}）` : `暂无数据（聚合窗口 ${aggregates.length} 个，命令总数 0）`}`);
+console.log(`  ④ 新规则额外拦住的命令 = ${evalGain.length} 条（只观察收益，不设阈值）`);
 
 console.log(`\n── 个体分桶（防抖后口径）──`);
 console.log(`  真误拦候选：${missBlock.length}（已裁决 ${missAdjudicated.length}：确认误拦 ${confirmedMiss.length} / 真误放 ${trueMissPlaced.length} / 维度外剔除 ${dimExcluded.length} / 未裁决 ${missBlock.length - missAdjudicated.length}）`);
-console.log(`  same_block：${sameBlock.length} ｜ family_fallback：${familyFallback.length} ｜ eval_gain：${evalGain.length}`);
+console.log(`  新旧都拦（same_block）：${sameBlock.length} ｜ 按命令族回落（family_fallback）：${familyFallback.length} ｜ 新规则额外拦截（eval_gain）：${evalGain.length}`);
 console.log(`  聚合维度外拦截（sleep/kill 等别族，S1 过滤）：${aggDimMismatch}`);
 
 // EVAL_GAIN 按旧 ruleId 聚合（none = 旧链无规则可拦）
@@ -98,7 +102,7 @@ for (const r of evalGain) {
   gainByRule[key] = (gainByRule[key] ?? 0) + 1;
 }
 if (Object.keys(gainByRule).length > 0) {
-  console.log(`\n  EVAL_GAIN 按旧链 ruleId 聚合：`);
+  console.log(`\n  新规则额外拦截按旧链 ruleId 分组：`);
   for (const [k, v] of Object.entries(gainByRule).sort((a, b) => b[1] - a[1])) console.log(`    ${k}: ${v}`);
 }
 

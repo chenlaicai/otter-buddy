@@ -89,7 +89,7 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     expect(bigNames).toContain('matter_sweep');
   });
 
-  it('执行面：返回停滞 matter 列表（含短锚+等待时长）——OPEN 全捞（积压），WAITING_PARTNER 24h 阈', async () => {
+  it('执行面：三类停滞都按 24h 过滤，WAITING_OTTER 不显示成等搭档', async () => {
     const twoDaysAgo = new Date(Date.parse(NOW) - 2 * 24 * 3_600_000).toISOString();
     seedMatter(repo, { id: 'aaaaaaaa-0000-0000-0000-000000000001', title: '停滞事项 A', state: 'OPEN', updatedAt: twoDaysAgo });
     seedMatter(repo, { id: 'bbbbbbbb-0000-0000-0000-000000000002', title: '新事项 B', state: 'OPEN', updatedAt: NOW });
@@ -98,16 +98,21 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     const res = await tool.execute('call-1', { now: NOW });
     expect(res.isError).toBeFalsy();
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
-    // OPEN 全捞（2 件）+ WAITING_PARTNER 积压（1 件）= 3 件
-    expect(text).toContain('停滞 matter（3 件）');
+    // 新 OPEN 被 24h 阈值排除，只有超时的 OPEN 与 WAITING_PARTNER 入列。
+    expect(text).toContain('停滞 matter（2 件）');
     expect(text).toContain('M-aaaaaaaa');
     expect(text).toContain('停滞事项 A');
     expect(text).toContain('48h 未动');
-    expect(text).toContain('M-bbbbbbbb');
-    expect(text).toContain('新事项 B');
-    expect(text).toContain('0h 未动');
+    expect(text).not.toContain('M-bbbbbbbb');
     expect(text).toContain('M-cccccccc');
     expect(text).toContain('积压事项 C');
+    expect(text).toContain('WAITING_PARTNER（等搭档）');
+
+    db.prepare("UPDATE matters SET state='WAITING_OTTER', owner_otter_id='otter-1', waiting_on='otter:otter-1' WHERE id='aaaaaaaa-0000-0000-0000-000000000001'").run();
+    const waitingOtter = await tool.execute('call-1b', { now: NOW });
+    const waitingText = (waitingOtter as { content: Array<{ text: string }> }).content[0].text;
+    expect(waitingText).toContain('WAITING_OTTER（等协作獭）');
+    expect(waitingText).toContain('等待 otter:otter-1');
   });
 
   it('执行面：返回候选漏登记 yield 列表（近 7 天）', async () => {
