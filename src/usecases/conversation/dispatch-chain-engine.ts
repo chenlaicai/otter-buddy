@@ -248,7 +248,7 @@ export class DispatchChainEngine {
       }
       const event = await inbox.next();
       if (event.type === "yield") {
-        pending.push(...await this.routeCommittedYield(input, event, seen));
+        this.pushCoalesced(pending, await this.routeCommittedYield(input, event, seen));
         continue;
       }
       const { hop, result } = event;
@@ -306,6 +306,18 @@ export class DispatchChainEngine {
       value => settle({ status: "fulfilled", value }),
       (reason: unknown) => settle({ status: "rejected", reason }),
     );
+  }
+
+  /** 同目标 pending 合并：目标獭已有排队唤醒时，新 yield 只刷新归因不追加 hop——
+   *  被唤醒的 invoke 读当前全量条目上下文，多次排队不带来新信息，只造成
+   *  「yield 交给搭档后仍被旧回执反复补点」的空转（F20261208yldmg）。 */
+  private pushCoalesced(pending: ChainHop[], hops: ChainHop[]): void {
+    for (const hop of hops) {
+      const existingIdx = pending.findIndex(h => h.otterId === hop.otterId);
+      if (existingIdx < 0) { pending.push(hop); continue; }
+      const prev = pending[existingIdx]!;
+      pending[existingIdx] = { ...hop, steerText: hop.steerText ?? prev.steerText };
+    }
   }
 
   private async routeCommittedYield(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>): Promise<ChainHop[]> {

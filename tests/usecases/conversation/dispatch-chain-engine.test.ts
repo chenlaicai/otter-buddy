@@ -89,6 +89,66 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
     ]);
   });
 
+  it("同一目标的多个已提交 yield 合并为一次唤醒，归因取最新（F20261208yldmg）", async () => {
+    const m = makeMocks();
+    const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId">> = [];
+    const published: string[] = [];
+    let releaseOwner!: () => void;
+    const ownerGate = new Promise<void>(resolve => { releaseOwner = resolve; });
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["owner-otter", "otter-worker"],
+      invokeFn: async params => {
+        calls.push({ otterId: params.otterId, yieldEntryId: params.yieldEntryId });
+        if (params.otterId === "owner-otter") await ownerGate; // 大獭一直在忙（wait 等人/读报告）
+        if (params.otterId === "otter-worker") {
+          // 回执密集场景：大獭忙碌期间连续 3 次 yield 回它（检视獭多轮报告 + 终审盲读各交一次）
+          for (let i = 0; i < 3; i++) published.push(m.commits.publish(params, `m-work-${i}`, ["owner-otter"]));
+          releaseOwner();
+        }
+        return { messageId: "m-work-final" };
+      },
+    });
+    // 修复前：3 条已提交 yield 各排一个 hop，大獭空转补点 3 次（每次读到同一份上下文，只能说「还在等」）；
+    // 修复后：忙碌期间的同目标唤醒合并为一次补点，归因刷新为最新已提交 yield 条目
+    expect(calls.map(c => c.otterId)).toEqual(["owner-otter", "otter-worker", "owner-otter"]);
+    expect(calls[2]!.yieldEntryId).toBe(published[2]);
+  });
+
+  it("目标空闲时首个 yield 立即唤醒，忙碌期间到达的后续 yield 合并为一次补点", async () => {
+    const m = makeMocks();
+    const invoked: string[] = [];
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["worker-a", "worker-b"],
+      invokeFn: async params => {
+        invoked.push(params.otterId);
+        if (params.otterId !== "owner-otter") m.commits.publish(params, `m-${params.otterId}`, ["owner-otter"]);
+        return { messageId: `ret-${params.otterId}` };
+      },
+    });
+    // worker-a 的 yield 到达时 owner 空闲 → 立即唤醒（#2109 语义）；
+    // worker-b 的 yield 到达时 owner 在跑 → 合并保留一次补点（owner 首轮上下文快照先于该 yield）
+    expect(invoked).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
+  });
+
+  it("目标运行期间到达的新 yield 仍保留一次补点（不被合并吞掉）", async () => {
+    const m = makeMocks();
+    const invoked: string[] = [];
+    let ownerStarted!: () => void;
+    const ownerStartedP = new Promise<void>(resolve => { ownerStarted = resolve; });
+    await new DispatchChainEngine(m).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["worker-a", "worker-b"],
+      invokeFn: async params => {
+        invoked.push(params.otterId);
+        if (params.otterId === "worker-a") m.commits.publish(params, "m-a", ["owner-otter"]);
+        if (params.otterId === "worker-b") { await ownerStartedP; m.commits.publish(params, "m-b", ["owner-otter"]); }
+        if (params.otterId === "owner-otter") ownerStarted();
+        return { messageId: `ret-${params.otterId}-${invoked.length}` };
+      },
+    });
+    // owner 第一次唤醒处理 worker-a 的回执；运行期间 worker-b 的新回执必须再补点一次（含新信息），共两次
+    expect(invoked).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
+  });
+
   it("yield to user 不启动模型", async () => {
     const m = makeMocks();
     const invoked: string[] = [];
