@@ -1,0 +1,112 @@
+---
+id: F20261208cfgpw
+title: 设置保存的默认模型写回与 --config 运行时路径同源
+summary: SettingsController 注入的写默认模型函数此前固定写 <repoRoot>/config/config.yaml，与 `--config` 指向的外部配置文件脱节；deploy 形态下每次保存设置都 ENOENT 500（改名等字段一并失效）。修复把运行时解析出的配置路径绑定进写函数，读写同源。
+change_type: bugfix
+tags: [config, settings, deployment, regression]
+modules: [src/frameworks/config-service.ts, src/bootstrap/controllers.ts, src/app.ts]
+created_at: 2026-12-08
+created_in_conversation: 6af46649-f93f-4c5b-a6d2-245a4ed33e9f
+from: [F20260916fndv, F20260917alph]
+intent:
+  problem: "服务以 `--config <外部路径>` 启动时（ECS 灰度：`--config /etc/otter-buddy-gray/config.yaml`），PUT /api/settings 的默认模型写回仍固定指向仓库内 config/config.yaml；release 目录下没有 config/，于是保存设置（UI 必带 defaultModelAlias）整包 500，用户名等其它字段根本没执行到。"
+  expected_effect: "写回落点等于运行时解析出的配置路径：`--config` 外部文件时写该文件；缺省时仍写仓库默认 config/config.yaml。设置保存不再 ENOENT 500，同请求里的用户名同时生效。"
+  verify_by:
+    type: behavior_check
+---
+
+# 设置保存的默认模型写回与 --config 运行时路径同源
+
+## 问题
+
+搭档 2026-12-08 08:14 报「设置里改名称提示保存失败」。排查结论：**所有**设置保存都会失败，不止改名。
+
+生产证据（ECS 灰度，journal）：
+
+| 时间 | requestId | 结果 |
+|---|---|---|
+| 08:12:51 | `126659c7-4790-4f69-9bb1-8c5b34e44364` | PUT /api/settings → 500 |
+| 08:13:04 | `db2e2752-8aa6-4c57-bd7b-34a7aad87b1d` | PUT /api/settings → 500 |
+
+两条错误的 message 一致：
+
+```
+ENOENT: no such file or directory, open
+'/opt/otter-buddy-gray/releases/4533534cb804e55d3ff19eb41c87dfb24c5938da/config/config.yaml'
+    at Module.readFileSync (node:fs:483:20)
+    at SettingsController.updateDefaultModelInYaml [as writeDefaultModel] (…/dist/src/frameworks/config-service.js:35:34)
+    at SettingsController.updateSettings (…/dist/src/interface-adapters/http/controllers/settings-controller.js:44:22)
+```
+
+## 根因
+
+读路径与写路径不同源：
+
+- **读**：`loadConfig(logger, configPath)` 支持 `--config`（`src/frameworks/config-service.ts` 的 `loadConfig`），灰度就是用 `--config /etc/otter-buddy-gray/config.yaml` 启动的，所以模型列表、端口等全部正确。
+- **写**：`updateDefaultModelInYaml` 的 `configPath` 默认参数是模块常量 `CONFIG_PATH = path.resolve(getRepoRoot(), "config/config.yaml")`（`src/frameworks/config-service.ts`，写函数签名见同文件 `updateDefaultModelInYaml`）。而组合根 `src/bootstrap/controllers.ts` 把**裸函数**直接注入 SettingsController：`new SettingsController(..., updateDefaultModelInYaml)` ——运行时的 `--config` 路径从未参与绑定，写回永远落在 `<repoRoot>/config/config.yaml`。
+- release 布局下 `<repoRoot>/config/` 不存在 → `readFileSync` ENOENT → 500。
+
+为什么「改个名字」也会炸：`SettingsController.updateSettings` 先处理 `body.defaultModelAlias`（UI 提交设置时总会带上），写文件抛错后整个 try 进 catch，`body.userName` 的落库根本没执行到——用户看到的是「保存失败」，实际是前置的写回先炸。
+
+## 修法
+
+读写同源：把运行时解析出的配置路径显式绑定进写函数，三处改动。
+
+1. `config-service.ts`：新增 `resolveConfigPath(configPath?: string)` ——显式路径优先（`path.resolve`），否则仓库默认 `CONFIG_PATH`。读写统一从这里取。
+2. `bootstrap/controllers.ts`：新增并导出 `createDefaultModelWriter(configPath?)`，闭包绑定 `resolveConfigPath` 结果；`ControllerDeps` 增加可选 `configPath` 字段；`initControllers` 用工厂结果注入 SettingsController，不再注入裸函数。
+3. `app.ts`：`buildApp` 里 `const resolvedConfigPath = resolveConfigPath(options.configPath)`，同时用于 `loadConfig`、`ensureWeixinConfig` 与 `initControllers` 的依赖注入——三处配置路径来源收敛为一个变量。
+
+行为差异只在「`--config` 指向仓库外路径」的部署形态：此前写回错位（ENOENT 或写到仓库副本），现在写回目标就是运行时配置文件。不传 `--config` 的形态行为不变（仍写 `<repoRoot>/config/config.yaml`）。
+
+## 设计取舍
+
+- **机制识别检查点**：未命中（不新增机制、不改默认值语义、不替换既有保护，属既有 write 函数的路径绑定修正）→ `Modification-Class: narrow-fix`。
+- **被否替代 A：把裸函数本身改成读全局变量**（`setRuntimeConfigPath()` 模块级 setter）。否掉理由：进程级可变状态要额外考虑「测试并行/多次 buildApp」的串扰（仓库里 `resetConfigForTests` 已是这类债），且组合根已能拿到路径，显式注入更省。代价是 `ControllerDeps` 多一个可选字段。
+- **被否替代 B：只改部署**（把 release 的 `config/` 软链到可写目录）。否掉理由：那是临时止血，任何 `--config` 指向外部文件的部署（alpha 实例、灰度）都还会踩；根因在代码，必须在代码层修。部署侧本次已做临时处置（见下），PR 落地后应改为正规布局。
+- **最简实现检查**：已过。无新增依赖、无新模块——一个 4 行解析函数 + 一个 10 行工厂，替代原「裸函数 + 写死路径」。
+
+## 部署侧现状（灰度，临时处置，不在本 PR diff 内）
+
+- 配置文件从 `/etc/otter-buddy-gray/config.yaml` 迁到 `/var/lib/otter-buddy-gray/config.yaml`（该目录本就是 unit 唯一可写路径 `ReadWritePaths`，未放宽 `ProtectSystem=strict`）。
+- systemd drop-in `10-config-path.conf` 把 `--config` 指到新路径。
+- release 目录下建 `config` → `/var/lib/otter-buddy-gray` 的目录软链，使**旧代码**写死的 `<repoRoot>/config/config.yaml` 落到可写文件（临时止血；本 PR 合入后软链即无作用，可随下次部署清理）。
+
+## Verification
+
+### 失败用例证据（bugfix）
+
+新增回归测试 `tests/app/settings-config-path.test.ts`：用外部临时配置 `buildApp({ configPath })` 起全栈（真 sqlite + faux LLM），PUT /api/settings 切换默认模型。
+
+**修复前**（worktree 无 `config/config.yaml`，与 release 布局同形）：
+
+```
+FAIL  tests/app/settings-config-path.test.ts > buildApp --config：设置写回落点 > 切换默认模型写到 --config 指定的文件（而非 repo 默认路径）
+AssertionError: expected 500 to be 200
+PUT 失败 body: {"error":"ENOENT: no such file or directory, open '/Users/orca/ai/otter-buddy/.otter/worktrees/settings-config-path/config/config.yaml'"}
+× 同日保存用户名与默认模型：两者都生效（不因写回失败整包 500）— AssertionError: expected 500 to be 200
+```
+
+**修复后**：
+
+```
+✓ tests/app/settings-config-path.test.ts (2 tests)
+✓ tests/api/settings.test.ts (5 tests)
+✓ tests/frameworks/config-service.test.ts (67 tests)
+Test Files  3 passed (3)      Tests  74 passed (74)
+✓ tests/app/build-app.test.ts (11 tests)
+npx tsc --noEmit → 无输出（通过）
+npx eslint（改动文件）→ 无 error
+```
+
+### 验收断言
+
+| 场景 | 操作 | 预期结果 |
+|---|---|---|
+| 外部配置形态下切换默认模型 | `PUT /api/settings {"defaultModelAlias":"faux-b"}`（configPath 指向临时文件） | 200；临时配置文件出现 `default: faux-b`；`<repoRoot>/config/config.yaml` 不存在（不被凭空创建） |
+| 同请求带用户名字段 | `PUT /api/settings {"userName":"回归测试名","defaultModelAlias":"faux-a"}` | 200；响应 `userName` 与 `defaultModelAlias` 均为新值；临时配置文件出现 `default: faux-a` |
+| 缺省形态不回归 | 不传 `--config` | 写回仍落 `<repoRoot>/config/config.yaml`（`resolveConfigPath()` 默认分支，与旧行为一致） |
+
+## 风险与回滚
+
+- 风险：`ControllerDeps.configPath` 是可选项，未来新增调用方（另一个组合根）忘记传 → 回落仓库默认路径（与修复前同旧行为），不会更坏；`app.ts` 是唯一装配点，已显式传。
+- 回滚：revert 本 PR 即回到原注入方式；灰度侧临时处置（软链/drop-in）与本 PR 正交，可单独保留或清理。

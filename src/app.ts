@@ -10,7 +10,7 @@ import * as os from "node:os";
 import type Database from "better-sqlite3";
 import type { Hono } from "hono";
 
-import { loadConfig, initConfig, type AppConfig } from "@frameworks/config";
+import { loadConfig, initConfig, resolveConfigPath, type AppConfig } from "@frameworks/config";
 import { createServiceTokenVerifier, resolveServiceToken } from "@interface-adapters/http/auth/service-token";
 import { getRepoRoot } from "@frameworks/repo-root";
 import { PinoLogger } from "@frameworks/logger";
@@ -245,7 +245,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
 
   /** initConfig 必须先于一切 init：PiSessionFactory 构造时捕获全局 config 单例的 circuitBreaker */
-  const config = options.config ?? loadConfig(logger, options.configPath);
+  /**
+   * 运行时配置路径（解析为绝对路径）：读（loadConfig）与写（默认模型写回）必须同源。
+   * Why（F20261208cfgpw）：写回曾固定落仓库内 config/config.yaml，与 `--config` 外部路径脱节。
+   */
+  const resolvedConfigPath = resolveConfigPath(options.configPath);
+  const config = options.config ?? loadConfig(logger, resolvedConfigPath);
   initConfig(config);
 
   // prompt 缓存长留存。pi-ai 的 anthropic-messages 适配器读
@@ -608,8 +613,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // partnerUserId = 命令门禁锚定的扫码人（命令重启后仍生效）；config 无 weixin 段时兜底注入
       // Bugfix：补写目标必须与读入路径一致——此前缺省 "./config.yaml" 而真实
       // 配置在 config/config.yaml，写回 ENOENT 静默失败，重启后 weixin 段丢失、轮询拉不起来。
-      // options.configPath 是测试注入的临时路径；生产缺省走 ensureWeixinConfig 内的默认（对齐 loadConfig）。
-      ensureWeixinConfig({ configPath: options.configPath, stateDir: config.weixin?.stateDir, logger });
+      // 与主配置同源（F20261208cfgpw）：用解析后的运行时路径，避免回落到仓库默认 config/config.yaml。
+      ensureWeixinConfig({ configPath: resolvedConfigPath, stateDir: config.weixin?.stateDir, logger });
       const account = weixinAccountStore.getAccount(accountId);
       if (!account) return;
       // 替换语义：同 accountId 的旧 poller 先停再重启（防同账号并发轮询
@@ -684,6 +689,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   const controllers = initControllers({
     uc, repos, agentInvoker, appConfig: config, modelPool, settingsRepo: repos.settings,
+    /** 默认模型写回的目标路径（与读路径同源；F20261208cfgpw） */
+    configPath: resolvedConfigPath,
     otterConfigProvider,
     queryOtterProfile,
     schedulerService, cronParser, dispatchChainEngine, messageBroadcaster,
