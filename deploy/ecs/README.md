@@ -76,7 +76,11 @@
 
 ## 回退
 
-- 代码回退：重跑 deploy.sh（上一版 git commit 检出后构建）
+- 代码回退：重跑 deploy.sh（上一版 git commit 检出后构建）——deploy.sh 会重新 install 上一版的 unit 并 `daemon-reload`，**启动参数随之一并回退**（不要只手工 copy 配置：unit 不会自己回退）。
+- 配置位置回退（`--config` 从 `/etc/otter-buddy/config.yaml` 迁到 `/var/lib/otter-buddy/config.yaml` 之后）：回退旧版代码前先把**当前**配置带回旧位置，避免用可能过期的 `/etc` 备份覆盖掉较新的设置——
+  1. `sudo cp -p /var/lib/otter-buddy/config.yaml /etc/otter-buddy/config.yaml`
+  2. 检出上一版 git commit，重跑 deploy.sh
+  3. 核对生效启动参数：`sudo systemctl show otter-buddy -p ExecStart --value` 应含 `--config /etc/otter-buddy/config.yaml`
 - App 扩展回退：`sudo rm -rf /opt/colink-agent-app && sudo cp -a /opt/colink-agent-app.bak-<时间戳> /opt/colink-agent-app && sudo systemctl restart colink-agent-app`（deploy.sh 每次部署留备份，只保留最近 3 份）
 - 生产依赖面红线：`npm ci --omit=dev` 要求 `dependencies` 与 `devDependencies` 零重叠——同一个包两边都写时 npm 取 dev 那份，生产安装直接跳过，服务启动即 `ERR_MODULE_NOT_FOUND`（2026-11-19 实证：`hono`）。机械闸 `scripts/check-dependency-sections.mjs` 在 CI `check` 段守着。
 - 数据回退：迁移快照保留在本机（本方案下中枢数据迁移前仍在本地——ECS 上部署阶段是空库新起）

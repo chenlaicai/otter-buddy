@@ -61,7 +61,7 @@ ENOENT: no such file or directory, open
 4. **部署契约同步**（只修代码不够——仓库声明的两种部署都把配置放在只读位置，路径对齐后仍会写失败）：
    - `deploy/ecs/otter-buddy.service`：`--config` 改指 `/var/lib/otter-buddy/config.yaml`（`ReadWritePaths` 已只开放该目录，无需放宽 `ProtectSystem=strict`）。
    - `deploy/ecs/deploy.sh`：每次部署 install 该 unit 到 `/etc/systemd/system/` + `daemon-reload`，并校验生效的 `ExecStart` 指向新配置路径——只换文件不换活动 unit 会出现「部署成功但设置仍 500」。
-   - `deploy/ecs/deploy.sh`：首次部署把旧 `/etc/otter-buddy/config.yaml` 迁到新位置（先写 `.config.yaml.migrate`（`install -m 600 -o otter`）再 `mv` 原子落位——中断不会留下「半截普通文件」被下次误判已迁），旧文件留作备份；并归位 `otter:otter 0600`、校验 `otter` 对**父目录与文件**均可写（write-to-temp + rename 要求父目录可写），不通过直接部署失败（避免又部署出一个「保存设置必 500」的实例）。
+   - `deploy/ecs/deploy.sh`：首次部署把旧 `/etc/otter-buddy/config.yaml` 迁到新位置。**权限边界**：root 的写/改名只作用在 root 控制的路径（`/var/lib/otter-buddy.config.import`），最后一步 `rename` 进服务可写目录——`rename` 替换目录项且不跟随 symlink，服务账号无法借目录内条目把 root 的写引向别处（避免 root 对服务可置换目录项做 `chown`/`chmod` 的经典提权面）。迁移是原子的（中断不会留下「半截普通文件」被下次误判已迁），旧文件留作备份；权限归位改为**以服务账号身份** `chmod 0600`（失败仅告警不阻断，避免服务账号制造部署 DoS），随后校验 `otter` 对配置**可读**、对**父目录与文件**均可写（write-to-temp + rename 要求父目录可写），不通过直接部署失败。
    - `deploy/ecs/README.md`：拓扑图与登录口令位置同步。
    - `deploy/docker/{Dockerfile,compose.yaml,lab-up.sh}`：配置从「单文件只读挂载 `/config/config.yaml`」改为「Lab 目录子目录挂载 `/lab-config/config.yaml`」——写回要在同目录建 `.tmp` 再 `rename`，单文件 `:ro` 既不能写、`rename` 也会 `EBUSY`。`lab-up.sh` 迁移旧布局文件并沿用原口令。
    - 兼容性：ECS 升级路径是「首次部署自动迁移」；Docker Lab 清场/重建是既有语义，旧 Lab 目录启动时自动搬迁配置。
@@ -121,11 +121,14 @@ node scripts/check-pr-anchor-discipline.mjs --base origin/main → 无发现
 | 同请求带用户名字段 | `PUT /api/settings {"userName":"回归测试名","defaultModelAlias":"faux-a"}` | 200；响应 `userName` 与 `defaultModelAlias` 均为新值；临时配置文件出现 `default: faux-a` |
 | 写回 mode 保留（单测） | `updateDefaultModelInYaml` 写回（原文件 `0600` / 原文件不存在两种情况） | 临时文件以原 mode（或保守 `0600`）写入并 `chmod`，`rename` 后不放宽 |
 | 缺省形态不回归 | 不传 `--config` | `resolveConfigPath()` 返回 `<repoRoot>/config/config.yaml`（单测断言，与旧行为一致） |
-| ECS 部署契约（脚本内校验，未在真机执行） | `deploy.sh` 执行 | 配置迁到 `/var/lib/otter-buddy/config.yaml`（原子：先 `.migrate` 再 `mv`）、`otter` 对**父目录与文件**均可写、unit 已 install + `daemon-reload` 且生效 `ExecStart` 指向该文件；任一不满足即部署失败 |
+| ECS 部署契约（脚本内校验，未在真机执行） | `deploy.sh` 执行 | 配置迁到 `/var/lib/otter-buddy/config.yaml`（root 写落在 root 控制路径，末端 `rename` 原子落位）、`otter` 对配置可读/对**父目录与文件**可写、unit 已 install + `daemon-reload` 且生效 `ExecStart` 的 **argv 段**精确指向 `--config /var/lib/otter-buddy/config.yaml`（不是子串命中）；任一不满足即部署失败 |
+| 回退对称性（文档化步骤，未执行） | 按 `deploy/ecs/README.md` 回退段 | 先把 `/var/lib` 当前配置带回 `/etc`，再检出上一版重跑 `deploy.sh`（unit 随之回退），最后核验 `ExecStart` 已回 `/etc` 路径 |
 | Docker Lab（未实跑） | `lab-up.sh` + `compose up` | 配置挂在 `/lab-config/config.yaml`（目录挂载，非单文件 `:ro`）；旧布局文件启动时自动搬迁 |
 
 ## 风险与回滚
 
 - 风险：`ControllerDeps.configPath` 是可选项，未来新增调用方（另一个组合根）忘记传 → 回落仓库默认路径（与修复前同旧行为），不会更坏；`app.ts` 是唯一装配点，已显式传。
 - 风险（部署迁移）：ECS 首次部署会迁移配置位置，`deploy.sh` 迁移失败即部署失败（fail-closed，不会留下半迁移实例）——修复方式是把 `/etc/otter-buddy/config.yaml` 补到目标位置后重跑。Docker Lab 旧目录启动时自动搬迁配置并沿用原口令。
+- 风险（回退不对称）：unit 会被 deploy.sh 持续覆盖，只回退代码而不重跑脚本会留下「旧代码 + 新启动参数」。回退步骤已写进 `deploy/ecs/README.md`（带回最新配置 → 重跑旧版脚本 → 核验 `ExecStart`），并明确「不要只手工 cp 配置」。
+- 风险（凭证权限）：历史 0644 配置由部署脚本以服务账号 `chmod 0600` 归位；若条目异常导致归位失败，只告警不阻断（可能留下 0644 既有文件，需人工检查）。
 - 回滚：revert 本 PR 即回到原注入方式；灰度侧临时处置（软链/drop-in）与本 PR 正交，可单独保留或清理。部署契约回滚需把 `--config` 与挂载一起回退（只回退其一会出现「读旧位置写新位置」）。

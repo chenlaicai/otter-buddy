@@ -99,7 +99,11 @@ describe("buildApp --config：设置写回落点", () => {
     try {
       await built?.dispose();
     } catch (err) {
-      console.error("dispose 失败（用例结果仍有效）：", err);
+      const message = err instanceof Error ? err.message : String(err);
+      // 只容忍已知的退场竞态（夹具 stub worker 在清理阶段已被回收）；其它异常必须冒出来，
+      // 否则会掩盖真实的资源泄漏/关闭失败。
+      if (!/stub-worker|ENOENT|Worker.*(terminated|exited|stopped)/i.test(message)) throw err;
+      console.error("dispose 已知退场竞态（忽略）：", message);
     }
     resetConfigForTests();
     fs.rmSync(tmpDir, { recursive: true, force: true });

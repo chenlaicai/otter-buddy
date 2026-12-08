@@ -4,6 +4,10 @@
 # 传输统一走 .otter/deploy-keys/ecs-ssh.sh（ssh 管道 + 远端 sudo tar 解包）——
 # 单一路径单一身份（admin），不做 rsync 直连双分支。
 #
+# 权限边界（配置迁移）：root 的写/改名只作用在 root 控制的路径上（/var/lib/otter-buddy.config.import），
+# 最后一步 rename 进服务可写目录——rename 替换目录项、不跟随 symlink，服务账号无法借目录内条目把 root
+# 的写引向别处；迁移后权限归位（chmod 0600）以服务账号身份执行，失败只告警不阻断（避免服务账号制造 DoS）。
+#
 # 线上是两个独立 systemd unit，一次部署必须两段都覆盖（漏一段 = 「部署成功但 App 还是旧版」）：
 #   1. otter-buddy      —— 中枢（/opt/otter-buddy，dist/ + web + docs）
 #   2. colink-agent-app —— CoLink App 扩展（/opt/colink-agent-app，独立 unit，内部端口 31130）
@@ -74,15 +78,16 @@ tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='
       && [ \"\$(readlink ${REMOTE_CODE}/data)\" = \"/var/lib/otter-buddy/data\" ] \
       && sudo -u otter test -w /var/lib/otter-buddy/data \
       && { if [ ! -f /var/lib/otter-buddy/config.yaml ] && [ -f /etc/otter-buddy/config.yaml ]; then \
-             sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy/.config.yaml.migrate \
-             && sudo mv /var/lib/otter-buddy/.config.yaml.migrate /var/lib/otter-buddy/config.yaml \
+             sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy.config.import \
+             && sudo mv /var/lib/otter-buddy.config.import /var/lib/otter-buddy/config.yaml \
              && echo '已把配置迁到 /var/lib/otter-buddy/config.yaml（旧 /etc 文件保留作备份）'; \
            fi; } \
-      && sudo chown otter:otter /var/lib/otter-buddy/config.yaml \
-      && sudo chmod 600 /var/lib/otter-buddy/config.yaml \
+      && { sudo -u otter chmod 600 /var/lib/otter-buddy/config.yaml 2>/dev/null \
+           || echo 'WARN: 配置权限未能归位 0600（条目异常，请人工检查；不阻断部署）' >&2; } \
+      && sudo -u otter test -r /var/lib/otter-buddy/config.yaml \
       && sudo -u otter test -w /var/lib/otter-buddy \
       && sudo -u otter test -w /var/lib/otter-buddy/config.yaml \
-      || { echo \"FATAL: data symlink 建链/属主校验失败，或配置缺失/父目录或文件对 otter 不可写（设置保存会 500）\" >&2; exit 1; }"
+      || { echo \"FATAL: data symlink 建链/属主校验失败，或配置读写/父目录可写校验失败（设置保存会 500）\" >&2; exit 1; }"
 
 # 远端：装生产依赖 → 依赖闭包校验 → 重启 → 探活。
 # npm ci 在这台机的 onnxruntime-node 安装脚本上会因二进制源不可达而失败（云端本就关闭嵌入），
@@ -99,7 +104,7 @@ $SSH "cd ${REMOTE_CODE} \
   && echo '中枢依赖闭包完整' \
   && { sudo install -m 644 ${REMOTE_CODE}/deploy/ecs/otter-buddy.service /etc/systemd/system/otter-buddy.service \
        && sudo systemctl daemon-reload \
-       && sudo systemctl show otter-buddy -p ExecStart --value | grep -q '/var/lib/otter-buddy/config.yaml'; } \
+       && sudo systemctl show otter-buddy -p ExecStart --value | grep -Eq 'argv\[\]=[^;]*main\.js --config /var/lib/otter-buddy/config\.yaml ;'; } \
   || { echo 'FATAL: unit 安装/daemon-reload 失败，或 ExecStart 未指向 /var/lib/otter-buddy/config.yaml（会出现「部署成功但设置仍 500」）' >&2; exit 1; } \
   && sudo systemctl restart otter-buddy \
   && for i in \$(seq 1 45); do curl -fsS http://127.0.0.1:3000/api/ping && echo && exit 0; sleep 2; done \
