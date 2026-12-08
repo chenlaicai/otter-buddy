@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import type { AppConfig } from "@frameworks/config";
 import type { Logger } from "@usecases/ports/logger";
 import type { ModelPool } from "@frameworks/llm/model-pool";
+import type { ModelPoolLike } from "@usecases/ports/model-pool-like";
 import type { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
 import type { SettingsConfig } from "@interface-adapters/http/controllers/settings-controller";
 import type { SchedulerService } from "@usecases/scheduler/scheduler-service";
@@ -17,7 +18,7 @@ import type { GetBridgeStatus } from "@usecases/recruiting/get-bridge-status";
 import type { UseCases, Repositories } from "./types";
 import type { AttachmentRepository } from "@usecases/conversation/attachment-repository";
 import type { SettingsRepository } from "@usecases/settings/settings-repository";
-import { updateDefaultModelInYaml } from "@frameworks/config-service";
+import { updateDefaultModelInYaml, resolveConfigPath } from "@frameworks/config-service";
 import type { FeatureRepository } from "@usecases/document/feature-repository";
 import type { ResearchRepository } from "@usecases/document/research-repository";
 import * as path from "node:path";
@@ -111,6 +112,10 @@ export interface ControllerDeps {
   /** 多模态：附件 repo（message-controller vision 读图 + attachment-controller 文件流） */
   attachmentRepo?: AttachmentRepository;
   attachmentStorageRoot?: string;
+  /** 运行时配置文件绝对路径（`--config` 解析后的结果；默认模型写回目标）。
+   *  Why：缺省时写回会落到仓库内 config/config.yaml，
+   *  与部署实际的 --config 外部路径脱节——此处注入解析结果，保证读写同源。 */
+  configPath?: string;
   /** 微信连接管理：登录会话管理 + 账号 store */
   weixinLoginSessions?: WeixinLoginSessionPort;
   weixinAccountStore?: WeixinAccountStorePort;
@@ -276,6 +281,21 @@ function buildWorkLedgerController(repos: Repositories, healthSnapshotRepo: Heal
   );
 }
 
+/**
+ * 默认模型写入口工厂：把运行时配置路径绑定到 updateDefaultModelInYaml。
+ *
+ * Why：SettingsController 只依赖「写函数」签名，直接注入裸函数会让写回
+ * 永远落到仓库默认 config/config.yaml，与部署实际 `--config` 路径脱节（灰度 ECS 现场：
+ * release 目录无 config/ → ENOENT → PUT /api/settings 整包 500，改名等字段根本没执行）。
+ * 在此处显式绑定解析后的路径，读（loadConfig）写同源。
+ */
+export function createDefaultModelWriter(
+  configPath?: string,
+): (alias: string, modelPool: ModelPoolLike, logger: Logger) => void {
+  const resolvedConfigPath = resolveConfigPath(configPath);
+  return (alias, modelPool, logger) => updateDefaultModelInYaml(alias, modelPool, logger, resolvedConfigPath);
+}
+
 // eslint-disable-next-line max-lines-per-function -- 组合根集中装配控制器；每个依赖一行，拆分只会隐藏注入关系
 export function initControllers(deps: ControllerDeps, logger: Logger) {
   const { uc, repos, agentInvoker, appConfig, modelPool, settingsRepo, otterConfigProvider, schedulerService, cronParser, dispatchChainEngine, messageBroadcaster, featureRepo, researchRepo, embeddingGateway, processInboundRecruit, inboundApiKey, getBridgeStatus, rhiScanWorker, signalRepo, healthSnapshotRepo, signalEventRepo, signalRouter } = deps;
@@ -318,7 +338,7 @@ export function initControllers(deps: ControllerDeps, logger: Logger) {
     entry: new EntryController(repos.entry, logger, repos.invoke),
     memory: new MemoryController(uc.searchMemory, uc.manageMemory, uc.scanDarkEntries, embeddingGateway, { repo: repos.memory, logger }),
     keyInfo: buildKeyInfoController(uc.manageKeyInfo, logger, repos, unfurlController),
-    settings: new SettingsController(settings, settingsRepo, modelPool, logger, updateDefaultModelInYaml),
+    settings: new SettingsController(settings, settingsRepo, modelPool, logger, createDefaultModelWriter(deps.configPath)),
     background: new BackgroundController(
       new BackgroundStore(path.join(rootDir, "data", "backgrounds")), logger,
     ),

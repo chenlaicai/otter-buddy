@@ -47,13 +47,21 @@ fi
 (cd "$ROOT/web" && npm run build)
 
 # 2. 生成隔离 config：主仓 config 结构化拷贝，改端口/DB 路径/口令，llm 段原样保留
-echo "==> [2/4] 生成隔离 config → $LAB_DIR/config.yaml"
-mkdir -p "$LAB_DIR/data"
+# 输出到 $LAB_DIR/config/ 子目录——容器挂载的是目录（设置页写回要在同目录建临时文件再 rename）
+CONFIG_OUT="$LAB_DIR/config/config.yaml"
+echo "==> [2/4] 生成隔离 config → $CONFIG_OUT"
+mkdir -p "$LAB_DIR/data" "$LAB_DIR/config"
+# 旧布局迁移：早期把 config.yaml 放 Lab 根，现改到 config/ 子目录（容器挂目录）。
+# 直接搬过去以沿用既有口令，避免二次拉起换口令却又撞上运行中容器。
+if [ ! -f "$CONFIG_OUT" ] && [ -f "$LAB_DIR/config.yaml" ]; then
+  mv "$LAB_DIR/config.yaml" "$CONFIG_OUT"
+  echo "    已把旧 $LAB_DIR/config.yaml 迁到 config/ 子目录（沿用原口令）"
+fi
 # 口令幂等（检视首轮发现③ @ 2026-12-01）：compose up -d 对 config 未变的既有容器不
 # recreate——二次拉起若重新生成口令，hub 仍持启动时旧口令，打印新口令登录失败。
 # 故既有 config 沿用其口令（gen-lab-config 仍刷新其余 config 内容），仅首次生成随机口令。
-if [ -f "$LAB_DIR/config.yaml" ]; then
-  LAB_PASSWORD="$(sed -n 's/^ *ownerPassword: *//p' "$LAB_DIR/config.yaml" | head -1 | sed -e "s/^[\"']//" -e "s/[\"']\$//")"
+if [ -f "$CONFIG_OUT" ]; then
+  LAB_PASSWORD="$(sed -n 's/^ *ownerPassword: *//p' "$CONFIG_OUT" | head -1 | sed -e "s/^[\"']//" -e "s/[\"']\$//")"
   if [ -z "$LAB_PASSWORD" ]; then
     echo "✗ 既有 config.yaml 解析不到 ownerPassword——先 bash deploy/docker/lab-down.sh 清场再拉起" >&2
     exit 1
@@ -68,7 +76,7 @@ else
 fi
 ROOT="$ROOT" node "$SCRIPT_DIR/gen-lab-config.mjs" \
   --source "$CONFIG_SOURCE" \
-  --out "$LAB_DIR/config.yaml" \
+  --out "$CONFIG_OUT" \
   --db-path "/data/otter-buddy.db" \
   --password "$LAB_PASSWORD"
 

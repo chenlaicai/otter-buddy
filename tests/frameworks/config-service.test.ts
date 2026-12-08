@@ -1,15 +1,20 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import * as path from "node:path";
 
 const mockExistsSync = vi.fn();
 const mockReadFileSync = vi.fn();
 const mockWriteFileSync = vi.fn();
 const mockRenameSync = vi.fn();
+const mockStatSync = vi.fn();
+const mockChmodSync = vi.fn();
 
 vi.mock("node:fs", () => ({
   existsSync: (...args: unknown[]) => mockExistsSync(...args),
   readFileSync: (...args: unknown[]) => mockReadFileSync(...args),
   writeFileSync: (...args: unknown[]) => mockWriteFileSync(...args),
   renameSync: (...args: unknown[]) => mockRenameSync(...args),
+  statSync: (...args: unknown[]) => mockStatSync(...args),
+  chmodSync: (...args: unknown[]) => mockChmodSync(...args),
 }));
 
 const MINIMAL_YAML = "llm:\n  models:\n    - alias: main\n      provider: openai\n      model: gpt-4o\n      handoffThresholdTokens: 40000\n";
@@ -21,12 +26,14 @@ mockReadFileSync.mockReturnValue(MINIMAL_YAML);
 let validate: typeof import("../../src/frameworks/config-service").validate;
 let loadConfig: typeof import("../../src/frameworks/config-service").loadConfig;
 let updateDefaultModelInYaml: typeof import("../../src/frameworks/config-service").updateDefaultModelInYaml;
+let resolveConfigPath: typeof import("../../src/frameworks/config-service").resolveConfigPath;
 
 beforeAll(async () => {
   const mod = await import("../../src/frameworks/config-service");
   validate = mod.validate;
   loadConfig = mod.loadConfig;
   updateDefaultModelInYaml = mod.updateDefaultModelInYaml;
+  resolveConfigPath = mod.resolveConfigPath;
 });
 
 beforeEach(() => {
@@ -594,6 +601,37 @@ describe("updateDefaultModelInYaml", () => {
   beforeEach(() => {
     mockWriteFileSync.mockReset();
     mockRenameSync.mockReset();
+    mockStatSync.mockReset();
+    mockChmodSync.mockReset();
+    // 默认：目标文件 0600（凭据文件），无 stat 时抛错走保守默认
+    mockStatSync.mockReturnValue({ mode: 0o100600 });
+  });
+
+  it("写回保留原文件权限（0600 不被放宽成 umask 默认）", () => {
+    mockReadFileSync.mockReturnValue(
+      "llm:\n  default: fast\n  models:\n    - alias: fast\n      provider: openai\n      model: gpt-4o\n    - alias: powerful\n      provider: anthropic\n      model: claude-sonnet-4-20250514\n",
+    );
+
+    updateDefaultModelInYaml("powerful", mockModelPool, undefined, "/tmp/config.yaml");
+
+    // Why: 临时文件若不显式带 mode，会被 umask 放宽（常见 0644），rename 后凭据文件权限退化
+    expect(mockWriteFileSync.mock.calls[0][2]).toMatchObject({ mode: 0o600 });
+    expect(mockChmodSync.mock.calls[0]).toEqual(["/tmp/config.yaml.tmp", 0o600]);
+    expect(mockRenameSync.mock.calls[0]).toEqual(["/tmp/config.yaml.tmp", "/tmp/config.yaml"]);
+  });
+
+  it("原文件不存在时仍按 0600 写（保守默认，不继承 umask）", () => {
+    mockReadFileSync.mockReturnValue(
+      "llm:\n  default: fast\n  models:\n    - alias: fast\n      provider: openai\n      model: gpt-4o\n    - alias: powerful\n      provider: anthropic\n      model: claude-sonnet-4-20250514\n",
+    );
+    mockStatSync.mockImplementation(() => {
+      throw new Error("ENOENT");
+    });
+
+    updateDefaultModelInYaml("powerful", mockModelPool, undefined, "/tmp/config.yaml");
+
+    expect(mockWriteFileSync.mock.calls[0][2]).toMatchObject({ mode: 0o600 });
+    expect(mockChmodSync.mock.calls[0]).toEqual(["/tmp/config.yaml.tmp", 0o600]);
   });
 
   it("writes new default to config.yaml via temp file + rename", () => {
@@ -624,6 +662,18 @@ describe("updateDefaultModelInYaml", () => {
     expect(() =>
       updateDefaultModelInYaml("nonexistent", mockModelPool, undefined, "/tmp/config.yaml"),
     ).toThrow('模型别名 "nonexistent" 不存在于 config.yaml models[] 中');
+  });
+});
+
+describe("resolveConfigPath", () => {
+  it("显式路径解析为绝对路径（相对路径按 cwd 解析）", () => {
+    expect(resolveConfigPath("/etc/otter-buddy/config.yaml")).toBe("/etc/otter-buddy/config.yaml");
+    expect(resolveConfigPath("config/other.yaml")).toBe(path.resolve("config/other.yaml"));
+  });
+
+  it("缺省返回仓库默认 config/config.yaml（读写同源的默认分支）", () => {
+    expect(resolveConfigPath()).toBe(path.resolve(import.meta.dirname, "../../config/config.yaml"));
+    expect(resolveConfigPath(undefined)).toBe(resolveConfigPath());
   });
 });
 

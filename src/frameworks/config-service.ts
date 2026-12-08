@@ -228,6 +228,8 @@ export interface AppConfig {
 /**
  * 更新 config.yaml 中的 llm.default 字段。
  * config.yaml 是默认模型的唯一真相源（替代原 settings DB 覆盖机制）。
+ * 调用方须传运行时解析出的 configPath（resolveConfigPath 返回值 / buildApp 的 configPath），
+ * 否则写回会落到仓库默认位置，与 `--config` 部署形态脱节。
  * Why: 用 write-to-temp + rename 而非 writeFileSync 同路径——
  * 同路径 writeFileSync 是 truncate+write，进程崩溃时会丢失原文件；
  * rename 在同文件系统下是原子操作，保证不会写到一半损坏配置。
@@ -262,7 +264,16 @@ export function updateDefaultModelInYaml(
   // Why: write-to-temp + rename —— rename 在同文件系统下是原子的，
   // 避免 truncate+write 模式下进程崩溃导致配置文件损坏
   const tmpPath = configPath + ".tmp";
-  fs.writeFileSync(tmpPath, content, "utf8");
+  // Why：配置文件可能含凭据（API key / ownerPassword）。writeFileSync 新建临时文件走默认 mode
+  // （受 umask 影响，常见 0644），rename 后原 0600 就被放宽了。沿用原文件 mode，取不到时保守 0600。
+  let fileMode = 0o600;
+  try {
+    fileMode = fs.statSync(configPath).mode & 0o777;
+  } catch {
+    // 目标文件尚不存在：保留保守默认
+  }
+  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: fileMode });
+  fs.chmodSync(tmpPath, fileMode);
   fs.renameSync(tmpPath, configPath);
 
   if (logger) {
@@ -413,6 +424,19 @@ interface RawConfig {
 // eslint env 说明：mjs 无 TS 环境，btoa 在 node 22+ 全局可用
 // Why: 配置路径基于代码位置解析，cwd 非项目根（systemd/容器 ENTRYPOINT）也能读到
 const CONFIG_PATH = path.resolve(getRepoRoot(), "config/config.yaml");
+
+/**
+ * 解析运行时应读写的配置文件绝对路径。
+ *
+ * Why：读路径早已支持 `--config <外部路径>`（loadConfig 的 configPath 参数），
+ * 但写路径（updateDefaultModelInYaml 的默认参数）固定指向仓库内 config/config.yaml——
+ * 部署形态把配置放到仓库之外时（如 ECS 灰度 `--config /etc/otter-buddy-gray/config.yaml`），
+ * 写回落到不存在的 <release>/config/config.yaml（ENOENT），PUT /api/settings 整包 500。
+ * 读写必须同源，统一从本函数取路径。
+ */
+export function resolveConfigPath(configPath?: string): string {
+  return configPath ? path.resolve(configPath) : CONFIG_PATH;
+}
 
 const VALID_PROVIDERS = ["openai", "anthropic", "kimi-coding", "openai-codex"];
 

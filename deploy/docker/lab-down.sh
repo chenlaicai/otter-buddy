@@ -13,7 +13,7 @@ LAB_DIR="${LAB_DIR:-$ROOT_HOST/otter-docker-lab}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 
 # compose.yaml 含 ${LAB_DIR}/${LAB_PORT} 插值——不注入会空串渲染（warning 实锤、
-# config 卷挂载渲染为 /config.yaml:ro，容器/卷定位漂移；检视首轮发现② @ 2026-12-01）
+# config 目录挂载渲染为空串，容器/卷定位漂移；检视首轮发现② @ 2026-12-01）
 export ROOT LAB_DIR
 export LAB_PORT="${LAB_PORT:-13200}"
 

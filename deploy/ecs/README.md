@@ -8,7 +8,7 @@
 
 ```
 [本机] deploy.sh ──ssh 管道（.otter/deploy-keys/ecs-ssh.sh）──▶ /opt/otter-buddy（代码）
-                            /etc/otter-buddy/config.yaml（配置）
+                            /var/lib/otter-buddy/config.yaml（配置——服务可写，设置页会写回）
                             /etc/otter-buddy.env（env 面：OTTER_EMBEDDING=off 等）
                             /var/lib/otter-buddy/data（数据物理根——6b 迁移 restore 目标；代码根 /opt/otter-buddy/data 为指向此处的 symlink，deploy.sh 创建）
 [ECS]
@@ -33,7 +33,7 @@
    桥，不是等待并入中枢的临时件；轻进程形态是长期形态（搭档拍板），不并入主中枢进程。
    其 `Requires=otter-buddy.service` 在新单元安装后自然满足
 2. **配置面**：
-   - `/etc/otter-buddy/config.yaml`：沿 PoC 版（server.port 3000 / database.path `./data/otter-buddy.db`（相对 WorkingDirectory=/opt/otter-buddy，经 data symlink 落 /var/lib/otter-buddy/data 物理数据根）/ llm models 走本机 apig 回环或真实 key——**从本机主中枢 config.yaml 拷贝 llm 段，勿用 PoC 占位 key**）。数据迁移（6b 工具）restore 目标 = `/var/lib/otter-buddy/data`（物理根，与 symlink 布局对齐）
+   - `/var/lib/otter-buddy/config.yaml`（0600 otter:otter；`deploy.sh` 会在首次部署时把旧的 `/etc/otter-buddy/config.yaml` 迁过来）：沿 PoC 版（server.port 3000 / database.path `./data/otter-buddy.db`（相对 WorkingDirectory=/opt/otter-buddy，经 data symlink 落 /var/lib/otter-buddy/data 物理数据根）/ llm models 走本机 apig 回环或真实 key——**从本机主中枢 config.yaml 拷贝 llm 段，勿用 PoC 占位 key**）。数据迁移（6b 工具）restore 目标 = `/var/lib/otter-buddy/data`（物理根，与 symlink 布局对齐）
    - `/etc/otter-buddy.env`：
      ```
      OTTER_EMBEDDING=off
@@ -41,7 +41,7 @@
      OTTER_SERVICE_TOKEN=<openssl rand -base64 32>
      ```
      `OTTER_SERVICE_TOKEN` 是 HTTP 面给「会跳反代/跨主机」的集成方（当前就是同机的 colink-agent-app）留的唯一可编程凭据：中枢只让**本机直连**用声明式身份头（`X-Otter-User-*`），一旦经 nginx 或走公网域名，声明式头一律拒（401）——那是伪造面。所以 App 侧 `/etc/colink-agent-app.env` 必须给同一个值（`OTTER_SERVICE_TOKEN=<同值>`），扩展便会用 `Authorization: Bearer` 而不是声明式头；两边不同值＝App 侧稳定 401。
-3. **systemd 单元**：`sudo cp deploy/ecs/otter-buddy.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable otter-buddy`
+3. **systemd 单元**：首次可用 `sudo cp deploy/ecs/otter-buddy.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable otter-buddy`；此后每次 `deploy.sh` 都会重新 install 该文件并 `daemon-reload`，并校验生效的 `ExecStart` 指向 `/var/lib/otter-buddy/config.yaml`（不指向即部署失败）
 4. **TLS**：先装 nginx-otter.conf 的 80 段（或整文件）→ `sudo bash deploy/ecs/setup-tls.sh` → 确认证书路径 → reload nginx
 5. **代码部署**：前置——本机仓 `.otter/deploy-keys/ecs-ssh.sh`（免密 helper，私钥同目录、已 gitignore）与远端 `/opt/node24` 就绪。然后本机仓库根 `bash deploy/ecs/deploy.sh`（build → tar+ssh 管道 → 远端 npm ci → restart → 探活 → App unit 同步与版本核对；传输统一走 ecs-ssh.sh 单一身份 admin）
    - **一次部署覆盖两个 unit**（2026-11-19 起）：`otter-buddy`（中枢，`/opt/otter-buddy`）与 `colink-agent-app`（CoLink App 扩展，`/opt/colink-agent-app`）。脚本第二段把中枢里的 `extensions/colink-agent-app/` 同步到独立 unit 目录、留备份、重启，并核对 `manifest.json` 的 `version` 与源清单一致——不再接受「脚本说成功、App 版本却没跟上」。
@@ -63,7 +63,7 @@
      判成中枢进程故障；若确认站点未装，则中枢无公网入口，唯一对外应用入口是 CoLink App，
      确认其可用的姿势是 `curl -s https://app.<域名>/manifest.json` 看版本
    - `curl https://otter.60.205.214.148.sslip.io/api/ping` → `{"ok":true,...}`（前置：站点与证书已装）
-   - 浏览器开 `https://otter.60.205.214.148.sslip.io/` 登录页。**登录口令**取 `/etc/otter-buddy/config.yaml`
+   - 浏览器开 `https://otter.60.205.214.148.sslip.io/` 登录页。**登录口令**取 `/var/lib/otter-buddy/config.yaml`
      的 `auth.ownerPassword`；没配则使用 `/var/lib/otter-buddy/data/owner-password`（首启自动生成 0600，
      `sudo cat` 可读）——公开入口开了却不知道口令，等于把自己锁在门外
    - 登录后确认三件：会话 cookie 带 `Secure`（`Set-Cookie` 里看）、附件上传 >1MB 不 413、主聊天与牌局事件流逐帧推进（不攒批）
@@ -76,7 +76,14 @@
 
 ## 回退
 
-- 代码回退：重跑 deploy.sh（上一版 git commit 检出后构建）
+- 代码回退（通用）：重跑 `deploy.sh`（上一版 git commit 检出后构建）。
+  **注意版本差异**：`deploy.sh` 是「自动安装 unit + daemon-reload + 校验 ExecStart」这个能力**新增之后**版本才有的行为；回退到更早的版本（如 `4533534cb`）时，那版脚本只 `systemctl restart`，**不会**恢复 unit——unit 会停留在新版本装的那份，回退后仍指向 `/var/lib` 配置，而旧代码写的是 `<代码根>/config/config.yaml`，保存设置会重新变成 500。
+- 配置位置回退（`--config` 从 `/etc/otter-buddy/config.yaml` 迁到 `/var/lib/otter-buddy/config.yaml` 之后）——**顺序不能调换**：
+  1. 先把**当前**配置带回旧位置（用 `/var/lib` 的那份，不要用可能过期的 `/etc` 备份覆盖）：`sudo cp -p /var/lib/otter-buddy/config.yaml /etc/otter-buddy/config.yaml`
+  2. 检出上一版 git commit，重跑 `deploy.sh`（换代码）
+  3. **手工恢复该版本的 unit**（若该版脚本不装 unit）：`sudo install -m 644 deploy/ecs/otter-buddy.service /etc/systemd/system/otter-buddy.service && sudo systemctl daemon-reload && sudo systemctl restart otter-buddy`
+  4. 核验两件事：`sudo systemctl show otter-buddy -p ExecStart --value` 的 argv 段应为 `--config /etc/otter-buddy/config.yaml`；`sudo cmp -s /etc/otter-buddy/config.yaml /var/lib/otter-buddy/config.yaml` 通过（回退后跑的就是第 1 步带回的最新设置）
+  5. 不要把第 3 步省掉：只重跑旧脚本 + 核验会发现路径没切回，但**核验本身修不了它**。
 - App 扩展回退：`sudo rm -rf /opt/colink-agent-app && sudo cp -a /opt/colink-agent-app.bak-<时间戳> /opt/colink-agent-app && sudo systemctl restart colink-agent-app`（deploy.sh 每次部署留备份，只保留最近 3 份）
 - 生产依赖面红线：`npm ci --omit=dev` 要求 `dependencies` 与 `devDependencies` 零重叠——同一个包两边都写时 npm 取 dev 那份，生产安装直接跳过，服务启动即 `ERR_MODULE_NOT_FOUND`（2026-11-19 实证：`hono`）。机械闸 `scripts/check-dependency-sections.mjs` 在 CI `check` 段守着。
 - 数据回退：迁移快照保留在本机（本方案下中枢数据迁移前仍在本地——ECS 上部署阶段是空库新起）

@@ -32,4 +32,5 @@ COPY web/dist/ web/dist/
 RUN mkdir -p data/durable-sessions data/hub-connector-home data/logs
 
 EXPOSE 3000
-CMD ["node", "dist/src/main.js", "--config", "/config/config.yaml"]
+# 配置放在宿主 Lab 目录的挂载子目录下（可写——设置页保存默认模型会写回；:ro 单文件挂载会 ENOENT/EBUSY）
+CMD ["node", "dist/src/main.js", "--config", "/lab-config/config.yaml"]
