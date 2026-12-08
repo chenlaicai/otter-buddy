@@ -6,6 +6,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, defineExtension, defineTool, type ConversationId } from "@earendil-works/pi-durable";
 import { expect, it, vi } from "vitest";
+import { advanceRegisteredOrdinaryPage } from "../../../src/bootstrap/room-pilot-yield";
 import { runSyntheticFormalTool } from "../../../src/bootstrap/room-pilot-tool";
 import { acquireInstanceLock } from "../../../src/bootstrap/instance-lock";
 import { RoomPilotOwner } from "../../../src/frameworks/agent/room-pilot-owner";
@@ -60,7 +61,7 @@ async function scopedFixture(run: (f: {
 }
 
 it("rejects unauthorized revocation and marks an already placed attempt void before any late report", async () => {
-  await scopedFixture(async ({ owner, faux, assign, start, toolStarted, finish, effects }) => {
+  await scopedFixture(async ({ owner, faux, assign, start, toolStarted, finish, effects, alternate }) => {
     await assign("held");
     await expect(owner.revoke("held", () => false, ctx)).rejects.toThrow("authorization denied");
     faux.setResponses([fauxAssistantMessage(fauxToolCall("fake_hold", {}), { stopReason: "toolUse" }), fauxAssistantMessage(fauxToolCall("fake_after", {}), { stopReason: "toolUse" }), fauxAssistantMessage("late answer")]);
@@ -74,6 +75,16 @@ it("rejects unauthorized revocation and marks an already placed attempt void bef
     expect(await owner.settle("held", () => true, ctx)).toBeUndefined();
     expect(await owner.retirementBlocker("held", ctx)).toBe("revoked");
     await expect(start("held")).rejects.toThrow("held");
+    await expect(owner.reassignClosed("held", alternate, () => true, ctx)).rejects.toThrow("cleanup is unverified");
+    expect(await owner.reconcileRevocation("held", ctx)).toBe("settled");
+    await expect(owner.reassignClosed("held", alternate, () => false, ctx)).rejects.toThrow("authorization denied");
+    await owner.reassignClosed("held", alternate, () => true, ctx);
+    expect(await owner.settle("held", () => true, ctx)).toBeUndefined();
+    await expect(start("held")).rejects.toThrow("not bound");
+    faux.setResponses([fauxAssistantMessage("replacement answer")]);
+    const replacement = await owner.claim(alternate, "held", ctx, () => true);
+    expect(replacement.submissionId).not.toEqual(attempt.submissionId);
+    await vi.waitFor(async () => expect(await owner.settle("held", () => true, ctx)).toMatchObject({ text: "replacement answer" }));
   });
 });
 
@@ -102,9 +113,11 @@ it("keeps ordinary input out of a competing formal Run and admits it only after 
     expect(await owner.revoke("separate-pending", () => true, ctx)).toBe("unclaimed");
     await expect(start("separate-pending")).rejects.toThrow("held");
     await vi.waitFor(async () => expect(await owner.settle("formal", () => true, ctx)).toMatchObject({ text: "formal answer" }));
-    const next = await ordinary();
-    expect(next.submissionId).toBeDefined();
-    await vi.waitFor(async () => expect(await owner.submissionStatus(next.submissionId!, ctx)).toBe("done"));
+    const registration = { room: "synthetic", owner, resolve: async () => actor, current: () => true };
+    const admitted = await advanceRegisteredOrdinaryPage(registration, ["target"], ctx);
+    expect(admitted).toHaveLength(1);
+    await vi.waitFor(async () => expect(await owner.submissionStatus(admitted[0], ctx)).toBe("done"));
+    expect(await advanceRegisteredOrdinaryPage(registration, ["target"], ctx)).toEqual([]);
     expect(faux.state.callCount).toBe(2);
   });
 });

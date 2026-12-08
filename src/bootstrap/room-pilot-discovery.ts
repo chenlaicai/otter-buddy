@@ -63,6 +63,16 @@ function assignmentKey(entry: { kind: string; data?: unknown }): string | undefi
   return entry.kind === "otter.assignment" && typeof data?.key === "string" ? data.key : undefined;
 }
 
+function discoveryKind(state: Awaited<ReturnType<typeof snapshotWorkflow>>): DiscoveryHint["kind"] | undefined {
+  if (!state?.accepted || state.result?.projected || state.hold === "needs_review") return;
+  if (state.hold === "revoked") return state.cleanup === "settled" || state.cleanup === "aborted" || state.cleanup === "unclaimed" ? undefined : "reconcile";
+  return state.attempt ? "reconcile" : "claim";
+}
+
+function snapshotWorkflow(reader: Awaited<ReturnType<typeof Harness.open>>, key: string, context: Context) {
+  return reader.snapshot(RoomWorkflows, key, context);
+}
+
 async function readRoom(row: Registration, { models, registry, openStorage = openUnaliasedReader }: ReaderOptions, context: Context) {
   const storage = await openStorage(row.file);
   const reader = await Harness.open(storage, { models, registry, readOnly: true }, context).catch(async error => {
@@ -77,9 +87,9 @@ async function readRoom(row: Registration, { models, registry, openStorage = ope
     for (const entry of page.items) {
       const key = assignmentKey(entry);
       if (!key) continue;
-      const state = await reader.snapshot(RoomWorkflows, key, context);
-      if (!state?.accepted || state.hold || state.result?.projected) continue;
-      hints.push({ room: row.room, generation: row.generation, key, kind: state.attempt ? "reconcile" : "claim" });
+      const state = await snapshotWorkflow(reader, key, context);
+      const kind = discoveryKind(state);
+      if (kind) hints.push({ room: row.room, generation: row.generation, key, kind });
     }
     return { hints, cursor: page.next };
   } finally {

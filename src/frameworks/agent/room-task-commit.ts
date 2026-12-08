@@ -12,7 +12,8 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
-type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked" };
+type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number };
+export type Cleanup = "unclaimed" | "aborted" | "already_placed" | "settled" | "not_found";
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
 export type PermissionCheck = () => boolean;
 
@@ -62,11 +63,15 @@ export async function acceptRoomAssignment(tx: Tx, anchor: ConversationId, assig
   return accepted;
 }
 
+function formalRequestId(key: string, epoch: number | undefined) {
+  return epoch ? `otter.formal.replace:${JSON.stringify([key, epoch])}` : `otter.formal:${key}`;
+}
+
 /** A stable retry returns the existing claim without calling admit (which wakes the scheduler). */
 export async function claimRoomAssignment(tx: Tx, target: Conversation, key: string, current?: PermissionCheck): Promise<FormalAttempt> {
   const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
-  const requestId = `otter.formal:${key}`;
+  const requestId = formalRequestId(key, state.attemptEpoch);
   if (state.hold) throw new Error("Assignment is held; no submission may be admitted");
   if (state.attempt) {
     assertCurrent(current);
@@ -162,6 +167,20 @@ export async function markRoomRevoked(tx: Tx, anchor: ConversationId, key: strin
   return state.attempt && { ...state.attempt };
 }
 
+export async function recordRevocationCleanup(tx: Tx, anchor: ConversationId, key: string, attempt: FormalAttempt | null, outcome: Cleanup) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (state.hold !== "revoked" || state.attempt?.submissionId !== attempt?.submissionId) return;
+  if (state.cleanup === outcome || state.cleanup === "aborted" || state.cleanup === "settled") return;
+  await tx.appendEntry(anchor, { kind: "otter.revocation-cleanup", data: { key, submissionId: attempt?.submissionId ?? null, outcome } });
+  state.cleanup = outcome;
+}
+
+export async function drainOrdinaryRoomInput(tx: Tx, target: Conversation, current: PermissionCheck) {
+  const first = (await tx.doc(Ordinary, target.id)).items[0];
+  if (!first || await ordinaryBusy(tx, target.id)) return;
+  return admitOrdinaryRoomInput(tx, target, first.content, first.requestId, current);
+}
+
 type OrdinaryQueue = { items: Array<{ requestId: string; content: string }> };
 const Ordinary = defineDoc<OrdinaryQueue>({
   kind: "otter.ordinary-queue", scope: "conversation", version: 1, history: "latest", fork: "initial",
@@ -206,4 +225,27 @@ export async function reassignUnclaimedRoomTask(tx: Tx, anchor: ConversationId, 
     state.accepted = { ...state.accepted, assignee: next, originalAssignee: state.accepted.originalAssignee ?? prior };
   }
   return { ...state.accepted };
+}
+
+/** A host decision may replace a verified closed attempt. An unknown effect is not clearance. */
+export async function reassignClosedRoomAttempt(tx: Tx, anchor: ConversationId, key: string, next: ConversationId, cleared: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.attempt || state.hold !== "revoked" || !state.accepted) throw new Error("No revoked attempt to replace");
+  if (state.cleanup !== "settled" && state.cleanup !== "aborted") throw new Error("Previous attempt cleanup is unverified");
+  const previous = state.attempt.submissionId;
+  const actor = state.accepted.assignee;
+  const slot = await tx.doc(RoomFormalSlot, actor);
+  if (next === actor || slot.key !== key || (await tx.doc(LiveDoc, actor)).run || (await tx.doc(InboxDoc, actor)).items.length) {
+    throw new Error("Previous attempt is not isolated and idle");
+  }
+  assertCurrent(cleared);
+  const cleanup = state.cleanup;
+  slot.key = null;
+  delete state.hold;
+  delete state.cleanup;
+  state.attempt = null;
+  state.attemptEpoch = (state.attemptEpoch ?? 0) + 1;
+  const reassigned = await reassignUnclaimedRoomTask(tx, anchor, key, next, cleared);
+  await tx.appendEntry(anchor, { kind: "otter.closed-attempt", data: { key, previous, actor, cleanup } });
+  return reassigned;
 }

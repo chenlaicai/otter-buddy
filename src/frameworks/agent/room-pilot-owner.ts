@@ -5,7 +5,7 @@ import { Harness, type ConversationId, type Cursor, type HarnessOptions, type Su
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -128,12 +128,41 @@ export class RoomPilotOwner {
     });
   }
 
+  drainOrdinary(actor: ConversationId, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const target = await this.#harness.conversation(actor, context);
+      if (!target) return;
+      return this.#harness.commit(tx => drainOrdinaryRoomInput(tx, target, current), context);
+    });
+  }
+
   revoke(key: string, current: PermissionCheck, context: Context) {
     return this.#run(async () => {
       const root = await this.#harness.root(context);
-      const attempt = await this.#harness.commit(tx => markRoomRevoked(tx, root.id, key, current), context);
-      // A crash after the irrevocable business fence leaves the formal task revoked; never re-admit it.
-      return attempt ? this.#harness.abortSubmission(attempt.submissionId, context) : "unclaimed";
+      await this.#harness.commit(tx => markRoomRevoked(tx, root.id, key, current), context);
+      return this.#cleanRevocation(key, context);
+    });
+  }
+
+  reconcileRevocation(key: string, context: Context) {
+    return this.#run(() => this.#cleanRevocation(key, context));
+  }
+
+  async #cleanRevocation(key: string, context: Context) {
+    const state = await this.#harness.snapshot(RoomWorkflows, key, context);
+    if (state?.hold !== "revoked") return;
+    if (state.cleanup === "settled" || state.cleanup === "aborted" || state.cleanup === "unclaimed") return state.cleanup;
+    const attempt = state.attempt;
+    const outcome = attempt ? await this.#harness.abortSubmission(attempt.submissionId, context, state.accepted?.assignee) : "unclaimed";
+    const root = await this.#harness.root(context);
+    await this.#harness.commit(tx => recordRevocationCleanup(tx, root.id, key, attempt, outcome), context);
+    return outcome;
+  }
+
+  reassignClosed(key: string, next: ConversationId, cleared: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      return this.#harness.commit(tx => reassignClosedRoomAttempt(tx, root.id, key, next, cleared), context);
     });
   }
 

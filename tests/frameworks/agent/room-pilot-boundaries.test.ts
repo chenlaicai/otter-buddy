@@ -13,7 +13,30 @@ import { openExistingDurableStorageReadOnly } from "../../../src/frameworks/agen
 import { RoomPilotOwner } from "../../../src/frameworks/agent/room-pilot-owner";
 import { RoomFormalSlot, RoomWorkflowTask, RoomWorkflows, type RoomAssignment } from "../../../src/frameworks/agent/room-task-commit";
 
-it.each(["before-accept", "after-accept", "before-claim", "after-claim"] as const)("recovers exactly the transactions persisted at a SIGKILL %s", async boundary => {
+async function verifyRevoked(owner: RoomPilotOwner, assignment: RoomAssignment) {
+  expect(await owner.reconcileRevocation(assignment.key, ctx)).toBe("settled");
+  expect(await owner.reconcileRevocation(assignment.key, ctx)).toBe("settled");
+  expect(await owner.settle(assignment.key, () => true, ctx)).toBeUndefined();
+  await expect(owner.claim(assignment.assignee, assignment.key, ctx, () => true)).rejects.toThrow("held");
+}
+
+async function verifyStore(reader: Awaited<ReturnType<typeof Harness.open>>, assignment: RoomAssignment, expected: {
+  accepted: unknown; attempt: unknown; revoked: boolean;
+}) {
+  const root = await reader.root(ctx);
+  const state = await reader.snapshot(RoomWorkflows, assignment.key, ctx);
+  expect(state?.accepted ?? null).toEqual(expected.accepted ?? null);
+  expect(state?.attempt ?? null).toEqual(expected.attempt ?? null);
+  if (expected.revoked) {
+    expect(state?.hold).toBe("revoked");
+    expect(state?.cleanup).toBeUndefined();
+  }
+  expect((await reader.snapshot(RoomFormalSlot, assignment.assignee, ctx))?.key ?? null).toBe(expected.attempt ? assignment.key : null);
+  expect((await root.entries({}, 5, undefined, ctx)).items.filter(e => e.kind === "otter.assignment")).toHaveLength(expected.accepted ? 1 : 0);
+  if (state?.accepted) expect(await reader.getTask(state.accepted.taskId, ctx)).toBeDefined();
+}
+
+it.each(["before-accept", "after-accept", "before-claim", "after-claim", "after-revoke"] as const)("recovers exactly the transactions persisted at a SIGKILL %s", async boundary => {
   const dir = await mkdtemp(join(tmpdir(), "otter-commit-boundary-"));
   const registeredFile = join(dir, "room.sqlite");
   const marker = join(dir, "fork.json");
@@ -39,18 +62,17 @@ it.each(["before-accept", "after-accept", "before-claim", "after-claim"] as cons
     expect((await exited)[1]).toBe("SIGKILL");
     const read = await Harness.open(await openExistingDurableStorageReadOnly(registeredFile), { models, registry, readOnly: true }, ctx);
     try {
-      const root = await read.root(ctx);
-      const state = await read.snapshot(RoomWorkflows, assignment.key, ctx);
-      expect(state?.accepted ?? null).toEqual(accepted ?? null);
-      expect(state?.attempt ?? null).toEqual(attempt ?? null);
-      expect((await read.snapshot(RoomFormalSlot, assignment.assignee, ctx))?.key ?? null).toBe(attempt ? assignment.key : null);
-      expect((await root.entries({}, 5, undefined, ctx)).items.filter(e => e.kind === "otter.assignment")).toHaveLength(accepted ? 1 : 0);
-      if (state?.accepted) expect(await read.getTask(state.accepted.taskId, ctx)).toBeDefined();
+      await verifyStore(read, assignment, { accepted, attempt, revoked: boundary === "after-revoke" });
     } finally { await read.close(ctx); }
     owner = await RoomPilotOwner.open({ registeredFile, acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
     const committed = await owner.accept(assignment, ctx);
     if (accepted) expect(committed).toEqual(accepted);
     faux.setResponses([fauxAssistantMessage("only new calls")]);
+    if (boundary === "after-revoke") {
+      await verifyRevoked(owner, assignment);
+      expect(faux.state.callCount).toBe(0);
+      return;
+    }
     const claim = await owner.claim(assignment.assignee, assignment.key, ctx, () => true);
     expect(await owner.claim(assignment.assignee, assignment.key, ctx, () => true)).toEqual(claim);
     if (!attempt) {

@@ -2,11 +2,11 @@
 import { writeFileSync } from "node:fs";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { Harness, createRegistry, defineExtension } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { acquireInstanceLock } from "../../dist/src/bootstrap/instance-lock.js";
-import { acceptRoomAssignment, claimRoomAssignment, RoomWorkflowTask } from "../../dist/src/frameworks/agent/room-task-commit.js";
+import { acceptRoomAssignment, claimRoomAssignment, markRoomRevoked, RoomWorkflowTask } from "../../dist/src/frameworks/agent/room-task-commit.js";
 
 const [file, marker, boundary] = process.argv.slice(2);
 const lock = await acquireInstanceLock(file);
@@ -33,9 +33,15 @@ const accepted = await harness.commit(async tx => {
   return result;
 }, ctx);
 if (boundary === "after-accept") await paused({ accepted });
+if (boundary === "after-revoke") faux.setResponses([fauxAssistantMessage("old answer must not report")]);
 const attempt = await harness.commit(async tx => {
   const claim = await claimRoomAssignment(tx, target, assignment.key);
   if (boundary === "before-claim") await paused({ accepted });
   return claim;
 }, ctx);
+if (boundary === "after-revoke") {
+  const submission = await harness.submission(attempt.submissionId, ctx);
+  await submission.wait(ctx);
+  await harness.commit(tx => markRoomRevoked(tx, root.id, assignment.key, () => true), ctx);
+}
 await paused({ accepted, attempt });

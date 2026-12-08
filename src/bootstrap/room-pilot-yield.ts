@@ -61,10 +61,25 @@ async function recoverRoomResult(registration: RoomPilotRegistration, key: strin
   const accepted = await registration.owner.readAssignment(key, context);
   const parts: unknown = JSON.parse(key);
   if (!accepted || !Array.isArray(parts) || parts[0] !== registration.room) return;
+  await registration.owner.reconcileRevocation(key, context);
   const current = () => registration.resultCurrent?.(key, accepted.from, accepted.assignee) === true;
   if (!current()) return;
   const result = await registration.owner.settle(key, current, context);
   if (!result || result.projected) return;
   await publish(projection(registration.room, result), current);
   await registration.owner.confirm(result, context);
+}
+
+/** Host tick; actor enumeration comes from the registered synthetic room's current bindings. */
+export async function advanceRegisteredOrdinaryPage(registration: RoomPilotRegistration, actors: readonly string[], context: Context) {
+  if (actors.length > 64) throw new Error("Too many actors for one room tick");
+  const admitted = [];
+  for (const actorId of actors) {
+    const actor = await registration.resolve(actorId);
+    if (actor && registration.current(actorId, actor)) {
+      const result = await registration.owner.drainOrdinary(actor, () => registration.current(actorId, actor), context);
+      if (result?.submissionId) admitted.push(result.submissionId);
+    }
+  }
+  return admitted;
 }
