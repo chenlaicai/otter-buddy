@@ -44,7 +44,7 @@ skills:
     category: technique
     next: [adversarial-review, worktree-isolation, otter-summon, post-merge-cleanup]   # PR 审视 / 内部调 worktree 与 otter-summon / PR 合入后清理
     not_for: [requirement-analysis, worktree-isolation]
-    notes: 已确认方案 → 代码 PR。步骤 1 调 worktree-isolation，步骤 8 调 otter-summon 召唤检视獭。
+    notes: 已确认方案 → 代码 PR。动手前走 worktree-isolation；PR 创建后按正文流程召唤检视獭，步骤号以 skill 当前版本为准。
 
   - name: adversarial-review
     category: technique

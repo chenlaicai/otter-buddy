@@ -3,7 +3,7 @@ name: adversarial-review
 description: >-
   Use when: 搭档或父 agent 要求对代码变更（PR）或设计文档进行对抗审视.
   Not for: 闲聊评审 → companion. 实现者自审 → 违反异体执行原则.
-  Output: 结构化审视报告（本轮焦点 + 基础维度 B1-B4 + 焦点维度 + 严重发现附 file:line + 建议发现附更好/更差判断），代码审视按 state 决策表留痕到 PR review（严重→request-changes / delta 通过→approve / 初轮仅建议→comment）.
+  Output: 结构化审视报告（本轮焦点 + 当前基础维度 + 焦点维度 + 严重发现附 file:line + 建议发现附更好/更差判断），代码审视按 state 决策表留痕到 PR review（严重→request-changes / delta 通过→approve / 初轮仅建议→comment）.
 co_loads: []
 category: technique
 ---
@@ -55,8 +55,10 @@ category: technique
    | Golden Gate 记录（B7，软代码改动） | 本次变更涉及 prompt/skill/协议层时，results.jsonl 是否有该 PR 的执行记录？**记录缺失 = 严重发现**；记录存在但有 fail 行未处置 = 严重发现（fail 行悬置会让止损线条件永久失明）。**豁免核验**：verify_by.type 为 static_only/human_judge 时生产方可豁免跑 gate，但 PR Verification 节必须有豁免声明（「Golden Gate: n/a（verify_by=…，无场景可跑）」）——无记录且无豁免声明 = 严重发现 |
    | Prompt 体积预算（B8，2026-09-17） | diff 触及 `prompts/scheduled/*.md` 且净增 >500B？若是，作者须在 PR 描述申报等量出清或净增理由（写入闸：`npm run lint:prompt-size`，超预算 CI 直接红）。**未申报的净增 = 严重发现**（体积失控事故实证：6 PR 连续合入无人拦截，根因是检查维度缺失） |
    | 证据包核验（B9，改系统状态的交付） | PR body 含 Rollback 段与证据分层声明？（机械闸：check-pr-evidence）**证据分层缺失 = 严重发现**；更深一层：机器锚点与 agent 陈述（标未复验）分开列、无混排冒充已验证？agent 陈述冒充机器锚点 = 严重发现；抽样点开 1-2 个机器锚点复验真实性，锚点失效/伪造 = 严重发现。修复类 PR 缺 Verification「失败用例证据」子块且无豁免理由 = 严重发现；**判别力三查**：修复前确实因目标 bug 失败 / 用例未被改弱 / 断言真有判别力；抽样复跑 1-2 条复现步骤（环境自包含优先，重环境降级为步骤与 diff 一致性核对并显式记录）。纯 docs/ 交付豁免 |
+   | 注释编号禁绝（B10） | 非特性文档的代码注释是否残留特性编号、审视轮次或 issue 编号？跑 `check-pr-anchor-discipline`；命中 = 严重发现，判定边界见 `references/review-dimensions.md` |
+   | PR 可读性（B11） | 实际读标题与正文前两段：未参与同事能否回答「原来什么问题、现在修了什么、影响谁」？内部简称是否已翻译？正文是否描述当前状态而非审查流水账？无法回答或当前状态被历史淹没 = 严重发现；不妨碍主线的局部措辞问题 = 建议发现。语义人工判读，发现须引用原文，不提供改写方案 |
 
-   > **基础维度失败 → 严重发现**：任一基础维度失败必须在审视报告的"严重发现"节建对应条目（标明 B1–B9 来源，含 B2.5 方案前提；结论为「未核」须给理由），不可仅在基础维度检查表中标记"失败"就跳过处置队列（详见 `references/review-dimensions.md`）。
+   > **基础维度失败 → 严重发现**：任一基础维度失败必须在审视报告的"严重发现"节建对应条目（标明 B1–B11 来源，含 B2.5 方案前提；结论为「未核」须给理由），不可仅在基础维度检查表中标记"失败"就跳过处置队列（详见 `references/review-dimensions.md`）。
 
    > **基础维度必须附验证证据**：每项结论必须附实际验证证据（命令输出 / 工具返回 / 文件路径），不可凭印象填"通过"。详见 `references/review-dimensions.md`。
 
@@ -113,9 +115,9 @@ category: technique
 
    > **检视者不写修复方案（硬边界，2026-11-10 检视现场确立）**：检视报告只含事实、位置、影响、证据、严重度——**不含修复路线、实现方案、代码草稿，也不给发现预指派处置**（「建议建 issue」「建议文档收编」都是作者决策域的越位）。**本文件其他条款与本文冲突时，以本边界为准**（如「建议层根因闸」已按本边界降维：检视者只描述根因方向，三问举证归作者）。Why：检视权与设计权合一时独立性当场瓦解——①作者被锚定，方案空间收窄到检视者的想象力；②delta 复核退化为检视者验证自己的方案（确认偏误回环）——「未被设计者思维污染的第二双眼睛」这个核心价值在给出方案那一刻就没了；③方案日后出问题时实现责任与设计责任混同（现场：检视者给 A/B/C 三条路线，作者选 A，delta 复核被迫申报「确认偏误」结构性偏见——需要靠申报偏见打补丁，证明结构已污染）。方案设计与处置选择归作者（`references/author-response-protocol.md` 决策树）。**边界**：复现/验证命令（grep、测试命令）是定位证据不是方案，保留；严重级「必须整改」是分级政策不是方案指派，保留。
 
-   > **单账号环境降级（实证修正）**：GitHub 平台硬规则——同账号下 approve 与 request-changes **均物理不可达**（"can not review your own pull request"），仅 comment 放行。单账号（獭借搭档 token 操作）时全量降级 `--comment`，严肃结论以正文首行结论词为准（「需要修改」/「通过（delta 复核）」），合并拦截靠分支保护 CI check + 大獭编排纪律。多账号环境（如 GitHub App 独立身份）接入后本表直接生效，无需改 skill。
+   > **单账号环境降级（实证修正）**：GitHub 平台硬规则——同账号下 approve 与 request-changes **均物理不可达**（"can not review your own pull request"），仅 comment 放行。单账号（獭借搭档 token 操作）时全量降级 `--comment`，严肃结论以正文首行结论词为准（「需要修改」/「通过（首轮零发现）」/「通过（delta 复核）」），合并拦截靠分支保护 CI check + 大獭编排纪律。多账号环境（如 GitHub App 独立身份）接入后本表直接生效，无需改 skill。
 
-   > state 是「本 review 提交时的结论」，不是终身判决——先 request-changes、修复后 delta 通过再 approve 是正常流程。审查结论措辞与 state 对应：request-changes ↔ 「**需要修改**」；approve ↔ 「**通过（delta 复核）**」。
+   > state 是「本 review 提交时的结论」，不是终身判决——先 request-changes、修复后 delta 通过再 approve 是正常流程。审查结论措辞与 state 对应：request-changes ↔ 「**需要修改**」；approve ↔ 「**通过（首轮零发现）**」或「**通过（delta 复核）**」。
 
    ```bash
    # 1. 先用 write 工具把报告写入文件（例：/tmp/review-<PR_NUMBER>.md）
@@ -131,11 +133,10 @@ category: technique
    报告文件内容（模板）：
 
    ```markdown
+   **审查结论：[需要修改 / 待处置（仅建议发现） / 通过（delta 复核） / 通过（首轮零发现）]**
+
    ## 审查者
    [海獭名号]
-
-   ## 审查结论
-   [结论]
 
    ## 上轮处置确认
    | 上轮发现 | 处置终态 | 证据 |
@@ -151,7 +152,12 @@ category: technique
    | B3. 全链路验证 | 通过/未验证/失败 | 验证方式和结果 |
    | B4. 变更标识一致性 | 一致/缺失/不一致 | 特性编号 + 来源 |
    | B5. 撞车检查 | 无发现/有撞车 | gh pr list --state open 比对结果 |
+   | B6. Intent 块 | 通过/缺失 | intent.problem / verify_by 存在性 |
+   | B7. Golden Gate 记录 | 有记录/豁免/缺失 | results 记录行或豁免声明 |
+   | B8. 体积预算 | 通过/超预算/不适用 | lint:prompt-size 输出 |
    | B9. 证据包核验 | 通过/缺失/冒充 | Rollback 段+分层声明存在性 + 抽样锚点复验结果 |
+   | B10. 注释编号禁绝 | 通过/命中 | check-pr-anchor-discipline 输出 |
+   | B11. PR 可读性 | 通过/难懂/未核/不适用 | 同一 head 的标题、Summary 开头两段与完整正文判读 + 引用原文 |
 
    ## 严重发现
    [发现清单，每条含 file:line + 事实与影响 + 证据；严重默认必须整改，不可延后；不含修复方案]
@@ -186,11 +192,10 @@ category: technique
 ### PR Review Comment 模板
 
 ```markdown
+**审查结论：[需要修改 / 待处置（仅建议发现） / 通过（delta 复核） / 通过（首轮零发现）]**（与 review state 对应）
+
 ## 审查者
 [海獭名号]
-
-## 审查结论
-**需要修改** / **存在以下问题（决策者判断）** / **通过（delta 复核）**（与 review state 对应：request-changes / comment / approve）
 
 ## 上轮处置确认
 | 上轮发现 | 处置终态 | 证据 |
@@ -210,6 +215,13 @@ category: technique
 | B2.5 方案前提（检视獭显式授权项） | 通过/存疑/未核 | 方向与问题本质的匹配度 + 取舍记录存在性（多可行方向时） + 代价是否如实披露（债写成收获 = 严重发现） |
 | B3. 全链路验证 | 通过/未验证/失败 | 验证方式和结果 |
 | B4. 变更标识一致性 | 一致/缺失/不一致 | 特性编号 + 来源 |
+| B5. 撞车检查 | 无发现/有撞车 | gh pr list --state open 比对结果 |
+| B6. Intent 块 | 通过/缺失 | intent.problem / verify_by 存在性 |
+| B7. Golden Gate 记录 | 有记录/豁免/缺失 | results 记录行或豁免声明 |
+| B8. 体积预算 | 通过/超预算/不适用 | lint:prompt-size 输出 |
+| B9. 证据包核验 | 通过/缺失/冒充 | Rollback+分层声明 + 抽样锚点复验 |
+| B10. 注释编号禁绝 | 通过/命中 | check-pr-anchor-discipline 输出 |
+| B11. PR 可读性 | 通过/难懂/未核/不适用 | 同一 head 的标题、Summary 开头两段与完整正文判读 + 引用原文 |
 
 ## 严重发现
 ### 发现 N：[简要描述]
@@ -265,6 +277,8 @@ category: technique
 | B7. Golden Gate 记录 | 有记录/豁免/缺失 | results 记录行或豁免声明 |
 | B8. 体积预算 | 通过/超预算/不适用 | lint:prompt-size 输出 |
 | B9. 证据包核验 | 通过/缺失/冒充 | Rollback+分层声明 + 抽样锚点复验 |
+| B10. 注释编号禁绝 | 通过/命中 | check-pr-anchor-discipline 输出 |
+| B11. PR 可读性 | 通过/难懂/未核/不适用 | 同一 head 的标题、Summary 开头两段与完整正文判读 + 引用原文 |
 
 ## 审查者自省
 - 我是否把问题降级了？
@@ -314,6 +328,8 @@ category: technique
 | B7. Golden Gate 记录 | 基础 | |
 | B8. 体积预算 | 基础 | |
 | B9. 证据包核验 | 基础 | |
+| B10. 注释编号禁绝 | 基础 | |
+| B11. PR 可读性 | 基础 | |
 | 正确性 | 焦点/扫视 | |
 | 边界条件 | 焦点/扫视 | |
 | 安全性 | 焦点/扫视 | |

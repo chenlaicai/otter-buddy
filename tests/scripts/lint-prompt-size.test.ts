@@ -112,7 +112,8 @@ describe('M3 核心 prompt 协议与只降 ratchet', () => {
     (relativePath) => {
       const coreRoot = path.join(tmpDir, 'core');
       copyCorePrompts(coreRoot);
-      fs.appendFileSync(path.join(coreRoot, relativePath), 'x');
+      // 真实文件可能已低于 ratchet；追加明确余量，保证夹具一定构造出超预算，而非假设文件恰好贴线。
+      fs.appendFileSync(path.join(coreRoot, relativePath), 'x'.repeat(1024));
 
       const r = runLint(tmpDir, coreRoot);
       expect(r.code).toBe(1);

@@ -9,7 +9,7 @@
 - `FYYYYMMDDxxxxx`: Feature number (immutable once assigned)。日期后固定 5 个小写字母，如 `FYYYYMMDDabcde`；不用中划线、不含数字、不接受其它长度，不排除 0/1/l/o。历史旧形态仅用于读取与入库兼容，新写一律按本规则。生成新 ID 前必须查重：`grep -rl '<title 或主题关键词>' <主仓>/docs/features/ <主仓>/docs/research/`（绝对路径——獭 bash cwd=对话工作区），存在同 title/语义相同文档则复用其 ID——跨 worktree 自编新 ID 会致旧 ID chunk 残留 memory 库；标题搜不到时改用主题关键词重试，仍无命中才可自编
 - `module`: Affected subsystem name. 单一真相源 `src/entities/document/module-tags.ts`：推荐词表 loop/session/guard/context/web/im/conversation/memory/scheduler/skill/prompt/health/ci/docs/otterbar（各词用法见该文件）；开放集——清单外合法词允许使用；自指/兜底词 agent/runtime/core/system/general/misc/other 被 hook 与 CI 硬拒
 - `type`: One of `New Feature`, `Feature Update`, `BugFix`, `Refactor`, `Design`（与 Type Tags 表及 .githooks/commit-msg 白名单一致；`Feature` 为 `New Feature` 的历史别名，2026-08-25 起不再收录，存量提交见 git 历史）
-- `描述`: Chinese description of the change
+- `描述`: Chinese description of the change。必须让未参与实现和审视的同事脱离内部上下文也能看懂；编号与模块标签服务检索，不能代替行为描述。内部简称须换成具体行为或给出解释，不把审查轮次、head、rebase 等过程词写进标题
 
 ## Modification-Class Declaration
 
@@ -49,6 +49,8 @@ If the change breaks existing behavior, add `[Incompatible]` before the descript
 
 Same format as commit message. PR number is appended by GitHub automatically.
 
+前缀服务机器检索，描述服务人类读者。只读描述也应知道「什么行为从什么坏状态变成什么好状态」；不要为了保留内部简称而把理解成本转嫁给同事。
+
 ## PR Flow
 
 ### Mandatory Rules
@@ -79,26 +81,10 @@ Same format as commit message. PR number is appended by GitHub automatically.
 
 ### PR Description Template
 
-> 以 `.github/pull_request_template.md` 为权威模板（GitHub 自动加载），此处仅为格式参考。两版结构差异：`.github` 版面向创建者（含 Why / Risks / Verification 等填空），此处版面面向检视者（突出 Discovered Issues 的 issue 链接要求）。**末尾署名行格式不在本文件定义——唯一真相源见 signature-convention skill 的 PR description 署名行（`.github` 模板中同款行为其平台快照）。**
+以 `.github/pull_request_template.md` 为唯一可复制模板，不在这里另维护 file-by-file 或另一套证据结构。末尾署名行格式的唯一真相源见 signature-convention skill。
 
-```markdown
-## Summary
-- What changed and why
+填写边界：
 
-## Changes
-- File-by-file description
-
-## Opportunistic Fixes
-- List any issues found and fixed outside plan scope (same module/file/function)
-- If none, write "无"
-
-## Discovered Issues
-- Issues found but not fixed in this PR. Each must include a GitHub issue link (`#NNN`) — created via `gh issue create`
-- 口头"已记录"不合规——必须有 issue 链接
-- If none, write "无"
-
-## Test plan
-- [ ] Verification steps
-
-（末尾附 signature-convention skill 的 PR description 署名行）
-```
+- 已顺手修复的问题写入 What Changed 与 Verification，不与未解决事项混放。
+- Discovered Issues 只索引本 PR 未修且已立案的问题；优先链接既有 issue，确需新建时遵守 SYSTEM.md 的立案条件，不因模板要求而重复开单。
+- 每轮按当前状态重写正文，保留仍有效的决定、未解决事项、当前验证和追溯链接；逐轮处置留在 review comment。
