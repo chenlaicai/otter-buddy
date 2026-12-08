@@ -394,19 +394,21 @@ function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): 
   const targets = new Map<string, PresentedPrTarget>();
   for (const text of texts) {
     if (!hasPrReference(text)) continue;
-    const before = targets.size;
+    let explicitPrAnchor = false;
     for (const match of text.matchAll(/https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
+      explicitPrAnchor = true;
       const repo = `${match[1]}/${match[2]}`;
       const prNumber = Number(match[3]);
       targets.set(`${repo}#${prNumber}`, { prNumber, repo });
     }
     for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) {
+      explicitPrAnchor = true;
       const prNumber = Number(match[1]);
       targets.set(`#${prNumber}`, { prNumber });
     }
     // 有显式 PR 锚点时，其余井号编号默认是 issue（例如 fixes 后的编号），不得误查成 PR；
     // 只有完全采用无 PR 前缀的纯编号简写时，才把这段里的井号编号都当 PR。
-    if (targets.size > before) continue;
+    if (explicitPrAnchor) continue;
     for (const match of text.matchAll(/#(\d{3,})/g)) {
       const prNumber = Number(match[1]);
       targets.set(`#${prNumber}`, { prNumber });

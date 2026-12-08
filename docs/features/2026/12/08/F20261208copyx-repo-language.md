@@ -82,13 +82,13 @@ capability_test: "n/a: 无新增运行时能力场景；源码改动由脚本单
 
 - 修复前独立验收：#1–#7 为 1 通过、6 未解决；#8–#13 为 6 项未解决；B5 锚点因旧交棒字段判 NO。证据为本对话两只 Codex 2026-12-08 16:56 验收报告及逐项 file:line。
 - 修复前/中全量测试曾失败 2 项：月度活跃清单机械同步正则未命中；`HEALING_FALLBACK_PROMPT` 与模板静态部分不一致。同步后两项 43 条测试通过。
-- 修复后相关回归：7 文件 64 条通过；最终全量 `npm test` 为 569 文件、7403 通过、1 skipped。
+- 修复后相关回归：7 文件 64 条通过；最终全量 `npm test` 为 569 文件、7404 通过、1 skipped。
 
 ### 最终检查
 
 | 场景 | 操作 | 结果 |
 |---|---|---|
-| 全量行为回归 | `npm test` | PASS：569 files / 7403 passed / 1 skipped |
+| 全量行为回归 | `npm test` | PASS：569 files / 7404 passed / 1 skipped |
 | 类型与打包 | `npm run build` | PASS：tsc、connector closure、connector/app 打包均通过 |
 | 文案与文档结构 | `lint:skills`、`lint:prompt-size`、`lint:prompt-anchors`、`lint:intent`、`lint:docs` | PASS；仅存量 warning |
 | shadow 指标 | 临时 SQLite 跑空数据、四类样本、维度外样本、零命令聚合窗 | PASS：5 条脚本测试 + 开发自检，覆盖分子分母与「暂无数据」 |

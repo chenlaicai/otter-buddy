@@ -183,6 +183,24 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
     expect(yieldCalls).toHaveLength(1);
   });
 
+  it("同一 PR 跨多条发言重复出现时，后续 issue 仍不进入闭环查询", async () => {
+    const { ctx, yieldCalls } = makeCtx();
+    const checkedPrs: number[] = [];
+    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
+    const tools = createTools(ctx);
+    const speak = findTool(tools, "speak");
+    const yieldTool = findTool(tools, "yield");
+
+    await speak.execute("c1", { body: "PR #2139 已完成独立复核" });
+    await speak.execute("c2", { body: "PR #2139 修复 issue #2206，可以合入了" });
+    await speak.execute("c3", { body: DECISION_CARD });
+    const res = await yieldTool.execute("c4", { to: ["user"], outcome: "request_user", reason: "PR #2139 待拍板" });
+
+    expect(res.isError).toBeUndefined();
+    expect(checkedPrs).toEqual([2139]);
+    expect(yieldCalls).toHaveLength(1);
+  });
+
   it("检视獭 yield 回大獭（to 不含 user）→ 主闸不触发", async () => {
     const { ctx, yieldCalls } = makeCtx();
     const tools = createTools(ctx);
