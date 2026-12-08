@@ -12,7 +12,8 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
-type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number };
+type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait };
+export type PersonWait = { person: string; promptId: string; reply?: { id: string; text: string } };
 export type Cleanup = "unclaimed" | "aborted" | "already_placed" | "settled" | "not_found";
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
 export type PermissionCheck = () => boolean;
@@ -63,6 +64,17 @@ export async function acceptRoomAssignment(tx: Tx, anchor: ConversationId, assig
   return accepted;
 }
 
+function assertAdmittable(state: Workflow) {
+  if (state.hold) throw new Error("Assignment is held; no submission may be admitted");
+  if (state.personWait && !state.personWait.reply) throw new Error("Assignment is waiting for an authorized reply");
+}
+
+function formalInput(state: Workflow): string {
+  const original = state.accepted!.instruction;
+  const reply = state.personWait?.reply;
+  return reply ? `${original}\n\nReply to requested clarification:\n${reply.text}` : original;
+}
+
 function formalRequestId(key: string, epoch: number | undefined) {
   return epoch ? `otter.formal.replace:${JSON.stringify([key, epoch])}` : `otter.formal:${key}`;
 }
@@ -72,7 +84,7 @@ export async function claimRoomAssignment(tx: Tx, target: Conversation, key: str
   const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
   const requestId = formalRequestId(key, state.attemptEpoch);
-  if (state.hold) throw new Error("Assignment is held; no submission may be admitted");
+  assertAdmittable(state);
   if (state.attempt) {
     assertCurrent(current);
     const submission = await tx.submission(state.attempt.submissionId);
@@ -88,7 +100,7 @@ export async function claimRoomAssignment(tx: Tx, target: Conversation, key: str
   if (await tx.submissionByRequest(target.id, requestId)) throw new Error("Formal submission is missing its claim");
   // admit must precede the first SDK table write. Durable docs can be changed afterwards.
   assertCurrent(current);
-  const submissionId = await target.admit(tx, { type: "input", content: state.accepted.instruction, whenBusy: "reject", requestId });
+  const submissionId = await target.admit(tx, { type: "input", content: formalInput(state), whenBusy: "reject", requestId });
   state.attempt = { key, submissionId };
   slot.key = key;
   return { key, submissionId };
@@ -248,4 +260,38 @@ export async function reassignClosedRoomAttempt(tx: Tx, anchor: ConversationId, 
   const reassigned = await reassignUnclaimedRoomTask(tx, anchor, key, next, cleared);
   await tx.appendEntry(anchor, { kind: "otter.closed-attempt", data: { key, previous, actor, cleanup } });
   return reassigned;
+}
+
+/** Explicit pre-admission waiting. Does not reinterpret or replay a placed SDK Run. */
+export async function waitRoomForPerson(tx: Tx, anchor: ConversationId, key: string, { person, promptId }: Pick<PersonWait, "person" | "promptId">, current: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.accepted || state.attempt || state.result || state.hold) throw new Error("Assignment cannot enter waiting");
+  assertCurrent(current);
+  if (!person || !promptId) throw new Error("Waiting requires a person and message anchor");
+  if (state.personWait) {
+    if (state.personWait.person !== person || state.personWait.promptId !== promptId) throw new Error("Assignment already has a different wait");
+    const { reply, ...identity } = state.personWait;
+    return reply ? { ...identity, reply: { ...reply } } : identity;
+  }
+  await tx.appendEntry(anchor, { kind: "otter.waiting-person", data: { key, person, promptId } });
+  state.personWait = { person, promptId };
+  return { person, promptId };
+}
+
+export async function resumeRoomAfterReply(tx: Tx, anchor: ConversationId, key: string, reply: {
+  person: string; promptId: string; id: string; text: string;
+}, current: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  const waiting = state.personWait;
+  if (!waiting || waiting.person !== reply.person || waiting.promptId !== reply.promptId) throw new Error("Reply does not match the waiting person and message");
+  assertCurrent(current);
+  if (!reply.id || !reply.text.trim()) throw new Error("Reply is missing its identity or content");
+  if (waiting.reply) {
+    if (waiting.reply.id !== reply.id || waiting.reply.text !== reply.text) throw new Error("Wait already has a different reply");
+    return waiting.reply.id;
+  }
+  if (state.hold || state.attempt || state.result) throw new Error("Assignment is no longer eligible for a reply");
+  await tx.appendEntry(anchor, { kind: "otter.waiting-resumed", data: { key, promptId: reply.promptId, replyId: reply.id } });
+  waiting.reply = { id: reply.id, text: reply.text };
+  return reply.id;
 }

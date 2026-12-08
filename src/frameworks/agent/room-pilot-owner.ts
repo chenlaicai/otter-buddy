@@ -5,7 +5,7 @@ import { Harness, type ConversationId, type Cursor, type HarnessOptions, type Su
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { markColdTask, readColdInventory, type ColdMark } from "./room-cold-open";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomWorkflows, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -84,6 +84,24 @@ export class RoomPilotOwner {
 
   readAssignment(key: string, context: Context) {
     return this.#run(() => this.#harness.snapshot(RoomWorkflows, key, context).then(state => state?.accepted ?? null));
+  }
+
+  readWait(key: string, context: Context) {
+    return this.#run(async () => (await this.#harness.snapshot(RoomWorkflows, key, context))?.personWait);
+  }
+
+  waitForPerson(key: string, person: string, promptId: string, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      return this.#harness.commit(tx => waitRoomForPerson(tx, root.id, key, { person, promptId }, current), context);
+    });
+  }
+
+  reply(key: string, reply: Parameters<typeof resumeRoomAfterReply>[3], current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      return this.#harness.commit(tx => resumeRoomAfterReply(tx, root.id, key, reply, current), context);
+    });
   }
 
   readAttempt(key: string, context: Context) {

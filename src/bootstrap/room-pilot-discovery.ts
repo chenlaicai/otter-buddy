@@ -25,6 +25,11 @@ export class RoomPilotDirectory {
     this.db.prepare("INSERT INTO pilot_rooms (room, file, generation) VALUES (?, ?, ?)").run(room, registeredFile, generation);
   }
 
+  lookup(room: string, generation: number) {
+    return this.db.prepare("SELECT seq, room, generation, file, cursor, version FROM pilot_rooms WHERE room=? AND generation=?")
+      .get(room, generation) as Registration | undefined;
+  }
+
   page(limit: number) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error("Invalid discovery limit");
     return this.db.transaction(() => {
@@ -63,9 +68,14 @@ function assignmentKey(entry: { kind: string; data?: unknown }): string | undefi
   return entry.kind === "otter.assignment" && typeof data?.key === "string" ? data.key : undefined;
 }
 
+function isWaiting(state: NonNullable<Awaited<ReturnType<typeof snapshotWorkflow>>>) {
+  return state.personWait !== undefined && state.personWait.reply === undefined;
+}
+
 function discoveryKind(state: Awaited<ReturnType<typeof snapshotWorkflow>>): DiscoveryHint["kind"] | undefined {
   if (!state?.accepted || state.result?.projected || state.hold === "needs_review") return;
   if (state.hold === "revoked") return state.cleanup === "settled" || state.cleanup === "aborted" || state.cleanup === "unclaimed" ? undefined : "reconcile";
+  if (isWaiting(state)) return;
   return state.attempt ? "reconcile" : "claim";
 }
 

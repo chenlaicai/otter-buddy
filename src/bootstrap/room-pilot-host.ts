@@ -1,0 +1,34 @@
+import { withAbortSignal, type Context } from "@earendil-works/chord/context";
+import type { HarnessOptions } from "@earendil-works/pi-durable";
+import type { RoomPilotOwner } from "@frameworks/agent/room-pilot-owner";
+import { pollRoomPilotDirectory, type DiscoveryHint, type RoomPilotDirectory } from "./room-pilot-discovery";
+
+type HostOptions = Pick<HarnessOptions, "models" | "registry"> & { intervalMs: number; limit: number; signal: AbortSignal };
+
+/** The isolated host discovers work using only its persisted directory. It never creates missing registrations. */
+export async function runSyntheticRoomHost(directory: RoomPilotDirectory, options: HostOptions, context: Context, host: {
+  open: (file: string, context: Context) => Promise<RoomPilotOwner>;
+  execute: (hint: DiscoveryHint, owner: RoomPilotOwner, context: Context) => Promise<void>;
+}) {
+  const owners = new Map<string, Promise<RoomPilotOwner>>();
+  const lifecycle = withAbortSignal(options.signal, context);
+  try {
+    await pollRoomPilotDirectory(directory, options, context, async (hint, signal) => {
+      const row = directory.lookup(hint.room, hint.generation);
+      if (!row) throw new Error("Room registration no longer exists");
+      signal.throwIfAborted();
+      options.signal.throwIfAborted();
+      let opening = owners.get(row.file);
+      if (!opening) {
+        opening = host.open(row.file, lifecycle).catch(error => { owners.delete(row.file); throw error; });
+        owners.set(row.file, opening);
+      }
+      const owner = await opening;
+      signal.throwIfAborted();
+      options.signal.throwIfAborted();
+      await host.execute(hint, owner, withAbortSignal(signal, lifecycle));
+    });
+  } finally {
+    await Promise.all([...owners.values()].map(opening => opening.then(owner => owner.close(), () => undefined)));
+  }
+}
