@@ -12,7 +12,9 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
-type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait; receiverInvoke?: string };
+type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null; result?: RoomResult; hold?: "needs_review" | "revoked"; cleanup?: Cleanup; attemptEpoch?: number; personWait?: PersonWait; receiverInvoke?: string; effects?: Record<string, CleanupEffect>; };
+type CleanupEffect = { submissionId: SubmissionId; provider: string; receipt?: string };
+export type EffectIdentity = { key: string; submissionId: SubmissionId; call: string; provider: string };
 export type PersonWait = { person: string; promptId: string; reply?: { id: string; text: string } };
 export type Cleanup = "unclaimed" | "aborted" | "already_placed" | "settled" | "not_found";
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
@@ -244,6 +246,7 @@ export async function reassignClosedRoomAttempt(tx: Tx, anchor: ConversationId, 
   const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.attempt || state.hold !== "revoked" || !state.accepted) throw new Error("No revoked attempt to replace");
   if (state.cleanup !== "settled" && state.cleanup !== "aborted") throw new Error("Previous attempt cleanup is unverified");
+  assertEffectsConfirmed(state);
   const previous = state.attempt.submissionId;
   const actor = state.accepted.assignee;
   const slot = await tx.doc(RoomFormalSlot, actor);
@@ -255,6 +258,7 @@ export async function reassignClosedRoomAttempt(tx: Tx, anchor: ConversationId, 
   slot.key = null;
   delete state.hold;
   delete state.cleanup;
+  delete state.effects;
   state.attempt = null;
   state.attemptEpoch = (state.attemptEpoch ?? 0) + 1;
   const reassigned = await reassignUnclaimedRoomTask(tx, anchor, key, next, cleared);
@@ -320,4 +324,48 @@ export async function hasUndrainedRoomInputs(tx: Tx): Promise<boolean> {
     cursor = actors.next;
   } while (cursor);
   return false;
+}
+
+function effectKey(identity: EffectIdentity) { return JSON.stringify([identity.submissionId, identity.call, identity.provider]); }
+
+function assertEffectsConfirmed(state: Workflow) {
+  if (Object.values(state.effects ?? {}).some(effect => !effect.receipt)) throw new Error("External cleanup receipt is unverified");
+}
+
+async function verifyEffectSubmission(tx: Tx, identity: EffectIdentity, actor: ConversationId | undefined) {
+  const submitted = await tx.submission(identity.submissionId);
+  if (!identity.call || !identity.provider || submitted?.status !== "placed" || submitted.conversationId !== actor) {
+    throw new Error("Effect is not part of an executing formal submission");
+  }
+}
+
+/** Registered before a synthetic tool starts; the SDK task id is not a provider receipt. */
+export async function registerToolEffect(tx: Tx, anchor: ConversationId, identity: EffectIdentity, current: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, identity.key, null);
+  if (!state.attempt || state.attempt.submissionId !== identity.submissionId || state.hold || state.result) throw new Error("Effect does not belong to the live attempt");
+  await verifyEffectSubmission(tx, identity, state.accepted?.assignee);
+  assertCurrent(current);
+  const key = effectKey(identity);
+  if (!state.effects) state.effects = {};
+  if (state.effects[key]) throw new Error("Effect started before; no replay authorization");
+  state.effects[key] = { submissionId: identity.submissionId, provider: identity.provider };
+  await tx.appendEntry(anchor, { kind: "otter.tool-effect", data: identity });
+}
+
+export async function acknowledgeToolCleanup(tx: Tx, anchor: ConversationId, report: EffectIdentity & { receipt: string }, verify: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, report.key, null);
+  const effect = state.effects?.[effectKey(report)];
+  if (!state.hold || !state.attempt || effect?.submissionId !== state.attempt.submissionId) throw new Error("Cleanup receipt does not match the original tool attempt");
+  if (!report.receipt.trim() || !verify()) throw new Error("Cleanup receipt has no provider proof");
+  if (effect.receipt === report.receipt) return;
+  if (effect.receipt) throw new Error("Cleanup receipt conflicts with the previous confirmation");
+  effect.receipt = report.receipt;
+  await tx.appendEntry(anchor, { kind: "otter.tool-cleanup-receipt", data: report });
+}
+
+export async function recordRoomProgress(tx: Tx, anchor: ConversationId, key: string, text: string, current: PermissionCheck) {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.attempt || state.hold || state.result || !text.trim()) throw new Error("No live task for this progress");
+  assertCurrent(current);
+  await tx.appendEntry(anchor, { kind: "otter.progress", data: { key, submissionId: state.attempt.submissionId, text } });
 }

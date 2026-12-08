@@ -5,7 +5,7 @@ import { Harness, type ConversationId, type EntryId, type Cursor, type HarnessOp
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { markColdTask, readColdInventory, type ColdMark } from "./room-cold-open";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, hasUndrainedRoomInputs, savedAnswerText, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, acknowledgeToolCleanup, recordRoomProgress, registerToolEffect, type EffectIdentity, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, hasUndrainedRoomInputs, savedAnswerText, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -149,6 +149,36 @@ export class RoomPilotOwner {
       const target = await this.#harness.conversation(actor, context);
       if (!target) throw new Error("Ordinary target conversation is missing");
       return this.#harness.commit(tx => admitOrdinaryRoomInput(tx, target, content, requestId, current), context);
+    });
+  }
+
+  progress(key: string, text: string, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      await this.#harness.commit(tx => recordRoomProgress(tx, root.id, key, text, current), context);
+    });
+  }
+
+  recordEffect(identity: EffectIdentity, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      await this.#harness.commit(tx => registerToolEffect(tx, root.id, identity, current), context);
+    });
+  }
+
+  recordCleanup(report: EffectIdentity & { receipt: string }, verify: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const root = await this.#harness.root(context);
+      await this.#harness.commit(tx => acknowledgeToolCleanup(tx, root.id, report, verify), context);
+    });
+  }
+
+  stopActor(actor: ConversationId, current: PermissionCheck, context: Context) {
+    return this.#run(async () => {
+      const target = await this.#harness.conversation(actor, context);
+      const root = await this.#harness.root(context);
+      if (!target || target.id === root.id || !current()) throw new Error("Actor stop is not authorized");
+      await target.abort(context);
     });
   }
 

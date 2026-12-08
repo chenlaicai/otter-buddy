@@ -10,7 +10,7 @@ import { advanceRegisteredOrdinaryPage } from "../../../src/bootstrap/room-pilot
 import { runSyntheticFormalTool } from "../../../src/bootstrap/room-pilot-tool";
 import { acquireInstanceLock } from "../../../src/bootstrap/instance-lock";
 import { RoomPilotOwner } from "../../../src/frameworks/agent/room-pilot-owner";
-import { RoomWorkflowTask } from "../../../src/frameworks/agent/room-task-commit";
+import { RoomWorkflowTask, type EffectIdentity } from "../../../src/frameworks/agent/room-task-commit";
 
 function gate() {
   let resolveGate!: () => void;
@@ -20,7 +20,7 @@ function gate() {
 
 async function scopedFixture(run: (f: {
   owner: RoomPilotOwner; faux: ReturnType<typeof fauxProvider>; assign(key: string): ReturnType<RoomPilotOwner["accept"]>;
-  start(key: string): ReturnType<RoomPilotOwner["claim"]>; toolStarted: Promise<void>; finish(): void; effects: string[]; actor: ConversationId; alternate: ConversationId;
+  start(key: string): ReturnType<RoomPilotOwner["claim"]>; toolStarted: Promise<void>; finish(): void; effects: string[]; actor: ConversationId; alternate: ConversationId; source: ConversationId; restartSource(): Promise<ConversationId>; track(key: string): void;
 }) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-negative-"));
   const faux = fauxProvider();
@@ -31,9 +31,14 @@ async function scopedFixture(run: (f: {
   const finishTool = gate();
   const effects: string[] = [];
   let bound: ConversationId;
+  let recordKey: string | undefined;
   const extension = defineExtension({ name: "test-tool", tools: [defineTool({
     name: "fake_hold", description: "Wait inside a synthetic Run", parameters: { type: "object" },
     execute: async (_args, api, context) => runSyntheticFormalTool({ owner, actor: api.conversationId, bound, current: () => true }, context, async () => {
+      if (recordKey) {
+        const attempt = (await owner.readAttempt(recordKey, context))!;
+        await owner.recordEffect(asEffect(recordKey, attempt.submissionId), () => true, context);
+      }
       effects.push("hold"); toolStarted.resolve(); await finishTool.promise; return { output: [] };
     }),
   }), defineTool({
@@ -51,7 +56,9 @@ async function scopedFixture(run: (f: {
     const assignee = await owner.bind({ otterId: "target", generation: 1 }, { model, extensions: [extension] }, ctx);
     const alternate = await owner.bind({ otterId: "alternate", generation: 1 }, { model, extensions: [] }, ctx);
     bound = assignee;
-    await run({ owner, faux, effects, actor: assignee, alternate, assign: key => owner.accept({ key, from, assignee, instruction: "synthetic" }, ctx),
+    await run({ owner, faux, effects, actor: assignee, alternate, source: from,
+      track: key => { recordKey = key; },
+      restartSource: () => owner.bind({ otterId: "origin", generation: 2 }, { model, extensions: [] }, ctx), assign: key => owner.accept({ key, from, assignee, instruction: "synthetic" }, ctx),
       start: key => owner.claim(assignee, key, ctx, () => true), toolStarted: toolStarted.promise, finish: finishTool.resolve });
   } finally {
     finishTool.resolve();
@@ -60,13 +67,19 @@ async function scopedFixture(run: (f: {
   }
 }
 
+function asEffect(key: string, submissionId: EffectIdentity["submissionId"]): EffectIdentity {
+  return { key, submissionId, call: "probe-1", provider: "synthetic-provider" };
+}
+
 it("rejects unauthorized revocation and marks an already placed attempt void before any late report", async () => {
-  await scopedFixture(async ({ owner, faux, assign, start, toolStarted, finish, effects, alternate }) => {
+  await scopedFixture(async ({ owner, faux, assign, start, toolStarted, finish, effects, alternate, track }) => {
     await assign("held");
     await expect(owner.revoke("held", () => false, ctx)).rejects.toThrow("authorization denied");
     faux.setResponses([fauxAssistantMessage(fauxToolCall("fake_hold", {}), { stopReason: "toolUse" }), fauxAssistantMessage(fauxToolCall("fake_after", {}), { stopReason: "toolUse" }), fauxAssistantMessage("late answer")]);
+    track("held");
     const attempt = await start("held");
     await toolStarted;
+    const effect = asEffect("held", attempt.submissionId);
     expect(await owner.revoke("held", () => true, ctx)).toBe("already_placed");
     finish();
     await vi.waitFor(async () => expect(await owner.submissionStatus(attempt.submissionId, ctx)).toBe("done"));
@@ -77,6 +90,17 @@ it("rejects unauthorized revocation and marks an already placed attempt void bef
     await expect(start("held")).rejects.toThrow("held");
     await expect(owner.reassignClosed("held", alternate, () => true, ctx)).rejects.toThrow("cleanup is unverified");
     expect(await owner.reconcileRevocation("held", ctx)).toBe("settled");
+    await expect(owner.reassignClosed("held", alternate, () => true, ctx)).rejects.toThrow("External cleanup receipt is unverified");
+    const receipt = { ...effect, receipt: "cancel-receipt-1" };
+    await expect(owner.recordCleanup({ ...receipt, submissionId: 0 as EffectIdentity["submissionId"] }, () => true, ctx)).rejects.toThrow("does not match");
+    await expect(owner.recordCleanup({ ...receipt, call: "wrong-call" }, () => true, ctx)).rejects.toThrow("does not match");
+    await expect(owner.recordCleanup(receipt, () => false, ctx)).rejects.toThrow("no provider proof");
+    await expect(owner.recordCleanup({ ...receipt, receipt: "" }, () => true, ctx)).rejects.toThrow("no provider proof");
+    const providerProof = new Set([JSON.stringify(receipt)]);
+    const verify = () => providerProof.has(JSON.stringify(receipt));
+    await owner.recordCleanup(receipt, verify, ctx);
+    await owner.recordCleanup(receipt, verify, ctx);
+    await expect(owner.retire(() => true, ctx)).rejects.toThrow("revoked");
     await expect(owner.reassignClosed("held", alternate, () => false, ctx)).rejects.toThrow("authorization denied");
     await owner.reassignClosed("held", alternate, () => true, ctx);
     expect(await owner.settle("held", () => true, ctx)).toBeUndefined();
@@ -145,5 +169,24 @@ it("withdraws unclaimed work without issuing any model request", async () => {
     await expect(start("not-started")).rejects.toThrow("held");
     expect(await owner.settle("not-started", () => true, ctx)).toBeUndefined();
     expect(faux.state.callCount).toBe(0);
+  });
+});
+
+it("keeps previously dispatched work when the source stops and changes generation; progress is not a result", async () => {
+  await scopedFixture(async ({ owner, source, restartSource, faux, assign, start, toolStarted, finish }) => {
+    const task = await assign("persistent");
+    await owner.stopActor(source, () => true, ctx);
+    const nextSource = await restartSource();
+    expect(nextSource).not.toBe(source);
+    expect(await owner.readAssignment("persistent", ctx)).toEqual(task);
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("fake_hold", {}), { stopReason: "toolUse" }), fauxAssistantMessage("original assignee result")]);
+    await start("persistent");
+    await toolStarted;
+    await owner.progress("persistent", "partial observation", () => true, ctx);
+    expect(await owner.settle("persistent", () => true, ctx)).toBeUndefined();
+    expect(await owner.readResult("persistent", ctx)).toBeUndefined();
+    finish();
+    await vi.waitFor(async () => expect(await owner.settle("persistent", () => true, ctx)).toMatchObject({ text: "original assignee result" }));
+    expect((await owner.readAssignment("persistent", ctx))?.taskId).toBe(task.taskId);
   });
 });
