@@ -18,6 +18,14 @@ import type { MatterRepository } from "@usecases/matter/matter-repository";
 import type { WorkLedgerBinder } from "@usecases/health/work-ledger-binder";
 import type { ModelPool } from "@frameworks/llm/model-pool";
 import type { OtterConfigProvider } from "@usecases/ports/otter-config-provider";
+import { otterInvokeStorage } from "@entities/execution/otter-invoke-context";
+import { bashGuardGate } from "./model-runtime-registry";
+
+function checkWaitProbeCommand(command: string): string | undefined {
+  const store = otterInvokeStorage.getStore();
+  if (!store?.guardProjectRoot) return "本轮无可用的 Bash 安全守卫；不执行条件探针。";
+  return bashGuardGate(store, "bash", { command })?.reason;
+}
 
 /**
  * Invoke 级寄存器（session 池化）。
@@ -206,7 +214,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
     ...prGuardAccessors(register),
     get speakBodiesThisTurn() { return register.speakBodies; },
-    isOtterRunning,
+    isOtterRunning, checkWaitProbeCommand,
   };
   const otterTools = createTools(toolContext, healingRepo, logger);
 

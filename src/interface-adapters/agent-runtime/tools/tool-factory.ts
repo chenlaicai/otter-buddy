@@ -16,6 +16,8 @@ import type { HealingEventRepository } from "@usecases/healing/healing-event-rep
 import { FACT_CONTENT_MAX_LENGTH, FACT_CONTENT_TOO_LONG_MESSAGE, GROUP_ID_REQUIRED_TYPES, GROUP_ID_REQUIRED_MESSAGE_PREFIX } from "@usecases/conversation/manage-key-info";
 import type { Logger } from "@usecases/ports/logger";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
+import { isTimerWait, isWaitDuration, WAIT_SECONDS_MIN, WAIT_SECONDS_MAX, WAIT_SECONDS_MAX_WITH_UNTIL } from "@entities/execution/wait-budget";
+import { probeUntil, type WaitProbeTarget } from "./wait-probe";
 import { parseHealingParam, persistHealingIssues, SPEAK_HEALING_PARAM_SCHEMA, createManageHealingEventsTool } from "./healing-tools";
 import { createHaltOtterTool, createQuerySignalsTool, createResolveSignalTool, createUnhaltOtterTool, parseSignalParam, persistSignalEvents, SPEAK_SIGNAL_PARAM_SCHEMA } from "./signal-tools";
 import { createListMattersTool, createTransitionMatterTool, createRegisterMatterTool, createMatterSweepTool } from "./matter-tools";
@@ -844,25 +846,11 @@ import { resolve } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
-/** wait 参数边界（方案）：per-event 熔断 maxPerEventTimeMs 默认 600s——
- *  seconds 上限对齐 600（不豁免计时，防 wait 成熔断逃逸通道）；带 until 时 ≤560
- * （预算闭合留 ε 裕量：seconds + until 30s + ε ≤ 600——570+30 压线 race）。 */
-const WAIT_SECONDS_MIN = 5;
-const WAIT_SECONDS_MAX = 600;
-const WAIT_SECONDS_MAX_WITH_UNTIL = 560;
-/** until 苏醒检查命令的执行超时（execFileAsync timeout） */
+/** 单次探测预算（含连接端下发）；条件等待仍保留 560 秒上限。 */
 const WAIT_UNTIL_TIMEOUT_MS = 30_000;
-/** until 返回上下文的输出截断上限（2048 字符，防巨量输出污染上下文） */
+/** 返回上下文的输出限制；连接端流量在 probeUntil 内另有硬预算。 */
 const WAIT_UNTIL_OUTPUT_MAX = 2048;
-/** 子进程每流硬缓冲上限；maxBuffer 超限会杀进程，不能拿上下文截断值充当此值。 */
-const WAIT_UNTIL_SUBPROCESS_BUFFER_MAX = 1024 * 1024;
-/** 条件等待使用固定探测间隔；不新增獭可调配置。 */
 const WAIT_UNTIL_POLL_INTERVAL_MS = 10_000;
-/** （返修）：gh pr checks 探活的失败判定不采用裸退出码分类——
- *  test -f/grep 未匹配（可恢复未就绪）、gh 网络故障与 NONE（transport/未知，可重试）
- *  均为 exit 1，与「CI 业务失败」同码不可区分（Review-1640 生产路径反例实证）。
- *  改用 stderr 分类：gh 业务失败表格走 stdout、stderr 空；transport 错误/NONE/
- *  GraphQL 错误都在 stderr。仅 stderr 空且 stdout 有 check 行时判终态失败。 */
 
 /** 可中断计时器：完成/中断两条路径都清理资源。 */
 function waitDelay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -881,73 +869,6 @@ function waitDelay(ms: number, signal?: AbortSignal): Promise<void> {
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-/** 中断是工具边界自己的契约：即使子进程实现未因 signal 回调，也不能挂住 wait。 */
-function abortPromise(signal: AbortSignal): Promise<never> {
-  return new Promise<never>((_, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason);
-      return;
-    }
-    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-  });
-}
-
-function formatUntilFailure(err: unknown, command: string): string {
-  const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean; stderr?: string; message?: string };
-  const detail = (e.stderr || e.message || "").trim().slice(0, WAIT_UNTIL_OUTPUT_MAX);
-  if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
-    return `${command} 检查输出超过 1 MiB 硬上限被终止：请让命令自身收敛输出${detail ? `：${detail}` : ""}`;
-  }
-  const exitDesc = e.killed
-    ? "检查超时"
-    : typeof e.code === "number" ? `exit code ${e.code}` : `检查执行错误（${e.code ?? "unknown"}）`;
-  return `${command} ${exitDesc}${detail ? `：${detail}` : ""}`;
-}
-
-/** 从探活子进程错误中提取数字退出码；非数字（如 ENOENT/EACCES 的字符串码）返回 undefined。 */
-function extractExitCode(err: unknown): number | undefined {
-  const code = (err as { code?: number | string }).code;
-  return typeof code === "number" ? code : undefined;
-}
-
-/** 从探活子进程错误中提取失败现场（退出码/stdout/stderr），供上层分类。 */
-function extractProbeFailure(err: unknown): { exitCode?: number; stdout: string; stderr: string } {
-  const failure = err as { code?: number | string; stdout?: string; stderr?: string };
-  return {
-    exitCode: extractExitCode(err),
-    stdout: (failure.stdout ?? "").trim(),
-    stderr: (failure.stderr ?? "").trim(),
-  };
-}
-
-/** 单次探测只返回事实，不决定是否重试；输出统一截 2KB。 */
-async function probeUntil(
-  untilArgv: string[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<{ ready: boolean; text: string; exitCode?: number; stdout?: string; stderr?: string }> {
-  const [cmd, ...cmdArgs] = untilArgv;
-  try {
-    const execution = execFileAsync(cmd, cmdArgs, {
-      timeout: timeoutMs,
-      maxBuffer: WAIT_UNTIL_SUBPROCESS_BUFFER_MAX,
-      ...(signal ? { signal } : {}),
-    });
-    const { stdout, stderr } = await (signal
-      ? Promise.race([execution, abortPromise(signal)])
-      : execution);
-    const out = (stdout ?? "").trim().slice(0, WAIT_UNTIL_OUTPUT_MAX);
-    const err = (stderr ?? "").trim().slice(0, WAIT_UNTIL_OUTPUT_MAX);
-    return { ready: true, exitCode: 0, text: `输出：${out || "（无输出）"}${err ? `\nstderr：${err}` : ""}` };
-  } catch (err) {
-    if (signal?.aborted) signal.throwIfAborted();
-    if (err instanceof Error && err.name === "AbortError") throw err;
-    // 透传完整失败现场（stdout/stderr/退出码）供上层分类
-    const { exitCode, stdout, stderr } = extractProbeFailure(err);
-    return { ready: false, exitCode, stdout, stderr, text: formatUntilFailure(err, cmd) };
-  }
 }
 
 /** gh pr checks 失败表格行首 bucket 枚举（gh 2.89 help：pass/fail/pending/skipping/cancel）。 */
@@ -975,11 +896,12 @@ function isGhPrChecksTerminalFailure(untilArgv: string[], probe: { exitCode?: nu
 /** 立即探测，未就绪时在 seconds 总预算内重试。
  *  不引入 shell；signal 同时终止子进程和探测间隔，wait 返回后不留轮询。 */
 async function runUntilPolling(
-  untilArgv: string[],
+  target: WaitProbeTarget,
   seconds: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  const [cmd] = untilArgv;
+  const { argv } = target;
+  const [cmd] = argv;
   const deadline = Date.now() + seconds * 1000;
   let attempts = 0;
   let lastFailure = "unknown";
@@ -988,7 +910,7 @@ async function runUntilPolling(
     signal?.throwIfAborted();
     attempts += 1;
     const remainingMs = Math.max(1, deadline - Date.now());
-    const probe = await probeUntil(untilArgv, Math.min(WAIT_UNTIL_TIMEOUT_MS, remainingMs), signal);
+    const probe = await probeUntil(target, Math.min(WAIT_UNTIL_TIMEOUT_MS, remainingMs), signal);
     if (probe.ready && Date.now() <= deadline) {
       const elapsedSeconds = seconds - Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       return `\nuntil 条件通过（第 ${attempts} 次探测，已等待 ${elapsedSeconds} 秒）。\n苏醒检查（${cmd}）${probe.text}`;
@@ -996,7 +918,7 @@ async function runUntilPolling(
     // 返修：仅 gh pr checks 的真实业务应答（stderr 空 + stdout 有 bucket 表格）
     // 判终态失败立即终止；exit 1 的其他形态（test/grep 未就绪、gh transport 错误、NONE、
     // GraphQL 错误）语义可恢复或未知，一律保留预算内重试（Review-1640 反例实证）。
-    if (isGhPrChecksTerminalFailure(untilArgv, probe)) {
+    if (isGhPrChecksTerminalFailure(argv, probe)) {
       // v3：失败现场必须带回 stdout 表格（含失败 check 名与 job 链接）——
       // 只报「Command failed」等于把现场丢了，拏搭档/拏獭都无从下手。
       const evidence = (probe.stdout ?? "").trim().slice(0, WAIT_UNTIL_OUTPUT_MAX);
@@ -1016,7 +938,7 @@ async function runUntilPolling(
  *  裸引号会致后续注释剥离失效（已知限制，lint 文件头注释自述）。 */
 const WAIT_UNTIL_FORBIDDEN = new RegExp("[|&;><`$()\\'\"\\\\]");
 
-/** 解析 until 命令为 argv（无 shell 展开的 execFileAsync 直执行，空白切分） */
+/** 解析 until 命令为 argv（由所选执行机直跑，不经 shell；空白切分）。 */
 function parseUntilArgv(until: string): string[] | null {
   const trimmed = until.trim();
   if (!trimmed) return null;
@@ -1054,14 +976,35 @@ function buildWaitEcho(reason: string | undefined, seconds: number, untilResultT
 const WAIT_DESCRIPTION = "等待的原语：凡意图是让时间流逝或等某条件就绪（超过数秒），用本工具而非 bash sleep——本工具可被用户即时打断（Steer 原轮生效），bash sleep 会阻塞会话直到命令返回. When: 等 CI 变绿、服务启动、状态就绪或退避重试时——先调 speak(body) 告诉搭档在等什么、为什么，再调用本工具；超过 600 秒的长等待可多次调用续接. Not for: 5 秒以下的短等待（直接在命令内用 sleep）. 等待即黑盒——reason 参数是你对搭档的交代. Output: 等待完成确认";
 const WAIT_PROBE_UNAVAILABLE = "条件探针仅大獭可用。请先用 bash 做一次短检查，未就绪再用纯计时 wait 续等；不要在 bash 内轮询。";
 
-function createWaitTool(otterType: ToolContext["otterType"]): AgentTool {
-  // 条件探针在中枢执行子进程；只有明确的 big 类型保留既有权限，缺省或未识别类型不可用。
-  const canProbe = otterType === "big";
-  const longWaitAdvice = canProbe ? "请拆多次 wait 或改用 create_scheduled_task 定时任务。" : "请拆成多次纯计时 wait。";
+function validateWaitInput(
+  params: Record<string, unknown>,
+  canProbe: boolean,
+): { seconds: number; reason: string | undefined; argv: string[] } | { error: ToolResponse } {
+  // schema 不展示 until 只是引导；旧调用或模型仍传入时，必须在探测之前明确拒绝。
+  if (!canProbe && params.until !== undefined) {
+    return { error: errorResponse(`[错误] ${WAIT_PROBE_UNAVAILABLE}`) };
+  }
+  const { seconds, until } = params;
+  const reason = (params.reason as string | undefined)?.trim();
+  if (!isWaitDuration(seconds)) {
+    const longWaitAdvice = canProbe ? "请拆多次 wait 或改用 create_scheduled_task 定时任务。" : "请拆成多次纯计时 wait。";
+    return { error: errorResponse(`[错误] seconds 必须是 ${WAIT_SECONDS_MIN}-${WAIT_SECONDS_MAX} 的数字。数秒内的短等待无需本工具，可在命令内直接用 sleep；>600 超过 per-event 熔断窗（10 分钟），${longWaitAdvice}`) };
+  }
+  if (!isTimerWait(until) && seconds > WAIT_SECONDS_MAX_WITH_UNTIL) {
+    return { error: errorResponse(`[错误] 带 until 时 seconds 上限 ${WAIT_SECONDS_MAX_WITH_UNTIL}（预算闭合：seconds + until 30s + 余量 ≤ 600s per-event 熔断窗）。请把等待拆短，或去掉 until 用满 600s 后另行检查。`) };
+  }
+  if (typeof until !== "string" && until !== undefined) return { error: errorResponse("[错误] until 必须是字符串。") };
+  const untilCheck = validateUntil(until);
+  return "error" in untilCheck ? untilCheck : { seconds, reason, argv: untilCheck.untilArgv };
+}
+
+/** 纯计时不涉及执行机；只有明确的 big 类型可以选机做条件探测。 */
+function createWaitTool(ctx: ToolContext, actionRunner?: ActionRunner): AgentTool {
+  const canProbe = ctx.otterType === "big";
   return {
     name: "wait",
     description: WAIT_DESCRIPTION + (canProbe
-      ? "；带 until 时在一次调用内立即探测，未就绪每 10 秒重试，直到条件为真或 seconds 总预算耗尽；gh pr checks 确认 CI 失败（真实业务应答）时提前终止（带 until 才轮询，不要写 bash 轮询）."
+      ? "；带非空 until 时必须显式提供在线 machine，在所选设备的对话工作区内立即探测，未就绪每 10 秒重试，直到条件为真或 seconds 总预算耗尽；gh pr checks 确认 CI 失败（真实业务应答）时提前终止（带 until 才轮询，不要写 bash 轮询）."
       : `. ${WAIT_PROBE_UNAVAILABLE}`),
     parameters: {
       type: "object",
@@ -1076,40 +1019,35 @@ function createWaitTool(otterType: ToolContext["otterType"]): AgentTool {
           type: "string",
           description: "可选——「为什么在等 + 为什么是这个时长」，如「等 CI 跑完，平均 3 分钟，取 2 分钟首轮轮询」。不强制，但搭档能看到这个理由：填了 = 交代，不填 = 黑盒。工具返回会回显你填的理由；缺省时附一句轻提示。",
         },
-        ...(canProbe ? { until: {
-          type: "string",
-          description: "可选——条件检查命令（单命令，禁管道/重定向/分号/引号等 shell 元字符）。等 CI / 服务 / 状态就用它：exit 0=就绪，立即探测；非零每 10 秒重试，直到通过或 seconds 总预算耗尽。等 CI 就用裸命令 gh pr checks 123（三态已内建：0=全绿、1=有失败、8=有 pending；gh ≥2.89 无需 --exit-status，勿加 --json——JSON 模式恒 exit 0 会假绿；也不可加 --watch——单次探测上限 30 秒，watch 会超时被杀）；确认 CI 失败（真实业务应答，非网络错误）时提前终止不盲等；网络错误/未就绪会继续重试。其他命令（test/grep/curl 等）exit 1 表示未就绪或未匹配，不会提前终止，继续预算内重试。超时返回最后一次退出码与 stderr，不在后台继续轮询。",
-        } } : {}),
+        ...(canProbe ? {
+          machine: {
+            type: "string",
+            description: "仅带非空 until 时必填：指定运行探针的执行机 id。用 list_execution_machines 查询在线设备；不设默认，也不自动换机。纯计时无需 machine。",
+          },
+          until: {
+            type: "string",
+            description: "可选——条件检查命令（带 until 必须传 machine；按 argv 直跑，不经 shell，禁管道/重定向/分号/引号等）。等 CI / 服务 / 状态就用它：exit 0=就绪，立即探测；非零退出每 10 秒重试，直到通过或 seconds 总预算耗尽。设备工作区不继承中枢 cwd 或认证；等 CI 时用 gh pr checks 123 --repo owner/name 明确仓库（三态已内建：0=全绿、1=有失败、8=有 pending；gh ≥2.89 无需 --exit-status，勿加 --json——JSON 模式恒 exit 0 会假绿；也不可加 --watch——单次探测上限 30 秒，watch 会超时被杀）；确认 CI 失败（真实业务应答，非网络错误）时提前终止不盲等；网络错误/未就绪会继续重试。其他命令（test/grep/curl 等）exit 1 表示未就绪或未匹配，不会提前终止，继续预算内重试。可确认的非零退出返回退出码与 stderr；若设备执行失败或没有确认回执，结束本次等待，不启动下一次探测。",
+          },
+        } : {}),
       },
       required: ["seconds"],
     },
-    execute: async (_id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
-      // schema 不展示 until 只是引导；旧调用或模型仍传入时，必须在探测之前明确拒绝。
-      if (!canProbe && params.until !== undefined) {
-        return errorResponse(`[错误] ${WAIT_PROBE_UNAVAILABLE}`);
+    execute: async (toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+      const input = validateWaitInput(params, canProbe);
+      if ("error" in input) return input.error;
+      const { seconds, reason, argv } = input;
+      if (argv.length === 0) {
+        await waitDelay(seconds * 1000, signal);
+        return buildWaitEcho(reason, seconds, "");
       }
-      const seconds = params.seconds as number;
-      const reason = (params.reason as string | undefined)?.trim();
-      const until = params.until as string | undefined;
-
-      // 1. 参数校验：seconds ∈ [5,600]；带 until 时 ≤ 560（预算闭合留裕量）
-      if (typeof seconds !== "number" || Number.isNaN(seconds) || seconds < WAIT_SECONDS_MIN || seconds > WAIT_SECONDS_MAX) {
-        return errorResponse(`[错误] seconds 必须是 ${WAIT_SECONDS_MIN}-${WAIT_SECONDS_MAX} 的数字。数秒内的短等待无需本工具，可在命令内直接用 sleep；>600 超过 per-event 熔断窗（10 分钟），${longWaitAdvice}`);
+      try {
+        const result = await runUntilPolling({ ctx, runner: actionRunner, machine: params.machine, argv, toolCallId }, seconds, signal);
+        return buildWaitEcho(reason, seconds, result);
+      } catch (error) {
+        signal?.throwIfAborted(); // 保留由 Steer 唤醒的原始原因，供 DurableWaitSteer 区分真中断
+        const message = error instanceof Error ? error.message : String(error);
+        return errorResponse(`[错误] 条件未确认：${message}`);
       }
-      if (until && seconds > WAIT_SECONDS_MAX_WITH_UNTIL) {
-        return errorResponse(`[错误] 带 until 时 seconds 上限 ${WAIT_SECONDS_MAX_WITH_UNTIL}（预算闭合：seconds + until 30s + 余量 ≤ 600s per-event 熔断窗）。请把等待拆短，或去掉 until 用满 600s 后另行检查。`);
-      }
-
-      // 2. until 前置校验（守卫主链 + 元字符/引号检查）
-      const untilCheck = validateUntil(until);
-      if ("error" in untilCheck) return untilCheck.error;
-      const untilArgv = untilCheck.untilArgv;
-
-      // 3. 带 until 时先探测，按剩余预算轮询；无 until 保持固定时长等待。
-      const untilResultText = untilArgv.length > 0
-        ? await runUntilPolling(untilArgv, seconds, signal)
-        : (await waitDelay(seconds * 1000, signal), "");
-      return buildWaitEcho(reason, seconds, untilResultText);
     },
   };
 }
@@ -2407,7 +2345,7 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
   const tools: AgentTool[] = [
     createSpeakTool(ctx, healingRepo, logger),
     createYieldTool(ctx, healingRepo, logger),
-    createWaitTool(ctx.otterType),
+    createWaitTool(ctx, actionRunner),
     createSearchMemoryTool(ctx),
     createCreateOtterTool(ctx, healingRepo),
     createDissolveOtterTool(ctx),

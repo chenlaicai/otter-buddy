@@ -1,4 +1,4 @@
-import { access, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -13,13 +13,17 @@ import { createTools } from "../../../src/interface-adapters/agent-runtime/tools
 import type { ToolContext } from "../../../src/usecases/ports/agent-tools";
 import type { Logger } from "../../../src/usecases/ports/logger";
 import { createTestExecutionMachineRegistry } from "../../helpers/execution-machine";
+import { waitConnectorFixture, WAIT_FIXTURE_MACHINE } from "../../helpers/wait-connector-fixture";
 
 const ctx = BACKGROUND_CONTEXT;
 const logger: Logger = { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } };
-const waitForRole = (otterType: "big" | "small") => ({
-  label: "wait",
-  ...createTools({ client: {} as ToolContext["client"], otterId: "test", otterType, conversationId: "test", currentMessageId: "test" }).find(tool => tool.name === "wait")!,
-});
+function waitForRole(otterType: "big" | "small", connector?: ReturnType<typeof waitConnectorFixture>) {
+  const tool = createTools({
+    client: {} as ToolContext["client"], otterId: "test", otterType, conversationId: "test", currentMessageId: "test",
+    listExecutionMachines: connector?.listExecutionMachines, checkWaitProbeCommand: () => undefined,
+  }, undefined, undefined, connector?.runner).find(t => t.name === "wait")!;
+  return { label: "wait", ...tool };
+}
 const wait = waitForRole("big");
 
 type Responses = Parameters<ReturnType<typeof fauxProvider>["setResponses"]>[0];
@@ -86,7 +90,7 @@ it.each([
 });
 
 const longWait = (id: string, until?: string) => fauxAssistantMessage(
-  fauxToolCall("wait", { seconds: 300, ...(until ? { until } : {}) }, { id }), { stopReason: "toolUse" },
+  fauxToolCall("wait", { seconds: 300, ...(until ? { until, machine: WAIT_FIXTURE_MACHINE } : {}) }, { id }), { stopReason: "toolUse" },
 );
 
 async function transcript(session: DurableSession) {
@@ -161,25 +165,23 @@ it("stops the in-flight wait probe, not a CI job, and reports the condition unco
   const dir = await mkdtemp(path.join(tmpdir(), "otter-wait-probe-"));
   const script = path.join(dir, "probe.cjs");
   const started = path.join(dir, "started");
-  const cancelled = path.join(dir, "cancelled");
-  // A real child process proves the wait's existing probe cancellation receives the composed signal.
+  // Wait for actual startup, then assert connector interruption, not just a local rejected promise.
   await writeFile(script, `
-    const { writeFileSync } = require('node:fs');
-    process.on('SIGTERM', () => { writeFileSync(${JSON.stringify(cancelled)}, ''); process.exit(1); });
-    writeFileSync(${JSON.stringify(started)}, '');
+    require('node:fs').writeFileSync('started', '');
     setInterval(() => {}, 50);
   `);
+  const connector = waitConnectorFixture(dir);
   const session = await open([
-    longWait("wait-probe", `${process.execPath} ${script}`),
+    longWait("wait-probe", "node probe.cjs"),
     fauxAssistantMessage("handled the interruption"),
-  ], [wait]);
+  ], [waitForRole("big", connector)]);
   const turn = session.prompt("start", undefined, new DurableEventStream(), ctx);
   void turn.catch(() => {});
   try {
     await vi.waitFor(() => access(started), { timeout: 2000 });
     await session.steer("PROBE-MARKER", ctx, { wakeWait: true });
     await turn;
-    await vi.waitFor(() => access(cancelled));
+    await vi.waitFor(() => expect(connector.outcomes).toMatchObject([{ status: "interrupted", errorCode: "aborted" }]));
     const entries = await transcript(session);
     expect(entries).toContain('"text":"因插话提前结束等待，还没确认检查结果。"');
     expect(entries).not.toContain("until 条件通过");
@@ -187,6 +189,8 @@ it("stops the in-flight wait probe, not a CI job, and reports the condition unco
   } finally {
     await session.close(ctx);
     await turn.catch(() => {});
+    await connector.shutdown();
+    await rm(dir, { force: true, recursive: true });
   }
 });
 
@@ -246,8 +250,11 @@ it("does not cancel other tools and rejects wait wake intent if SDK admission re
 });
 
 it("ends a condition wait when Steer arrives between probes", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "otter-wait-gap-"));
+  const connector = waitConnectorFixture(dir);
+  await writeFile(path.join(dir, "pending.cjs"), "process.exitCode = 1;");
   const schedule = vi.spyOn(globalThis, "setTimeout");
-  const session = await open([longWait("poll-gap", "/usr/bin/false"), fauxAssistantMessage("polling interrupted")], [wait]);
+  const session = await open([longWait("poll-gap", "node pending.cjs"), fauxAssistantMessage("polling interrupted")], [waitForRole("big", connector)]);
   const turn = session.prompt("start", undefined, new DurableEventStream(), ctx);
   void turn.catch(() => {});
   try {
@@ -262,6 +269,8 @@ it("ends a condition wait when Steer arrives between probes", async () => {
     schedule.mockRestore();
     await session.close(ctx);
     await turn.catch(() => {});
+    await connector.shutdown();
+    await rm(dir, { force: true, recursive: true });
   }
 });
 
@@ -269,6 +278,8 @@ it("lets the SDK place two queued user Steers once each; a clean next invoke com
   const generating = deferred<void>();
   const allowWait = deferred<void>();
   const modelRequests: string[] = [];
+  const dir = await mkdtemp(path.join(tmpdir(), "otter-wait-next-"));
+  const connector = waitConnectorFixture(dir);
   const session = await open([
     async () => {
       generating.resolve();
@@ -283,9 +294,9 @@ it("lets the SDK place two queued user Steers once each; a clean next invoke com
       modelRequests.push(JSON.stringify(messages));
       return fauxAssistantMessage("both Steers seen");
     },
-    longWait("naturally-ready", "/usr/bin/true"),
+    longWait("naturally-ready", "node --version"),
     fauxAssistantMessage("condition ready in next invoke"),
-  ], [wait]);
+  ], [waitForRole("big", connector)]);
   const turn = session.prompt("start", undefined, new DurableEventStream(), ctx);
   void turn.catch(() => {});
   try {
@@ -305,6 +316,8 @@ it("lets the SDK place two queued user Steers once each; a clean next invoke com
     allowWait.resolve();
     await session.close(ctx);
     await turn.catch(() => {});
+    await connector.shutdown();
+    await rm(dir, { force: true, recursive: true });
   }
 });
 

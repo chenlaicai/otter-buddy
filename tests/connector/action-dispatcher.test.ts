@@ -241,6 +241,23 @@ describe("ConnectorActionDispatcher — shell.exec（协议 v2）", () => {
     expect(sent[0]).toMatchObject({ status: "succeeded", result: { exitCode: 7 } });
   });
 
+  it("台账预读尚未完成时的取消不能丢失，shell 执行器不会开始", async () => {
+    const { shell, calls } = fakeShell(async () => ({ status: "succeeded", result: { exitCode: 0 } }));
+    const { dispatcher, deps, sent } = makeDeps({ shell });
+    let release!: () => void;
+    deps.ledger.getByActionId = () => new Promise(resolve => { release = () => resolve(null); });
+
+    const pending = dispatcher.handleActionRequest(requestFrame("sh-early", "shell.exec", { conversationId: "c1", command: ["node", "--version"] }));
+    dispatcher.handleActionCancel({ actionId: "sh-early" });
+    expect(sent).toEqual([]);
+    release();
+    await pending;
+
+    expect(calls).toEqual([]);
+    expect(sent).toMatchObject([{ actionId: "sh-early", status: "interrupted", errorCode: "aborted" }]);
+    expect(dispatcher.inflightCount).toBe(0);
+  });
+
   it("action.cancel → 委托 shell.cancel；不直接宣称成功（终态只信 action.result）", () => {
     const { shell, cancelled } = fakeShell(async () => ({ status: "succeeded", result: { exitCode: 0 } }));
     const { dispatcher, sent } = makeDeps({ shell });

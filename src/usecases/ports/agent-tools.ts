@@ -205,6 +205,8 @@ export interface ToolContext {
   /** 执行机资源池快照（list_execution_machines 感知工具依赖；装配层注入，
    *  与 /api/execution-machines 同源同投影。缺省 = 工具不注册）。 */
   listExecutionMachines?: () => Promise<ExecutionMachinePoolSnapshot>;
+  /** 条件探针复用宿主的 Bash 安全门。返回拒绝理由；缺省禁止条件探针。 */
+  checkWaitProbeCommand?: (command: string) => string | undefined;
   /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;

@@ -2,6 +2,7 @@
  * 熔断器相关的辅助函数
  */
 
+import { isTimerWait, isWaitDuration } from "@entities/execution/wait-budget";
 import { ToolCallCircuitBreaker, buildToolSignature } from "./tool-call-circuit-breaker";
 import type { CircuitBreakerConfig } from "./tool-call-circuit-breaker";
 import type { Logger } from "@usecases/ports/logger";
@@ -205,7 +206,18 @@ function steerGuardHint(
 const TOOL_COMPLETION_GRACE_MS = 30_000;
 const MAX_BASH_EVENT_TIMEOUT_MS = 3_600_000 + TOOL_COMPLETION_GRACE_MS;
 
+function getTimerWaitEventTimeoutMs(args: unknown, maxPerEventMs: number): number {
+  const { seconds, until, reason } = (args ?? {}) as { seconds?: unknown; until?: unknown; reason?: unknown };
+  // Stored tool-call events carry the original input; the SDK coerces numeric strings before execute.
+  const secondsAtExecution = typeof seconds === "string" ? Number(seconds) : seconds;
+  if (!isTimerWait(until) || !isWaitDuration(secondsAtExecution) || (reason !== undefined && typeof reason !== "string")) return maxPerEventMs;
+  const durationMs = secondsAtExecution * 1000;
+  // Only make room for completion; never turn a tighter configured cap into approval of a longer wait.
+  return durationMs <= maxPerEventMs ? Math.max(maxPerEventMs, durationMs + TOOL_COMPLETION_GRACE_MS) : maxPerEventMs;
+}
+
 function getEventTimeoutMs(toolName: string, args: unknown, maxPerEventMs: number): number {
+  if (toolName === "wait") return getTimerWaitEventTimeoutMs(args, maxPerEventMs);
   if (toolName !== "bash") return maxPerEventMs;
   const rawTimeout = (args as { timeout?: unknown } | null)?.timeout;
   const timeoutSeconds = typeof rawTimeout === "string" ? Number(rawTimeout) : rawTimeout;

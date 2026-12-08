@@ -4,20 +4,21 @@
  * 验证方案「L2：wait 工具」execute 实现：
  * - seconds ∈ [5,600]（<5 / >600 拒绝）
  * - 带 until 时 seconds ≤ 560（预算裕量；561 拒绝）
- * - until 过 checkBashCommandSafety 主链（命中即拒绝并透传拦截文案，）
+ * - until 显式选择执行机、复用 Bash 守卫，connector 接受 argv 及取消信号
  * - until 禁元字符/单双引号（③）
  * - until 立即探测，非零在 seconds 总预算内每 10s 重试；
  *   成功/超时返回真实探测次数，abort 清理计时器；安全校验在首次执行前完成
  * - 回显 reason / 缺省附轻提示
  * - 注册进全獭工具集
  *
- * execFile mock（同 merge-pr-tool.test.ts 模式）：until 的 execFileAsync 经 vi.mock 替换。
+ * connector 的动作/输出用 fake 驱动；中枢 execFile 是不能命中的探针。
  * sleep 用 fake timers 推进（wait 工具内 setTimeout）。
  */
-import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from "vitest";
-import fs from "node:fs";
-import path from "node:path";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ToolContext } from "@usecases/ports/agent-tools";
+import type { ActionRunOptions, ActionRunner } from "@usecases/ports/execution-machine";
+import type { ShellExecActionResult } from "@entities/execution/connector-protocol";
+import { otterInvokeStorage } from "@entities/execution/otter-invoke-context";
 
 const execFileMock = vi.fn();
 vi.mock("node:child_process", () => ({
@@ -26,20 +27,35 @@ vi.mock("node:child_process", () => ({
 
 import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
 
-function makeCtx(otterType: ToolContext["otterType"]): ToolContext {
+const MACHINE = "demo-probe-node";
+const OFFLINE = "demo-offline-node";
+type ProbeCall = [action: { type: "shell.exec"; input: { command: string[] } }, machine: string, options: ActionRunOptions];
+const probe = vi.fn<(...call: ProbeCall) => Promise<ShellExecActionResult>>();
+const runner = { run: probe } as unknown as ActionRunner;
+
+function makeCtx(overrides: Partial<ToolContext> = {}): ToolContext {
   return {
-    client: {},
-    otterId: "otter-1",
-    otterType,
-    conversationId: "conv-1",
-    currentMessageId: "msg-1",
-  } as unknown as ToolContext;
+    client: {} as ToolContext["client"],
+    otterId: "otter-1", otterType: "big", conversationId: "conv-1", currentMessageId: "msg-1",
+    listExecutionMachines: async () => ({ machines: [
+      { id: MACHINE, name: "online fixture", online: true, lastSeenAt: null },
+      { id: OFFLINE, name: "offline fixture", online: false, lastSeenAt: null },
+    ] }),
+    checkWaitProbeCommand: () => undefined,
+    ...overrides,
+  };
 }
 
-function findWait(ctx = makeCtx("big")) {
-  const tool = createTools(ctx).find((t) => t.name === "wait");
-  expect(tool, "wait 应注册进全獭工具集").toBeDefined();
+function findWait(overrides?: Partial<ToolContext>) {
+  const tool = createTools(makeCtx(overrides), undefined, undefined, runner).find((t) => t.name === "wait");
+  expect(tool, "wait 应注册进工具集").toBeDefined();
   return tool!;
+}
+
+function completeProbe(options: ActionRunOptions, exitCode: number, stdout = "", stderr = "") {
+  if (stdout) options.onOutput?.(stdout, { stream: "stdout" });
+  if (stderr) options.onOutput?.(stderr, { stream: "stderr" });
+  return { exitCode };
 }
 
 it("工具描述引导等 CI / 服务 / 状态使用 until，并明确一次调用内轮询", () => {
@@ -51,14 +67,17 @@ it("工具描述引导等 CI / 服务 / 状态使用 until，并明确一次调�
   expect(tool.description).toContain("每 10 秒重试");
   expect(tool.parameters).toMatchObject({
     properties: {
+      machine: { description: expect.stringContaining("仅带非空 until 时必填") },
       until: { description: expect.stringContaining("等 CI / 服务 / 状态就用它") },
     },
   });
   // 描述不再引导 --json（JSON 模式恒 exit 0 会假绿），
-  // 改教 gh pr checks 裸命令三态语义与 --watch 禁用。
+  // 设备工作区必须写明仓库，同时保留三态语义并禁用 --watch。
   const untilDesc = (tool.parameters as { properties: { until: { description: string } } }).properties.until.description;
   // 旧描述「带过滤需求请让命令自身支持（如 gh pr checks --json）」是假绿陷阱，必须已删
   expect(untilDesc).not.toContain("带过滤需求请让命令自身支持");
+  expect(untilDesc).toContain("machine");
+  expect(untilDesc).toContain("--repo owner/name");
   expect(untilDesc).toContain("0=全绿、1=有失败、8=有 pending");
   expect(untilDesc).toContain("勿加 --json");
   expect(untilDesc).toContain("不可加 --watch");
@@ -74,43 +93,66 @@ async function runWait(tool: ReturnType<typeof findWait>, params: Record<string,
   return execPromise;
 }
 
-type ProbeCallback = (e: Error | null, r?: { stdout: string; stderr: string }) => void;
-
-/** 用例共享 mock：构造「以 exitCode 退出失败」的探活错误。 */
-function failWithCode(code: number, stderr: string) {
-  const err = new Error(stderr) as Error & { code: number; stderr: string };
-  err.code = code;
-  err.stderr = stderr;
-  return err;
-}
-
-/** 用例共享 mock：每次探测按序列推进——前 failTimes 次退出 failCode，之后成功返回 successStdout。 */
 function mockProbeSequence(failCode: number, failStderr: string, successStdout: string, failTimes: number) {
   let attempts = 0;
-  execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
+  probe.mockImplementation(async (_action, _machine, opts) => {
     attempts += 1;
-    if (attempts <= failTimes) cb(failWithCode(failCode, failStderr), { stdout: "", stderr: failStderr });
-    else cb(null, { stdout: successStdout, stderr: "" });
+    return attempts <= failTimes
+      ? completeProbe(opts, failCode, "", failStderr)
+      : completeProbe(opts, 0, successStdout);
   });
 }
 
-/** 用例共享 mock：每次探测都返回同一 failCode。 */
 function mockProbeAlwaysFail(code: number, stderr: string) {
-  execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
-    cb(failWithCode(code, stderr), { stdout: "", stderr });
-  });
+  probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, code, "", stderr));
 }
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  execFileMock.mockReset();
+  probe.mockReset();
+});
+
+afterEach(() => {
+  expect(execFileMock.mock.calls).toEqual([]);
+  vi.useRealTimers();
+});
+
+describe("wait 角色边界", () => {
+  it("small 型只看到计时参数和逐次检查提示，不被引导使用 until", () => {
+    const tool = findWait({ otterType: "small" });
+    expect(tool.description).toContain("用 bash 做一次短检查");
+    expect(tool.description).not.toMatch(/\b(?:machine|until)\b/);
+    expect(tool.parameters).not.toHaveProperty("properties.until");
+    expect(tool.parameters).not.toHaveProperty("properties.machine");
+    expect(tool.parameters).toHaveProperty("properties.seconds");
+  });
+
+  it.each(["small", undefined] as const)("非 big 类型（%s）即使给了有效机器，传 until 也明确拒止，不下发探针", async (otterType) => {
+    const tool = findWait({ otterType });
+    // 安全失败用例：即便角色校验丢失，也只会命中受控 mock。
+    mockProbeSequence(1, "pending", "ready", 0);
+    const result = await tool.execute("t1", { seconds: 5, until: "test -d .", machine: MACHINE });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("条件探针仅大獭可用");
+    expect(result.content[0].text).toContain("纯计时 wait");
+    expect(probe).not.toHaveBeenCalled();
+    expect(execFileMock).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("small 型纯计时保留等待和 reason 回显，不启动子进程", async () => {
+    const tool = findWait({ otterType: "small" });
+    const result = await runWait(tool, { seconds: 5, reason: "等服务启动" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain("等待原因：等服务启动");
+    expect(result.content[0].text).toContain("已等待 5 秒");
+    expect(probe).not.toHaveBeenCalled();
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+});
 
 describe("F20260928slan wait 工具", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    execFileMock.mockReset();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
   it("seconds=5 边界正常返回 + 回显 reason", async () => {
     const tool = findWait();
     const result = await runWait(tool, { seconds: 5, reason: "等 CI 跑完" });
@@ -133,75 +175,39 @@ describe("F20260928slan wait 工具", () => {
     expect(result.isError).toBe(true);
   });
 
-  it("small 型只看到计时参数和逐次检查提示，不被引导使用 until", () => {
-    const tool = findWait(makeCtx("small"));
-    expect(tool.description).toContain("用 bash 做一次短检查");
-    expect(tool.description).not.toContain("带 until 时");
-    expect(tool.parameters).not.toHaveProperty("properties.until");
-    expect(tool.parameters).toHaveProperty("properties.seconds");
-  });
-
-  it.each(["small", undefined])("非 big 类型（%s）显式传 until 会立即报错，不启动子进程", async (otterType) => {
-    const tool = findWait(makeCtx(otterType));
-    // 安全失败用例：即便角色校验丢失，也只会命中受控 mock。
-    mockProbeSequence(1, "pending", "ready", 0);
-    const result = await tool.execute("t1", { seconds: 5, until: "test -d ." });
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("条件探针仅大獭可用");
-    expect(result.content[0].text).toContain("纯计时 wait");
-    expect(execFileMock).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("small 型纯计时保留等待和 reason 回显，不启动子进程", async () => {
-    const tool = findWait(makeCtx("small"));
-    const result = await runWait(tool, { seconds: 5, reason: "等服务启动" });
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain("等待原因：等服务启动");
-    expect(result.content[0].text).toContain("已等待 5 秒");
-    expect(execFileMock).not.toHaveBeenCalled();
-  });
-
   it("带 until 时 seconds=561 拒绝（D6 预算裕量：>560）", async () => {
     const tool = findWait();
-    const result = await tool.execute("t1", { seconds: 561, until: "gh pr checks" });
+    const result = await tool.execute("t1", { seconds: 561, machine: MACHINE, until: "gh pr checks" });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("560");
   });
 
   it("带 until 时 seconds=560 边界放行", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      cb(null, { stdout: "pass\n", stderr: "" });
-    });
-    const result = await tool.execute("t1", { seconds: 560, until: "gh pr checks" });
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "pass\n"));
+    const result = await tool.execute("t1", { seconds: 560, machine: MACHINE, until: "gh pr checks" });
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toContain("苏醒检查");
   });
 
   it("until 含管道 `|` 拒绝（禁 shell 元字符）", async () => {
     const tool = findWait();
-    const result = await tool.execute("t1", { seconds: 10, until: "gh pr checks | grep pending" });
+    const result = await tool.execute("t1", { seconds: 10, machine: MACHINE, until: "gh pr checks | grep pending" });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("管道");
   });
 
   it("until 含单引号拒绝（D4③ 引号显式拒绝）", async () => {
     const tool = findWait();
-    const result = await tool.execute("t1", { seconds: 10, until: "sh -c 'echo hi'" });
+    const result = await tool.execute("t1", { seconds: 10, machine: MACHINE, until: "sh -c 'echo hi'" });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("引号");
   });
 
   it("until 持续非零（非 1，如命令行用法错 exit 2）时在 seconds 预算内重试，超时返回最后一次错误且不留计时器", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      const err = new Error("command failed") as Error & { code: number; stderr: string };
-      err.code = 2;
-      err.stderr = "some stderr detail";
-      cb(err, { stdout: "", stderr: "some stderr detail" });
-    });
-    const execPromise = tool.execute("t1", { seconds: 15, until: "gh pr checks" });
+    mockProbeAlwaysFail(2, "some stderr detail");
+    const execPromise = tool.execute("t1", { seconds: 15, machine: MACHINE, until: "gh pr checks" });
     await vi.advanceTimersByTimeAsync(15_000);
     const result = await execPromise;
     expect(result.isError).toBeUndefined();
@@ -223,12 +229,72 @@ describe("F20260928slan wait 工具", () => {
     expect(text).toContain("已等待 5 秒");
   });
 
+  it.each([
+    [undefined, "缺少必选参数 machine"], ["unknown", "不在机器池"], [OFFLINE, "当前离线"],
+  ])("不允许无效机器 %s，无回落", async (machine, reason) => {
+    const result = await findWait().execute("t1", { seconds: 5, until: "node --version", machine });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(reason);
+    expect(probe.mock.calls).toEqual([]);
+  });
+
+  it("恢复链只能在原机器执行条件探针", async () => {
+    const result = await otterInvokeStorage.run({
+      otterId: "otter-1", otterPromptConfig: undefined, identityPrefix: "", requiredExecutionMachineIds: [OFFLINE],
+    }, () => findWait().execute("t1", { seconds: 5, until: "node --version", machine: MACHINE }));
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("只允许原执行机");
+    expect(probe.mock.calls).toEqual([]);
+  });
+
+  it.each([undefined, () => "guard fixture denial"])("缺安全门或被拒止都不会下发动作", async checkWaitProbeCommand => {
+    const result = await findWait({ checkWaitProbeCommand }).execute("t1", { seconds: 5, machine: MACHINE, until: "node --version" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(checkWaitProbeCommand ? "guard fixture denial" : "未装配");
+    expect(probe.mock.calls).toEqual([]);
+  });
+
+  it("机器快照还未返回时被取消，不会迟发探针", async () => {
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    const provider = makeCtx().listExecutionMachines!;
+    const tool = findWait({ listExecutionMachines: async () => { await pause; return provider(); } });
+    const controller = new AbortController();
+    const result = tool.execute("t1", { seconds: 5, machine: MACHINE, until: "node --version" }, controller.signal);
+    const rejected = expect(result).rejects.toMatchObject({ name: "AbortError" });
+    controller.abort();
+    await rejected;
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe.mock.calls).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("连接端未确认结果时停止本次条件等待，不重试未结算动作", async () => {
+    probe.mockRejectedValue(new Error("test connector unavailable"));
+    const result = await findWait().execute("t1", { seconds: 30, machine: MACHINE, until: "node --version" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("条件未确认");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("输出过大立即取消动作，不把截断片段分类为成功", async () => {
+    let abortedBeforeResult = false;
+    probe.mockImplementation(async (_action, _machine, opts) => {
+      const result = completeProbe(opts, 0, "x".repeat(1024 * 1024 + 1));
+      abortedBeforeResult = opts.abortSignal?.aborted === true;
+      return result;
+    });
+    const result = await findWait().execute("t1", { seconds: 30, machine: MACHINE, until: "node --version" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("1 MiB");
+    expect(abortedBeforeResult).toBe(true);
+  });
+
   it("until 命令执行成功把输出返回（苏醒检查「好了」路径）", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      cb(null, { stdout: "CI pass\n", stderr: "" });
-    });
-    const result = await tool.execute("t1", { seconds: 5, until: "gh pr checks", reason: "等 CI" });
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "CI pass\n"));
+    const result = await tool.execute("t1", { seconds: 5, machine: MACHINE, until: "gh pr checks", reason: "等 CI" });
     const text = result.content[0].text;
     expect(text).toContain("苏醒检查");
     expect(text).toContain("CI pass");
@@ -237,10 +303,8 @@ describe("F20260928slan wait 工具", () => {
 
   it("成功输出返回上下文仍截断为 2048 字符", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      cb(null, { stdout: "x".repeat(5000), stderr: "" });
-    });
-    const result = await tool.execute("t1", { seconds: 5, until: "gh pr checks" });
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "x".repeat(5000)));
+    const result = await tool.execute("t1", { seconds: 5, machine: MACHINE, until: "gh pr checks" });
     const text = result.content[0].text;
     expect(text).toContain("x".repeat(2048));
     expect(text).not.toContain("x".repeat(2049));
@@ -249,14 +313,9 @@ describe("F20260928slan wait 工具", () => {
 
   it("轮询间隔内 abort 会停止等待且不发起下一次探测", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: (e: Error | null) => void) => {
-      const err = new Error("pending") as Error & { code: number };
-      // 8=pending：非终态失败才进入轮询间隔（exit 1 会立即终止，走不到 abort 窗口）
-      err.code = 8;
-      cb(err);
-    });
+    mockProbeAlwaysFail(8, "pending");
     const controller = new AbortController();
-    const execPromise = tool.execute("t1", { seconds: 30, until: "gh pr checks 1604" }, controller.signal);
+    const execPromise = tool.execute("t1", { seconds: 30, machine: MACHINE, until: "gh pr checks 1604" }, controller.signal);
     await vi.advanceTimersByTimeAsync(0);
     controller.abort();
     await expect(execPromise).rejects.toMatchObject({ name: "AbortError" });
@@ -266,60 +325,47 @@ describe("F20260928slan wait 工具", () => {
   it("探测子进程执行中 abort 会透传 signal 并中断 wait", async () => {
     const tool = findWait();
     let childSignal: AbortSignal | undefined;
-    execFileMock.mockImplementation((_cmd: string, _args: string[], opts: { signal?: AbortSignal }) => {
-      childSignal = opts.signal;
-      // 不回调：模拟阻塞中的子进程，只有 abort 能结束等待。
+    probe.mockImplementation((_action, _machine, opts) => {
+      childSignal = opts.abortSignal;
+      // 模拟连接掉线前还没有结算回执；用户无需等回执即可结束等待。
+      return new Promise(() => {});
     });
     const controller = new AbortController();
-    const execPromise = tool.execute("t1", { seconds: 30, until: "gh pr checks 1604" }, controller.signal);
+    const execPromise = tool.execute("t1", { seconds: 30, machine: MACHINE, until: "gh pr checks 1604" }, controller.signal);
     await vi.advanceTimersByTimeAsync(0);
-    expect(childSignal).toBe(controller.signal);
+    expect(childSignal?.aborted).toBe(false);
     controller.abort();
+    expect(childSignal?.aborted).toBe(true);
     await expect(execPromise).rejects.toMatchObject({ name: "AbortError" });
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it("命令替换在首次执行前拒绝，不进入轮询", async () => {
     const tool = findWait();
-    let executed = false;
-    execFileMock.mockImplementation(() => { executed = true; });
-    const result = await tool.execute("t1", { seconds: 30, until: "gh pr checks $(id)" });
+    probe.mockResolvedValue({ exitCode: 0 });
+    const result = await tool.execute("t1", { seconds: 30, machine: MACHINE, until: "gh pr checks $(id)" });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("变量替换");
-    expect(executed).toBe(false);
+    expect(probe.mock.calls).toEqual([]);
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  // ─── 发现 1 锁定：until 载荷杀主形态必拦（真 mainPid 链路，非 null 旁路） ───
-  // 原缺陷：validateUntil 传 mainPid=null → kill 族整体旁路（8/30 事故同款威胁
-  // 经 wait 工具新通道重开）。修复后透传 readMainProcessPid——本机 PID 文件存在时
-  // 走完整主链。用杀主三形态（pkill 特征名/killall node/间接 $(cat pid) 文件）断言拦截。
-  // 硬化后：kill 族词样在守卫主链之前就被 until 通道一律拒（零合法形态，fail-closed）。
-  describe("r1-发现1: until 苏醒检查命令安全（真 mainPid 链路）", () => {
-    // 测试环境无主仓 PID 文件（cwd=worktree 根）——写临时文件使 readMainProcessPid
-    // 命中真值链路（生产环境 cwd=主服务目录，PID 文件原生存在，无需此 setup）
-    const pidFile = path.join(process.cwd(), ".otter-buddy.pid");
-    beforeAll(() => {
-      fs.writeFileSync(pidFile, "42877");
-    });
-    afterAll(() => {
-      fs.rmSync(pidFile, { force: true });
-    });
+  describe("沿用 until 既有进程终止类输入拒止", () => {
     it("until 含 pkill 特征名 → 拦（不再走 null 旁路）", async () => {
       const tool = findWait();
-      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", until: "p" + ["k","i","l","l"].join("") + " -f otter-buddy" });
+      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", machine: MACHINE, until: "p" + ["k","i","l","l"].join("") + " -f otter-buddy" });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("不支持进程终止类命令");
     });
     it("until 含 killall node → 拦", async () => {
       const tool = findWait();
-      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", until: "killa" + "ll node" });
+      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", machine: MACHINE, until: "killa" + "ll node" });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("不支持进程终止类命令");
     });
     it("until 含间接 kill（$(cat pid 文件)）→ 拦", async () => {
       const tool = findWait();
-      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", until: "k" + "ill $(cat .otter-buddy.pid)" });
+      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", machine: MACHINE, until: "k" + "ill $(cat .otter-buddy.pid)" });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("不支持进程终止类命令");
     });
@@ -327,7 +373,7 @@ describe("F20260928slan wait 工具", () => {
       const tool = findWait();
       // pid 文件存在且真链路下，kill 12345 与 mainPid(42877) 无关——主链本会放行；
       // fail-closed 一律拒（until 零合法 kill 形态）
-      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", until: "k" + "ill 12345" });
+      const result = await tool.execute("t1", { seconds: 5, reason: "等 CI", machine: MACHINE, until: "k" + "ill 12345" });
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain("不支持进程终止类命令");
     });
@@ -338,9 +384,11 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   beforeEach(() => {
     vi.useFakeTimers();
     execFileMock.mockReset();
+    probe.mockReset();
   });
 
   afterEach(() => {
+    expect(execFileMock.mock.calls).toEqual([]);
     vi.useRealTimers();
   });
 
@@ -348,20 +396,12 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   // Review-1640 反例实证：exit 1 同时覆盖业务失败、test -f/grep 未就绪、gh transport 错误、
   // NONE、GraphQL 错误——退出码不可分类。改为：gh + exit 1 + stderr 空 + stdout 含 bucket
   // 行 = 真实业务应答 → 终态失败；其余（含所有非 gh 命令）保留预算内重试。
-  function ghFailProbe(): Error & { code: number; stdout: string; stderr: string } {
-    const err = new Error("gh pr checks failed") as Error & { code: number; stdout: string; stderr: string };
-    err.code = 1;
-    err.stdout = "check\tfail\t9s\thttps://example.invalid/job/1";
-    err.stderr = "";
-    return err;
-  }
+  const failedCheck = "check\tfail\t9s\thttps://example.invalid/job/1";
 
   it("gh pr checks 真实业务失败（stdout 表格 + stderr 空）立即终止轮询，不盲等满预算", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
-      cb(ghFailProbe(), { stdout: ghFailProbe().stdout, stderr: "" });
-    });
-    const execPromise = tool.execute("t1", { seconds: 300, until: "gh pr checks 1604", reason: "等 CI 变绿" });
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 1, failedCheck));
+    const execPromise = tool.execute("t1", { seconds: 300, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);
     const result = await execPromise;
@@ -380,14 +420,9 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
 
   it("v3：check 名含空格（Build Web Frontend<TAB>fail）仍正确 fail-fast——TAB 分列不受名字空格干扰", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
-      const err = new Error("gh pr checks failed") as Error & { code: number; stdout: string; stderr: string };
-      err.code = 1;
-      err.stdout = "Build Web Frontend\tfail\t5m\thttps://example.invalid/job/9";
-      err.stderr = "";
-      cb(err, { stdout: err.stdout, stderr: "" });
-    });
-    const execPromise = tool.execute("t1", { seconds: 300, until: "gh pr checks 1604", reason: "等 CI 变绿" });
+    probe.mockImplementation(async (_action, _machine, opts) =>
+      completeProbe(opts, 1, "Build Web Frontend\tfail\t5m\thttps://example.invalid/job/9"));
+    const execPromise = tool.execute("t1", { seconds: 300, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(10_000);
     const result = await execPromise;
@@ -401,14 +436,8 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   it("v3：非 pr checks 子命令（gh pr view 123）exit 1 + stderr 空不判终态，预算内重试", async () => {
     const tool = findWait();
     // stdout 构造出 TSV fail 行也会因 argv 不是 pr checks 而不触发 fail-fast
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
-      const err = new Error("view failed") as Error & { code: number; stdout: string; stderr: string };
-      err.code = 1;
-      err.stdout = "check\tfail\t9s\thttps://example.invalid/job/1";
-      err.stderr = "";
-      cb(err, { stdout: err.stdout, stderr: "" });
-    });
-    const execPromise = tool.execute("t1", { seconds: 25, until: "gh pr view 123", reason: "等 view 就绪" });
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 1, failedCheck));
+    const execPromise = tool.execute("t1", { seconds: 25, machine: MACHINE, until: "gh pr view 123", reason: "等 view 就绪" });
     await vi.advanceTimersByTimeAsync(25_000);
     const result = await execPromise;
     expect(result.content[0].text).toContain("until 条件未通过（共 3 次探测");
@@ -418,19 +447,13 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   it("gh pr checks transport 错误（stderr 非空）不判终态，预算内重试后可成功", async () => {
     const tool = findWait();
     let calls = 0;
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
+    probe.mockImplementation(async (_action, _machine, opts) => {
       calls += 1;
-      if (calls < 3) {
-        const err = new Error("proxyconnect") as Error & { code: number; stdout: string; stderr: string };
-        err.code = 1;
-        err.stdout = "";
-        err.stderr = 'Post "https://api.github.com/graphql": proxyconnect tcp: connection refused';
-        cb(err, { stdout: "", stderr: err.stderr });
-      } else {
-        cb(null, { stdout: "check\tpass\t1m\thttps://example.invalid/job/2", stderr: "" });
-      }
+      return calls < 3
+        ? completeProbe(opts, 1, "", "probe fixture: network connection refused")
+        : completeProbe(opts, 0, "check\tpass\t1m\thttps://example.invalid/job/2");
     });
-    const execPromise = tool.execute("t1", { seconds: 300, until: "gh pr checks 1604", reason: "等 CI 变绿" });
+    const execPromise = tool.execute("t1", { seconds: 300, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await vi.advanceTimersByTimeAsync(20_000);
     const result = await execPromise;
     // transport 错误重试后成功——不提前终止
@@ -440,14 +463,8 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
 
   it("gh pr checks NONE（stdout 无 bucket 行）不判终态，重试到预算耗尽", async () => {
     const tool = findWait();
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
-      const err = new Error("no checks") as Error & { code: number; stdout: string; stderr: string };
-      err.code = 1;
-      err.stdout = "no checks reported on 'main'";
-      err.stderr = "";
-      cb(err, { stdout: "no checks reported on 'main'", stderr: "" });
-    });
-    const execPromise = tool.execute("t1", { seconds: 25, until: "gh pr checks 1604", reason: "等 CI 注册" });
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 1, "no checks reported on 'main'"));
+    const execPromise = tool.execute("t1", { seconds: 25, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 注册" });
     await vi.advanceTimersByTimeAsync(25_000);
     const result = await execPromise;
     // NONE 形态：stdout 无 bucket 行 → 不判终态，重试到预算耗尽后返回超时报文
@@ -458,7 +475,7 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   it("Review-1640 反例：文件探活 exit 1（未就绪可恢复）不判终态，第 3 次探测成功", async () => {
     const tool = findWait();
     mockProbeSequence(1, "", "file ready", 2);
-    const execPromise = tool.execute("t1", { seconds: 60, until: "test -f /tmp/ready-flag", reason: "等文件出现" });
+    const execPromise = tool.execute("t1", { seconds: 60, machine: MACHINE, until: "test -f /tmp/ready-flag", reason: "等文件出现" });
     await vi.advanceTimersByTimeAsync(20_000);
     const result = await execPromise;
     expect(result.content[0].text).toContain("until 条件通过");
@@ -469,7 +486,7 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   it("非 gh 命令持续 exit 1 到预算耗尽返回超时报文（不提前终止）", async () => {
     const tool = findWait();
     mockProbeAlwaysFail(1, "not found");
-    const execPromise = tool.execute("t1", { seconds: 25, until: "test -f /tmp/never" });
+    const execPromise = tool.execute("t1", { seconds: 25, machine: MACHINE, until: "test -f /tmp/never" });
     await vi.advanceTimersByTimeAsync(25_000);
     const result = await execPromise;
     expect(result.content[0].text).toContain("until 条件未通过（共 3 次探测");
@@ -480,25 +497,28 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
     const tool = findWait();
     // gh pr checks 裸命令三态约定：8 = checks pending（gh ≥2.89 实测语义）
     mockProbeSequence(8, "pending", "CI green", 2);
-    const execPromise = tool.execute("t1", { seconds: 30, until: "gh pr checks 1604", reason: "等 CI 变绿" });
+    const execPromise = tool.execute("t1", { seconds: 30, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await vi.advanceTimersByTimeAsync(20_000);
     const result = await execPromise;
     expect(result.content[0].text).toContain("第 3 次探测，已等待 20 秒");
     expect(result.content[0].text).toContain("CI green");
-    expect(execFileMock.mock.calls[0][0]).toBe("gh");
-    expect(execFileMock.mock.calls[0][1]).toEqual(["pr", "checks", "1604"]);
+    const [action, machine] = probe.mock.calls[0]!;
+    expect(machine).toBe(MACHINE);
+    expect(action).toMatchObject({
+      type: "shell.exec", input: { command: ["gh", "pr", "checks", "1604"], conversationId: "conv-1", toolCallId: "t1" },
+    });
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it("pending（exit 8）重试后转为真实业务失败时，立即终止并报告最后一次探测", async () => {
     const tool = findWait();
     let first = true;
-    execFileMock.mockImplementation((_cmd: string, _args: string[], _opts: unknown, cb: ProbeCallback) => {
-      const fail = ghFailProbe();
-      cb(first ? failWithCode(8, "pending") : fail, first ? { stdout: "", stderr: "" } : { stdout: fail.stdout, stderr: "" });
+    probe.mockImplementation(async (_action, _machine, opts) => {
+      const reply = first ? completeProbe(opts, 8, "", "pending") : completeProbe(opts, 1, failedCheck);
       first = false;
+      return reply;
     });
-    const execPromise = tool.execute("t1", { seconds: 300, until: "gh pr checks 1604" });
+    const execPromise = tool.execute("t1", { seconds: 300, machine: MACHINE, until: "gh pr checks 1604" });
     // 第一次探测（pending）后进入 10s 间隔；推进 10s 触发第二次探测（业务失败）即终止
     await vi.advanceTimersByTimeAsync(10_000);
     const result = await execPromise;

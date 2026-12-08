@@ -133,6 +133,11 @@ export class RemoteExecutionMachine implements ExecutionMachine {
     const session = await this.requireOnlineSession(action, options?.abortSignal);
     const actionId = options?.actionId ?? `${String(this.deps.hubBootEpoch)}-${randomUUID()}`;
     await this.recordAction(action, actionId, session.id);
+    if (options?.abortSignal?.aborted) {
+      const reason = "remote action aborted before dispatch";
+      await this.deps.remoteActions.settleRequest(actionId, "interrupted", this.isoNow(), undefined, reason);
+      throw new RemoteActionError(reason, "aborted");
+    }
     return this.dispatch(action, actionId, session.id, options);
   }
 
