@@ -394,11 +394,19 @@ function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): 
   const targets = new Map<string, PresentedPrTarget>();
   for (const text of texts) {
     if (!hasPrReference(text)) continue;
+    const before = targets.size;
     for (const match of text.matchAll(/https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
       const repo = `${match[1]}/${match[2]}`;
       const prNumber = Number(match[3]);
       targets.set(`${repo}#${prNumber}`, { prNumber, repo });
     }
+    for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) {
+      const prNumber = Number(match[1]);
+      targets.set(`#${prNumber}`, { prNumber });
+    }
+    // 有显式 PR 锚点时，其余 #N 默认是 issue（如 fixes #2206），不得误查成 PR；
+    // 只有完全采用「#1960 已修，请合入」这种无 PR 前缀的简写时，才把全部 #N 当 PR。
+    if (targets.size > before) continue;
     for (const match of text.matchAll(/#(\d{3,})/g)) {
       const prNumber = Number(match[1]);
       targets.set(`#${prNumber}`, { prNumber });
@@ -407,7 +415,7 @@ function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): 
   return [...targets.values()];
 }
 
-/** B5 机械闭环：有决策卡只证明「呈递形态齐」，不证明当前 head 已被独立复核。 */
+/** 交棒闭环机械校验：有决策卡只证明「呈递形态齐」，不证明当前 head 已被独立复核。 */
 async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
   const targets = presentedPrTargets(ctx, params);
   if (targets.length === 0) return null;
