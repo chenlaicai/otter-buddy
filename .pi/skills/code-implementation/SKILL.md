@@ -97,7 +97,10 @@ category: technique
    - **目的**：让评测机制知道这个变更需要什么验证方式，是 golden gate 的输入信号
 
 8. **提交**：特性 ID 生成纪律（先跑 `date` 取日期 + 新 ID 查重复用）见 worktree-isolation 步骤 4（真相源，本步不重复）。按 `references/commit-convention.md` 格式 commit，署名按 signature-convention skill。
-9. **推送 PR**：`git push -u origin <branch>` + `gh pr create`——body 尾部带署名行（照抄身份段「你的署名行」，无需另行查表）。
+9. **推送 PR**：`git push -u origin <branch>` + `gh pr create`——body 尾部带署名行（照抄身份段「你的署名行」，无需另行查表）。PR 是给未参与实现和审视的同事看的，不是内部工作记录的直接转储：
+   - 标题描述脱离内部上下文也能看懂；编号服务检索，不代替人话。内部简称须换成具体行为或在首次出现时解释。
+   - 正文按模板分两层：Summary 至 Rollback 先回答问题、变化与影响；测试、证据和追溯信息放验证/审计层。审查轮次、旧 head、rebase 与命令长日志不得占据阅读层。
+   - 自检时只读标题与前两段，确认不读 diff 也能回答「原来什么问题、现在修了什么、影响谁」；是否真正可懂由后续异体审视判读，作者自述不算独立证据。
 
 > ⚠️ PR 创建 ≠ 交付完成。步骤 9 完成后必须立即进入步骤 10。
 
@@ -112,7 +115,7 @@ category: technique
    - 处置完成后，更新 PR review comment，追加处置结果（含更好/更差判断 + 四分类响应）
    - 更新命令：`gh pr comment <PR_NUMBER> --body "## 处置结果
 [逐条处置，含更好/更差判断]"
-   - 修复后更新 PR，重新审视。第 2 轮起是 delta 审视（附上轮发现清单 + 处置（含更好/更差判断）+ 修复 diff + 更新后的 PR 描述，核对 Discovered Issues 节 issue 落实）
+   - 修复后更新 PR，重新审视。每次更新都按当前状态重新组织标题与正文，不向正文追加审查时间线：逐条处置留在 review comment，旧 head/重基前证据保留为链接或文件，正文只保留当前事实与当前验证。第 2 轮起是 delta 审视（附上轮发现清单 + 处置（含更好/更差判断）+ 修复 diff + 更新后的 PR 描述，核对 Discovered Issues 节 issue 落实）
    - 收敛判据：修复验证全部通过 + 无严重发现未处置 + 无阻断回归 → 通过；对立僵局 / 移动靶 / 僵尸循环 → 呈搭档裁决
    - 审视通过 → 呈搭档终审（**必须附决策简报**，模板见 `../review-protocol/references/decision-briefing.md`，SYSTEM.md R8——只抛问题清单 = 裸奔拍板 = 违规）
 

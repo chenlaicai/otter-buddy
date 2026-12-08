@@ -3,17 +3,34 @@
 
 ---
 
+<!--
+正文分两层，先写给人读，再提供可下钻证据：
+- 阅读层（Summary 至 Rollback）：面向未参与实现和审视的同事，先让他们看懂问题、变化与影响。
+- 验证/审计层（Affected Areas 起）：保留测试、证据和追溯信息，不让长日志与审查过程挤占阅读层。
+标题描述也必须脱离内部上下文可懂；内部简称第一次出现时换成具体行为或给出解释。
+-->
+
 ## Summary
 
-Describe the intent of this change and the user-visible or system-level impact.
+前两段说清「原来什么问题、现在修了什么、影响谁」。不要以审查轮次、旧版本或实现过程开场。
 
 ## Why
 
-Explain the motivation for this change.
+Explain the motivation and root cause. 不写只有实现者才懂的简称。
 
 ## What Changed
 
--
+- 按系统行为变化组织，不按文件清单或工作时间线组织。
+
+## Risks
+
+- 写残余风险与未验证边界，不虚构已复验。
+
+## Rollback
+
+How to roll this back (revert commit / feature flag / manual steps). For changes touching `docs/` only, write "纯文档，revert 即回滚".
+
+---
 
 ## Affected Areas
 
@@ -22,22 +39,9 @@ Explain the motivation for this change.
 - [ ] Configuration or build tooling
 - [ ] Documentation
 
-## Risks
-
--
-
-## Rollback
-
-How to roll this back (revert commit / feature flag / manual steps). For changes touching `docs/` only, write "纯文档，revert 即回滚".
-
-## 证据分层声明（改系统状态的交付必须填写，纯 docs/ 交付可写「纯文档豁免」）
-
-验证证据逐项标注分层（机器锚点与 agent 陈述分开列，禁止混排）：
-
-- **机器锚点**（可点开复验）：PR 编号 / commit sha / `file:line` / CI run 链接 / 命令输出
-- **agent 陈述**（显式标「未复验」）：无机器锚点支撑的断言，标注 [未复验]
-
 ## Verification
+
+只保留结论与可复验锚点；长命令输出、完整日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
 
 - [ ] `npm run lint`
 - [ ] `npm run build`
@@ -56,6 +60,13 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 - **修复后对照**：同一命令的修复后输出：
 - **豁免出口**：仅当测试与最小复现脚本均不可行时，用一句理由替代上述证据（说明为何两者都不适用）：
 
+## 证据分层声明（改系统状态的交付必须填写，纯 docs/ 交付可写「纯文档豁免」）
+
+验证证据逐项标注分层（机器锚点与 agent 陈述分开列，禁止混排）：
+
+- **机器锚点**（可点开复验）：PR 编号 / commit sha / `file:line` / CI run 链接 / 命令输出
+- **agent 陈述**（显式标「未复验」）：无机器锚点支撑的断言，标注 [未复验]
+
 ## Discovered Issues
 
 Issues found but not fixed in this PR. Each must have a GitHub issue link (`#NNN`) — created via `gh issue create`. Verbal "已记录" without a link is not acceptable.
@@ -63,7 +74,7 @@ If none, write "无".
 
 ## Notes
 
-Anything reviewers should pay special attention to.
+Anything reviewers should pay special attention to. 逐条处置历史留在 review comment；正文只描述当前状态。
 
 ---
 
