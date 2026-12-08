@@ -39,6 +39,7 @@ it.each(["business", "pi", "timeline"] as const)("reconciles the original applic
       const first = await room.yieldTo(saved.invokeId, saved.speakEntryId);
       const second = await room.yieldTo(saved.invokeId, saved.speakEntryId);
       const accepted = await room.pilot.readAssignment(key, ctx);
+      expect(accepted).toMatchObject({ recipientId: "source" });
       expect(first.yieldEntry.id).toBe(second.yieldEntry.id);
       expect(first.yieldEntry.metadata?.roomTaskId).toBe(String((existing ?? accepted)?.taskId));
       expect((await room.pilot.workflowPage(ctx)).keys).toEqual([key]);

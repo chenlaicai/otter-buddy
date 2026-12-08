@@ -28,7 +28,7 @@ const model = { provider: faux.getModel().provider, modelId: faux.getModel().id 
 const from = await owner.bind({ otterId: "source", generation: 1 }, { model, extensions: [] }, ctx);
 const assignee = await owner.bind({ otterId: "old-target", generation: 1 }, { model, extensions: [extension] }, ctx);
 const key = mode === "answered" ? JSON.stringify(["room", "invoke", "speak"]) : "killed";
-const accepted = await owner.accept({ key, from, assignee, instruction: "crash fixture" }, ctx);
+const accepted = await owner.accept({ key, from, assignee, ...(mode === "answered" ? { recipientId: "source" } : {}), instruction: "crash fixture" }, ctx);
 faux.setResponses([fauxAssistantMessage(fauxToolCall("crash_probe", {}), { stopReason: "toolUse" }),
   ...(mode === "answered" ? [fauxAssistantMessage("persisted final answer")] : [])]);
 const attempt = await owner.claim(assignee, key, ctx);

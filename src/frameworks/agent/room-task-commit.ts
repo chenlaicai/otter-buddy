@@ -8,6 +8,7 @@ export type RoomAssignment = {
   from: ConversationId;
   assignee: ConversationId;
   instruction: string;
+  recipientId?: string;
 };
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
@@ -52,7 +53,7 @@ export async function acceptRoomAssignment(tx: Tx, anchor: ConversationId, assig
   const state = await tx.doc(RoomWorkflows, assignment.key, null);
   if (state.accepted) {
     const { accepted } = state;
-    if (accepted.from !== assignment.from || (accepted.originalAssignee ?? accepted.assignee) !== assignment.assignee || accepted.instruction !== assignment.instruction) {
+    if (accepted.from !== assignment.from || accepted.recipientId !== assignment.recipientId || (accepted.originalAssignee ?? accepted.assignee) !== assignment.assignee || accepted.instruction !== assignment.instruction) {
       throw new Error("Assignment key already identifies different work");
     }
     return { ...accepted };

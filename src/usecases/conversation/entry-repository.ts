@@ -15,7 +15,7 @@ export interface SuccessfulInvokeEnd {
   yieldEntry?: Entry;
 }
 
-export type ReceiverProof = { generation: number; resultId: string; key: string; current(): boolean };
+export type ReceiverProof = { generation: number; binding: string; resultId: string; key: string; current(): boolean };
 
 export type RoomYieldReservation = SuccessfulInvokeEnd & { key: string; yieldEntry: Entry };
 export type RoomYieldFence = RoomYieldReservation & { instruction: string };

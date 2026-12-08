@@ -1,6 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { recoverSyntheticCleanup } from "../../../src/bootstrap/room-pilot-cleanup";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -20,7 +21,7 @@ function gate() {
 
 async function scopedFixture(run: (f: {
   owner: RoomPilotOwner; faux: ReturnType<typeof fauxProvider>; assign(key: string): ReturnType<RoomPilotOwner["accept"]>;
-  start(key: string): ReturnType<RoomPilotOwner["claim"]>; toolStarted: Promise<void>; finish(): void; effects: string[]; actor: ConversationId; alternate: ConversationId; source: ConversationId; restartSource(): Promise<ConversationId>; track(key: string): void;
+  start(key: string): ReturnType<RoomPilotOwner["claim"]>; toolStarted: Promise<void>; finish(): void; effects: string[]; actor: ConversationId; alternate: ConversationId; source: ConversationId; restartSource(): Promise<ConversationId>; track(key: string): void; providerFile: string; reopen(): Promise<RoomPilotOwner>;
 }) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-negative-"));
   const faux = fauxProvider();
@@ -49,7 +50,8 @@ async function scopedFixture(run: (f: {
   })] });
   registry.install(extension);
   registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
-  const owner = await RoomPilotOwner.open({ registeredFile: join(dir, "room.sqlite"), acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
+  const open = () => RoomPilotOwner.open({ registeredFile: join(dir, "room.sqlite"), acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
+  let owner = await open();
   try {
     const model = { provider: faux.getModel().provider, modelId: faux.getModel().id };
     const from = await owner.bind({ otterId: "origin", generation: 1 }, { model, extensions: [] }, ctx);
@@ -57,6 +59,7 @@ async function scopedFixture(run: (f: {
     const alternate = await owner.bind({ otterId: "alternate", generation: 1 }, { model, extensions: [] }, ctx);
     bound = assignee;
     await run({ owner, faux, effects, actor: assignee, alternate, source: from,
+      providerFile: join(dir, "provider-receipt.json"), reopen: async () => { await owner.close(); owner = await open(); return owner; },
       track: key => { recordKey = key; },
       restartSource: () => owner.bind({ otterId: "origin", generation: 2 }, { model, extensions: [] }, ctx), assign: key => owner.accept({ key, from, assignee, instruction: "synthetic" }, ctx),
       start: key => owner.claim(assignee, key, ctx, () => true), toolStarted: toolStarted.promise, finish: finishTool.resolve });
@@ -72,7 +75,7 @@ function asEffect(key: string, submissionId: EffectIdentity["submissionId"]): Ef
 }
 
 it("rejects unauthorized revocation and marks an already placed attempt void before any late report", async () => {
-  await scopedFixture(async ({ owner, faux, assign, start, toolStarted, finish, effects, alternate, track }) => {
+  await scopedFixture(async ({ owner, faux, assign, start, toolStarted, finish, effects, alternate, actor, track, providerFile, reopen }) => {
     await assign("held");
     await expect(owner.revoke("held", () => false, ctx)).rejects.toThrow("authorization denied");
     faux.setResponses([fauxAssistantMessage(fauxToolCall("fake_hold", {}), { stopReason: "toolUse" }), fauxAssistantMessage(fauxToolCall("fake_after", {}), { stopReason: "toolUse" }), fauxAssistantMessage("late answer")]);
@@ -96,19 +99,26 @@ it("rejects unauthorized revocation and marks an already placed attempt void bef
     await expect(owner.recordCleanup({ ...receipt, call: "wrong-call" }, () => true, ctx)).rejects.toThrow("does not match");
     await expect(owner.recordCleanup(receipt, () => false, ctx)).rejects.toThrow("no provider proof");
     await expect(owner.recordCleanup({ ...receipt, receipt: "" }, () => true, ctx)).rejects.toThrow("no provider proof");
-    const providerProof = new Set([JSON.stringify(receipt)]);
-    const verify = () => providerProof.has(JSON.stringify(receipt));
-    await owner.recordCleanup(receipt, verify, ctx);
-    await owner.recordCleanup(receipt, verify, ctx);
-    await expect(owner.retire(() => true, ctx)).rejects.toThrow("revoked");
-    await expect(owner.reassignClosed("held", alternate, () => false, ctx)).rejects.toThrow("authorization denied");
-    await owner.reassignClosed("held", alternate, () => true, ctx);
-    expect(await owner.settle("held", () => true, ctx)).toBeUndefined();
-    await expect(start("held")).rejects.toThrow("not bound");
+    const provider = { file: providerFile, id: receipt.provider };
+    expect(await recoverSyntheticCleanup(owner, provider, effect, ctx)).toBe(false);
+    await writeFile(providerFile, JSON.stringify(receipt), { flag: "wx" });
+    const bytes = await readFile(providerFile);
+    const recovered = await reopen();
+    expect(await recoverSyntheticCleanup(recovered, provider, { ...effect, call: "no-receipt" }, ctx)).toBe(false);
+    await expect(recovered.reassignClosed("held", alternate, () => true, ctx)).rejects.toThrow("External cleanup receipt is unverified");
+    expect(await recoverSyntheticCleanup(recovered, provider, effect, ctx)).toBe(true);
+    expect(await recoverSyntheticCleanup(recovered, provider, effect, ctx)).toBe(true);
+    expect(await readFile(providerFile)).toEqual(bytes);
+    expect(faux.state.callCount).toBe(3);
+    await expect(recovered.retire(() => true, ctx)).rejects.toThrow("revoked");
+    await expect(recovered.reassignClosed("held", alternate, () => false, ctx)).rejects.toThrow("authorization denied");
+    await recovered.reassignClosed("held", alternate, () => true, ctx);
+    expect(await recovered.settle("held", () => true, ctx)).toBeUndefined();
+    await expect(recovered.claim(actor, "held", ctx, () => true)).rejects.toThrow("not bound");
     faux.setResponses([fauxAssistantMessage("replacement answer")]);
-    const replacement = await owner.claim(alternate, "held", ctx, () => true);
+    const replacement = await recovered.claim(alternate, "held", ctx, () => true);
     expect(replacement.submissionId).not.toEqual(attempt.submissionId);
-    await vi.waitFor(async () => expect(await owner.settle("held", () => true, ctx)).toMatchObject({ text: "replacement answer" }));
+    await vi.waitFor(async () => expect(await recovered.settle("held", () => true, ctx)).toMatchObject({ text: "replacement answer" }));
   });
 });
 

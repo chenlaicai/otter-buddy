@@ -55,7 +55,8 @@ it("fails closed when a pilot receiver tries the existing closeInvoke path witho
   } finally { db.close(); }
 });
 
-async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registration: RoomPilotRegistration, key: string, faux: ReturnType<typeof fauxProvider>) {
+async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registration: RoomPilotRegistration, key: string, fixture: { faux: ReturnType<typeof fauxProvider>; old: ConversationId }) {
+  const { faux, old: previousBinding } = fixture;
   const { owner } = registration;
   const result = (await owner.readResult(key, ctx))!;
   const receipt = db.prepare("SELECT id FROM entries WHERE json_extract(metadata,'$.eventType')='room_result'").get() as { id: string };
@@ -65,12 +66,12 @@ async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registra
   const repos = initRepositories(db, logger);
   const send = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger });
   const common = { conversationId: registration.room, otterId: "source" };
-  const start = () => send.createInvoke({ ...common, triggerEntryId: receipt.id, metadata: { executionMode: ROOM_PILOT_MODE, roomGeneration: 1 } });
+  const actor = (await registration.resolve("source"))!;
+  const start = () => send.createInvoke({ ...common, triggerEntryId: receipt.id, metadata: { executionMode: ROOM_PILOT_MODE, roomGeneration: 1, roomRecipientBinding: String(actor) } });
   const receiver = await start();
-  const acknowledge = () => confirmSyntheticReceiver(db, registration, result, { invokeId: receiver.invoke.id, otterId: "source", current: () => true }, ctx);
+  const acknowledge = () => confirmSyntheticReceiver(db, registration, result, { invokeId: receiver.invoke.id, otterId: "source", binding: actor, current: () => true }, ctx);
   await expect(acknowledge()).rejects.toThrow("completion is unverified");
   await expect(owner.retire(() => true, ctx)).rejects.toThrow("receiver_unverified");
-  const actor = (await registration.resolve("source"))!;
   faux.setResponses([fauxAssistantMessage("received the original report")]);
   await owner.ordinary(actor, result.text, `receive:${receipt.id}`, () => true, ctx);
   let answer: string | undefined;
@@ -80,24 +81,25 @@ async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registra
   });
   const params = { ...common, invokeId: receiver.invoke.id };
   const speech = await send.createSpeakEntry({ ...params, body: answer! });
-  const close = (speakEntryId: string, current = () => true) => closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...params, key, speakEntryId, current }, ctx);
+  const close = (speakEntryId: string, current = () => true) => closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...params, key, binding: actor, speakEntryId, current }, ctx);
   const withdrawn = await start();
   const cancelled = { ...common, invokeId: withdrawn.invoke.id };
   const old = await send.createSpeakEntry({ ...cancelled, body: "cancelled receiver" });
   await send.createInvokeEndEntry({ ...cancelled, status: "aborted" });
-  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...cancelled, key, speakEntryId: old.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...cancelled, key, binding: actor, speakEntryId: old.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
   await expect(close(speech.entry.id, () => false)).rejects.toThrow("接收轮已变化");
   db.prepare("UPDATE conversation_participants SET status='left' WHERE otter_id='source'").run();
   await expect(close(speech.entry.id)).rejects.toThrow("接收轮已变化");
   db.prepare("UPDATE conversation_participants SET status='active' WHERE otter_id='source'").run();
-  await expect(closeSyntheticReceiver(send, { ...registration, generation: 2 }, { ...params, key, speakEntryId: speech.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 2 }, { ...params, key, binding: actor, speakEntryId: speech.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...params, key, binding: previousBinding, speakEntryId: speech.entry.id, current: () => true }, ctx)).rejects.toThrow("original report recipient");
   const latest = await send.createSpeakEntry({ ...params, body: answer! });
   await expect(close(speech.entry.id)).rejects.toThrow("接收轮已变化");
   await close(latest.entry.id);
   const duplicate = await start();
   const duplicateParams = { ...common, invokeId: duplicate.invoke.id };
   const repeat = await send.createSpeakEntry({ ...duplicateParams, body: "duplicate" });
-  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...duplicateParams, key, speakEntryId: repeat.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...duplicateParams, key, binding: actor, speakEntryId: repeat.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
   await acknowledge();
   await acknowledge();
   expect((await repos.invoke.getInvokeById(receiver.invoke.id))?.status).toBe("completed");
@@ -129,7 +131,14 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     const { models, registry, faux, replay } = restartRegistry();
     owner = await RoomPilotOwner.open({ registeredFile, acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
     let active = false;
-    const registration: RoomPilotRegistration = { room: "room", owner, resolve: async actor => actor === "source" ? from : undefined, current: (actor, bound) => actor === "source" && bound === from,
+    const ready = await owner.bind({ otterId: "source", generation: 2 }, {
+      model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions: [],
+    }, ctx);
+    expect(ready).not.toBe(from);
+    const other = await owner.bind({ otterId: "same-name", generation: 1 }, {
+      model: { provider: faux.getModel().provider, modelId: faux.getModel().id }, extensions: [],
+    }, ctx);
+    const registration: RoomPilotRegistration = { room: "room", owner, resolve: async actor => new Map([["source", ready], ["same-name", other]]).get(actor), current: (actor, bound) => (actor === "source" && bound === ready) || (actor === "same-name" && bound === other),
       resultCurrent: (_key, source, target) => active && source === from && target === assignee };
     const reports = () => db.prepare("SELECT body FROM entries WHERE json_extract(metadata,'$.eventType')='room_result'").all();
     expect(reports()).toEqual([]);
@@ -150,10 +159,14 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     expect(faux.state.callCount).toBe(0);
     expect(replay).not.toHaveBeenCalled();
     expect(await owner.retirementBlocker(key, ctx)).toBe("receiver_unverified");
-    const confirmation = await acknowledgeReceiver(db, registration, key, faux);
+    const projected = (await owner.readResult(key, ctx))!;
+    const wrong = { invokeId: "wrong", current: () => true };
+    await expect(confirmSyntheticReceiver(db, registration, projected, { ...wrong, otterId: "source", binding: from }, ctx)).rejects.toThrow("original report recipient");
+    await expect(confirmSyntheticReceiver(db, registration, projected, { ...wrong, otterId: "same-name", binding: other }, ctx)).rejects.toThrow("original report recipient");
+    const confirmation = await acknowledgeReceiver(db, registration, key, { faux, old: from });
     await owner.close();
     owner = await RoomPilotOwner.open({ registeredFile, acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
-    await confirmSyntheticReceiver(db, { ...registration, owner }, confirmation.result, { invokeId: confirmation.invokeId, otterId: "source", current: () => true }, ctx);
+    await confirmSyntheticReceiver(db, { ...registration, owner }, confirmation.result, { invokeId: confirmation.invokeId, otterId: "source", binding: ready, current: () => true }, ctx);
     await expect(owner.retire(() => false, ctx)).rejects.toThrow("authorization denied");
     await owner.retire(() => true, ctx);
     await expect(owner.accept({ key: "late", from, assignee, instruction: "late" }, ctx)).rejects.toThrow("owner is closed");

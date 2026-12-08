@@ -25,7 +25,7 @@ export function roomPilotYieldAcceptor(registration: RoomPilotRegistration) {
     if (!target || fence.yieldEntry.metadata?.assignmentRole) throw new Error("This fixture does not execute delegated roles");
     const [from, assignee] = await Promise.all([registration.resolve(fence.otterId), registration.resolve(target)]);
     if (!from || !assignee) throw new Error("Current room actor binding unavailable");
-    const accepted = await registration.owner.accept({ key: fence.key, from, assignee, instruction: fence.instruction }, BACKGROUND_CONTEXT);
+    const accepted = await registration.owner.accept({ key: fence.key, from, assignee, recipientId: fence.otterId, instruction: fence.instruction }, BACKGROUND_CONTEXT);
     return { key: accepted.key, taskId: String(accepted.taskId), entryId: String(accepted.entryId) };
   };
 }

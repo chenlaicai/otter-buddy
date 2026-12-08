@@ -161,6 +161,7 @@ export function claimRoomReceiverEnd(db: Database.Database, { endEntry, otterId,
     ${SUCCESSFUL_END_WHERE}
     AND i.status='running' AND json_extract(i.metadata,'$.roomYieldFence') IS NULL
     AND json_extract(i.metadata,'$.executionMode')=@mode AND json_extract(i.metadata,'$.roomGeneration')=@generation
+    AND CAST(json_extract(i.metadata,'$.roomRecipientBinding') AS TEXT)=@binding
     AND json_extract(i.metadata,'$.externalProfile') IS NULL AND json_extract(i.metadata,'$.yieldAssignmentRole') IS NULL
     AND EXISTS (SELECT 1 FROM otters o JOIN conversation_participants p ON p.otter_id=o.id
       JOIN conversations c ON c.id=p.conversation_id WHERE o.id=i.otter_id AND o.type='big'
@@ -174,5 +175,5 @@ export function claimRoomReceiverEnd(db: Database.Database, { endEntry, otterId,
         AND json_extract(ended.metadata,'$.roomReceiver.key')=@key
         AND json_extract(ended.metadata,'$.roomReceiver.resultId')=@result)
     RETURNING id`).get({ now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId,
-    otterId, speakEntryId, ...routingBindings(undefined), mode: ROOM_PILOT_MODE, generation: proof.generation, result: proof.resultId, key: proof.key }));
+    otterId, speakEntryId, ...routingBindings(undefined), mode: ROOM_PILOT_MODE, generation: proof.generation, binding: proof.binding, result: proof.resultId, key: proof.key }));
 }
