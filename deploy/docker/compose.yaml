@@ -19,7 +19,9 @@ services:
       - "127.0.0.1:${LAB_PORT:-13200}:3000"
     volumes:
       - dclab-data:/data
-      - ${LAB_DIR}/config.yaml:/config/config.yaml:ro
+      # 目录挂载（非单文件 :ro）：设置页写回需要同目录建临时文件再 rename，
+      # 单文件只读挂载既不能写、rename 也会因 EBUSY 失败
+      - ${LAB_DIR}/config:/lab-config
     environment:
       OTTER_EMBEDDING: "off"
     restart: unless-stopped

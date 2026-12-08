@@ -58,6 +58,13 @@ ENOENT: no such file or directory, open
 
 行为差异只在「`--config` 指向仓库外路径」的部署形态：此前写回错位（ENOENT 或写到仓库副本），现在写回目标就是运行时配置文件。不传 `--config` 的形态行为不变（仍写 `<repoRoot>/config/config.yaml`）。
 
+4. **部署契约同步**（只修代码不够——仓库声明的两种部署都把配置放在只读位置，路径对齐后仍会写失败）：
+   - `deploy/ecs/otter-buddy.service`：`--config` 改指 `/var/lib/otter-buddy/config.yaml`（`ReadWritePaths` 已只开放该目录，无需放宽 `ProtectSystem=strict`）。
+   - `deploy/ecs/deploy.sh`：首次部署把旧 `/etc/otter-buddy/config.yaml` 迁到新位置（`install -m 600 -o otter`，旧文件留作备份），并加一条 `otter` 可写校验，不通过直接部署失败（避免又部署出一个「保存设置必 500」的实例）。
+   - `deploy/ecs/README.md`：拓扑图与登录口令位置同步。
+   - `deploy/docker/{Dockerfile,compose.yaml,lab-up.sh}`：配置从「单文件只读挂载 `/config/config.yaml`」改为「Lab 目录子目录挂载 `/lab-config/config.yaml`」——写回要在同目录建 `.tmp` 再 `rename`，单文件 `:ro` 既不能写、`rename` 也会 `EBUSY`。`lab-up.sh` 迁移旧布局文件并沿用原口令。
+   - 兼容性：ECS 升级路径是「首次部署自动迁移」；Docker Lab 清场/重建是既有语义，旧 Lab 目录启动时自动搬迁配置。
+
 ## 设计取舍
 
 - **机制识别检查点**：未命中（不新增机制、不改默认值语义、不替换既有保护，属既有 write 函数的路径绑定修正）→ `Modification-Class: narrow-fix`。
@@ -65,17 +72,21 @@ ENOENT: no such file or directory, open
 - **被否替代 B：只改部署**（把 release 的 `config/` 软链到可写目录）。否掉理由：那是临时止血，任何 `--config` 指向外部文件的部署（alpha 实例、灰度）都还会踩；根因在代码，必须在代码层修。部署侧本次已做临时处置（见下），PR 落地后应改为正规布局。
 - **最简实现检查**：已过。无新增依赖、无新模块——一个 4 行解析函数 + 一个 10 行工厂，替代原「裸函数 + 写死路径」。
 
-## 部署侧现状（灰度，临时处置，不在本 PR diff 内）
+## 灰度实例（唯一非仓库部署形态，临时处置记录）
 
-- 配置文件从 `/etc/otter-buddy-gray/config.yaml` 迁到 `/var/lib/otter-buddy-gray/config.yaml`（该目录本就是 unit 唯一可写路径 `ReadWritePaths`，未放宽 `ProtectSystem=strict`）。
+ECS 灰度（`otter-buddy-gray`）与仓库 `deploy/ecs` 模板同构，处置方式也一致：
+
+- 配置从 `/etc/otter-buddy-gray/config.yaml` 迁到 `/var/lib/otter-buddy-gray/config.yaml`（该目录本就是 unit 唯一可写路径，未放宽 `ProtectSystem=strict`）。
 - systemd drop-in `10-config-path.conf` 把 `--config` 指到新路径。
-- release 目录下建 `config` → `/var/lib/otter-buddy-gray` 的目录软链，使**旧代码**写死的 `<repoRoot>/config/config.yaml` 落到可写文件（临时止血；本 PR 合入后软链即无作用，可随下次部署清理）。
+- release 目录下建 `config` → `/var/lib/otter-buddy-gray` 的目录软链；那是**修复合入前**给旧代码止血用的（旧代码写死 `<repoRoot>/config/config.yaml`）。部署本 PR 后软链不再被使用，可随下次发布清理——不清理也无害（写路径已改走 `--config`）。
 
 ## Verification
 
 ### 失败用例证据（bugfix）
 
 新增回归测试 `tests/app/settings-config-path.test.ts`：用外部临时配置 `buildApp({ configPath })` 起全栈（真 sqlite + faux LLM），PUT /api/settings 切换默认模型。
+
+**证据边界**（避免过度声称，审视 S2 采纳）：判别点是「传入的外部配置文件出现新 default」；repo 默认配置文件只做「未被创建/未被改写」快照断言（开发机通常已有该文件，它的存在与否不是产品行为）。测试传入的 `config` 是 `loadConfig(configPath)` 的同一份派生结果（仅 `embedding.workerPath` 为程序内注入的测试覆盖项），所以本测试证的是**写回落点绑定**这一环，不声称覆盖了 `buildApp` 的文件读取分支。
 
 **修复前**（worktree 无 `config/config.yaml`，与 release 布局同形）：
 
@@ -90,12 +101,12 @@ PUT 失败 body: {"error":"ENOENT: no such file or directory, open '/Users/orca/
 
 ```
 ✓ tests/app/settings-config-path.test.ts (2 tests)
+✓ tests/frameworks/config-service.test.ts (69 tests，含新增 resolveConfigPath 2 例)
 ✓ tests/api/settings.test.ts (5 tests)
-✓ tests/frameworks/config-service.test.ts (67 tests)
-Test Files  3 passed (3)      Tests  74 passed (74)
 ✓ tests/app/build-app.test.ts (11 tests)
 npx tsc --noEmit → 无输出（通过）
-npx eslint（改动文件）→ 无 error
+npx eslint . → 无输出（exit 0）
+node scripts/check-pr-anchor-discipline.mjs --base origin/main → 无发现
 ```
 
 ### 验收断言
@@ -105,8 +116,11 @@ npx eslint（改动文件）→ 无 error
 | 外部配置形态下切换默认模型 | `PUT /api/settings {"defaultModelAlias":"faux-b"}`（configPath 指向临时文件） | 200；临时配置文件出现 `default: faux-b`；`<repoRoot>/config/config.yaml` 不存在（不被凭空创建） |
 | 同请求带用户名字段 | `PUT /api/settings {"userName":"回归测试名","defaultModelAlias":"faux-a"}` | 200；响应 `userName` 与 `defaultModelAlias` 均为新值；临时配置文件出现 `default: faux-a` |
 | 缺省形态不回归 | 不传 `--config` | 写回仍落 `<repoRoot>/config/config.yaml`（`resolveConfigPath()` 默认分支，与旧行为一致） |
+| ECS 部署契约可写 | `deploy.sh` 执行 | `/var/lib/otter-buddy/config.yaml` 存在且 `otter` 可写，否则部署失败（不再部署出「保存设置必 500」实例） |
+| Docker Lab 可写 | `lab-up.sh` + `compose up` | 配置挂在 `/lab-config/config.yaml`（目录挂载），设置页保存不报错 |
 
 ## 风险与回滚
 
 - 风险：`ControllerDeps.configPath` 是可选项，未来新增调用方（另一个组合根）忘记传 → 回落仓库默认路径（与修复前同旧行为），不会更坏；`app.ts` 是唯一装配点，已显式传。
-- 回滚：revert 本 PR 即回到原注入方式；灰度侧临时处置（软链/drop-in）与本 PR 正交，可单独保留或清理。
+- 风险（部署迁移）：ECS 首次部署会迁移配置位置，`deploy.sh` 迁移失败即部署失败（fail-closed，不会留下半迁移实例）——修复方式是把 `/etc/otter-buddy/config.yaml` 补到目标位置后重跑。Docker Lab 旧目录启动时自动搬迁配置并沿用原口令。
+- 回滚：revert 本 PR 即回到原注入方式；灰度侧临时处置（软链/drop-in）与本 PR 正交，可单独保留或清理。部署契约回滚需把 `--config` 与挂载一起回退（只回退其一会出现「读旧位置写新位置」）。

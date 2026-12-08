@@ -106,9 +106,17 @@ export function createLogger(logDir: string): PinoLogger {
 }
 /** buildApp 的可选项：所有路径/副作用均可注入，测试用临时目录 + 关闭全局副作用 */
 export interface BuildAppOptions {
-  /** 预构建的配置对象（测试）；与 configPath 二选一，都不传则读 ./config/config.yaml */
+  /**
+   * 运行时配置对象（测试注入）。与 configPath 的关系：
+   * - 都传：config 决定内存中的运行时配置（模型池/端口等）；configPath 决定配置文件读写落点
+   *   （设置页保存默认模型时写回该文件）。测试必须从同一个文件派生 config，
+   *   否则会出现「运行时对象与磁盘配置不一致」。
+   * - 只传 config：读写落点回落仓库默认 config/config.yaml。
+   * - 只传 configPath：从该文件读取。
+   * - 都不传：读仓库默认 config/config.yaml。
+   */
   config?: AppConfig;
-  /** config.yaml 路径覆盖 */
+  /** config.yaml 路径覆盖（读入来源 + 设置页写回目标；相对路径按启动 cwd 解析） */
   configPath?: string;
   /** Logger 注入；默认 createLogger(`${dataDir}/logs`) */
   logger?: Logger;
@@ -247,7 +255,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   /** initConfig 必须先于一切 init：PiSessionFactory 构造时捕获全局 config 单例的 circuitBreaker */
   /**
    * 运行时配置路径（解析为绝对路径）：读（loadConfig）与写（默认模型写回）必须同源。
-   * Why（F20261208cfgpw）：写回曾固定落仓库内 config/config.yaml，与 `--config` 外部路径脱节。
+   * Why：写回曾固定落仓库内 config/config.yaml，与 `--config` 外部路径脱节。
    */
   const resolvedConfigPath = resolveConfigPath(options.configPath);
   const config = options.config ?? loadConfig(logger, resolvedConfigPath);
@@ -613,7 +621,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // partnerUserId = 命令门禁锚定的扫码人（命令重启后仍生效）；config 无 weixin 段时兜底注入
       // Bugfix：补写目标必须与读入路径一致——此前缺省 "./config.yaml" 而真实
       // 配置在 config/config.yaml，写回 ENOENT 静默失败，重启后 weixin 段丢失、轮询拉不起来。
-      // 与主配置同源（F20261208cfgpw）：用解析后的运行时路径，避免回落到仓库默认 config/config.yaml。
+      // 与主配置同源：用解析后的运行时路径，避免回落到仓库默认 config/config.yaml。
       ensureWeixinConfig({ configPath: resolvedConfigPath, stateDir: config.weixin?.stateDir, logger });
       const account = weixinAccountStore.getAccount(accountId);
       if (!account) return;
@@ -689,7 +697,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   const controllers = initControllers({
     uc, repos, agentInvoker, appConfig: config, modelPool, settingsRepo: repos.settings,
-    /** 默认模型写回的目标路径（与读路径同源；F20261208cfgpw） */
+    /** 默认模型写回的目标路径（与读路径同源） */
     configPath: resolvedConfigPath,
     otterConfigProvider,
     queryOtterProfile,

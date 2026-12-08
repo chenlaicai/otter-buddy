@@ -73,7 +73,12 @@ tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='
       && sudo ln -sfn /var/lib/otter-buddy/data ${REMOTE_CODE}/data \
       && [ \"\$(readlink ${REMOTE_CODE}/data)\" = \"/var/lib/otter-buddy/data\" ] \
       && sudo -u otter test -w /var/lib/otter-buddy/data \
-      || { echo \"FATAL: data symlink 建链/属主校验失败（readlink 目标不符或 otter 不可写）\" >&2; exit 1; }"
+      && { if [ ! -f /var/lib/otter-buddy/config.yaml ] && [ -f /etc/otter-buddy/config.yaml ]; then \
+             sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy/config.yaml \
+             && echo '已把配置迁到 /var/lib/otter-buddy/config.yaml（旧 /etc 文件保留作备份）'; \
+           fi; } \
+      && sudo -u otter test -w /var/lib/otter-buddy/config.yaml \
+      || { echo \"FATAL: data symlink 建链/属主校验失败，或配置文件缺失/otter 不可写（设置保存会 500）\" >&2; exit 1; }"
 
 # 远端：装生产依赖 → 依赖闭包校验 → 重启 → 探活。
 # npm ci 在这台机的 onnxruntime-node 安装脚本上会因二进制源不可达而失败（云端本就关闭嵌入），

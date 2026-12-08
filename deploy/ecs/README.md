@@ -8,7 +8,7 @@
 
 ```
 [本机] deploy.sh ──ssh 管道（.otter/deploy-keys/ecs-ssh.sh）──▶ /opt/otter-buddy（代码）
-                            /etc/otter-buddy/config.yaml（配置）
+                            /var/lib/otter-buddy/config.yaml（配置——服务可写，设置页会写回）
                             /etc/otter-buddy.env（env 面：OTTER_EMBEDDING=off 等）
                             /var/lib/otter-buddy/data（数据物理根——6b 迁移 restore 目标；代码根 /opt/otter-buddy/data 为指向此处的 symlink，deploy.sh 创建）
 [ECS]
@@ -33,7 +33,7 @@
    桥，不是等待并入中枢的临时件；轻进程形态是长期形态（搭档拍板），不并入主中枢进程。
    其 `Requires=otter-buddy.service` 在新单元安装后自然满足
 2. **配置面**：
-   - `/etc/otter-buddy/config.yaml`：沿 PoC 版（server.port 3000 / database.path `./data/otter-buddy.db`（相对 WorkingDirectory=/opt/otter-buddy，经 data symlink 落 /var/lib/otter-buddy/data 物理数据根）/ llm models 走本机 apig 回环或真实 key——**从本机主中枢 config.yaml 拷贝 llm 段，勿用 PoC 占位 key**）。数据迁移（6b 工具）restore 目标 = `/var/lib/otter-buddy/data`（物理根，与 symlink 布局对齐）
+   - `/var/lib/otter-buddy/config.yaml`（0600 otter:otter；`deploy.sh` 会在首次部署时把旧的 `/etc/otter-buddy/config.yaml` 迁过来）：沿 PoC 版（server.port 3000 / database.path `./data/otter-buddy.db`（相对 WorkingDirectory=/opt/otter-buddy，经 data symlink 落 /var/lib/otter-buddy/data 物理数据根）/ llm models 走本机 apig 回环或真实 key——**从本机主中枢 config.yaml 拷贝 llm 段，勿用 PoC 占位 key**）。数据迁移（6b 工具）restore 目标 = `/var/lib/otter-buddy/data`（物理根，与 symlink 布局对齐）
    - `/etc/otter-buddy.env`：
      ```
      OTTER_EMBEDDING=off
@@ -63,7 +63,7 @@
      判成中枢进程故障；若确认站点未装，则中枢无公网入口，唯一对外应用入口是 CoLink App，
      确认其可用的姿势是 `curl -s https://app.<域名>/manifest.json` 看版本
    - `curl https://otter.60.205.214.148.sslip.io/api/ping` → `{"ok":true,...}`（前置：站点与证书已装）
-   - 浏览器开 `https://otter.60.205.214.148.sslip.io/` 登录页。**登录口令**取 `/etc/otter-buddy/config.yaml`
+   - 浏览器开 `https://otter.60.205.214.148.sslip.io/` 登录页。**登录口令**取 `/var/lib/otter-buddy/config.yaml`
      的 `auth.ownerPassword`；没配则使用 `/var/lib/otter-buddy/data/owner-password`（首启自动生成 0600，
      `sudo cat` 可读）——公开入口开了却不知道口令，等于把自己锁在门外
    - 登录后确认三件：会话 cookie 带 `Secure`（`Set-Cookie` 里看）、附件上传 >1MB 不 413、主聊天与牌局事件流逐帧推进（不攒批）

@@ -113,7 +113,7 @@ export interface ControllerDeps {
   attachmentRepo?: AttachmentRepository;
   attachmentStorageRoot?: string;
   /** 运行时配置文件绝对路径（`--config` 解析后的结果；默认模型写回目标）。
-   *  Why（F20261208cfgpw）：缺省时写回会落到仓库内 config/config.yaml，
+   *  Why：缺省时写回会落到仓库内 config/config.yaml，
    *  与部署实际的 --config 外部路径脱节——此处注入解析结果，保证读写同源。 */
   configPath?: string;
   /** 微信连接管理：登录会话管理 + 账号 store */
@@ -284,7 +284,7 @@ function buildWorkLedgerController(repos: Repositories, healthSnapshotRepo: Heal
 /**
  * 默认模型写入口工厂：把运行时配置路径绑定到 updateDefaultModelInYaml。
  *
- * Why（F20261208cfgpw）：SettingsController 只依赖「写函数」签名，直接注入裸函数会让写回
+ * Why：SettingsController 只依赖「写函数」签名，直接注入裸函数会让写回
  * 永远落到仓库默认 config/config.yaml，与部署实际 `--config` 路径脱节（灰度 ECS 现场：
  * release 目录无 config/ → ENOENT → PUT /api/settings 整包 500，改名等字段根本没执行）。
  * 在此处显式绑定解析后的路径，读（loadConfig）写同源。

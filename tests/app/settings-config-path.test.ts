@@ -1,14 +1,18 @@
 /**
- * 回归测试（F20261208cfgpw）：`--config <外部路径>` 启动时，PUT /api/settings 的
- * 默认模型写回必须落在该路径指向的配置文件上。
+ * 回归测试：`--config <外部路径>` 启动时，PUT /api/settings 的默认模型写回
+ * 必须落在该路径指向的配置文件上（而不是仓库默认 config/config.yaml）。
  *
  * 失败现场（灰度 ECS，2026-12-08）：服务以 `--config /etc/otter-buddy-gray/config.yaml`
  * 启动，SettingsController 注入的是未绑定运行时配置路径的 `updateDefaultModelInYaml`，
  * 写回固定指向 `<repoRoot>/config/config.yaml` —— release 目录下没有 `config/`，
  * 于是每次保存设置（UI 总会带 defaultModelAlias）都 ENOENT 500，改名等字段根本没执行到。
  *
- * 本测试用「外部临时配置 + buildApp(configPath)」复现：修复前写回落到 repo 默认路径
- * （worktree 无 config/config.yaml → ENOENT 500），修复后写回落到传入路径。
+ * 证据边界（避免过度声称）：
+ * - 判别点是「传入的外部配置文件出现新 default」，与 repo 默认配置文件存不存在无关；
+ *   后者只做「未被创建/未被改写」断言（开发机通常已有该文件，存不存在不是产品行为）。
+ * - `config` 是 `loadConfig(configPath)` 的同一份派生结果，仅 `embedding.workerPath`
+ *   是测试专用覆盖（该字段是程序内注入项，YAML 不承载）；写回落点仍只由 `configPath` 决定。
+ *   故本测试证的是「写回落点绑定」这一环，不把 buildApp 的文件读取分支当已覆盖。
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "node:fs";
@@ -29,6 +33,9 @@ describe("buildApp --config：设置写回落点", () => {
   let tmpDir: string;
   let configPath: string;
   let built: BuiltApp;
+  /** repo 默认配置文件快照（存在性 + 内容），用于「未被创建/未被改写」断言 */
+  let repoDefaultPath: string;
+  let repoDefaultSnapshot: { exists: boolean; content: string | null };
 
   beforeAll(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "otter-cfgpath-"));
@@ -55,6 +62,11 @@ describe("buildApp --config：设置写回落点", () => {
       "  port: 0",
     ].join("\n"));
 
+    repoDefaultPath = path.resolve(import.meta.dirname, "../../config/config.yaml");
+    repoDefaultSnapshot = fs.existsSync(repoDefaultPath)
+      ? { exists: true, content: fs.readFileSync(repoDefaultPath, "utf8") }
+      : { exists: false, content: null };
+
     const logger = createCapturingLogger();
     // 生产形态：配置来自 configPath；写回流路径必须由运行时配置路径决定
     const config = loadConfig(logger, configPath);
@@ -63,7 +75,7 @@ describe("buildApp --config：设置写回落点", () => {
     const { model } = await initFauxModels([]);
 
     built = await buildApp({
-      // 预构建 config 仅用于注入测试用 embedding stub；configPath 才决定写回落点
+      // 预构建 config 仅用于注入测试用 embedding stub；configPath 决定写回落点
       config,
       configPath,
       logger,
@@ -78,8 +90,9 @@ describe("buildApp --config：设置写回落点", () => {
     withIdentity(built.app);
   }, 180_000);
 
-  afterAll(() => {
-    built?.dispose();
+  afterAll(async () => {
+    // await：先停 embedding worker，再删夹具目录（否则子进程会去找已删除的 stub 脚本）
+    await built?.dispose();
     resetConfigForTests();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -90,14 +103,18 @@ describe("buildApp --config：设置写回落点", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ defaultModelAlias: "faux-b" }),
     });
-    expect(res.status).toBe(200);
+    expect(res.status, `PUT /api/settings 响应体：${await res.clone().text()}`).toBe(200);
 
     // 写落点断言：传入的配置文件被改写
     const written = fs.readFileSync(configPath, "utf8");
     expect(written).toContain("default: faux-b");
-    // 写回路径唯一：repo 默认位置不得凭空生成配置文件
-    const repoDefault = path.resolve(import.meta.dirname, "../../config/config.yaml");
-    expect(fs.existsSync(repoDefault)).toBe(false);
+
+    // 写回路径唯一：repo 默认配置文件不得被创建或改写
+    const nowExists = fs.existsSync(repoDefaultPath);
+    expect(nowExists, `repo 默认配置存在性被改变：${repoDefaultPath}`).toBe(repoDefaultSnapshot.exists);
+    if (repoDefaultSnapshot.exists) {
+      expect(fs.readFileSync(repoDefaultPath, "utf8")).toBe(repoDefaultSnapshot.content);
+    }
   });
 
   it("同日保存用户名与默认模型：两者都生效（不因写回失败整包 500）", { timeout: 30_000 }, async () => {
@@ -106,7 +123,7 @@ describe("buildApp --config：设置写回落点", () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ userName: "回归测试名", defaultModelAlias: "faux-a" }),
     });
-    expect(res.status).toBe(200);
+    expect(res.status, `PUT /api/settings 响应体：${await res.clone().text()}`).toBe(200);
     const body = (await res.json()) as { userName?: string; defaultModelAlias?: string };
     expect(body.userName).toBe("回归测试名");
     expect(body.defaultModelAlias).toBe("faux-a");

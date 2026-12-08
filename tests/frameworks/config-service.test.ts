@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
+import * as path from "node:path";
 
 const mockExistsSync = vi.fn();
 const mockReadFileSync = vi.fn();
@@ -21,12 +22,14 @@ mockReadFileSync.mockReturnValue(MINIMAL_YAML);
 let validate: typeof import("../../src/frameworks/config-service").validate;
 let loadConfig: typeof import("../../src/frameworks/config-service").loadConfig;
 let updateDefaultModelInYaml: typeof import("../../src/frameworks/config-service").updateDefaultModelInYaml;
+let resolveConfigPath: typeof import("../../src/frameworks/config-service").resolveConfigPath;
 
 beforeAll(async () => {
   const mod = await import("../../src/frameworks/config-service");
   validate = mod.validate;
   loadConfig = mod.loadConfig;
   updateDefaultModelInYaml = mod.updateDefaultModelInYaml;
+  resolveConfigPath = mod.resolveConfigPath;
 });
 
 beforeEach(() => {
@@ -624,6 +627,18 @@ describe("updateDefaultModelInYaml", () => {
     expect(() =>
       updateDefaultModelInYaml("nonexistent", mockModelPool, undefined, "/tmp/config.yaml"),
     ).toThrow('模型别名 "nonexistent" 不存在于 config.yaml models[] 中');
+  });
+});
+
+describe("resolveConfigPath", () => {
+  it("显式路径解析为绝对路径（相对路径按 cwd 解析）", () => {
+    expect(resolveConfigPath("/etc/otter-buddy/config.yaml")).toBe("/etc/otter-buddy/config.yaml");
+    expect(resolveConfigPath("config/other.yaml")).toBe(path.resolve("config/other.yaml"));
+  });
+
+  it("缺省返回仓库默认 config/config.yaml（读写同源的默认分支）", () => {
+    expect(resolveConfigPath()).toBe(path.resolve(import.meta.dirname, "../../config/config.yaml"));
+    expect(resolveConfigPath(undefined)).toBe(resolveConfigPath());
   });
 });
 

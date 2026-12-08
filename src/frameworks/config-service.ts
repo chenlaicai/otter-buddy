@@ -229,7 +229,7 @@ export interface AppConfig {
  * 更新 config.yaml 中的 llm.default 字段。
  * config.yaml 是默认模型的唯一真相源（替代原 settings DB 覆盖机制）。
  * 调用方须传运行时解析出的 configPath（resolveConfigPath 返回值 / buildApp 的 configPath），
- * 否则写回会落到仓库默认位置，与 `--config` 部署形态脱节（F20261208cfgpw）。
+ * 否则写回会落到仓库默认位置，与 `--config` 部署形态脱节。
  * Why: 用 write-to-temp + rename 而非 writeFileSync 同路径——
  * 同路径 writeFileSync 是 truncate+write，进程崩溃时会丢失原文件；
  * rename 在同文件系统下是原子操作，保证不会写到一半损坏配置。
@@ -419,7 +419,7 @@ const CONFIG_PATH = path.resolve(getRepoRoot(), "config/config.yaml");
 /**
  * 解析运行时应读写的配置文件绝对路径。
  *
- * Why（F20261208cfgpw）：读路径早已支持 `--config <外部路径>`（loadConfig 的 configPath 参数），
+ * Why：读路径早已支持 `--config <外部路径>`（loadConfig 的 configPath 参数），
  * 但写路径（updateDefaultModelInYaml 的默认参数）固定指向仓库内 config/config.yaml——
  * 部署形态把配置放到仓库之外时（如 ECS 灰度 `--config /etc/otter-buddy-gray/config.yaml`），
  * 写回落到不存在的 <release>/config/config.yaml（ENOENT），PUT /api/settings 整包 500。
