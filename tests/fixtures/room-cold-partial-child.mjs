@@ -26,7 +26,11 @@ registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTa
 if (mode === "first-mark") {
   await RoomPilotOwner.open({ registeredFile: file, acquireLocalLock: acquireInstanceLock, harness: { models, registry },
     afterColdMark: async mark => {
-      writeFileSync(marker, JSON.stringify({ mark, calls: faux.state.callCount }));
+      let lateOwnerDenied = false;
+      try {
+        await RoomPilotOwner.open({ registeredFile: file, acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
+      } catch (error) { lateOwnerDenied = /single-writer guarantee/.test(String(error)); }
+      writeFileSync(marker, JSON.stringify({ mark, calls: faux.state.callCount, lateOwnerDenied }));
       setInterval(() => {}, 60_000);
       await new Promise(() => {});
     },

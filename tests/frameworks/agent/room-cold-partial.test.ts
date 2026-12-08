@@ -3,10 +3,12 @@ import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import Database from "better-sqlite3";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { Harness, createRegistry, defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { expect, it, vi } from "vitest";
 import { openExistingDurableStorageReadOnly } from "../../../src/frameworks/agent/durable-slice-source";
 import { acquireInstanceLock } from "../../../src/bootstrap/instance-lock";
@@ -44,6 +46,36 @@ async function verifyPartial(file: string, options: Parameters<typeof readColdIn
   } finally { await reader.close(ctx); }
 }
 
+async function snapshotBeforeWrite(file: string, options: Parameters<typeof readColdInventory>[1]) {
+  const reader = await Harness.open(await openExistingDurableStorageReadOnly(file), { ...options, readOnly: true }, ctx);
+  try {
+    const records = (await reader.inspect(ctx)).tasks.map(({ record }) => record);
+    expect(() => reader.resume()).toThrow();
+    const live = records.find(record => record.state.status === "running");
+    expect(live).toBeDefined();
+    const actor = await reader.conversation(live!.conversationId, ctx);
+    await expect(actor!.compact(undefined, ctx)).rejects.toThrow();
+    expect((await reader.inspect(ctx)).tasks.map(({ record }) => record)).toEqual(records);
+    return records;
+  } finally { await reader.close(ctx); }
+}
+
+async function compareWritableCopy(file: string, options: Parameters<typeof readColdInventory>[1], before: Awaited<ReturnType<typeof snapshotBeforeWrite>>) {
+  const copy = `${file}.copy`;
+  const source = new Database(file, { readonly: true, fileMustExist: true });
+  try { await source.backup(copy); } finally { source.close(); }
+  const writer = await Harness.open(await openNodeSqliteStorage(copy), options, ctx);
+  try {
+    const after = await writer.inspect(ctx);
+    expect(after.scheduling).toBe("paused");
+    for (const old of before.filter(record => record.state.status === "running")) {
+      const recovered = after.tasks.find(({ record }) => record.id === old.id)?.record;
+      expect(recovered?.state.status).toBe("pending");
+      expect(recovered?.restarts).toBe((old.restarts ?? 0) + 1);
+    }
+  } finally { await writer.close(ctx); }
+}
+
 it("restarts the entire cold-open inventory after a partial mark and never runs either old loop", async () => {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-partial-"));
   const file = join(dir, "room.sqlite");
@@ -52,9 +84,6 @@ it("restarts the entire cold-open inventory after a partial mark and never runs 
   try {
     await killAt(file, join(dir, "seed.json"), "seed", effects);
     const initial = await readFile(effects, "utf8");
-    const partial = await killAt(file, join(dir, "mark.json"), "first-mark", effects) as { mark: ColdMark; calls: number };
-    expect(partial.calls).toBe(0);
-    expect(partial.mark.cleanup).toBe("unconfirmed");
     const faux = fauxProvider();
     const models = createModels();
     models.setProvider(faux.provider);
@@ -65,6 +94,14 @@ it("restarts the entire cold-open inventory after a partial mark and never runs 
     })] }));
     registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
     const harness = { models, registry };
+    const originalFile = await readFile(file);
+    const before = await snapshotBeforeWrite(file, harness);
+    expect(await readFile(file)).toEqual(originalFile);
+    await compareWritableCopy(file, harness, before);
+    const partial = await killAt(file, join(dir, "mark.json"), "first-mark", effects) as { mark: ColdMark; calls: number; lateOwnerDenied: boolean };
+    expect(partial.calls).toBe(0);
+    expect(partial.lateOwnerDenied).toBe(true);
+    expect(partial.mark.cleanup).toBe("unconfirmed");
     await verifyPartial(file, harness, partial.mark);
     const pending = await readColdInventory(file, harness, ctx);
     expect(new Set(pending.map(f => f.classification))).toEqual(new Set(["owned_effect_unknown", "ownership_unknown"]));

@@ -1,9 +1,9 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineDocFamily, type AgentChange, type Conversation, type ConversationId, type Extension, type Harness } from "@earendil-works/pi-durable";
 
-type RoomActor = { otterId: string; generation: number };
+type RoomActor = { otterId: string; generation: number; profile?: "restricted" | "standard" };
 
-const Bindings = defineDocFamily<{ conversationId: ConversationId | null }, null>({
+const Bindings = defineDocFamily<{ conversationId: ConversationId | null; profile?: RoomActor["profile"] }, null>({
   scope: "session", family: true, kind: "otter.actor-binding", version: 1,
   initial: () => ({ conversationId: null }), checkpointWhen: () => true,
 });
@@ -19,8 +19,10 @@ export async function bindRoomSession(
 ): Promise<Conversation> {
   const key = JSON.stringify([actor.otterId, actor.generation]);
   const readBinding = async () => {
-    const id = (await harness.snapshot(Bindings, key, context))?.conversationId;
+    const binding = await harness.snapshot(Bindings, key, context);
+    const id = binding?.conversationId;
     if (id == null) return undefined;
+    if (binding?.profile !== actor.profile) throw new Error("Room actor profile cannot change within a generation");
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("Room actor binding points to a missing conversation");
     return conversation;
@@ -35,6 +37,7 @@ export async function bindRoomSession(
         // A concurrent duplicate must roll back the conversation creation, not leave an unbound context.
         if (binding.conversationId !== null) throw new BindingCreatedConcurrently();
         binding.conversationId = id;
+        if (actor.profile) binding.profile = actor.profile;
       },
     }, context);
   } catch (error) {
