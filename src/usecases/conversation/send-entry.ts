@@ -22,7 +22,7 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
+import type { EntryRepository, ReceiverProof, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
 import { assertExternalYieldAllowed } from "./yield-assignment";
 import type { InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
@@ -432,6 +432,18 @@ export class SendEntry {
     if (otter?.type !== "big") throw new DomainError("仅全权大獭可收尾；小獭请交回召唤者或下一位。", "validation");
     const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
     return (await this.commitSuccessfulEnd({ ...input, endEntry }, signal, isHostAborted)).invokeEndEntry;
+  }
+
+  async closeRoomReceiver(input: { conversationId: string; invokeId: string; otterId: string; speakEntryId: string }, proof: ReceiverProof): Promise<Entry> {
+    const actor = await this.otterRepo.getById(input.otterId);
+    if (actor?.type !== "big" || !this.entryRepo.completeRoomReceiverAtomic) throw new DomainError("接收轮无权收尾。", "validation");
+    const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, actor.name, new Date().toISOString());
+    endEntry.senderType = "otter";
+    endEntry.senderId = input.otterId;
+    endEntry.metadata = { roomReceiver: { generation: proof.generation, key: proof.key, resultId: proof.resultId } };
+    const end = await this.entryRepo.completeRoomReceiverAtomic({ ...input, endEntry }, proof);
+    if (!end) throw new DomainError("接收轮已变化或无权收尾。", "validation");
+    return end;
   }
 
   private async commitSuccessfulEnd(input: SuccessfulInvokeEnd, signal?: AbortSignal, isHostAborted?: () => boolean) {

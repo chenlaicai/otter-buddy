@@ -15,6 +15,8 @@ export interface SuccessfulInvokeEnd {
   yieldEntry?: Entry;
 }
 
+export type ReceiverProof = { generation: number; resultId: string; key: string; current(): boolean };
+
 export type RoomYieldReservation = SuccessfulInvokeEnd & { key: string; yieldEntry: Entry };
 export type RoomYieldFence = RoomYieldReservation & { instruction: string };
 export type RoomYieldReceipt = { key: string; taskId: string; entryId: string };
@@ -52,6 +54,7 @@ export interface EntryRepository {
   /** 正常终态唯一事务；已复核的发言仍开放时，原子写 invoke 与该次终结条目。 */
   reserveRoomYield?(input: RoomYieldReservation): Promise<RoomYieldFence | null>;
   projectRoomYield?(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection>;
+  completeRoomReceiverAtomic?(input: SuccessfulInvokeEnd, proof: ReceiverProof): Promise<Entry | null>;
   completeInvokeAtomic(input: SuccessfulInvokeEnd): Promise<{ invoke: Invoke; invokeEndEntry: Entry; yieldEntry?: Entry } | null>;
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
   endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;

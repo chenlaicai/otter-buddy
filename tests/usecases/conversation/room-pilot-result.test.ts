@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { Harness, createRegistry, defineExtension, defineTool, type ConversationId } from "@earendil-works/pi-durable";
 import { expect, it, vi } from "vitest";
 import { RoomPilotDirectory } from "../../../src/bootstrap/room-pilot-discovery";
 import { routeSyntheticRoom } from "../../../src/bootstrap/room-pilot-host";
-import { confirmSyntheticReceiver } from "../../../src/bootstrap/room-pilot-receipt";
+import { closeSyntheticReceiver, confirmSyntheticReceiver } from "../../../src/bootstrap/room-pilot-receipt";
 import { ROOM_PILOT_MODE } from "../../../src/entities/conversation/execution-mode";
 import { openExistingDurableStorageReadOnly } from "../../../src/frameworks/agent/durable-slice-source";
 import { acquireInstanceLock } from "../../../src/bootstrap/instance-lock";
@@ -55,22 +55,54 @@ it("fails closed when a pilot receiver tries the existing closeInvoke path witho
   } finally { db.close(); }
 });
 
-async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registration: RoomPilotRegistration, key: string) {
+async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registration: RoomPilotRegistration, key: string, faux: ReturnType<typeof fauxProvider>) {
   const { owner } = registration;
-  const result = (await owner.settle(key, () => true, ctx))!;
+  const result = (await owner.readResult(key, ctx))!;
   const receipt = db.prepare("SELECT id FROM entries WHERE json_extract(metadata,'$.eventType')='room_result'").get() as { id: string };
   db.prepare("INSERT INTO otters (id,name,type,created_at) VALUES ('source','source','big','now')").run();
-  db.prepare(`INSERT INTO invokes (id,conversation_id,otter_id,status,trigger_entry_id,started_at,metadata)
-    VALUES ('receiver','room','source','running',?,'now',?)`).run(receipt.id, JSON.stringify({ executionMode: ROOM_PILOT_MODE }));
-  const acknowledge = () => confirmSyntheticReceiver(db, registration, result, { invokeId: "receiver", otterId: "source", current: () => true }, ctx);
+  db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES ('source','room','source')").run();
+  const logger = createTestLogger();
+  const repos = initRepositories(db, logger);
+  const send = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger });
+  const common = { conversationId: registration.room, otterId: "source" };
+  const start = () => send.createInvoke({ ...common, triggerEntryId: receipt.id, metadata: { executionMode: ROOM_PILOT_MODE, roomGeneration: 1 } });
+  const receiver = await start();
+  const acknowledge = () => confirmSyntheticReceiver(db, registration, result, { invokeId: receiver.invoke.id, otterId: "source", current: () => true }, ctx);
   await expect(acknowledge()).rejects.toThrow("completion is unverified");
   await expect(owner.retire(() => true, ctx)).rejects.toThrow("receiver_unverified");
-  db.prepare("UPDATE invokes SET status='completed', ended_at='now' WHERE id='receiver'").run();
-  await expect(acknowledge()).rejects.toThrow("completion is unverified");
-  db.prepare(`INSERT INTO entries (id,conversation_id,sequence_num,entry_type,sender_type,sender_id,invoke_id,status,created_at)
-    VALUES ('receiver-end','room',999,'invoke_end','otter','source','receiver','completed','now')`).run();
+  const actor = (await registration.resolve("source"))!;
+  faux.setResponses([fauxAssistantMessage("received the original report")]);
+  await owner.ordinary(actor, result.text, `receive:${receipt.id}`, () => true, ctx);
+  let answer: string | undefined;
+  await vi.waitFor(async () => {
+    answer = await owner.readOrdinaryAnswer(actor, `receive:${receipt.id}`, ctx);
+    expect(answer).toBe("received the original report");
+  });
+  const params = { ...common, invokeId: receiver.invoke.id };
+  const speech = await send.createSpeakEntry({ ...params, body: answer! });
+  const close = (speakEntryId: string, current = () => true) => closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...params, key, speakEntryId, current }, ctx);
+  const withdrawn = await start();
+  const cancelled = { ...common, invokeId: withdrawn.invoke.id };
+  const old = await send.createSpeakEntry({ ...cancelled, body: "cancelled receiver" });
+  await send.createInvokeEndEntry({ ...cancelled, status: "aborted" });
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...cancelled, key, speakEntryId: old.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  await expect(close(speech.entry.id, () => false)).rejects.toThrow("接收轮已变化");
+  db.prepare("UPDATE conversation_participants SET status='left' WHERE otter_id='source'").run();
+  await expect(close(speech.entry.id)).rejects.toThrow("接收轮已变化");
+  db.prepare("UPDATE conversation_participants SET status='active' WHERE otter_id='source'").run();
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 2 }, { ...params, key, speakEntryId: speech.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  const latest = await send.createSpeakEntry({ ...params, body: answer! });
+  await expect(close(speech.entry.id)).rejects.toThrow("接收轮已变化");
+  await close(latest.entry.id);
+  const duplicate = await start();
+  const duplicateParams = { ...common, invokeId: duplicate.invoke.id };
+  const repeat = await send.createSpeakEntry({ ...duplicateParams, body: "duplicate" });
+  await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...duplicateParams, key, speakEntryId: repeat.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
   await acknowledge();
   await acknowledge();
+  expect((await repos.invoke.getInvokeById(receiver.invoke.id))?.status).toBe("completed");
+  expect(db.prepare("SELECT id FROM entries WHERE invoke_id=? AND entry_type='invoke_end'").all(receiver.invoke.id)).toHaveLength(1);
+  return { result, invokeId: receiver.invoke.id };
 }
 
 it("restores a completed answer after SIGKILL and confirms one business report despite a lost projection receipt", async () => {
@@ -118,7 +150,10 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     expect(faux.state.callCount).toBe(0);
     expect(replay).not.toHaveBeenCalled();
     expect(await owner.retirementBlocker(key, ctx)).toBe("receiver_unverified");
-    await acknowledgeReceiver(db, registration, key);
+    const confirmation = await acknowledgeReceiver(db, registration, key, faux);
+    await owner.close();
+    owner = await RoomPilotOwner.open({ registeredFile, acquireLocalLock: acquireInstanceLock, harness: { models, registry } }, ctx);
+    await confirmSyntheticReceiver(db, { ...registration, owner }, confirmation.result, { invokeId: confirmation.invokeId, otterId: "source", current: () => true }, ctx);
     await expect(owner.retire(() => false, ctx)).rejects.toThrow("authorization denied");
     await owner.retire(() => true, ctx);
     await expect(owner.accept({ key: "late", from, assignee, instruction: "late" }, ctx)).rejects.toThrow("owner is closed");
@@ -132,6 +167,8 @@ it("restores a completed answer after SIGKILL and confirms one business report d
     const history = await Harness.open(await openExistingDurableStorageReadOnly(registeredFile), { models, registry, readOnly: true }, ctx);
     try {
       const entries = (await (await history.root(ctx)).entries({}, 16, undefined, ctx)).items;
+      expect(entries.filter(entry => entry.kind === "otter.receiver-ended")).toHaveLength(1);
+      expect(entries.filter(entry => entry.kind === "otter.assignment")).toHaveLength(1);
       expect(entries.map(entry => entry.kind)).toEqual(expect.arrayContaining(["otter.assignment", "otter.result", "otter.receiver-ended", "otter.room-retired"]));
     } finally { await history.close(ctx); }
   } finally {

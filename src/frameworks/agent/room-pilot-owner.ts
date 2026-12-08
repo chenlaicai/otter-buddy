@@ -5,7 +5,7 @@ import { Harness, type ConversationId, type EntryId, type Cursor, type HarnessOp
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { markColdTask, readColdInventory, type ColdMark } from "./room-cold-open";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, hasUndrainedRoomInputs, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, admitOrdinaryRoomInput, drainOrdinaryRoomInput, recordRevocationCleanup, reassignClosedRoomAttempt, reassignUnclaimedRoomTask, claimRoomAssignment, confirmRoomResult, markRoomRevoked, settleRoomAssignment, waitRoomForPerson, resumeRoomAfterReply, type PermissionCheck, type RoomResult, RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask, confirmReceiverEnd, hasUndrainedRoomInputs, savedAnswerText, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -102,6 +102,10 @@ export class RoomPilotOwner {
       const root = await this.#harness.root(context);
       return this.#harness.commit(tx => resumeRoomAfterReply(tx, root.id, key, reply, current), context);
     });
+  }
+
+  readResult(key: string, context: Context) {
+    return this.#run(async () => (await this.#harness.snapshot(RoomWorkflows, key, context))?.result);
   }
 
   readAttempt(key: string, context: Context) {
@@ -262,6 +266,14 @@ export class RoomPilotOwner {
         return typeof data.key === "string" ? [data.key] : [];
       }), cursor: page.next };
     });
+  }
+
+  readOrdinaryAnswer(actor: ConversationId, request: string, context: Context) {
+    return this.#run(() => this.#harness.commit(async tx => {
+      const submission = await tx.submissionByRequest(actor, `otter.ordinary:${request}`);
+      if (submission?.type !== "input" || submission.status !== "done" || submission.conversationId !== actor) return;
+      return savedAnswerText(tx, actor, submission.answer);
+    }, context));
   }
 
   submissionStatus(id: SubmissionRecord["id"], context: Context) {

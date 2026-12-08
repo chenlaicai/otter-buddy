@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, claimRoomReceiverEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type {
   Entry,
@@ -12,6 +12,7 @@ import type {
   EntryRepository,
   GetEntriesOptions,
   SuccessfulInvokeEnd,
+  ReceiverProof,
   RoomYieldFence,
   RoomYieldReservation,
   RoomYieldReceipt,
@@ -146,6 +147,14 @@ export class SqliteEntryRepository implements EntryRepository {
         ...(yieldEntry && { yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow) }),
       };
     })();
+  }
+
+  async completeRoomReceiverAtomic(input: SuccessfulInvokeEnd, proof: ReceiverProof): Promise<Entry | null> {
+    return this.db.transaction(() => {
+      if (!proof.current() || !claimRoomReceiverEnd(this.db, input, proof)) return null;
+      this.insertWithSequence(input.endEntry);
+      return this.readRoomProjectionEntry(input.endEntry.id) ?? null;
+    }).immediate();
   }
 
   async reserveRoomYield(input: RoomYieldReservation): Promise<RoomYieldFence | null> {

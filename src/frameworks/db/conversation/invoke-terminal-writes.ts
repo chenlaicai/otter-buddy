@@ -1,7 +1,7 @@
 import { ROOM_PILOT_MODE } from "@entities/conversation/execution-mode";
 import type Database from "better-sqlite3";
 import type { Entry } from "@entities/conversation/entry";
-import type { RoomYieldFence, RoomYieldReservation, RoomYieldReceipt, RoomYieldProjection, SuccessfulInvokeEnd } from "@usecases/conversation/entry-repository";
+import type { ReceiverProof, RoomYieldFence, RoomYieldReservation, RoomYieldReceipt, RoomYieldProjection, SuccessfulInvokeEnd } from "@usecases/conversation/entry-repository";
 import { rowToInvoke, type InvokeRow } from "./sqlite-invoke-repository";
 
 // 同一 invoke 可有多轮队列工作。旧终态之后又有本獭的发言，才有新一轮可结束。
@@ -153,4 +153,26 @@ export function projectRoomYield(db: Database.Database, fence: RoomYieldFence, r
       WHERE id = ? RETURNING *`).get(endEntry.createdAt, JSON.stringify(yieldEntry.yieldTargets), endEntry.invokeId) as InvokeRow;
     return { invoke: rowToInvoke(updated), yieldEntry: read(yieldEntry.id)!, invokeEndEntry: read(endEntry.id)! };
   }).immediate();
+}
+
+/** Separate host-only terminal action: no yield targets and no role transfer. */
+export function claimRoomReceiverEnd(db: Database.Database, { endEntry, otterId, speakEntryId }: SuccessfulInvokeEnd, proof: ReceiverProof) {
+  return Boolean(db.prepare(`UPDATE invokes AS i SET status='completed', ended_at=@now
+    ${SUCCESSFUL_END_WHERE}
+    AND i.status='running' AND json_extract(i.metadata,'$.roomYieldFence') IS NULL
+    AND json_extract(i.metadata,'$.executionMode')=@mode AND json_extract(i.metadata,'$.roomGeneration')=@generation
+    AND json_extract(i.metadata,'$.externalProfile') IS NULL AND json_extract(i.metadata,'$.yieldAssignmentRole') IS NULL
+    AND EXISTS (SELECT 1 FROM otters o JOIN conversation_participants p ON p.otter_id=o.id
+      JOIN conversations c ON c.id=p.conversation_id WHERE o.id=i.otter_id AND o.type='big'
+        AND o.status='active' AND p.status='active' AND c.id=i.conversation_id AND c.status='active' AND c.kind='normal')
+    AND EXISTS (SELECT 1 FROM entries r WHERE r.id=i.trigger_entry_id AND r.conversation_id=i.conversation_id
+      AND r.entry_type='system' AND r.status='completed' AND json_extract(r.metadata,'$.eventType')='room_result'
+      AND CAST(json_extract(r.metadata,'$.roomResultId') AS TEXT)=@result AND json_extract(r.metadata,'$.key')=@key)
+    AND NOT EXISTS (SELECT 1 FROM invokes prior JOIN entries ended ON ended.invoke_id=prior.id
+      WHERE prior.id<>i.id AND prior.conversation_id=i.conversation_id AND prior.trigger_entry_id=i.trigger_entry_id
+        AND ended.conversation_id=i.conversation_id AND ended.entry_type='invoke_end'
+        AND json_extract(ended.metadata,'$.roomReceiver.key')=@key
+        AND json_extract(ended.metadata,'$.roomReceiver.resultId')=@result)
+    RETURNING id`).get({ now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId,
+    otterId, speakEntryId, ...routingBindings(undefined), mode: ROOM_PILOT_MODE, generation: proof.generation, result: proof.resultId, key: proof.key }));
 }

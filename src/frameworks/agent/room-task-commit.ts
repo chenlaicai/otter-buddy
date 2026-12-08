@@ -124,7 +124,7 @@ async function hasNaturalAnswer(tx: Tx, conversationId: ConversationId, answer: 
   return false;
 }
 
-async function savedAnswerText(tx: Tx, actor: ConversationId, id: EntryId): Promise<string | undefined> {
+export async function savedAnswerText(tx: Tx, actor: ConversationId, id: EntryId): Promise<string | undefined> {
   const answer = await tx.entry(id);
   if (answer?.conversationId !== actor) return;
   return answer.model?.flatMap(message => message.role === "assistant" && message.stopReason === "stop"
