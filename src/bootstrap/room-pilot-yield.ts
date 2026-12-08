@@ -1,3 +1,4 @@
+import { pilotActorAllowed } from "./room-pilot-permissions";
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { ConversationId } from "@earendil-works/pi-durable";
@@ -35,7 +36,7 @@ export async function claimRegisteredAssignment(registration: RoomPilotRegistrat
   if (!(key.startsWith(`${JSON.stringify([registration.room]).slice(0, -1)},`))) throw new Error("Dispatch does not belong to this room");
   const actor = await registration.resolve(actorId);
   if (!actor) throw new Error("Current room actor binding unavailable");
-  return registration.owner.claim(actor, key, context, () => registration.current(actorId, actor));
+  return registration.owner.claim(actor, key, context, () => pilotActorAllowed(actorId, () => registration.current(actorId, actor)));
 }
 
 type ResultProjection = (entry: Entry, current: PermissionCheck) => Promise<void>;
@@ -77,7 +78,7 @@ export async function advanceRegisteredOrdinaryPage(registration: RoomPilotRegis
   for (const actorId of actors) {
     const actor = await registration.resolve(actorId);
     if (actor && registration.current(actorId, actor)) {
-      const result = await registration.owner.drainOrdinary(actor, () => registration.current(actorId, actor), context);
+      const result = await registration.owner.drainOrdinary(actor, () => pilotActorAllowed(actorId, () => registration.current(actorId, actor)), context);
       if (result?.submissionId) admitted.push(result.submissionId);
     }
   }

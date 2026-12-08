@@ -1,3 +1,4 @@
+import { pilotActorAllowed } from "./room-pilot-permissions";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SendEntry } from "@usecases/conversation/send-entry";
 import type Database from "better-sqlite3";
@@ -32,7 +33,7 @@ export async function confirmSyntheticReceiver(db: Database.Database, registrati
       AND i.ended_at IS NOT NULL AND json_extract(i.metadata,'$.executionMode') = @mode
       AND json_extract(receipt.metadata,'$.eventType') = 'room_result' AND CAST(json_extract(receipt.metadata,'$.roomResultId') AS TEXT) = @result
       AND json_extract(receipt.metadata,'$.key') = @key`);
-  await registration.owner.confirmReceiver(result.key, result.entryId, receiver.invokeId, () => registration.current(receiver.otterId, actor) && receiver.current() && !!verify.get({
+  await registration.owner.confirmReceiver(result.key, result.entryId, receiver.invokeId, () => pilotActorAllowed(receiver.otterId, () => registration.current(receiver.otterId, actor) && receiver.current()) && !!verify.get({
     invoke: receiver.invokeId, actor: receiver.otterId, room: registration.room, mode: ROOM_PILOT_MODE, result: String(result.entryId), binding: String(actor), key: result.key,
   }), context);
 }
@@ -45,6 +46,6 @@ export async function closeSyntheticReceiver(send: Pick<SendEntry, "closeRoomRec
   ]);
   if (!result?.projected) throw new Error("Receiver is not bound to the projected report");
   return send.closeRoomReceiver({ ...input, conversationId: registration.room }, { key: result.key, resultId: String(result.entryId),
-    generation: registration.generation, binding: String(actor), current: () => registration.current(input.otterId, actor) && input.current(),
+    generation: registration.generation, binding: String(actor), current: () => pilotActorAllowed(input.otterId, () => registration.current(input.otterId, actor) && input.current()),
   });
 }

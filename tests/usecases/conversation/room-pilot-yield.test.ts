@@ -1,3 +1,4 @@
+import { withPilotHalt } from "../../helpers/room-pilot-halt";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,6 +106,10 @@ it("projects only after Pi commit and recovers a lost acknowledgement without di
     expect(faux.state.callCount).toBe(0);
     f.db.prepare("UPDATE conversation_participants SET status='active' WHERE otter_id='target'").run();
     afterResolve = () => {};
+    await withPilotHalt("target", async () => {
+      await expect(claimRegisteredAssignment(registration, "target", key, ctx)).rejects.toThrow("authorization denied");
+      expect(await owner.readAttempt(key, ctx)).toBeUndefined();
+    });
     const attempt = await claimRegisteredAssignment(registration, "target", key, ctx);
     await vi.waitFor(async () => expect(await owner.submissionStatus(attempt.submissionId, ctx)).toBe("done"));
     expect(faux.state.callCount).toBe(1);

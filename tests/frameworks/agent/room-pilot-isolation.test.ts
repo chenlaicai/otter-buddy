@@ -1,3 +1,4 @@
+import { withPilotHalt } from "../../helpers/room-pilot-halt";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +60,10 @@ it("keeps the same actor confined to each room and disallows calls to tools abse
       expect(JSON.stringify(transcript.messages)).not.toContain("standard private answer");
       return call;
     }, fauxAssistantMessage("restricted still running")]);
+    await withPilotHalt("same-otter", async () => {
+      await expect(sendSyntheticActorInput(b, low, { content: "denied", requestId: "pause", current: () => true }, ctx)).rejects.toThrow("authorization denied");
+      expect(restricted.state.callCount).toBe(0);
+    });
     const next = await sendSyntheticActorInput(b, low, { content: "keeps running", requestId: "same", current: () => true }, ctx);
     await vi.waitFor(async () => expect(await b.submissionStatus(next.submissionId!, ctx)).toBe("done"));
     expect(await b.readOrdinaryAnswer(low.id, "same", ctx)).toBe("restricted still running");

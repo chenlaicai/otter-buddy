@@ -1,3 +1,4 @@
+import { withPilotHalt } from "../../helpers/room-pilot-halt";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -95,11 +96,13 @@ async function acknowledgeReceiver(db: ReturnType<typeof createTestDb>, registra
   await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...params, key, binding: previousBinding, speakEntryId: speech.entry.id, current: () => true }, ctx)).rejects.toThrow("original report recipient");
   const latest = await send.createSpeakEntry({ ...params, body: answer! });
   await expect(close(speech.entry.id)).rejects.toThrow("接收轮已变化");
+  await withPilotHalt("source", async () => { await expect(close(latest.entry.id)).rejects.toThrow("接收轮已变化"); });
   await close(latest.entry.id);
   const duplicate = await start();
   const duplicateParams = { ...common, invokeId: duplicate.invoke.id };
   const repeat = await send.createSpeakEntry({ ...duplicateParams, body: "duplicate" });
   await expect(closeSyntheticReceiver(send, { ...registration, generation: 1 }, { ...duplicateParams, key, binding: actor, speakEntryId: repeat.entry.id, current: () => true }, ctx)).rejects.toThrow("接收轮已变化");
+  await withPilotHalt("source", async () => { await expect(acknowledge()).rejects.toThrow("completion is unverified"); });
   await acknowledge();
   await acknowledge();
   expect((await repos.invoke.getInvokeById(receiver.invoke.id))?.status).toBe("completed");

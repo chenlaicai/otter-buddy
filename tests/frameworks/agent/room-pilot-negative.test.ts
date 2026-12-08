@@ -1,3 +1,4 @@
+import { withPilotHalt } from "../../helpers/room-pilot-halt";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +36,7 @@ async function scopedFixture(run: (f: {
   let recordKey: string | undefined;
   const extension = defineExtension({ name: "test-tool", tools: [defineTool({
     name: "fake_hold", description: "Wait inside a synthetic Run", parameters: { type: "object" },
-    execute: async (_args, api, context) => runSyntheticFormalTool({ owner, actor: api.conversationId, bound, current: () => true }, context, async () => {
+    execute: async (_args, api, context) => runSyntheticFormalTool({ owner, otterId: "target", actor: api.conversationId, bound, current: () => true }, context, async () => {
       if (recordKey) {
         const attempt = (await owner.readAttempt(recordKey, context))!;
         await owner.recordEffect(asEffect(recordKey, attempt.submissionId), () => true, context);
@@ -44,7 +45,7 @@ async function scopedFixture(run: (f: {
     }),
   }), defineTool({
     name: "fake_after", description: "Must not run after revocation", parameters: { type: "object" },
-    execute: async (_args, api, context) => runSyntheticFormalTool({ owner, actor: api.conversationId, bound, current: () => true }, context, async () => {
+    execute: async (_args, api, context) => runSyntheticFormalTool({ owner, otterId: "target", actor: api.conversationId, bound, current: () => true }, context, async () => {
       effects.push("after"); return { output: [] };
     }),
   })] });
@@ -198,5 +199,20 @@ it("keeps previously dispatched work when the source stops and changes generatio
     finish();
     await vi.waitFor(async () => expect(await owner.settle("persistent", () => true, ctx)).toMatchObject({ text: "original assignee result" }));
     expect((await owner.readAssignment("persistent", ctx))?.taskId).toBe(task.taskId);
+  });
+});
+
+it("the existing halt rule denies a second tool boundary without needing to revoke the formal task", async () => {
+  await scopedFixture(async ({ owner, assign, start, toolStarted, finish, effects, faux }) => {
+    await assign("paused-tool");
+    faux.setResponses([fauxAssistantMessage(fauxToolCall("fake_hold", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("fake_after", {}), { stopReason: "toolUse" }), fauxAssistantMessage("resumable task")]);
+    const attempt = await start("paused-tool");
+    await toolStarted;
+    await withPilotHalt("target", async () => {
+      finish();
+      await vi.waitFor(async () => expect(await owner.submissionStatus(attempt.submissionId, ctx)).toBe("done"));
+      expect(effects).toEqual(["hold"]);
+    });
   });
 });
