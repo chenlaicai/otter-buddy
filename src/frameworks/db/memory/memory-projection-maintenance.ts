@@ -149,6 +149,7 @@ export function readEntryProjectionInputs(
 ): StoredEntryProjectionInput[] {
   const rows = db.prepare(`${ENTRY_PROJECTION_SELECT}
     WHERE e.entry_type IN ('user', 'speak')
+       OR (e.entry_type = 'system' AND e.sender_name = 'boss-zhipin-bridge')
     ORDER BY e.created_at, e.id
   `).all() as EntryProjectionRow[];
   return hydrateProjectionInputs(db, rows, attachmentIntentByEntry);

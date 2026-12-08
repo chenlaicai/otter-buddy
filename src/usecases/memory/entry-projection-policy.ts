@@ -33,7 +33,9 @@ export function hashEntryProjectionContent(content: string): string {
  */
 export function decideEntryProjection(input: EntryProjectionInput): ProjectionDecision {
   const { entry } = input;
-  if (entry.entryType !== "user" && entry.entryType !== "speak") {
+  // 招聘桥接原文是日报邀请/待回复核对的事实源；普通 system 仍不进入长期记忆。
+  const isRecruitingBridge = entry.entryType === "system" && entry.senderName === "boss-zhipin-bridge";
+  if (entry.entryType !== "user" && entry.entryType !== "speak" && !isRecruitingBridge) {
     return { kind: "skip", reason: "unsupported-type", policyVersion: ENTRY_MEMORY_POLICY_VERSION };
   }
   if (input.conversationKind === "external" || entry.source === "external" || input.externalSpeak) {

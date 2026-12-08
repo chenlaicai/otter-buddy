@@ -228,6 +228,9 @@ export interface ToolContext {
    *  invoke 级生命周期（与 lastSpeakMessageId 同步重置；重启归零后 yield 先被「尚未落账 speak」拦，
    *  补 speak 即重新累计，两闸自洽）。 */
   speakBodiesThisTurn?: string[];
+  /** PR 呈递前的当前 head 独立检视闭环查询。生产缺省走唯一闭环判定器；测试注入受控结果。
+   *  返回 null=闭环，字符串=拒绝原因；查询异常必须按 fail-closed 处理。 */
+  reviewClosureChecker?: (prNumber: number, repo?: string) => Promise<string | null>;
   /** 当前 invoke ID（invoke 级上下文）。合流：getter 化穿透寄存器 */
   readonly currentInvokeId?: string;
   readonly isHostAborted?: () => boolean;

@@ -52,7 +52,7 @@ code{background:var(--otter-100);padding:2px 6px;border-radius:4px;font-size:11p
 <h4>方案选项对比</h4>
 <table>
   <tr><th>方案</th><th>做什么</th><th>关键取舍</th><th>成本</th></tr>
-  <tr><td><b>A 保持阻塞等待</b></td><td>不改行为，只补充说明</td><td>兼容最好，但急停仍会延迟</td><td>0.5 天</td></tr>
+  <tr><td><b>A 只处理超时等待</b></td><td>等待超过 5 分钟才允许新消息打断</td><td>短任务行为不变，但阈值内仍排队</td><td>1 天</td></tr>
   <tr class="rec"><td><b>B 可打断等待 ⭐</b></td><td>等待期间先处理新消息</td><td>能急停，需验证顺序与超时</td><td>1.5 天</td></tr>
   <tr><td><b>C 新建调度系统</b></td><td>重做消息队列与优先级</td><td>覆盖更广，但超出当前问题</td><td>3 天</td></tr>
 </table>
@@ -83,7 +83,7 @@ code{background:var(--otter-100);padding:2px 6px;border-radius:4px;font-size:11p
 </details>
 
 <div class="acts">
-  <button class="btn btn-n" onclick="otterCard.submit({summary:'选 A：保持阻塞等待',data:{choice:'A'}})">选 A：保持现状</button>
+  <button class="btn btn-n" onclick="otterCard.submit({summary:'选 A：仅处理超时等待',data:{choice:'A'}})">选 A：仅处理超时等待</button>
   <button class="btn btn-r" onclick="otterCard.submit({summary:'选 B：改成可打断等待',data:{choice:'B'}})">选 B：可打断等待 ⭐</button>
 </div>
 

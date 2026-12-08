@@ -53,12 +53,12 @@ const out = execSync(`node scripts/shadow-eval-report.mjs --db ${dbPath} --days 
 console.log(out);
 const fail = [];
 // 个体分桶：miss=4（3 新 + 1 legacy 兼容）/ same=2 / fb=1 / gain=2 = 9（畸形 s9 容错跳过）；聚合窗 2
-if (!out.includes("个体 9 + 聚合窗 2")) fail.push(`个体/聚合计数错（期望 9+2）：${out.match(/个体 \d+ \+ 聚合窗 \d+/)?.[0]}`);
-if (!out.includes("真误拦候选：4（已裁决 2：确认误拦 1 / 真误放 1 / 维度外剔除 0 / 未裁决 2）")) fail.push("真误拦聚合口径错");
-if (!out.includes("① 红线（真误放，人工裁 BLOCK）= 1 ⚠️")) fail.push("判据①红线未触发");
-if (!out.includes("② 族内成功率 = 28.6%（2/7")) fail.push("族内成功率口径错（same=2 / 2+4+1=7）");
-if (!out.includes("③ 全量回落率 = 26.7%（Σ40/Σ150 聚合口径")) fail.push("回落率聚合口径错（Σuneval=40 / Σtotal=150）");
-if (!out.includes("④ EVAL_GAIN = 2 条")) fail.push("EVAL_GAIN 计数错");
+if (!out.includes("逐条 9 + 聚合窗 2")) fail.push(`个体/聚合计数错（期望逐条 9 + 聚合窗 2）：${out.match(/逐条 \d+ \+ 聚合窗 \d+/)?.[0]}`);
+if (!out.includes("真误拦候选：4（已处置 2：确认误拦 1 / 真误放 1 / 维度外剔除 0 / 未裁决 2）")) fail.push("真误拦聚合口径错");
+if (!out.includes("① 该拦未拦（人工确认）= 1 ⚠️")) fail.push("判据①红线未触发");
+if (!out.includes("② 已完成比较的样本中新旧判定一致率 = 25.0%（2/8")) fail.push("一致率口径错（same=2 / same2+miss4+gain2=8）");
+if (!out.includes("③ 未进入新规则评估的命令占比 = 26.7%（Σ40/Σ150")) fail.push("回落率聚合口径错（Σuneval=40 / Σtotal=150）");
+if (!out.includes("④ 新规则额外拦住的命令 = 2 条")) fail.push("EVAL_GAIN 计数错");
 if (!out.includes("none: 2")) fail.push("EVAL_GAIN ruleId 聚合错");
 if (!out.includes("聚合维度外拦截（sleep/kill 等别族，S1 过滤）：15")) fail.push("维度外聚合计数错（10+5）");
 if (!out.includes("npm run build")) fail.push("未裁决清单缺命令头");

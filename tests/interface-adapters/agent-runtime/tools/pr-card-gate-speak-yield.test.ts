@@ -56,6 +56,7 @@ function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>
     currentMessageId: "msg-1",
     currentInvokeId: "invoke-1",
     speakBodiesThisTurn: [] as string[],
+    reviewClosureChecker: async () => null,
   } as unknown as ToolContext;
   return { ctx, speakCalls, yieldCalls };
 }
@@ -142,6 +143,27 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
 
     expect(res.isError).toBeUndefined();
     expect(yieldCalls).toHaveLength(1);
+  });
+
+  it("B5：决策卡齐全但当前 head 未获独立复核 → 仍拒绝呈搭档", async () => {
+    const { ctx, yieldCalls } = makeCtx();
+    const checkedPrs: number[] = [];
+    ctx.reviewClosureChecker = async (prNumber) => {
+      checkedPrs.push(prNumber);
+      return "[错误] PR #1960 当前 head 未持有有效独立检视通过回执";
+    };
+    const tools = createTools(ctx);
+    const speak = findTool(tools, "speak");
+    const yieldTool = findTool(tools, "yield");
+
+    await speak.execute("c1", { body: "#1960 已修，原检视者未复核，可以合入了" });
+    await speak.execute("c2", { body: DECISION_CARD });
+    const res = await yieldTool.execute("c3", { to: ["user"], outcome: "request_user", reason: "PR #1960 待拍板" });
+
+    expect(res.isError).toBe(true);
+    expect(res.content[0].text).toContain("未持有有效独立检视通过回执");
+    expect(checkedPrs).toEqual([1960]);
+    expect(yieldCalls).toHaveLength(0);
   });
 
   it("检视獭 yield 回大獭（to 不含 user）→ 主闸不触发", async () => {

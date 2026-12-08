@@ -134,6 +134,33 @@ describe("source projection outbox", () => {
     });
   });
 
+  it("招聘桥接 system 原文进入 outbox 并投影为可检索 message，普通 system 仍排除", async () => {
+    const database = db();
+    seedConversation(database);
+    const entries = new SqliteEntryRepository(database);
+    await entries.createEntryAtomic(entry("recruit-invite", {
+      entryType: "system",
+      senderType: "system",
+      senderId: "system",
+      senderName: "boss-zhipin-bridge",
+      body: "【HR】张三：邀请你明天下午面试【待回复】",
+    }));
+    await entries.createEntryAtomic(entry("ordinary-system", {
+      entryType: "system",
+      senderType: "system",
+      senderId: "system",
+      senderName: "system",
+    }));
+
+    expect(outboxRow(database, "recruit-invite")).toMatchObject({ status: "pending" });
+    expect(outboxRow(database, "ordinary-system")).toBeUndefined();
+    const { worker } = makeWorker(database);
+    await worker.tickNow();
+    expect(memoryRow(database, "recruit-invite")?.content).toContain("邀请你明天下午面试");
+    expect(memoryRow(database, "ordinary-system")).toBeUndefined();
+    expect(memoryRow(database, "recruit-invite")?.content_hash).toBeTruthy();
+  });
+
   it("rolls back entry and FTS when the outbox write fails", async () => {
     const database = db();
     seedConversation(database);

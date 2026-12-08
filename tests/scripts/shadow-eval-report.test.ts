@@ -69,6 +69,17 @@ describe("shadow-eval-report 人话指标与空数据", () => {
     expect(r.stdout).toContain("按命令族回落（family_fallback）：1");
   });
 
+  it("只有维度外剔除样本时不产生一致率或安全绿勾", () => {
+    insertRow("out-of-scope", { kind: "shadow_eval", subkind: "miss_block_candidate" }, "维度外：剔除不计");
+    const r = runReport();
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("该拦未拦（人工确认）= 暂无人工裁决");
+    expect(r.stdout).toContain("已完成比较的样本中新旧判定一致率 = 暂无数据");
+    expect(r.stdout).toContain("维度外剔除 1 / 未裁决 0");
+    expect(r.stdout).not.toContain("0.0%（0/1）");
+    expect(r.stdout).not.toContain("0 ✅");
+  });
+
   it("聚合窗口命令总数为 0 时显示暂无数据，不谎称存在有效窗口", () => {
     insertRow("agg-zero", { kind: "shadow_eval_aggregate", total: 0, unevaluated: 0 });
     const r = runReport();

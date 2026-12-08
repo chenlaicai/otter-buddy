@@ -63,10 +63,12 @@ const familyFallback = bySub("family_fallback");
 
 // 人工裁决状态（miss_block_candidate 队列）：resolution 含「真误放」= 求值器判错（判据红线）；
 // 「确认误拦」= 求值器对；「维度外」= 处置前误入池的样本（剔除不计）
-const missAdjudicated = missBlock.filter(r => r.resolution && r.resolution.trim() !== "");
+const dimExcluded = missBlock.filter(r => /维度外/.test(r.resolution ?? ""));
+const comparableMiss = missBlock.filter(r => !/维度外/.test(r.resolution ?? ""));
+const missAdjudicated = comparableMiss.filter(r => r.resolution && r.resolution.trim() !== "");
+const processedMiss = missBlock.filter(r => r.resolution && r.resolution.trim() !== "");
 const trueMissPlaced = missAdjudicated.filter(r => /真误放/.test(r.resolution));
 const confirmedMiss = missAdjudicated.filter(r => /确认误拦/.test(r.resolution));
-const dimExcluded = missAdjudicated.filter(r => /维度外/.test(r.resolution));
 
 // ── 聚合计数（处置：判据③ 全量回落率） ──
 const aggTotal = aggregates.reduce((s, r) => s + (Number(r.ctx.total) || 0), 0);
@@ -76,7 +78,7 @@ const fallbackRate = aggTotal > 0 ? ((aggUneval / aggTotal) * 100).toFixed(1) : 
 
 // ── 新旧判定一致率（判据②，只统计真正完成新旧比较的个体记录） ──
 // family_fallback 表示没有进入求值，不属于「判定不一致」；eval_gain 则已完成比较且结论不同，必须进分母。
-const comparedCount = sameBlock.length + missBlock.length + evalGain.length;
+const comparedCount = sameBlock.length + comparableMiss.length + evalGain.length;
 const agreementRate = comparedCount > 0 ? ((sameBlock.length / comparedCount) * 100).toFixed(1) : "n/a";
 
 console.log(`[shadow-eval-report] 近 ${days} 天新旧守卫结果对比：${parsed.length} 条记录（逐条 ${individuals.length} + 聚合窗 ${aggregates.length}；db=${dbPath}）`);
@@ -91,7 +93,7 @@ console.log(`  ③ 未进入新规则评估的命令占比 = ${aggTotal > 0 ? `$
 console.log(`  ④ 新规则额外拦住的命令 = ${evalGain.length} 条（只观察收益，不设阈值）`);
 
 console.log(`\n── 个体分桶（防抖后口径）──`);
-console.log(`  真误拦候选：${missBlock.length}（已裁决 ${missAdjudicated.length}：确认误拦 ${confirmedMiss.length} / 真误放 ${trueMissPlaced.length} / 维度外剔除 ${dimExcluded.length} / 未裁决 ${missBlock.length - missAdjudicated.length}）`);
+console.log(`  真误拦候选：${missBlock.length}（已处置 ${processedMiss.length}：确认误拦 ${confirmedMiss.length} / 真误放 ${trueMissPlaced.length} / 维度外剔除 ${dimExcluded.length} / 未裁决 ${missBlock.length - processedMiss.length}）`);
 console.log(`  新旧都拦（same_block）：${sameBlock.length} ｜ 按命令族回落（family_fallback）：${familyFallback.length} ｜ 新规则额外拦截（eval_gain）：${evalGain.length}`);
 console.log(`  聚合维度外拦截（sleep/kill 等别族，S1 过滤）：${aggDimMismatch}`);
 

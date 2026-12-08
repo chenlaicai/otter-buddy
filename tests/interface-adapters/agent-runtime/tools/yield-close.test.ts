@@ -54,7 +54,7 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const ctx = {
       client, otterId, otterType: otterId, conversationId: 'conv', currentInvokeId: invoke.id,
       currentMessageId: 'trigger', speakBodiesThisTurn: [], externalRestricted,
-      matterRepo: repos.matter, emitEvent: (event: unknown) => events.push(event),
+      matterRepo: repos.matter, emitEvent: (event: unknown) => events.push(event), reviewClosureChecker: async () => null,
     } as ToolContext;
     const tools = createTools(ctx);
     return {
@@ -98,7 +98,6 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     expect((await sendEntry.getEntries('conv', { entryType: 'user' })).map(e => e.body)).toContain('那另一项呢？');
     expect(await status()).toBe('idle');
   });
-
   it('普通用户请求要求明确动作，真实回复解除对话级等待', async () => {
     const round = await turn();
     await round.speak('请确认要导出哪一个日期。');

@@ -107,8 +107,8 @@ IM 消息分两种模式，由消息来源自动区分：
 
 - **机器人入群**：把机器人拉进群后，群里任意成员发消息即触发（需已开 `im:message` 权限并发布生效）
 - **多人识别**：开通 `contact:contact.base:readonly` 后，海獭能识别群成员姓名（如 `[张三] 你好`）；未开通时以匿名 open_id 区分
-- **搭档身份**：扫码成功的人会成为该应用的 owner；全局首个扫码成功的人还会登记为全局搭档。系统会把应用 owner 的 open_id 写入 Connection 元数据，用于称呼与身份展示
-- **命令权限**：`/list` `/in` `/out` `/history` `/help` 等命令按扫码登记的应用 owner 与全局首个 owner 判定，**不读取 Connection 元数据里的 owner 作权限判断**；其他成员发命令会收到友好提示，普通聊天不受影响
+- **搭档身份**：扫码成功的人会成为该应用的 owner；系统还会从当前保留的应用记录中，把 `addedAt` 最早的 owner 选为全局搭档。系统会把应用 owner 的 open_id 写入 Connection 元数据，用于称呼与身份展示
+- **命令权限**：`/list` `/in` `/out` `/history` `/help` 等命令按扫码登记的应用 owner 与当前全局 owner 判定，**不读取 Connection 元数据里的 owner 作权限判断**；其他成员发命令会收到友好提示，普通聊天不受影响
 - **一人一绑定**：每个飞书会话（群或私聊）对应一个 Connection，同一时间进入一个对话
 - **Web 同步**：飞书侧发的消息会实时同步到 Web 端（含发送者姓名显示）
 
@@ -116,11 +116,12 @@ IM 消息分两种模式，由消息来源自动区分：
 
 飞书搭档锚不再从配置文件读取：
 
-- 每个应用扫码成功的人登记为该应用 owner；全局首个扫码成功的人额外登记为全局搭档。这两个扫码身份才是命令门禁的依据。
+- 每个应用扫码成功的人登记为该应用 owner；全局 owner 是启动时从**当前仍保留**的应用记录里按 `addedAt` 最早选出的身份，不是永远固定的历史第一扫码人。这两个当前身份才是命令门禁的依据。
+- 重扫会刷新对应应用的 `addedAt`，删除会移除记录；全局 owner 可能因此在重启后变化。已经运行的通道可能仍持有旧判定，所以重扫或删除后应重启并重新验证命令权限。
 - 新会话建立时，系统也会把应用 owner 的 open_id 写入 Connection 元数据，但这份元数据用于称呼链和展示，修改它不会改变命令权限。
-- 多人场景里，不在上述扫码身份中的成员是访客。访客可以正常聊天，但不能使用会话管理命令。
+- 多人场景里，不在上述当前扫码身份中的成员是访客。访客可以正常聊天，但不能使用会话管理命令。
 
-排查身份时，可从服务日志 `Feishu message parsed` 的 `senderId` 或数据库消息发送者字段核对 open_id，并与扫码应用登记的 owner、全局首个 owner 对照；不需要把 open_id 写回 `config.yaml`。Connection owner 与扫码记录不一致时，以扫码登记为权限真相源，不要新增 `feishu.partnerOpenId`，也不要靠改 Connection 元数据放权。
+排查身份时，可从服务日志 `Feishu message parsed` 的 `senderId` 或数据库消息发送者字段核对 open_id，并与当前扫码应用 owner、当前全局 owner 对照；不需要把 open_id 写回 `config.yaml`。Connection owner 与扫码记录不一致时，以扫码登记为权限真相源，不要新增 `feishu.partnerOpenId`，也不要靠改 Connection 元数据放权。
 
 ## 八、常见问题
 
@@ -131,5 +132,5 @@ IM 消息分两种模式，由消息来源自动区分：
 | 开了权限仍不显示姓名 | 权限开通后未发布版本，或开错权限名（注意是 `contact:contact.base:readonly`，不是 `contact:user.base:readonly`） | 权限管理页核对权限名 → 发布版本 → 新发一条飞书消息验证；服务日志搜 `Feishu user name resolved`（成功）或 `Feishu user info query failed`（失败，附飞书错误码，99991672=权限拒绝） |
 | 完全收不到消息 | 事件未订阅或长连接未建立 | 检查事件订阅含 `im.message.receive_v1`；看服务日志 `Feishu long connection started` |
 | 发消息机器人无回复但提示"未进入对话" | Connection 未绑定对话 | 群里发 `/list` + `/in <对话ID>`，或 Web 端绑定 |
-| 扫码本人的命令也被拒 | 当前消息 senderId 与该应用扫码 owner、全局首个 owner 都不一致，或运行时仍持有旧登记 | 核对消息日志 senderId 与扫码应用 owner；重启运行时后再验证，不要手写 partnerOpenId 或修改 Connection 元数据放权 |
+| 扫码本人的命令也被拒 | 当前消息 senderId 与该应用扫码 owner、当前全局 owner 都不一致，或运行时仍持有旧登记 | 核对消息日志 senderId 与扫码应用 owner；重扫/删除后重启再验证，不要手写 partnerOpenId 或修改 Connection 元数据放权 |
 | 群里非搭档成员能用命令 | 该应用与全局都还没有扫码 owner，命令门禁处于未配置降级状态 | 先完成扫码绑定并核对扫码登记；未绑定前不要依赖命令门禁 |
