@@ -84,7 +84,7 @@ async function recoverCandidate(db: Database.Database, send: SendEntry, registra
   const status = await owner.receiverInputStatus(binding, attempt, context);
   if (cannotResume(prior, binding, registration.generation, started.has(key), status)) {
     started.delete(key);
-    return owner.holdReceiver(key, prior?.id ?? "", "receiver_effect_unverified", context);
+    return owner.holdReceiver(key, prior?.id ?? "", status === "unanswered" ? "receiver_unanswered" : "receiver_effect_unverified", context);
   }
   await driveReceiver(send, registration, work, { prior, attempt, started }, context);
 }
@@ -103,13 +103,13 @@ async function driveReceiver(send: SendEntry, registration: Registration, { key,
     if (!admission.submissionId) return;
     started.add(key);
   }
-  const answer = await owner.readOrdinaryAnswer(binding, attempt, context);
+  const status = await owner.receiverInputStatus(binding, attempt, context);
+  if (status !== "unanswered" && status !== "done") return;
+  const answer = status === "done" ? await owner.readOrdinaryAnswer(binding, attempt, context) : undefined;
   if (!current()) return;
   if (!answer) {
-    if (await owner.receiverInputStatus(binding, attempt, context) === "done" && !await owner.readOrdinaryAnswer(binding, attempt, context)) {
-      started.delete(key);
-      await owner.holdReceiver(key, invokeId, "receiver_answer_unverified", context);
-    }
+    await owner.holdReceiver(key, invokeId, status === "unanswered" ? "receiver_unanswered" : "receiver_answer_unverified", context);
+    started.delete(key);
     return;
   }
   const speak = await send.createSpeakEntry({ ...identity, invokeId, body: answer });
