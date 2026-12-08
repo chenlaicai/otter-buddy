@@ -5,7 +5,7 @@ import { Harness, type HarnessOptions, type SubmissionRecord, type TaskId } from
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 import { bindRoomSession } from "./room-session-binding";
-import { acceptRoomAssignment, claimRoomAssignment, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
+import { acceptRoomAssignment, claimRoomAssignment, RoomWorkflows, RoomWorkflowTask, type RoomAssignment } from "./room-task-commit";
 
 type Lock = { release(): void };
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
@@ -88,6 +88,10 @@ export class RoomPilotOwner {
       const root = await this.#harness.root(context);
       return this.#harness.commit(tx => acceptRoomAssignment(tx, root.id, assignment), context);
     });
+  }
+
+  readAssignment(key: string, context: Context) {
+    return this.#run(() => this.#harness.snapshot(RoomWorkflows, key, context).then(state => state?.accepted ?? null));
   }
 
   claim(assignee: RoomAssignment["assignee"], key: string, context: Context) {

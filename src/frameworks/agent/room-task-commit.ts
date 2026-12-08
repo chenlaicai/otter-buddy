@@ -14,7 +14,7 @@ type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId };
 type FormalAttempt = { key: string; submissionId: SubmissionId };
 type Workflow = { accepted: Accepted | null; attempt: FormalAttempt | null };
 
-const Workflows = defineDocFamily<Workflow, null>({
+export const RoomWorkflows = defineDocFamily<Workflow, null>({
   kind: "otter.room-workflow", scope: "session", version: 1, family: true,
   initial: () => ({ accepted: null, attempt: null }), checkpointWhen: () => true,
 });
@@ -39,7 +39,7 @@ export const RoomWorkflowTask = defineTask<{ key: string }, { phase: "awaitHost"
 /** Called in an authenticated room owner's commit, with a key issued by the host. */
 export async function acceptRoomAssignment(tx: Tx, anchor: ConversationId, assignment: RoomAssignment): Promise<Accepted> {
   if (assignment.from === anchor || assignment.assignee === anchor) throw new Error("The workflow anchor is not an actor");
-  const state = await tx.doc(Workflows, assignment.key, null);
+  const state = await tx.doc(RoomWorkflows, assignment.key, null);
   if (state.accepted) {
     const { accepted } = state;
     if (accepted.from !== assignment.from || accepted.assignee !== assignment.assignee || accepted.instruction !== assignment.instruction) {
@@ -58,7 +58,7 @@ export async function acceptRoomAssignment(tx: Tx, anchor: ConversationId, assig
 
 /** A stable retry returns the existing claim without calling admit (which wakes the scheduler). */
 export async function claimRoomAssignment(tx: Tx, target: Conversation, key: string): Promise<FormalAttempt> {
-  const state = await tx.doc(Workflows, key, null);
+  const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
   const requestId = `otter.formal:${key}`;
   if (state.attempt) {

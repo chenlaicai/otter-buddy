@@ -1,3 +1,4 @@
+import { isRoomPilotInvoke } from "@entities/conversation/execution-mode";
 /**
  * SendEntry - 条目发送与 invoke 生命周期管理（彻底切换）
  *
@@ -21,7 +22,7 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository, SuccessfulInvokeEnd } from "./entry-repository";
+import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
 import { assertExternalYieldAllowed } from "./yield-assignment";
 import type { InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
@@ -137,6 +138,12 @@ function makeInvokeEndEntry(input: CreateInvokeEndEntryInput, otterName: string,
   };
 }
 
+function assertPilotYieldShape(entry: Entry): void {
+  if (entry.metadata?.assignmentRole || entry.metadata?.userActionRequired) {
+    throw new DomainError("试点房尚不支持该派工角色或拍板流程；未授权派工。", "validation");
+  }
+}
+
 export class SendEntry {
   constructor(
     private readonly entryRepo: EntryRepository,
@@ -150,6 +157,7 @@ export class SendEntry {
      *  两个钩子均为非阻断语义：失败仅 warn，持久 pending 由启动与巡检兜底。 */
     private readonly aux: {
       logger: Logger;
+      acceptRoomYield?: (fence: RoomYieldFence) => Promise<RoomYieldReceipt>;
       resolveDeps?: ResolveTargetsDeps;
       onEntryProjectionEnqueued?: (entryId: string) => void;
       unfurlPrefetch?: (urls: string[]) => void;
@@ -399,8 +407,24 @@ export class SendEntry {
     };
 
     const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
-    const committed = await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
+    const committed = isRoomPilotInvoke(invoke)
+      ? await this.commitRoomYield({ ...input, endEntry, yieldEntry }, signal, isHostAborted)
+      : await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
     return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke };
+  }
+
+  private async commitRoomYield(input: SuccessfulInvokeEnd & { yieldEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
+    const accept = this.aux.acceptRoomYield;
+    if (!accept || !this.entryRepo.reserveRoomYield || !this.entryRepo.projectRoomYield) {
+      throw new DomainError("试点房没有可用的执行者；不转回旧派工。", "validation");
+    }
+    assertPilotYieldShape(input.yieldEntry);
+    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未授权派工。", "validation");
+    const key = JSON.stringify([input.endEntry.conversationId, input.endEntry.invokeId, input.speakEntryId]);
+    const fence = await this.entryRepo.reserveRoomYield({ ...input, key });
+    if (!fence) throw new DomainError("本轮不能派工：来源发言已更新/终结，或成员/角色不允许。", "validation");
+    const receipt = await accept(fence);
+    return this.entryRepo.projectRoomYield(fence, receipt);
   }
 
   async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<Entry> {

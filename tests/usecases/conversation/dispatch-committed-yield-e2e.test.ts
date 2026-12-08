@@ -493,11 +493,11 @@ describe("已提交交棒与旧队列排空独立", () => {
   });
 });
 
-it("marked room invoke may finish, but its projected yield cannot start a legacy target", async () => {
+it("marked room invoke without an owner cannot fall back to legacy completion or dispatch", async () => {
   const result = await runDrainScenario({ roomPilot: true });
-  expect(result.sourceTargets).toEqual([["c"], ["p4"]]);
-  expect(result.starts).toEqual(["a"]);
-  expect(result.sourceInvoke?.status).toBe("completed");
+  expect(result.sourceTargets).toEqual([]);
+  expect(new Set(result.starts)).toEqual(new Set(["a"]));
+  expect(result.sourceInvoke?.status).not.toBe("completed");
 });
 
 it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被重复唤醒", async () => {

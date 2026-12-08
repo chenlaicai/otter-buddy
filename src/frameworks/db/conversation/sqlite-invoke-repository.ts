@@ -33,6 +33,12 @@ export interface InvokeRow {
   metadata: string | null;
 }
 
+function publicMetadata(json: string | null): Record<string, unknown> | null {
+  const metadata = json ? JSON.parse(json) as Record<string, unknown> : null;
+  if (metadata) delete metadata.roomYieldFence;
+  return metadata;
+}
+
 export function rowToInvoke(row: InvokeRow): Invoke {
   return {
     id: row.id,
@@ -52,7 +58,7 @@ export function rowToInvoke(row: InvokeRow): Invoke {
     tokenUsageCacheWrite: row.token_usage_cache_write,
     ctxWindowUsed: row.ctx_window_used,
     pid: row.pid ?? null,
-    metadata: row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : null,
+    metadata: publicMetadata(row.metadata),
   };
 }
 
@@ -108,11 +114,11 @@ export class SqliteInvokeRepository implements InvokeRepository {
   ): Promise<void> {
     if (endedAt) {
       this.db.prepare(
-        "UPDATE invokes SET status = ?, ended_at = ? WHERE id = ?",
+        "UPDATE invokes SET status = ?, ended_at = ? WHERE id = ? AND json_extract(metadata, '$.roomYieldFence') IS NULL",
       ).run(status, endedAt, invokeId);
     } else {
       this.db.prepare(
-        "UPDATE invokes SET status = ? WHERE id = ?",
+        "UPDATE invokes SET status = ? WHERE id = ? AND json_extract(metadata, '$.roomYieldFence') IS NULL",
       ).run(status, invokeId);
     }
   }
@@ -157,8 +163,11 @@ export class SqliteInvokeRepository implements InvokeRepository {
     metadata: Record<string, unknown>,
   ): Promise<void> {
     this.db.prepare(
-      "UPDATE invokes SET metadata = ? WHERE id = ?",
-    ).run(JSON.stringify(metadata), invokeId);
+      `UPDATE invokes SET metadata = CASE WHEN json_extract(metadata, '$.executionMode') = @pilotMode
+       THEN json_patch(json_patch(metadata, json_remove(@metadata,'$.roomYieldFence')), json_object('executionMode', @pilotMode))
+       ELSE json_remove(@metadata,'$.roomYieldFence') END
+       WHERE id = @id`,
+    ).run({ metadata: JSON.stringify(metadata), id: invokeId, pilotMode: ROOM_PILOT_MODE });
   }
 
   async getInvokeById(id: string): Promise<Invoke | null> {
@@ -278,7 +287,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
       conversationId: row.conversation_id,
       otterId: row.otter_id,
       triggerEntryId: row.trigger_entry_id,
-      metadata: row.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : null,
+      metadata: publicMetadata(row.metadata),
     }));
   }
 

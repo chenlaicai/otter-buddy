@@ -371,6 +371,7 @@ export class DispatchChainEngine {
     if (!failureReturn || failureReturn.invokeId !== value.messageId || hop.committedYield || hop.yieldVerificationFailed) return false;
     if (hop.returningFailure || input.externalProfile || !this.isCandidateFailureRecipient(input)) return false;
     try {
+      if (await this.isRoomPilotFailure(failureReturn.invokeId)) return false;
       const participants = await this.deps.conversationRepo.getActiveParticipants(input.conversationId);
       if (!participants.some(p => p.otterId === input.senderId)) return false;
       return (await this.deps.queryOtter.getById(input.senderId))?.status === "active";
@@ -378,6 +379,11 @@ export class DispatchChainEngine {
       this.deps.logger.warn("Failure return could not verify its conversation participant", { conversationId: input.conversationId, error: String(error) });
       return false;
     }
+  }
+
+  private async isRoomPilotFailure(invokeId: string): Promise<boolean> {
+    const owner = await this.deps.invokeRepo?.getInvokeById(invokeId);
+    return !!owner && isRoomPilotInvoke(owner);
   }
 
   private isCandidateFailureRecipient({ senderId, triggerSenderType }: ChainInput): boolean {
