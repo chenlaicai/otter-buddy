@@ -37,7 +37,7 @@ vi.mock('@frameworks/repo-root', async (importOriginal) => {
   return { ...actual, getRepoRoot: getRepoRootSpy };
 });
 
-import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
+import { createTools, checkFeatureIdDateOnMerge } from '@interface-adapters/agent-runtime/tools/tool-factory';
 
 function makeLogger(): Logger & { warn: ReturnType<typeof vi.fn> } {
   const logger = {
@@ -842,5 +842,136 @@ describe('F20261126mrprs delta：检视发现处置（URL 边界收紧 + 审计 
     await tool.execute('d3', { prNumber: 4052, partnerApproval: '4052合入', repo: 'colink-group/CoLink' });
     const linkArg = linkMock.mock.calls[0]![0];
     expect(linkArg.title).toContain('colink-group/CoLink');
+  });
+});
+
+describe('F20261209fiddr 定稿编号日期顺延闸（merge_pr 合入点机械校验）', () => {
+  beforeEach(() => {
+    execFileMock.mockReset();
+  });
+
+  describe('checkFeatureIdDateOnMerge 纯函数（时钟可注入）', () => {
+    // 固定注入时钟（非真实时钟，结果确定）：12-09 正午 Shanghai，避开午夜边界
+    const NOON = new Date('2026-12-09T12:00:00+08:00');
+
+    it('同日放行：标题编号日期 = 合入当日 → null', () => {
+      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] 修复', NOON)).toBeNull();
+    });
+
+    it('跨日拒绝：标题编号日期（12-03）≠ 合入当日（12-09）→ 返回拒绝信息（含双方日期）', () => {
+      expect(checkFeatureIdDateOnMerge('[F20261203abcd][ci][BugFix] 修复', NOON)).toEqual({
+        idDate: '20261203',
+        todayStr: '20261209',
+      });
+    });
+
+    it('跨日已改名放行：编号已顺延到合入日 → null', () => {
+      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] 修复', NOON)).toBeNull();
+    });
+
+    it('无 F 编号跳过：chore/dependabot 标题 → null', () => {
+      expect(checkFeatureIdDateOnMerge('chore(deps): bump foo from 1.0.0 to 2.0.0', NOON)).toBeNull();
+    });
+
+    it('R 类编号跳过：研究文档标题 → null', () => {
+      expect(checkFeatureIdDateOnMerge('[R20261203abcd][research] 研究', NOON)).toBeNull();
+    });
+
+    it('未来日期拒绝：编号日期（12-15）≠ 合入当日 → 拒绝', () => {
+      expect(checkFeatureIdDateOnMerge('[F20261215abcd][ci][BugFix] 修复', NOON)).toEqual({
+        idDate: '20261215',
+        todayStr: '20261209',
+      });
+    });
+
+    it('跨零点边界：Shanghai 23:59 仍算 12-09，00:01 已算 12-10（时区正确性）', () => {
+      // 12-09 23:59 Shanghai = 12-09 15:59 UTC → 同一天，放行
+      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] x', new Date('2026-12-09T15:59:00Z'))).toBeNull();
+      // 12-10 00:01 Shanghai = 12-09 16:01 UTC → 已跨天，编号未顺延即拒绝
+      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] x', new Date('2026-12-09T16:01:00Z'))).toEqual({
+        idDate: '20261209',
+        todayStr: '20261210',
+      });
+    });
+  });
+
+  describe('merge_pr 工具合入路径（经 tool.execute 走完整闸链）', () => {
+    /** 返回标题可注入的 gh 编排 mock：state 查询 / title 查询 / 闭环脚本 / merge 全链。 */
+    function stubGhWithTitle(title: string, state = 'OPEN') {
+      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
+        if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
+          cb(null, { stdout: '✅ 检视闭环', stderr: '' });
+          return;
+        }
+        if (args[1] === 'view' && args.includes('title')) {
+          cb(null, { stdout: JSON.stringify({ title }), stderr: '' });
+          return;
+        }
+        if (args[1] === 'view') {
+          cb(null, { stdout: JSON.stringify({ state, createdAt: '2026-09-22T02:00:00.000Z' }), stderr: '' });
+          return;
+        }
+        if (args[1] === 'merge') {
+          cb(null, { stdout: 'Merged PR #1095\n', stderr: '' });
+          return;
+        }
+        cb(new Error(`unexpected gh args: ${args.join(' ')}`));
+      });
+    }
+
+    it('跨日未顺延 → 拒绝合入，不执行 merge，回执含改名指引', async () => {
+      // 用 2000-01-01 编号（恒在合入当日前）保证跨日拒绝成立，不依赖测试运行日
+      stubGhWithTitle('[F20000101abcd][ci][BugFix] 跨日未改名');
+      const tool = findMergePr(makeCtx());
+      const result = await tool.execute('dg1', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
+      const text = JSON.stringify(result);
+      expect(text).toContain('定稿编号日期闸拒绝合入');
+      expect(text).toContain('20000101'); // 标题编号日期进回执
+      expect(text).toContain('改名指引');
+      expect(text).toContain('三处一致');
+      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
+    });
+
+    it('同日/已顺延 → 放行合入（真实当前日期动态构造避免日期炸弹）', async () => {
+      const p = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+      const get = (t: string) => p.find(x => x.type === t)?.value ?? '';
+      const todayId = `${get('year')}${get('month')}${get('day')}`;
+      stubGhWithTitle(`[F${todayId}abcd][ci][BugFix] 同日合入`);
+      const tool = findMergePr(makeCtx());
+      const result = await tool.execute('dg2', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
+      expect(JSON.stringify(result)).toContain('已合入');
+      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(1);
+    });
+
+    it('无 F 编号标题（chore）→ 跳过闸，放行合入', async () => {
+      stubGhWithTitle('chore(deps): bump foo');
+      const tool = findMergePr(makeCtx());
+      const result = await tool.execute('dg3', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
+      expect(JSON.stringify(result)).toContain('已合入');
+      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(1);
+    });
+
+    it('标题查询失败 → fail-closed 拒绝，不执行 merge', async () => {
+      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
+        if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
+          cb(null, { stdout: '✅ 检视闭环', stderr: '' });
+          return;
+        }
+        if (args[1] === 'view' && args.includes('title')) {
+          cb(new Error('Command failed: gh pr view'), { stdout: '', stderr: 'gh: pr view failed' });
+          return;
+        }
+        if (args[1] === 'view') {
+          cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: '2026-09-22T02:00:00.000Z' }), stderr: '' });
+          return;
+        }
+        cb(new Error(`unexpected gh args: ${args.join(' ')}`));
+      });
+      const tool = findMergePr(makeCtx());
+      const result = await tool.execute('dg4', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
+      expect(JSON.stringify(result)).toContain('定稿编号日期闸查询');
+      expect(JSON.stringify(result)).toContain('fail-closed');
+      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
+    });
   });
 });
