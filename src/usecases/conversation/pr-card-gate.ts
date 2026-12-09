@@ -230,6 +230,13 @@ export function checkSpeakGate(body: string, hasCardFences: (body: string) => bo
     : PR_CARD_GATE_REJECTION;
 }
 
+/** 呈递面判定（PR 引用 + 宽表请求措辞，speak 累计 + yield reason）。
+ *  主闸与「必须打 L2 标」共用一个判定，避免两处词表各改一侧漂移。 */
+export function isPrPresentationRequest(speakBodies: string[], yieldReason: string | undefined): boolean {
+  const surface = [...speakBodies, yieldReason ?? ""].join("\n");
+  return hasPrReference(surface) && hasDecisionRequestWide(surface);
+}
+
 /** 主闸：yield to user 前检查。返回拒绝理由，null 放行。
  *  触发 = 本回合呈递面（speak 累计 + yield reason）含 PR 引用 + 宽表请求措辞，
  *  且累计 speak 无含提交信号（弱字样）的决策卡。reason 面恒生效（yield 参数必在，
@@ -239,9 +246,7 @@ export function checkYieldGate(
   yieldReason: string | undefined,
   collectFenceValues: (body: string) => string[],
 ): string | null {
-  const surface = [...speakBodies, yieldReason ?? ""].join("\n");
-  if (!hasPrReference(surface)) return null;
-  if (!hasDecisionRequestWide(surface)) return null;
+  if (!isPrPresentationRequest(speakBodies, yieldReason)) return null;
   if (!decisionCardPresent(speakBodies, collectFenceValues)) return PR_CARD_GATE_REJECTION;
   // 卡有了还不够：卡里必须交代「还剩什么」——没有就写「无残留」。
   if (!residualDisclosurePresent(speakBodies, collectFenceValues)) return RESIDUAL_DISCLOSURE_REJECTION;

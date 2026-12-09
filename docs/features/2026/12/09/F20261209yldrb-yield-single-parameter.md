@@ -202,6 +202,7 @@ processing > awaiting_user > idle
 | `matter_sweep` 候选池约 +90% | 写进影响范围；上线后观察 LIMIT 100 溢出，必要时加过滤，不预改 |
 | `to:['user']` 缺 reason 由拒变放行 | 行为表显式记录；工具描述仍建议写 reason，不加硬闸 |
 | 代码面删除可能遗漏消费方 | 改动清单逐文件列明（含 usecase 与测试辅助）；全仓 grep `outcome` / `userActionRequired` / `closedWith` 作为自检项（排除无关同名变量） |
+| 同一 PR 多轮呈递会重复登记 WAITING_PARTNER matter（闸强制 L2 后新可达） | 已知限制，不在本 PR 加去重机制（按 PR 号去重需要新的解析与合并口径，属新机制，须单独审视）。若上线后板面同决策多条成为困扰，另立特性；当前板面可手动 `SUPERSEDED` 收口 |
 
 ## 不兼容更新
 
@@ -290,10 +291,15 @@ processing > awaiting_user > idle
 | `src/bootstrap/clients.ts` | 修改 | 删除 `closeInvoke` 绑定（方法整体删除后无消费方） |
 | `prompts/identity/BIG_OTTER.md` | 修改 | yield 说明同步为单一 `to` 语义（原「仅告知用 close」） |
 | `tests/capability/helpers/model-visible.ts` | 修改 | `yieldScript` 默认参数去 outcome |
-| `tests/interface-adapters/agent-runtime/tools/yield-close.test.ts` | 重写 | 改为 yield 单一参数语义用例 |
-| `tests/interface-adapters/agent-runtime/tools/pr-card-gate-speak-yield.test.ts` | 修改 | 闸判定三件套：决策卡 + 残留披露 + L2 标；含受限档跳过 L2 的用例 |
-| `tests/interface-adapters/agent-runtime/tools/matter-yield-registration.test.ts` | 修改 | 去掉 outcome 依赖 |
-| `tests/usecases/conversation/dispatch-committed-yield-e2e.test.ts` 等 3 个 e2e | 修改 | 去 outcome / `userActionRequired` 断言 |
+| `tests/interface-adapters/agent-runtime/tools/yield-handoff.test.ts` | 改名 + 重写 | 原 `yield-close.test.ts`（git 识别为 rename，相似度 69%）：close 语义用例整体替换为单一参数语义 + 闸三件套 + 受限档 L2 豁免 + 竞态 |
+| `tests/interface-adapters/agent-runtime/tools/pr-card-gate-speak-yield.test.ts` | 修改 | 闸判定三件套：决策卡 + 残留披露 + L2 标（放行类用例补 L2 标；`close` 用例改为 `to:['user']`） |
+| `tests/interface-adapters/agent-runtime/tools/speak-pr-remind.test.ts` | 修改 | `yieldTo` helper 的 `outcome:'request_user'` → `expects_partner_decision:true` |
+| `tests/interface-adapters/agent-runtime/tools/matter-yield-registration.test.ts` | 修改 | 去掉 outcome 依赖；新增「打标但缺 reason → 仍登记」用例 |
+| `tests/interface-adapters/yield-route-validation.test.ts` | 重写 | 原 outcome 截断用例失效；新 9 例覆盖剩余 hint 分支 + outcome 已移除提示 + 受限档行为 |
+| `tests/usecases/conversation/room-yield.test.ts` | 修改 | `closeInvoke` → `createYieldEntry` |
+| `tests/usecases/conversation/room-dispatch-integration.test.ts` | 修改 | 去 outcome |
+| `tests/usecases/conversation/dispatch-chain-drain-e2e.test.ts` | 修改 | `outcome:'request_user'` → `expects_partner_decision:true` |
+| `tests/usecases/conversation/dispatch-committed-yield-e2e.test.ts` | 修改 | 去 outcome / `userActionRequired` 断言；收尾场景断言改为「首棒 c + 可选收尾棒」 |
 | `tests/frameworks/db/conversation/sqlite-conversation-repository.test.ts` | 修改 | 投影三态与历史数据回退 |
 | `tests/capability/golden/yield-handoff-protocol.golden.ts` | 修改 | 单一参数语义 |
 | `docs/features/2026/12/09/F20261209yldrb-yield-single-parameter.md` | 新增 | 本文档 |
@@ -315,7 +321,7 @@ processing > awaiting_user > idle
 | `SendEntry.closeInvoke` / 端口签名 / bootstrap 绑定一并删除 | `closeYieldTurn` 删除后无调用方，留死代码会误导后续读者以为收尾还有第二条路径 | `send-entry.ts`、`otter-tool-client.ts`、`bootstrap/clients.ts` |
 | `updateDispatchLedgerOnYield` 跳过 `user` | 派工台账（`dispatch_records`）只记獭；交回搭档不是派工。真实实现是 `UPDATE ... WHERE otter_id=?`（对 user 零行，无害），但显式跳过让语义和测试桩都不再出现「给 user 记派工」 | `tool-factory.ts` |
 | `invoke.talkingStonePassedTo` 现在记 `['user']` | close 路径不写该列；统一走 `createYieldEntry` 后，终态记录「最后一次交棒目标」。语义更准（行动权确实交回搭档），消费方只读展示/兜底，无行为变化 | `invoke-terminal-writes.ts` + e2e 断言 |
-| 交回搭档的 SSE 事件由 `invoke.end` 变为 `entry.yield` | 事件由 `createYieldEntry` 路径统一发出，不再有 close 专属事件 | `yield-handoff.test.ts` 断言 |
+| 每个交回回合的时间线多一条「→ 交给 user」可见行 | close 路径以前既不产生 yield 条目也不发 `entry.yield`；统一走 `createYieldEntry` 后两者都有（`invoke.end` 事件仍由 agent-invoker 发射，未变）。用户可见变化：交回不是「静默收尾」，回到 12-03 加 close 之前的形态——这正是本特性的意图（可见性交还未读/提示层，不再靠参数隐去） | `yield-handoff.test.ts` 断言 + `web/src/lib/mappers.ts` 渲染路径 |
 | `pr-card-gate.ts` 的 `decisionCardPresent` 在 tool-factory 不再 import | close 专属拒绝分支删除后无使用点（`checkYieldGate` 内部仍用） | `tool-factory.ts` |
 
 ### 行为变化（实现后复核，补充方案表）
@@ -345,3 +351,20 @@ processing > awaiting_user > idle
 
 - 能力层 golden `yield-handoff-protocol` 未能完成验证：本机 worktree 环境 3 次采样全部「等待獭消息终态超时（300s）」，同一 harness 跑无关场景 `seriousness-mode-switch` 也超时 → 判定为环境问题（非本改动回归），需在能力层环境恢复后补跑。golden 自身 selftest 断言已按新语义更新（`tsp.every(t => t === 'user')`）。
 - `matter_sweep` 候选池 +91% 的规模效应、`state-inventory` 交接档案「进行中」收窄的实际体感，均待上线后观察，本 PR 未做实测。
+
+### delta 修复（检视轮 1 → 2）
+
+检视獭（同模型互审）报告 5 严重 + 4 建议，逐条处置：
+
+| 编号 | 发现 | 处置 |
+|---|---|---|
+| S2（最重） | `registerMatterOnTaggedYield` 里 `(params.reason as string).trim()` 在 reason 缺失时抛 TypeError，被 catch 吞掉 → 交棒成功但 matter 未登记，列表回到 idle——正是本特性要保证的可见性在闸强制 L2 后当场失效。改动前该路径不可达（L2 需 reason），是本 PR 放宽 reason 才打开的新路径 | 改为 `typeof reason === 'string' ? reason.trim() : ''`，空则用兜底文案「待搭档裁决（本轮 yield 未填 reason，详见本轮发言）」登记；`matter-yield-registration` 新增「打标但缺 reason → 仍登记」用例锁定 |
+| S5 | 文档声称 `pr-card-gate-speak-yield.test.ts`「含受限档跳过 L2 用例」，实际不存在；闸的受限档豁免分支零覆盖 | 在 `yield-handoff.test.ts` 补真实用例（受限档呈递 PR + 卡 + 残留 → 通过且不登记 matter）；文档表述改正并把用例指向新文件 |
+| S4 | 注释编号禁绝闸命中 2 处（`yield-route-validation.test.ts:2,4` 的 `F2026…` 编号） | 注释改为文字描述，本地跑 `check-pr-anchor-discipline.mjs` 归零 |
+| S5b | 改动范围表漏 3 个测试文件、`yield-close.test.ts` 实为改名非重写 | 表格补全并把「重写」改为「改名 + 重写（相似度 69%）」 |
+| 建议 1 | 文档把可见变化写成「SSE 事件由 invoke.end 变为 entry.yield」，与实现不符（invoke.end 仍由 agent-invoker 发射） | 改为「每个交回回合的时间线多一条『→ 交给 user』可见行」，并说明这正是恢复 12-03 前的可见形态 |
+| 建议 2 | 同一 PR 多轮呈递会重复登记 WAITING_PARTNER | 写入风险表；不在本 PR 加去重机制（属新机制，按 PR 号去重需新解析与合并口径），留待独立特性 |
+| 建议 3 | `checkYieldGate` 与 tool-factory 各算一遍「PR 引用 + 请求措辞」，词表改一侧会漂移 | 抽出 `isPrPresentationRequest()` 供两处共用（行为不变，`pr-card-gate` 既有测试全绿） |
+| 建议 4 | #2153 也改 `tool-factory.ts` | 记录为合并时需 rebase 的撞车点 |
+| S1 | CI 红：PR body 缺「## 测试改动声明」段 | PR body 补该段（删除/放宽容量的测试改动需显式声明） |
+| S3 | 能力层 golden 记录缺失（`results.jsonl` 无本 PR 记录） | 环境无法产出真实采样（见上「未复验」）；如实记录，不伪造记录来满足闸门 |

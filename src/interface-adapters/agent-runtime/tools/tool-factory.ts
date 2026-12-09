@@ -45,7 +45,9 @@ import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
-import { checkSpeakGate, checkYieldGate, hasDecisionRequestWide, hasPrReference } from "@usecases/conversation/pr-card-gate";
+import {
+  checkSpeakGate, checkYieldGate, hasDecisionRequestWide, hasPrReference, isPrPresentationRequest,
+} from "@usecases/conversation/pr-card-gate";
 
 
  
@@ -357,7 +359,9 @@ async function registerMatterOnTaggedYield(
   }
   try {
     const register = new RegisterMatter(ctx.matterRepo);
-    const reason = (params.reason as string).trim();
+    // reason 已放宽为可选：缺省时用固定兜底文案登记，不能让 trim 抛错把登记吞掉
+    const rawReason = typeof params.reason === "string" ? params.reason.trim() : "";
+    const reason = rawReason || "待搭档裁决（本轮 yield 未填 reason，详见本轮发言）";
     const matter = await register.execute({
       conversationId: ctx.conversationId,
       title: reason.slice(0, 200),
@@ -468,8 +472,7 @@ function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>, l
   const error = checkYieldGate(speaks, reason, cardFenceValues);
   if (error) return error;
   if (legacyUserReturn) return null;
-  const texts = [...speaks, typeof reason === "string" ? reason : ""].join("\n");
-  if (!hasPrReference(texts) || !hasDecisionRequestWide(texts)) return null;
+  if (!isPrPresentationRequest(speaks, reason)) return null;
   if (params.expects_partner_decision !== true) {
     return "[错误] 呈 PR 请搭档拍板必须打 L2 标：加 expects_partner_decision: true（系统自动登记待办，让「等你拍板」在列表可见），并确保决策卡与残留披露齐全。";
   }

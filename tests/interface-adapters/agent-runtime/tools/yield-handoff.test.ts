@@ -237,6 +237,15 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(events).toEqual([]);
   });
 
+  it('受限档呈递 PR：跳过「必须打 L2 标」（档位没有该参数，防死锁），卡与残留仍必须齐', async () => {
+    const external = await turn('big', { externalProfile: 'restricted' }, true);
+    external.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9002' }] as never;
+    await external.speak('PR #9002 检视完成，可以合入了。\n' + approvalCardWithResidual);
+    expect((await external.end(handoff)).terminate).toBe(true);
+    // 受限档不暴露 expects_partner_decision，因此也不会登记待办——列表状态由未读层负责
+    expect(await repos.matter.findByConversation('conv')).toHaveLength(0);
+  });
+
   it('小獭、已分配检视者仍须回传；受限档不暴露、不接受新协议', async () => {
     const small = await turn('small');
     const big = await turn();
