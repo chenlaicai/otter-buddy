@@ -1,0 +1,14 @@
+[
+  {
+    "glob": "docs/features/**",
+    "allowed": ["id", "title", "summary", "doc_type", "change_type", "tags", "modules", "capability_test", "created_at", "created_in_conversation", "from", "intent", "causal_links", "status"]
+  },
+  {
+    "glob": "docs/research/**",
+    "allowed": ["id", "title", "summary", "doc_type", "change_type", "tags", "modules", "capability_test", "created_at", "created_in_conversation", "from", "intent", "causal_links", "status", "exploration_type", "conclusion"]
+  },
+  {
+    "glob": ".pi/skills/**",
+    "allowed": ["name", "description", "co_loads", "category"]
+  }
+]

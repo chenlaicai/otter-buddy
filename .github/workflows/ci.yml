@@ -58,6 +58,14 @@ jobs:
           fi
           echo "✅ PR branch is up to date with main"
 
+      # 交付产物字段面机械闸（F20261209extdf）：本分支触及的 .md 的 frontmatter
+      # 点路径必须落在仓规允许集内（scripts/allowed-frontmatter-keys.json）。
+      # range 用两点：rev-list 语义下三点是对称差，会扫到 main 侧提交。
+      - name: Check doc frontmatter keys against allowed set
+        run: |
+          git fetch origin main 2>/dev/null || true
+          node scripts/check-doc-frontmatter-keys.mjs --allowed-file scripts/allowed-frontmatter-keys.json --git-range origin/main..HEAD
+
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:

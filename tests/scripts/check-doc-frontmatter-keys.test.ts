@@ -96,6 +96,49 @@ describe("作用域选择", () => {
   });
 });
 
+describe("空容器与 fail-closed", () => {
+  it("空对象算路径本身存在：hacker: {} 展开为 ['hacker']（D4）", () => {
+    const m = expandDotPaths({ title: "ok", hacker: {}, intent: { verify_by: {} } });
+    expect([...m.keys()].sort()).toEqual(["hacker", "intent.verify_by", "title"]);
+  });
+
+  it("A 文档含 hacker: {} → 被抓（D4，不再静默绕过）", () => {
+    const dir = initRepo();
+    writeDoc(dir, "docs/features/f.md", "---\nid: F1\nhacker: {}\n---\n");
+    commitAll(dir, "add doc");
+    const r = runRepo(dir, `${baseSha(dir)}..HEAD`);
+    expect(r.ok).toBe(false);
+    expect(r.violations[0].detail).toContain("hacker");
+  });
+
+  it("部分嵌套授权下 intent.verify_by: {} → 被抓（D4）", () => {
+    const dir = initRepo();
+    const scopes = compileScopes([{ glob: "docs/features/**", allowed: ["id", "intent.problem"] }]);
+    writeDoc(dir, "docs/features/f.md", "---\nid: F1\nintent:\n  problem: p\n  verify_by: {}\n---\n");
+    commitAll(dir, "add doc");
+    const r = run({ cwd: dir, scopes, range: `${baseSha(dir)}..HEAD`, exec: git });
+    expect(r.ok).toBe(false);
+    expect(r.violations[0].detail).toContain("intent.verify_by");
+  });
+
+  it("无效 git range → git-failed，非零退出语义（D3，不折成 vacuous pass）", () => {
+    const dir = initRepo();
+    const r = runRepo(dir, "definitely-not-a-ref..HEAD");
+    expect(r.ok).toBe(false);
+    expect(r.vacuous).toBe(false);
+    expect(r.violations[0].reason).toBe("git-failed");
+    expect(r.violations[0].detail).toContain("检查未能执行");
+  });
+
+  it("cwd 非 git 仓库 → git-failed（D3）", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fmkeys-norepo-"));
+    const r = runRepo(dir, null);
+    expect(r.ok).toBe(false);
+    expect(r.violations[0].reason).toBe("git-failed");
+    expect(r.violations[0].detail).toContain("不是 git 仓库");
+  });
+});
+
 describe("M 口径：触及路径", () => {
   it("同键改值留下 + 行 → 视为触及（样本 22）", () => {
     const pre = new Map([["id", '"F1"'], ["title", '"a"']]);

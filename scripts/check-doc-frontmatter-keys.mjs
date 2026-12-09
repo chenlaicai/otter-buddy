@@ -55,12 +55,17 @@ export function parseFrontmatter(text) {
   return first;
 }
 
-/** 对象递归展开为点路径 → 值（JSON 串）映射。数组与标量为叶子（不下降数组）。 */
+/** 对象递归展开为点路径 → 值（JSON 串）映射。数组与标量为叶子（不下降数组）。
+ *  空对象也算该路径本身存在（叶子）——否则 `hacker: {}` 展开为零路径静默绕过检查。 */
 export function expandDotPaths(obj, prefix = "", out = new Map()) {
   for (const [k, v] of Object.entries(obj)) {
     const p = prefix ? `${prefix}.${k}` : k;
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-      expandDotPaths(v, p, out);
+      if (Object.keys(v).length === 0) {
+        out.set(p, "{}");
+      } else {
+        expandDotPaths(v, p, out);
+      }
     } else {
       out.set(p, JSON.stringify(v));
     }
@@ -300,17 +305,27 @@ export function compileScopes(json) {
   });
 }
 
-/** 主流程：range 内逐提交 + 工作区。返回 { ok, violations, candidates, vacuous }。 */
+/** 主流程：range 内逐提交 + 工作区。返回 { ok, violations, candidates, vacuous }。
+ *  fail-closed：cwd 非 git 仓库 / range 无效 / git 命令失败 → 记 git-failed 违规（ok=false），
+ *  绝不折成空候选；vacuous 只剩「命令全部成功且确实无触及」一种。 */
 export function run({ cwd, scopes, range, exec = defaultExec }) {
   const violations = [];
   let candidates = 0;
 
-  const shas = range
-    ? (tryGit(exec, cwd, ["rev-list", "--reverse", range]) ?? "")
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [];
+  if (tryGit(exec, cwd, ["rev-parse", "--git-dir"]) === null) {
+    violations.push({ where: "-", reason: "git-failed", detail: `${cwd} 不是 git 仓库——检查未能执行` });
+    return { ok: false, violations, candidates, vacuous: false };
+  }
+
+  let shas = [];
+  if (range) {
+    const revList = tryGit(exec, cwd, ["rev-list", "--reverse", range]);
+    if (revList === null) {
+      violations.push({ where: "-", reason: "git-failed", detail: `git rev-list ${range} 失败（range 无效或不可读）——检查未能执行` });
+      return { ok: false, violations, candidates, vacuous: false };
+    }
+    shas = revList.split("\n").map((s) => s.trim()).filter(Boolean);
+  }
 
   for (const sha of shas) {
     const ns = tryGit(exec, cwd, ["show", sha, "--name-status", "--format=", "-M", "--", "*.md"]);
@@ -335,9 +350,17 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
   const wtEntries = [];
   if (headOk) {
     const ns = tryGit(exec, cwd, ["diff", "--name-status", "-M", "HEAD", "--", "*.md"]);
-    if (ns) wtEntries.push(...parseNameStatus(ns));
+    if (ns === null) {
+      violations.push({ where: "工作区", reason: "git-failed", detail: "git diff HEAD 失败——工作区检查未能执行" });
+    } else {
+      wtEntries.push(...parseNameStatus(ns));
+    }
   }
-  const untracked = (tryGit(exec, cwd, ["ls-files", "--others", "--exclude-standard", "--", "*.md"]) ?? "")
+  const untrackedRaw = tryGit(exec, cwd, ["ls-files", "--others", "--exclude-standard", "--", "*.md"]);
+  if (untrackedRaw === null) {
+    violations.push({ where: "工作区", reason: "git-failed", detail: "git ls-files 失败——未跟踪文件检查未能执行" });
+  }
+  const untracked = (untrackedRaw ?? "")
     .split("\n")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -361,7 +384,7 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     }
   }
 
-  return { ok: violations.length === 0, violations, candidates, vacuous: candidates === 0 };
+  return { ok: violations.length === 0, violations, candidates, vacuous: candidates === 0 && violations.length === 0 };
 }
 
 // ---------- CLI ----------
@@ -369,9 +392,9 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
 function parseArgs(argv) {
   const args = { cwd: process.cwd() };
   for (let i = 2; i < argv.length; i++) {
-    if (argv[i] === "--allowed") args.allowed = argv[++i];
+    if (argv[i] === "--allowed" || argv[i] === "--allowed-file") args.allowed = argv[++i];
     else if (argv[i] === "--git-range") args.range = argv[++i];
-    else if (argv[i] === "--cwd") args.cwd = argv[++i];
+    else if (argv[i] === "--cwd" || argv[i] === "--repo-root") args.cwd = argv[++i];
   }
   return args;
 }
@@ -380,7 +403,7 @@ const isMain = process.argv[1] && import.meta.url === `file://${path.resolve(pro
 if (isMain) {
   const args = parseArgs(process.argv);
   if (!args.allowed) {
-    console.error("用法：node scripts/check-doc-frontmatter-keys.mjs --allowed <json> --git-range <base>..HEAD [--cwd <repo>]");
+    console.error("用法：node scripts/check-doc-frontmatter-keys.mjs --allowed-file <json> --git-range <base>..HEAD [--repo-root <repo>]（--allowed/--cwd 为旧名同义）");
     process.exit(2);
   }
   let scopes;
