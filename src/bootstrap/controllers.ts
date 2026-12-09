@@ -214,11 +214,15 @@ function buildAttachmentInjection(deps: ControllerDeps, appConfig: AppConfig, re
   });
 }
 
-/** SettingsController 配置投影（自 initControllers 拆出控行数）：AppConfig → SettingsConfig */
-function buildSettingsConfig(appConfig: AppConfig): SettingsConfig {
+/** SettingsController 配置投影（自 initControllers 拆出控行数）：AppConfig → SettingsConfig。
+ *  导出供测试：dbPathAbsolute 的解析语义（服务进程内 path.resolve）需可单测。 */
+export function buildSettingsConfig(appConfig: AppConfig): SettingsConfig {
   return {
     port: appConfig.server.port,
     dbPath: appConfig.db.path,
+    // 服务自报的绝对路径：在服务进程内 resolve，天然携带服务 cwd——
+    // 与 bootstrap/database.ts 打开库时 better-sqlite3 的解析一致，即服务正在用的那份文件。
+    dbPathAbsolute: path.resolve(appConfig.db.path),
     embeddingModelPath: appConfig.embedding.modelPath,
     embeddingLocalModelPath: appConfig.embedding.localModelPath,
     embeddingDim: appConfig.embedding.dimensions,

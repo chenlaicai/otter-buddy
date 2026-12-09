@@ -634,6 +634,7 @@ export function createMockDeps(): TestDeps {
     settingsConfig: {
       port: 3000,
       dbPath: "./otter-buddy.db",
+      dbPathAbsolute: "/tmp/test-abs/otter-buddy.db",
       embeddingModelPath: "./embedding.bin",
       embeddingDim: 1024,
       // 浮动獭开关（测试基线默认开）

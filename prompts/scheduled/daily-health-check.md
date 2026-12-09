@@ -8,16 +8,16 @@ budget_bytes: 11000
 > `<主仓>`=獭主仓绝对路径（cwd=对话工作区，R4.5）。
 > **证据落点**：证据/导出文件一律落 `<主仓>/data/evidence/`（持久、gitignored、issue 可锚）；禁落 /tmp、对话工作区、主仓他处。
 ## 必须检查的数据源（先跑完再分析）
-**sqlite3 直查前置纪律**：`curl -s http://localhost:3000/api/settings` 确认 dbPath（data/ 可能残留废弃库）；关键数字双源验证，单源标「未交叉验证」。
+**直查系统库**：`node scripts/query-system-db.mjs "<SELECT>"`（服务自报路径、只读、不建空文件）；关键数字双源验证，单源标「未交叉验证」。
 
 1. **对话历史**：跨对话 search_memory + get_related（按范围过滤）
 2. **GitHub issues / PRs**：`gh issue list` / `gh pr list --state all --limit 50`，筛昨日
 3. **self-healing events**：`manage_healing_events(action: query)`。**二维分账**：errorType 分环境/系统 vs 獭能力
 4. **memory**：`search_memory`（created_after 昨日）——跨会话/未闭环
 5. **RHI 健康信号**：`curl http://localhost:<port>/api/health/overview` 与 `/api/health/signals`——critical 优先
-6. **signal_events**：`query_signals(status=pending)` 查悬置信号（跨对话统计用 sqlite3）
+6. **signal_events**：`query_signals(status=pending)` 查悬置信号（跨对话统计同查库入口）
 7. **上下文压缩观测**：`grep '"msg":"SDK compaction failed"' <主仓>/data/logs/otter-buddy.log` 按日计数（禁 jq）。≥20 或连续 3 日递增 → bug issue（关联 messageId/otterId）；≥3 记观察行，连续 2 日 ≥3 升 issue；shadow 日配对差 ≥3 计异常；无异常写「failed=N，健康」
-8. **pending滞留**：`cd <主仓> && sqlite3 "file:data/otter-buddy.db?mode=ro" "SELECT p.id,t.name,p.role,p.triggered_at FROM scheduled_task_pending_items p LEFT JOIN scheduled_tasks t ON t.id=p.task_id WHERE p.status='pending' AND datetime(p.triggered_at)<datetime('now','-24 hours')"`。逐条提醒；超48h升issue附id；无行写「滞留0」
+8. **pending滞留**：`cd <主仓> && node scripts/query-system-db.mjs "SELECT p.id,t.name,p.role,p.triggered_at FROM scheduled_task_pending_items p LEFT JOIN scheduled_tasks t ON t.id=p.task_id WHERE p.status='pending' AND datetime(p.triggered_at)<datetime('now','-24 hours')"`。逐条提醒；超48h升issue附id；无行写「滞留0」
 
 ## RHI 信号处置段（必调 triage_signal，禁止只列数字）
 1. **critical**：`list_rhi_signals(severity=critical)` 全处置
@@ -71,7 +71,7 @@ loop_tool_block = 门拦截观测源（b2 残余误伤面唯一数据）：
 5. **全景行**：`门拦截 N（误拦 M/真复犯 K/待判 L）｜ terminate J（circuit_break 事件）`
 ## 守卫误拦样本固化段（昨日=UTC 日界）
 guard_intercept 样本 = 修复-回归循环原料：
-1. `cd <主仓> && node scripts/generate-guard-replay.mjs --db <dbPath（curl /api/settings 取）>`；无拦截写「固化：0」
+1. `cd <主仓> && node scripts/generate-guard-replay.mjs --db <dbPath（查库入口输出的 db 字段）>`；无拦截写「固化：0」
 2. 逐条 verdict：`ALLOW`（误拦）/ `BLOCK`（负门）/ `SKIP`（一次性/敏感/不可复现）；误拦旁证 = 后续换写法绕过
 3. **非 SKIP 追加** `tests/guard/replay/cases-2026-10-29.ts`（expect 同裁决），跑 `npx vitest run tests/guard/replay/replay.test.ts`；按时间读完整 toolcall
 4. 日报「拦截 N → 候选 M → 固化 K / SKIP S」；同 ruleId ≥3 条误拦开 issue
