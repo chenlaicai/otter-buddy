@@ -65,54 +65,24 @@ temp/
 # Alpha 验证环境锁文件（F20260917alph，scripts/alpha.sh 写入 worktree 根）
 .otter-alpha.json
 
-# Database files
-data/*.db
+# Database files（全局通配：默认部署形态 db 可在仓库根）
 *.db
 *.db-shm
 *.db-wal
 # Online pre-cleanup snapshots made by scripts/cleanup-memory-vec.mjs.
 *.db.bak-vec-hygiene-*
 
-# Owner password（#1868 阶段 2 首启自动生成的真实凭据——绝不能入库；轮换=删除此文件重启）
-data/owner-password
-# LLM OAuth 凭证仓（F20261202codxs，含 refresh token——等同密码，绝不能入库）
-data/llm-credentials.json
-data/llm-credentials.json.corrupt-*
+# data/ 整目录忽略（F20261209dtign）：运行时数据根，`git ls-files data/` = 0 实证零追踪文件。
+# 本条覆盖并替代原逐条规则：data/*.db、owner-password、owner-token、llm-credentials（data 内）、
+# hub-connector-home、sessions/、durable-sessions/、patches/、attachments/、backgrounds/、weixin/、
+# metrics/、e2e/、workspaces/、guard-shadow-report-*、guard-replay-candidates-*——凭证类
+# （owner-password/llm-credentials，#1868/F20261202codxs）敏感语义不变：绝不入库。
+# 逐条补丁模式（新子目录/新扩展名 → git status 报警 → 补规则）由此终结。
+/data/
+
 # 默认部署形态（db.path 缺省在仓库根）凭证仓落仓库根，同样绝不能入库
 /llm-credentials.json
 /llm-credentials.json.corrupt-*
-# 墓碑行（F20261113uaccs 命名统一前旧名）：旧分支机器上的旧凭据文件也绝不能入 git
-data/owner-token
-
-# Managed connector's isolated HOME: identity, CLI state, and caches.
-/data/hub-connector-home/
-
-# Agent sessions
-data/sessions/
-data/durable-sessions/
-
-# WIP patch archive (F20261027pprd, 2026-10-23 存档目录)
-data/patches/
-
-# Inbound media attachments (user-uploaded images/voice/files — runtime user data,
-# introduced by multimodal attachments pipeline F20260827mmdu)
-data/attachments/
-
-# User-selected application background (runtime asset, survives browser/app restart)
-data/backgrounds/
-
-# Weixin channel runtime state (bot_token credentials, context tokens, sync
-# cursor — credentials must never enter git; introduced by weixin channel #569)
-data/weixin/
-
-# Metrics runtime output (prom-client JSONL snapshots, 7-day rotation)
-data/metrics/
-
-# e2e 冒烟服务数据（F20260920ecig，scripts/e2e-server.sh 生命周期管理，stop 即清）
-data/e2e/
-
-# Per-conversation workspace dirs (runtime scratch area for agent tools)
-data/workspaces/
 
 # Otter agent runtime artifacts — git worktree isolation (F20260912wdsp)
 .otter/
@@ -131,12 +101,6 @@ tests/capability/golden/results.jsonl
 # stock-cli cache
 .cache/stock/
 
-# Guard shadow 评估报告（F202609gwte，shadow 三跑实测输出——运行时产物含本机
-# 绝对路径，审计真相在特性文档统计 + 对话工作区，不进 git；2026-10-09 误提交移除的防回归）
-data/guard-shadow-report-*
-# Guard replay 固化候选样本（F20261008gdcc 引入的守卫拦截 replay 自动化——
-# 每日任务链从 healing_events 提取当日拦截样本供 replay 固化，运行时产物不进 git）
-data/guard-replay-candidates-*
 # 单实例锁诊断文件（F20261118cldep #1945 / src/bootstrap/instance-lock.ts ——
 # <db-path>.otter-instance.lock 内容=持锁进程 PID，仅诊断展示不参与互斥；启动时
 # 覆写、停止后残留（release 只关端口不删文件），运行时产物不进 git；名字跟
