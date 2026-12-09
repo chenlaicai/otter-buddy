@@ -91,9 +91,27 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     });
   });
 
+  it('打标但缺 reason（reason 已放宽为可选）→ 仍登记，标题用兜底文案', async () => {
+    const { ctx, yieldEntryId } = makeCtx(repo);
+    const result = await runYield(ctx, { to: ['user'], expects_partner_decision: true });
+
+    expect(result.terminate).toBe(true);
+    expect(result.content[0].text).toContain('已登记 M-');
+    expect(result.content[0].text).not.toContain('登记失败');
+
+    const matters = await repo.findByConversation('conv-1', { openOnly: true });
+    expect(matters).toHaveLength(1);
+    expect(matters[0]).toMatchObject({
+      state: 'WAITING_PARTNER',
+      level: 'L2',
+      originMessageId: yieldEntryId,
+      waitingFor: '待搭档裁决（本轮 yield 未填 reason，详见本轮发言）',
+    });
+  });
+
   it('不打标（缺省）→ 不登记（防泛滥=机械）', async () => {
     const { ctx } = makeCtx(repo);
-    const result = await runYield(ctx, { to: ['user'], outcome: 'request_user', reason: '请提供缺失日期' });
+    const result = await runYield(ctx, { to: ['user'], reason: '请提供缺失日期' });
 
     expect(result.terminate).toBe(true);
     expect(result.content[0].text).not.toContain('已登记 M-');

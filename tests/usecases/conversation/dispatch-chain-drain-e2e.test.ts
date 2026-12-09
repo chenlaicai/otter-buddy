@@ -77,7 +77,7 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
       async function turn(body: string, to: string) {
         const action = "请确认是否继续。";
         const speech = to === "user" ? `${body}。${action}` : body;
-        const route = { to: [to], ...(to === "user" && { outcome: "request_user", reason: action }) };
+        const route = { to: [to], ...(to === "user" && { expects_partner_decision: true, reason: action }) };
         for (const [name, params] of [["speak", { body: speech }], ["yield", route]] as const) {
           const result = await tools.find(tool => tool.name === name)!.execute(name, { ...params });
           if (result.details?.__isError) throw new Error(JSON.stringify(result.content));

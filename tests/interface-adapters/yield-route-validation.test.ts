@@ -1,74 +1,61 @@
 /**
- * yield 路由校验错误的「参数传输丢失」引导（失败证据固化）。
+ * yield 路由校验——参数传输丢失引导 + 单一 to 参数语义（outcome 收敛删除后）。
  *
  * 案发现场（2026-12-09，对话 82f71e1a，大獭 kimi-256k）：
  * kimi 流式间歇性只交付 yield 参数的首个键（落地存档为合法 JSON {"to":["user"]}，
- * 无 argumentsError），outcome/reason 静默丢失 → 路由校验拒绝 → 模型原样重试
- * 8-13 次同样被截 → no_yield 耗尽 invoke failed → 自重启恢复。
- * 修复前：错误文案不区分「没传」与「传了但丢了」，模型只能空转重试。
- * 修复后：路由类错误附带传输丢失识别与熔断引导（重写一次 → 仍失败立即 restart_otter）。
+ * 无 argumentsError），其余键静默丢失 → 路由校验拒绝 → 模型原样重试 8-13 次同样被截
+ * → no_yield 耗尽 invoke failed → 自重启恢复。
+ *
+ * 收敛为单一 `to` 参数后触发面缩小（如实标注）：丢失 reason / expects_partner_decision
+ * 不再必然撞闸（reason 已放宽；只有呈递闸会因缺少 L2 标拒绝，且该拒绝文案不带本引导）。
+ * 仍保留引导的分支：`to` 缺失/畸形、受限档收件人非法、assignmentRole 用于交回搭档。
  */
 import { describe, expect, it } from "vitest";
 import { validateFullYieldRoute, validateYieldParams } from "@interface-adapters/agent-runtime/tools/tool-factory";
 
 const HINT_MARKERS = ["参数在传输中丢失", "restart_otter"];
 
-describe("validateFullYieldRoute 传输丢失引导（F20261209erbom）", () => {
-  it("to=['user'] 且 outcome 缺失（截断症状）→ 错误附传输丢失引导", () => {
-    const err = validateFullYieldRoute({ to: ["user"], outcome: undefined, assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] });
-    expect(err).toContain("真需搭档行动才请求接棒");
+describe("validateFullYieldRoute 传输丢失引导（F20261209erbom 保留部分）", () => {
+  it("assignmentRole 用于交回搭档（含截断后只剩 to 的形态）→ 错误附传输丢失引导", () => {
+    const err = validateFullYieldRoute({
+      to: ["user"], assignmentRole: "reviewer", decision: undefined, reason: undefined, receivedKeys: ["to", "assignmentRole"],
+    });
+    expect(err).toContain("assignmentRole 只用于獭间派工");
     for (const marker of HINT_MARKERS) expect(err).toContain(marker);
     // 实收回显（判别客观化）：报错点回传实收键，模型与自己的意图客观对账，不靠自述
-    expect(err).toContain("实收参数键：to");
-  });
-
-  it("outcome='request_user' 但 reason 丢失（截断症状）→ 错误附传输丢失引导", () => {
-    const err = validateFullYieldRoute({ to: ["user"], outcome: "request_user", assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] });
-    expect(err).toContain("非空 reason");
-    for (const marker of HINT_MARKERS) expect(err).toContain(marker);
-  });
-
-  it("outcome='close' 但 to 被截空（截断症状）→ 错误附传输丢失引导", () => {
-    const err = validateFullYieldRoute({ to: ["大獭"], outcome: "close", assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] });
-    expect(err).toContain("收尾也要写明对象");
-    for (const marker of HINT_MARKERS) expect(err).toContain(marker);
-  });
-
-  it("獭间交棒带了 outcome（组合非法）→ 错误附传输丢失引导", () => {
-    const err = validateFullYieldRoute({ to: ["某獭"], outcome: "request_user", assignmentRole: undefined, decision: undefined, reason: "x", receivedKeys: ["to", "outcome"] });
-    expect(err).toContain("獭间交棒须给实际收件人");
-    for (const marker of HINT_MARKERS) expect(err).toContain(marker);
-  });
-
-  it("合法调用不受影响：close / request_user / 獭间 / L2 拍板 均返回 null", () => {
-    expect(validateFullYieldRoute({ to: ["user"], outcome: "close", assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to", "outcome"] })).toBeNull();
-    expect(validateFullYieldRoute({ to: ["user"], outcome: "request_user", assignmentRole: undefined, decision: undefined, reason: "请拍板 X", receivedKeys: ["to", "outcome", "reason"] })).toBeNull();
-    expect(validateFullYieldRoute({ to: ["user"], outcome: undefined, assignmentRole: undefined, decision: true, reason: "请拍板 X", receivedKeys: ["to", "expects_partner_decision", "reason"] })).toBeNull();
-    expect(validateFullYieldRoute({ to: ["某獭"], outcome: undefined, assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] })).toBeNull();
+    expect(err).toContain("实收参数键：to/assignmentRole");
   });
 
   it("类型错误（非截断症状）保持原样，不附传输丢失引导", () => {
-    const err = validateFullYieldRoute({ to: ["user"], outcome: "request_user", assignmentRole: undefined, decision: "yes", reason: "x", receivedKeys: ["to", "outcome"] });
+    const err = validateFullYieldRoute({
+      to: ["user"], assignmentRole: undefined, decision: "yes", reason: "x", receivedKeys: ["to", "expects_partner_decision"],
+    });
     expect(err).toContain("expects_partner_decision 必须是布尔值");
     expect(err).not.toContain("参数在传输中丢失");
   });
 
-  it("to 非数组/缺失（首键被截时 to 整键丢失）→ validateYieldParams 附传输丢失引导", () => {
-    const resp = validateYieldParams({ outcome: "close" }, false);
+  it("合法调用不受影响：交回搭档 / 獭间 / L2 拍板 均返回 null", () => {
+    expect(validateFullYieldRoute({ to: ["user"], assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] })).toBeNull();
+    expect(validateFullYieldRoute({ to: ["user"], assignmentRole: undefined, decision: undefined, reason: "请看看", receivedKeys: ["to", "reason"] })).toBeNull();
+    expect(validateFullYieldRoute({ to: ["user"], assignmentRole: undefined, decision: true, reason: "请拍板 X", receivedKeys: ["to", "expects_partner_decision", "reason"] })).toBeNull();
+    expect(validateFullYieldRoute({ to: ["某獭"], assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] })).toBeNull();
+  });
+
+  it("空收件人 → 拒绝并附引导（獭间交棒必须有实际收件人）", () => {
+    const err = validateFullYieldRoute({ to: [], assignmentRole: undefined, decision: undefined, reason: undefined, receivedKeys: ["to"] });
+    expect(err).toContain("獭间交棒须给实际收件人");
+    for (const marker of HINT_MARKERS) expect(err).toContain(marker);
+  });
+});
+
+describe("validateYieldParams——单一 to 参数语义 + 截断引导", () => {
+  it("to 非数组/缺失（首键被截时 to 整键丢失）→ 附传输丢失引导与实收回显", () => {
+    const resp = validateYieldParams({ reason: "x" }, false);
     expect(resp?.isError).toBe(true);
     const text = (resp?.content[0] as { text: string }).text;
     expect(text).toContain("to 必须是参与者名称数组");
     for (const marker of HINT_MARKERS) expect(text).toContain(marker);
-    expect(text).toContain("实收参数键：outcome");
-  });
-
-  it("受限档收件人缺失（截断症状）→ 同样附引导", () => {
-    const resp = validateYieldParams({ to: [] }, true);
-    const text = (resp?.content[0] as { text: string }).text;
-    expect(text).toContain("只能 yield 给 'user'");
-    for (const marker of HINT_MARKERS) expect(text).toContain(marker);
-    // to 存在但为空数组：回显里键在、只回显键名
-    expect(text).toContain("实收参数键：to");
+    expect(text).toContain("实收参数键：reason");
   });
 
   it("空参数对象（全键丢失）→ 回显「（空）」", () => {
@@ -78,10 +65,31 @@ describe("validateFullYieldRoute 传输丢失引导（F20261209erbom）", () => 
     expect(text).toContain("实收参数键：（空）");
   });
 
-  it("受限档禁内部编排参数（模型真填了 outcome，非截断）→ 不附引导", () => {
-    const resp = validateYieldParams({ to: ["user"], outcome: "close" }, true);
+  it("传已删除的 outcome → 明确提示只指定收件人（不当作截断）", () => {
+    const resp = validateYieldParams({ to: ["user"], outcome: "close" }, false);
     const text = (resp?.content[0] as { text: string }).text;
-    expect(text).toContain("不支持 outcome");
-    expect(text).not.toContain("参数在传输中丢失");
+    expect(text).toContain("outcome 参数已移除");
+    expect(text).toContain("to: ['user']");
+  });
+
+  it("受限档收件人缺失（截断症状）→ 同样附引导", () => {
+    const resp = validateYieldParams({ to: [] }, true);
+    const text = (resp?.content[0] as { text: string }).text;
+    expect(text).toContain("只能 yield 给 'user'");
+    for (const marker of HINT_MARKERS) expect(text).toContain(marker);
+    expect(text).toContain("实收参数键：to");
+  });
+
+  it("受限档传内部编排参数（模型真填了，非截断）→ 拒绝且不附引导", () => {
+    // outcome 已被全局删除：所有档位统一提示「参数已移除」
+    const removed = validateYieldParams({ to: ["user"], outcome: "close" }, true);
+    const removedText = (removed?.content[0] as { text: string }).text;
+    expect(removedText).toContain("outcome 参数已移除");
+    expect(removedText).not.toContain("参数在传输中丢失");
+    // 仍在参数面内但受限档不允许的项：走 restrictedYieldParamError
+    const restricted = validateYieldParams({ to: ["user"], assignmentRole: "reviewer" }, true);
+    const restrictedText = (restricted?.content[0] as { text: string }).text;
+    expect(restrictedText).toContain("不支持 assignmentRole");
+    expect(restrictedText).not.toContain("参数在传输中丢失");
   });
 });

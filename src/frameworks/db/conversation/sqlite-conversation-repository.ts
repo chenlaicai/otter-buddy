@@ -62,24 +62,15 @@ const LAST_ACTIVITY_ENTRY_PREDICATE = `(
   )
 )`;
 
-// 其它獭在运行时先显示处理中；结束时再回到本会话独立的待人事实。
+// 其它獭在运行时先显示处理中；「等待中」只由待办驱动。
+// yield 收敛为单一 to 参数后，交回搭档本身不再表达「要不要人动手」——
+// 需要搭档动作的事必须登记 matter；历史条目里的 userActionRequired 不再参与投影。
 const ACTIVITY_STATUS_SQL = `CASE
   WHEN EXISTS (SELECT 1 FROM invokes WHERE conversation_id = c.id AND status = 'running')
     THEN 'processing'
-  WHEN c.status = 'active' AND (
-    EXISTS (
-      SELECT 1 FROM matters m WHERE m.conversation_id = c.id
-        AND m.state IN ('WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
-    ) OR EXISTS (
-      SELECT 1 FROM entries r WHERE r.conversation_id = c.id AND r.entry_type = 'yield'
-        AND json_extract(r.metadata, '$.userActionRequired') = 1
-        AND r.sequence_num > COALESCE((
-          SELECT MAX(u.sequence_num) FROM entries u
-          WHERE u.conversation_id = c.id AND u.entry_type = 'user'
-        ), 0)
-        -- 若已落到待办，状态以待办为准；回复只清理尚无待办的请求提示。
-        AND NOT EXISTS (SELECT 1 FROM matters m WHERE m.conversation_id = c.id AND m.origin_message_id = r.id)
-    )
+  WHEN c.status = 'active' AND EXISTS (
+    SELECT 1 FROM matters m WHERE m.conversation_id = c.id
+      AND m.state IN ('WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
   )
     THEN 'awaiting_user'
   ELSE 'idle'

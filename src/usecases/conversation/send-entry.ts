@@ -77,7 +77,6 @@ export interface CreateYieldEntryInput {
   otterId: string;
   speakEntryId: string;
   yieldTargets: string[];
-  userActionRequired?: boolean;
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
 }
 
@@ -88,8 +87,6 @@ export interface CreateInvokeEndEntryInput {
   otterId: string;
   status: "completed" | "failed" | "aborted";
   body?: string;
-  /** 收尾对象：每轮结束都写明交给谁（正常收尾=user，不标记需要动作）。 */
-  closedWith?: string[];
 }
 
 /** 创建系统条目输入 */
@@ -124,10 +121,8 @@ function makeInvokeEndEntry(input: CreateInvokeEndEntryInput, otterName: string,
   const { conversationId, invokeId, status } = input;
   const verb = status === "failed" ? "行动失败" : status === "aborted" ? "被中断" : "先休息一下～";
   // entries.status 不是 invoke 终态；从 metadata 恢复失败/中断条目的重试按钮。
-  // closedWith：收尾也必须写明对象（正常收尾=交给搭档，但不等搭档动作）。
   const metadata: Record<string, unknown> = {
     ...(status !== "completed" && { invokeStatus: status }),
-    ...(input.closedWith?.length ? { closedWith: input.closedWith } : {}),
   };
   return {
     id: crypto.randomUUID(), conversationId, sequenceNum: 0, entryType: "invoke_end",
@@ -391,7 +386,7 @@ export class SendEntry {
 
     const invoke = await this.invokeRepo.getInvokeById(input.invokeId);
     if (!invoke) throw new DomainError(`createYieldEntry: invoke 不存在: ${input.invokeId}`, "not_found");
-    assertExternalYieldAllowed(invoke, input.yieldTargets, input.assignmentRole, input.userActionRequired);
+    assertExternalYieldAllowed(invoke, input.yieldTargets, input.assignmentRole);
     const now = new Date().toISOString();
 
     const yieldEntry: Entry = {
@@ -406,10 +401,7 @@ export class SendEntry {
       yieldTargets: input.yieldTargets,
       status: "completed",
       source: null,
-      metadata: input.assignmentRole || input.userActionRequired ? {
-        ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
-        ...(input.userActionRequired && { userActionRequired: true }),
-      } : null,
+      metadata: input.assignmentRole ? { assignmentRole: input.assignmentRole } : null,
       senderName: otter.name,
       contextTokens: null,
       contextTokensMax: null,
@@ -437,13 +429,6 @@ export class SendEntry {
     if (!fence) throw new DomainError('本轮不能派工：来源发言已更新/终结，或成员/角色不允许。', 'validation');
     const receipt = await accept(fence);
     return this.entryRepo.projectRoomYield(fence, receipt);
-  }
-
-  async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<Entry> {
-    const otter = await this.otterRepo.getById(input.otterId);
-    if (otter?.type !== "big") throw new DomainError("仅全权大獭可收尾；小獭请交回召唤者或下一位。", "validation");
-    const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, new Date().toISOString());
-    return (await this.commitSuccessfulEnd({ ...input, endEntry }, signal, isHostAborted)).invokeEndEntry;
   }
 
   private async commitSuccessfulEnd(input: SuccessfulInvokeEnd, signal?: AbortSignal, isHostAborted?: () => boolean) {
