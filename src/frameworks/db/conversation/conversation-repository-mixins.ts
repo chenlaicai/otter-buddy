@@ -6,6 +6,7 @@ import type {
 } from "@entities/conversation/conversation";
 import type { Message } from "@entities/conversation/message";
 import { DomainError } from "@entities/errors";
+import { JS_TRIM_CHARS } from "@usecases/conversation/github-pr-identity";
 import {
   rowToLinkedResource,
   rowToParticipant,
@@ -60,6 +61,54 @@ export function getLinkedResourcesByGroup(db: Database.Database, conversationId:
   const rows = db.prepare(
     "SELECT * FROM linked_resources WHERE conversation_id = ? AND group_id = ? ORDER BY created_at ASC",
   ).all(conversationId, groupId) as LinkedResourceRow[];
+  return rows.map(rowToLinkedResource);
+}
+
+/**
+ * PR 登记候选查询（find_pr_artifacts 的仓储预筛）。
+ *
+ * 身份条件完整下沉到 SQL 层 ORDER BY/LIMIT 之前——候选即精确身份行，
+ * 不存在「先截断再查身份」的假空窗口（PULL 大写等脏候选挤掉真登记的教训）：
+ * - LOWER(TRIM(url, JS_TRIM_CHARS)) LIKE 锚定模式：结构（恰好四段/后缀边界）与
+ *   host/owner/repo 大小写不敏感由模式锚定保证；TRIM 与 JS 读契约
+ *   （String.prototype.trim 全集）共用同一规范 JS_TRIM_CHARS（@usecases/conversation/
+ *   github-pr-identity）——非 ASCII 空白（NBSP/VT/FF/BOM/U+2028…）首尾的存量登记
+ *   不静默漏，不可 trim 的 ZWSP 等坏值不误入。
+ * - pull 段大小写敏感（GitHub 路径段大小写敏感，读契约要求精确小写 'pull'）：
+ *   LIKE 大小写不敏感会放进 /PULL/ 变体，故用 SUBSTR 在规范 URL 的固定偏移
+ *   （host/owner/repo 均为 ASCII，大小写折叠不改变长度，偏移不变）做精确比对。
+ * - NUL（U+0000）守卫：SQLite LIKE/GLOB 对嵌入式 NUL 有「前缀误命中」怪癖
+ *   （实测 'canonical\0garbage' 命中 base 模式），INSTR 在限量前排除——读契约
+ *   （parseGitHubPrUrl）同步整串拒绝，两边一致。
+ * 两条件 + NUL 守卫合起来与 parseGitHubPrUrl(trim(url)) === 查询身份严格等价；
+ * JS 侧（ManageKeyInfo.findPrArtifacts）的精确身份核验保留为冗余防线。
+ *
+ * 来源白名单：JOIN conversations 仅 kind='normal'（含已归档普通对话）。
+ * 当前无 URL 专用索引——本查询借助 resource_type 索引扫候选 PR 行；以后若有实测慢查再评估索引。
+ */
+export function findPrRegistrationCandidates(db: Database.Database, canonicalUrl: string, limit: number): LinkedResource[] {
+  const esc = (s: string) => s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+  const base = esc(canonicalUrl);
+  const patterns = [base, `${base}/`, `${base}?%`, `${base}#%`, `${base}/?%`, `${base}/#%`];
+  // 读时规范化与 JS String.prototype.trim 同一集合（共享规范 JS_TRIM_CHARS，逐字符对照测试钉住）
+  const trimExpr = "TRIM(lr.url, ?)";
+  const where = patterns.map(() => `LOWER(${trimExpr}) LIKE ? ESCAPE '\\'`).join(" OR ");
+  // '/pull/' 在规范 URL 中的固定偏移（SQLite SUBSTR 从 1 起计）——精确小写 pull 段核验
+  const pullPos = canonicalUrl.indexOf("/pull/") + 1;
+  const rows = db.prepare(`
+    SELECT lr.* FROM linked_resources lr
+    JOIN conversations c ON c.id = lr.conversation_id AND c.kind = 'normal'
+    WHERE lr.resource_type = 'pr' AND (${where})
+      AND SUBSTR(${trimExpr}, ${pullPos}, 6) = '/pull/'
+      AND INSTR(${trimExpr}, char(0)) = 0
+    ORDER BY lr.created_at ASC, lr.id ASC
+    LIMIT ?
+  `).all(
+    ...patterns.flatMap((p) => [JS_TRIM_CHARS, p]),
+    JS_TRIM_CHARS,
+    JS_TRIM_CHARS,
+    limit,
+  ) as LinkedResourceRow[];
   return rows.map(rowToLinkedResource);
 }
 

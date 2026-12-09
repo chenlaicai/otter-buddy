@@ -14,6 +14,7 @@ import type { Logger } from "@usecases/ports/logger";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 import type { SignalEventRepository } from "@usecases/signal/signal-event-repository";
 import type { SignalRepository } from "@usecases/health/signal-repository";
+import type { HealthSnapshotRepository } from "@usecases/health/health-snapshot-repository";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import type { WorkLedgerBinder } from "@usecases/health/work-ledger-binder";
 import type { ModelPool } from "@frameworks/llm/model-pool";
@@ -129,6 +130,8 @@ export interface BuildCustomToolsParams {
   matterRepo?: MatterRepository;
   /** RHI 信号工具（triage_signal/list_rhi_signals）的仓库 */
   rhiSignalRepo?: SignalRepository;
+  /** 健康分历史工具（get_rhi_score_history）的仓库 */
+  healthSnapshotRepo?: HealthSnapshotRepository;
   /** 工作账本 binder（track_work 工具） */
   workLedgerBinder?: WorkLedgerBinder;
   /** 目标獭活跃性查询（halt_otter 打标前检查），透传到 ToolContext */
@@ -178,7 +181,7 @@ function prGuardAccessors(register: InvokeRegister): Pick<ToolContext, "turnPrUr
  * onUpdate/ctx SDK 特有，Otter 工具不需要，忽略。
  */
 export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToolsResult {
-  const { otterId, conversationId, allowedNames, register, otterToolClient, modelPool, otterConfigProvider, createTools, healingRepo, signalRepo, rhiSignalRepo, matterRepo, workLedgerBinder, isOtterRunning, logger, toolExposure, partnerUserId, externalRestricted } = params;
+  const { otterId, conversationId, allowedNames, register, otterToolClient, modelPool, otterConfigProvider, createTools, healingRepo, signalRepo, rhiSignalRepo, healthSnapshotRepo, matterRepo, workLedgerBinder, isOtterRunning, logger, toolExposure, partnerUserId, externalRestricted } = params;
   // 新建 session 时初始化；后续 invoke 只能经 resetInvokeRegister 重绑。
   register.currentConversationId = conversationId;
 
@@ -193,7 +196,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     ...(externalRestricted ? { externalRestricted: true } : {}),
     modelPool, otterConfigProvider,
     signalRepo,
-    rhiSignalRepo,
+    rhiSignalRepo, healthSnapshotRepo,
     matterRepo,
     workLedgerBinder,
     get currentMessageId() { return register.currentMessageId; },

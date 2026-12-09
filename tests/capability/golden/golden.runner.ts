@@ -139,7 +139,8 @@ function resolveResultsPath(): string {
 
 const RESULTS_PATH = resolveResultsPath();
 
-function appendResult(record: Record<string, unknown>): void {
+// 导出供离线隔离落点证明（GOLDEN_RESULTS_PATH 注入后实际 append 验证）
+export function appendResult(record: Record<string, unknown>): void {
   try {
     // 确保目录存在
     const dir = path.dirname(RESULTS_PATH);

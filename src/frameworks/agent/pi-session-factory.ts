@@ -137,6 +137,7 @@ import type { SignalEventRepository } from "@usecases/signal/signal-event-reposi
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import type { WorkLedgerBinder } from "@usecases/health/work-ledger-binder";
 import type { SignalRepository } from "@usecases/health/signal-repository";
+import type { HealthSnapshotRepository } from "@usecases/health/health-snapshot-repository";
 import type { SettingsRepository } from "@usecases/settings/settings-repository";
 import { getCodingToolsForOtterType, getOtterToolNamesForType, SimpleLockManager, getSessionManagerClass, buildMessageWithContext } from "./session-helpers";
 import { DelegationInFlightError, isSessionLockConflictError, SessionLockConflictError } from "@entities/errors";
@@ -324,6 +325,8 @@ export interface AgentSessionFactoryConfig {
   signalRepo?: SignalEventRepository;
   /** RHI 健康信号仓库（signals 表——triage_signal/list_rhi_signals 注册条件） */
   rhiSignalRepo?: SignalRepository;
+  /** 健康快照仓库（health_snapshots 表——get_rhi_score_history 注册条件） */
+  healthSnapshotRepo?: HealthSnapshotRepository;
   /** matters 仓库（list_matters/transition_matter 注册条件） */
   matterRepo?: MatterRepository;
   /** 工作账本 binder（track_work 工具注册条件） */
@@ -416,6 +419,8 @@ export class PiSessionFactory implements AgentGateway {
       healingRepo?: HealingEventRepository;
       signalRepo?: SignalEventRepository;
       rhiSignalRepo?: SignalRepository;
+      /** 健康快照仓库（get_rhi_score_history 注册条件） */
+      healthSnapshotRepo?: HealthSnapshotRepository;
       /** matters 仓库（list_matters/transition_matter 注册条件） */
       matterRepo?: MatterRepository;
       /** 工作账本 binder（track_work 工具注册条件） */
@@ -1773,6 +1778,7 @@ export class PiSessionFactory implements AgentGateway {
       ...EMPTY_TOOL_CONTEXT_BASE,
       signalRepo: this.cfg.signalRepo,
       rhiSignalRepo: this.cfg.rhiSignalRepo,
+      healthSnapshotRepo: this.cfg.healthSnapshotRepo,
       matterRepo: this.cfg.matterRepo,
       workLedgerBinder: this.cfg.workLedgerBinder, // track_work 注册条件（缺此占位 → 白名单漏工具，同前述）
     };
@@ -1802,7 +1808,8 @@ export class PiSessionFactory implements AgentGateway {
     // deferred 工具不声明给模型，由 tool_search 按需激活。readOnly（合成路径）
     // 不启用 tool_search——工具已白名单过滤，搜索能力只会扩大合成面。
     const toolExposure = readOnly || external ? undefined : loadToolExposureFromManifest(process.cwd(), this.logger);
-    const { tools: customTools, toolContext } = buildCustomTools({ otterId, conversationId, otterType, partnerUserId: options?.partnerUserId, allowedNames: otterToolNames, register, otterToolClient: this.otterToolClient!, modelPool: this.cfg.modelPool, otterConfigProvider: this.cfg.otterConfigProvider, createTools: this.cfg.createTools, healingRepo: this.cfg.healingRepo, signalRepo: this.cfg.signalRepo, rhiSignalRepo: this.cfg.rhiSignalRepo, matterRepo: this.cfg.matterRepo, workLedgerBinder: this.cfg.workLedgerBinder, isOtterRunning: (id: string) => this.isRunning(id), logger: this.logger, ...(external ? { externalRestricted: true } : {}), ...(toolExposure ? { toolExposure } : {}) });
+    // rebase 合并（otterType + healthSnapshotRepo 两路新参并存）
+    const { tools: customTools, toolContext } = buildCustomTools({ otterId, conversationId, otterType, partnerUserId: options?.partnerUserId, allowedNames: otterToolNames, register, otterToolClient: this.otterToolClient!, modelPool: this.cfg.modelPool, otterConfigProvider: this.cfg.otterConfigProvider, createTools: this.cfg.createTools, healingRepo: this.cfg.healingRepo, signalRepo: this.cfg.signalRepo, rhiSignalRepo: this.cfg.rhiSignalRepo, healthSnapshotRepo: this.cfg.healthSnapshotRepo, matterRepo: this.cfg.matterRepo, workLedgerBinder: this.cfg.workLedgerBinder, isOtterRunning: (id: string) => this.isRunning(id), logger: this.logger, ...(external ? { externalRestricted: true } : {}), ...(toolExposure ? { toolExposure } : {}) });
     const codingTools = getCodingToolsForOtterType(otterType, options?.externalProfile);
     // readOnly 模式只保留 read 工具，排除 write/edit/bash
     const filteredCodingTools = readOnly ? codingTools.filter(t => t === 'read') : codingTools;
@@ -2094,6 +2101,7 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
     healingRepo: config.healingRepo,
     signalRepo: config.signalRepo,
     rhiSignalRepo: config.rhiSignalRepo,
+    healthSnapshotRepo: config.healthSnapshotRepo,
     matterRepo: config.matterRepo,
     workLedgerBinder: config.workLedgerBinder,
     onHaltFirstBlock: config.onHaltFirstBlock,

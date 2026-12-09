@@ -8,6 +8,7 @@ import { DomainError } from "@entities/errors";
 import type { ConversationRepository } from "./conversation-repository";
 import type { MemoryIndexGateway } from "./memory-index-gateway";
 import { redactSecrets, redactMetadataSecrets } from "@usecases/security/redact-secrets";
+import { parseGitHubPrUrl, canonicalGitHubPrUrl, PR_URL_INVALID_MESSAGE } from "@usecases/conversation/github-pr-identity";
 // （）：白名单正则前后端唯一真相源——同引 api-contract
 import { GAME_URL_PATTERN, GAME_URL_MESSAGE } from "@contract/api/key-info";
 
@@ -38,6 +39,40 @@ export const FACT_CONTENT_TOO_LONG_MESSAGE =
  *  list_artifacts 按组检索落空——gssf/ptun 两次都是检视抓到才补。fact/url/file 可独立
  * 存在（散点事实/外部链接/临时文件），维持可选。 */
 export const GROUP_ID_REQUIRED_TYPES = new Set(["pr", "worktree", "branch"]);
+
+/** find_pr_artifacts 匹配上限与关联上限——超出显式截断，不静默吞。 */
+export const PR_ARTIFACT_MATCH_LIMIT = 20;
+export const PR_ARTIFACT_RELATED_LIMIT = 20;
+
+/** PR 登记匹配投影（白名单：不透传正文/metadata/绝对路径/linkedBy） */
+export interface PrArtifactMatch {
+  id: string;
+  conversationId: string;
+  groupId: string | null;
+  status: ArtifactStatus;
+  createdAt: string;
+  /** 规范化 PR 链接（owner/repo 小写，无尾斜杠/query/fragment） */
+  url: string;
+}
+
+/** 关联机械产物投影（同对话同分组的 worktree/branch） */
+export interface PrArtifactRelated {
+  id: string;
+  resourceType: string;
+  conversationId: string;
+  groupId: string | null;
+  status: ArtifactStatus;
+  createdAt: string;
+}
+
+export interface PrArtifactLookupResult {
+  query: { owner: string; repo: string; prNumber: number; canonicalUrl: string };
+  matches: PrArtifactMatch[];
+  related: PrArtifactRelated[];
+  /** 候选顶到拉取上限（可能还有未取登记）时 true——宁多报不少报 */
+  truncated: boolean;
+  relatedTruncated: boolean;
+}
 
 export const GROUP_ID_REQUIRED_MESSAGE_PREFIX = "pr/worktree/branch 类型资源必须提供 groupId（特性文档编号，如 F20260829xxxx）";
 
@@ -177,6 +212,65 @@ export class ManageKeyInfo {
   /** 按 groupId 查询链接资源 */
   async getLinkedResourcesByGroup(conversationId: string, groupId: string): Promise<LinkedResource[]> {
     return this.repo.getLinkedResourcesByGroup(conversationId, groupId);
+  }
+
+  /**
+   * 按完整 GitHub PR 链接精确查登记（find_pr_artifacts 的业务读）。
+   *
+   * 口径：
+   * - 入参与存量登记同一身份定义（parseGitHubPrUrl）；非法输入 DomainError(validation)，不触发仓储读；
+   * - 仓储预筛（完整身份 + 后缀边界 + kind='normal' 白名单，有序 limit+1）后逐行精确身份核验——
+   *   LIKE 大小写不敏感会放进 PULL 大写等非身份行，身份裁决只认解析结果；
+   * - 关联只认同一 conversationId + 同一非空 groupId 的 worktree/branch（分组关系，
+   *   不推断 PR 独占、不反映磁盘存在、不代表 GitHub 状态）；
+   * - 投影白名单：id/type/status/groupId/conversationId/createdAt（PR 附规范链接），
+   *   不透传正文/metadata/绝对路径/linkedBy。
+   */
+  async findPrArtifacts(prUrl: string): Promise<PrArtifactLookupResult> {
+    const identity = parseGitHubPrUrl(prUrl);
+    if (!identity) throw new DomainError(PR_URL_INVALID_MESSAGE, "validation");
+    const canonicalUrl = canonicalGitHubPrUrl(identity);
+
+    const candidates = await this.repo.findPrRegistrationCandidates(canonicalUrl, PR_ARTIFACT_MATCH_LIMIT + 1);
+    const verified = candidates.filter((r) => {
+      if (!r.url) return false;
+      const stored = parseGitHubPrUrl(r.url);
+      return stored !== null
+        && stored.owner === identity.owner && stored.repo === identity.repo && stored.prNumber === identity.prNumber;
+    });
+    // 候选顶到拉取上限 = 确还有未取登记（SQL 层身份条件完备——候选即精确身份行，见
+    // findPrRegistrationCandidates 契约），截断语义如实上报而非假空
+    const truncated = candidates.length > PR_ARTIFACT_MATCH_LIMIT;
+    const matches: PrArtifactMatch[] = verified.slice(0, PR_ARTIFACT_MATCH_LIMIT).map((r) => ({
+      id: r.id, conversationId: r.conversationId, groupId: r.groupId, status: r.status, createdAt: r.createdAt, url: canonicalUrl,
+    }));
+
+    // 关联：同一对话 + 同一非空 groupId 的 worktree/branch，跨组去重、稳定排序、总上限
+    const groups = new Map<string, { conversationId: string; groupId: string }>();
+    for (const m of matches) {
+      if (m.groupId) groups.set(`${m.conversationId}\n${m.groupId}`, { conversationId: m.conversationId, groupId: m.groupId });
+    }
+    const relatedAll: LinkedResource[] = [];
+    const seen = new Set<string>();
+    for (const g of groups.values()) {
+      const members = await this.repo.getLinkedResourcesByGroup(g.conversationId, g.groupId);
+      for (const m of members) {
+        if (m.resourceType !== "worktree" && m.resourceType !== "branch") continue;
+        if (seen.has(m.id)) continue;
+        seen.add(m.id);
+        relatedAll.push(m);
+      }
+    }
+    relatedAll.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    const relatedTruncated = relatedAll.length > PR_ARTIFACT_RELATED_LIMIT;
+    const related: PrArtifactRelated[] = relatedAll.slice(0, PR_ARTIFACT_RELATED_LIMIT).map((r) => ({
+      id: r.id, resourceType: r.resourceType, conversationId: r.conversationId, groupId: r.groupId, status: r.status, createdAt: r.createdAt,
+    }));
+
+    return {
+      query: { owner: identity.owner, repo: identity.repo, prNumber: identity.prNumber, canonicalUrl },
+      matches, related, truncated, relatedTruncated,
+    };
   }
 
   /** 更新资源状态（归属 + 领域守卫校验） */

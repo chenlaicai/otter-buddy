@@ -282,6 +282,30 @@ export function toolCallNamesForExchange(messages: MessageDto[], afterSeq: numbe
   return otterMessages.flatMap((m) => toolCallNames(m));
 }
 
+/**
+ * 交换级工具调用明细（名称+入参），证据日志用——断言前落盘关键调用信息。
+ */
+export function toolCallDetailsForExchange(
+  messages: MessageDto[],
+  afterSeq: number,
+): Array<{ name: string; arguments?: unknown }> {
+  const otterMessages = messages
+    .filter((m) => m.st === "otter" && m.seq > afterSeq)
+    .sort((a, b) => a.seq - b.seq);
+  const details: Array<{ name: string; arguments?: unknown }> = [];
+  for (const m of otterMessages) {
+    for (const ev of m.events ?? []) {
+      if (ev.eventType !== "assistant_toolcall") continue;
+      for (const item of ev.payload?.content ?? []) {
+        if (item.type === "toolCall" && item.name) {
+          details.push({ name: item.name, arguments: item.arguments });
+        }
+      }
+    }
+  }
+  return details;
+}
+
 /** 取对话中最新用户消息的 seq（作为交换级聚合的 afterSeq 基准） */
 export function latestUserSeq(messages: MessageDto[]): number {
   const userSeqs = messages.filter((m) => m.st === "user").map((m) => m.seq);

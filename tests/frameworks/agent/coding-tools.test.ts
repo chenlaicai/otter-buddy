@@ -107,7 +107,7 @@ describe("getOtterToolNamesForType", () => {
     expect(tools).toContain("merge_pr"); // PR 合入授权闸（big 型唯一合入通道）
     expect(tools).toContain("track_work"); // 工作账本登记
     expect(tools).toContain("restart_service"); // 受控服务重启
-    expect(tools).toHaveLength(40); // +restart_service（39→40）
+    expect(tools).toHaveLength(42); // +find_pr_artifacts/get_rhi_score_history（40→42）
   });
 
   it("small otter 应包含消息/记忆/上下文/术语/产物/参与者/工作区/定时任务/自愈管理/自身重启工具，不含管理类工具", () => {
@@ -208,7 +208,7 @@ describe("getOtterToolNamesForType", () => {
     expect(tools).toContain("workspace_delete"); // undefined 路径同样含回收动词
     expect(tools).toContain("track_work"); // 工作账本登记
     expect(tools).toContain("restart_service"); // 受控服务重启
-    expect(tools).toHaveLength(40); // +restart_service（39→40）
+    expect(tools).toHaveLength(42); // +find_pr_artifacts/get_rhi_score_history（40→42）
   });
 
   // belief 迁移三工具仅 night-reviewer 可见
