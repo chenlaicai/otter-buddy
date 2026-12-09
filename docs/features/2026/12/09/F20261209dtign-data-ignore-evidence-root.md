@@ -29,19 +29,20 @@ intent:
 ### 1. .gitignore：data/* 逐条规则 → `data/` 一条
 
 - 收敛前：15 条 data/* 规则（sessions/durable-sessions/patches/attachments/backgrounds/weixin/metrics/e2e/workspaces/hub-connector-home/owner-password/owner-token/llm-credentials/data/*.db/guard-shadow-report-*/guard-replay-candidates-*），历史 4 次报警各补一条。
-- 收敛后：`data/` 一条 + 保留全局 `*.db`/`*.db-shm`/`*.db-wal`（默认部署形态 db 可在仓库根）与根锚定 `/llm-credentials.json*`（仓库根凭证，不在 data/ 下）。
+- 收敛后：`/data/` 一条（根锚定——delta-1 检视发现无锚定 `data/` 会命中任意深度同名目录如 `src/data/`，虽当前零误伤，采纳改为根锚定防未来正当嵌套 data 目录静默隐形）+ 保留全局 `*.db`/`*.db-shm`/`*.db-wal`（默认部署形态 db 可在仓库根）与根锚定 `/llm-credentials.json*`（仓库根凭证，不在 data/ 下）。
 - 安全性论证：`git ls-files data/` = 0（零追踪文件，无历史需要保护）；无 `!` 否定规则受影响；凭证敏感语义不变（规则收敛前后都绝不入库，原注释中的 #1868/F20261202codxs 语义以压缩注释保留）。
 
 ### 2. daily-health-check prompt：证据落点约定
 
-新增一行约定：证据/导出文件（TSV、导出、中间产物）一律落 `<主仓>/data/evidence/`，禁落 /tmp、对话工作区、主仓其他位置。锚 12-05 对账 TSV 落 data/reconciliation/ 的实证。
+新增一行约定：证据/导出文件一律落 `<主仓>/data/evidence/`，禁落 /tmp、对话工作区、主仓他处（锚 12-05 对账 TSV 落 data/reconciliation/ 的实证）。**budget 申报（增量纪律）**：文件 10781B → 10968B，budget_bytes 10750 → 11000。出清：增订行自初稿 330B 压缩至 130B；残余净增 +218B 为新增指令本体，全文操作指令均承载现行检查项，语义手术砍存量条目的风险高于净增，申报净增。
 
 配套存量处置（本对话已执行，不进 git）：8 个错名坟场 0 字节文件 + 2 个 sqlite 垃圾删除（逐个验证 0 字节后删）；data/reconciliation/ 5 个 TSV 挪 data/evidence/，issue #2123 正文锚点已同步更新。
 
 ## 证据链（Verification）
 
 机器锚点（本 PR 变更）：
-- `git check-ignore -v` 八组路径验证（worktree 内实测）：`data/otter-buddy.db`、`data/evidence/verdicts.tsv`、`data/reconciliation/x.tsv`、`data/newdir/whatever.txt`、`data/*.sqlite*`、`data/llm-credentials.json`、`data/sessions/x.jsonl` 全部命中 `.gitignore:81:data/`；仓库根 `llm-credentials.json` 命中 `.gitignore:84:/llm-credentials.json`。
+- `git check-ignore -v` 路径验证（worktree 内实测）：`data/otter-buddy.db`、`data/evidence/x.tsv` 等命中 `.gitignore:81:/data/`（根锚定版复验）；`src/data/x` 不受影响（根锚定生效实证）；仓库根 `llm-credentials.json` 命中根锚定规则。
+- `npm run lint:prompt-size` 通过（0 超预算；每日-issue-处理.md 警告线为存量与本 PR 无关）。
 - `git ls-files data/` = 0（主仓，2026-12-09）。
 
 决策锚点：搭档 2026-12-09 09:25 决策卡回执「A：全做——救活 #2114 合入 + gitignore + #2108 合入兜底 + 证据落点 + 清理」。

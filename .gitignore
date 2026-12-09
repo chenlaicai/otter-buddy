@@ -78,7 +78,7 @@ temp/
 # metrics/、e2e/、workspaces/、guard-shadow-report-*、guard-replay-candidates-*——凭证类
 # （owner-password/llm-credentials，#1868/F20261202codxs）敏感语义不变：绝不入库。
 # 逐条补丁模式（新子目录/新扩展名 → git status 报警 → 补规则）由此终结。
-data/
+/data/
 
 # 默认部署形态（db.path 缺省在仓库根）凭证仓落仓库根，同样绝不能入库
 /llm-credentials.json
