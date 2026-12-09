@@ -26,6 +26,7 @@ import type { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invok
 import type { SchedulerService } from "@usecases/scheduler/scheduler-service";
 import { SignalRouter } from "@usecases/conversation/signal-router";
 import type { SignalRouterSessionFactory } from "@usecases/conversation/signal-router";
+import { AttachmentInjectionService } from "@usecases/conversation/attachment-injection-service";
 import { ResumeInterruptedService } from "@usecases/conversation/resume-interrupted-service";
 
 import { NodeWorkspaceGateway } from "@frameworks/file-system/node-workspace-gateway";
@@ -547,14 +548,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 可选注入降级面保持：出问题摘除本构造块 + 下方注入点即回直连链（回滚通道）。
   // 恢复的入口范围：web MC / 飞书 ADS / 微信 / RIS 启动补扫（scheduler/retry 仍直连，
   // 其派发经链引擎记账，无双触发账面歧义）。
-  // 多模态收口：附件注入服务——路由器 invokeTarget 从 attachments 重建 InjectionPayload
-  // attachmentInjection not needed in app.ts (signal-router no longer uses it,
-  // message-controller gets its own from controllers.ts bootstrap)
-  // const attachmentInjection = new AttachmentInjectionService({
-  //   attachmentRepo: repos.attachment,
-  //   storageRoot: config.attachments?.storageRoot ?? "./data/attachments",
-  //   logger,
-  // });
+  // 多模态收口：附件注入服务——路由器消费信号时从 attachments 持久投影重建 InjectionPayload
+  //（entries 重构误删装配后补回：web 带附件消息在路由器路径曾退化为纯文本）。
+  const attachmentInjection = new AttachmentInjectionService({
+    attachmentRepo: repos.attachment,
+    storageRoot: config.attachments?.storageRoot ?? "./data/attachments",
+    logger,
+  });
   const signalRouter = new SignalRouter({
     conversationRepo: repos.conversation,
     entryRepo: repos.entry,
@@ -572,6 +572,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       followUp: (otterId: string, text: string) => agentGateway.followUp(otterId, text),
       steerSession: (otterId, text, options) => agentGateway.steerSession(otterId, text, options),
     } satisfies SignalRouterSessionFactory,
+    attachmentInjection,
   });
   // scheduler 换轨接线——路由器晚于 scheduler 诞生（initAgentAndScheduler
   // 内部依赖链更长），构造后注入；scheduler 触发从此过闸门+台账，与五入口同一调度纪律。
