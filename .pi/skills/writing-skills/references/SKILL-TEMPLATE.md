@@ -144,6 +144,8 @@ frontmatter 必填字段：`name / description / co_loads / category`。
 
 ### 特性文档
 
+特性文档是否进入交付物、字段面怎么写，由目标仓书面规则决定（判据与落地仓锚定见 worktree-isolation 步骤 3「开工第 0 步」）：目标仓规则要求时才写，字段逐条按该仓规则；目标仓无文档规则时不新增。以下约定是 otter-buddy 仓规则下的形态（该仓规则恰好要求 F 文档与这些字段）——新 skill 不得把它复制成跨仓默认。
+
 特性文档（`docs/features/` 下的 markdown 文件）是特性开发的全流程载体，贯穿探索、分析、设计、实现、审视等各阶段。
 
 - **位置**：特性文档在 worktree 中（`<worktree>/docs/features/<yyyy>/<mm>/<dd>/F<date><id>-<title>.md`），随代码一起提交到 PR

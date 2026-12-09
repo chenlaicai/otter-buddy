@@ -60,7 +60,7 @@ category: technique
    **存在性对抗分级**（修法决策树选定后）：
    - 选 ④（新增机制）→ **重对抗门**：动手前召检视獭（轮换、异模型）审查「这个修改在系统演化史中是治本还是治标」（要求检视獭 search_memory 查相关机制演化脉络）。门控三结论：`确认治本` / `疑似治标（附理由）` / `信息不足（附缺口说明）`——仅持「确认治本」方可继续；「疑似治标」暂停呈搭档裁决；「信息不足」作为合法结论呈搭档（禁止硬给质量可疑的答案），搭档裁决：补充信息后重审 / 基于已有信息自行决定继续或中止。门控通过后，后续 commit 声明 `Modification-Class: mechanism-addition`
    - 选 ①②③ → **轻对抗**：不召獭，后续 commit 须含 Modification-Class 声明行，取值对应：①→`narrow-fix` / ②→`scope-reduction` / ③→`deletion`（声明细则见 worktree-isolation 步骤 4）
-4. **形成结论**：输出结构化结论（预注册段 + 问题现象 + 根因分析附 file:line + 修复建议 + 影响范围 + **预期 vs 实际对照**——预期命中/偏离/反转，偏离时一句话说明哪一步证据改变了方向）。触发哪条就补哪项：前提检查（实验或证据缺口、下一步）、层级论证、记录引用（或史料缺口）。将排查结论写入 worktree 中的特性文档（特性文档约定见 worktree-isolation skill 步骤 4 内联段），首次写入时用 `create_linked_resource(type: "file", groupId: "<特性ID>")` 注册（groupId 可选）。写完后调 `sync_docs`（root_dir 传 worktree 绝对路径）立即入库，并用 `link_memory` 声明"当前讨论 produced 本文档"——让"这文档怎么来的"之后可被 get_related 拼出链。
+4. **形成结论**：输出结构化结论（预注册段 + 问题现象 + 根因分析附 file:line + 修复建议 + 影响范围 + **预期 vs 实际对照**——预期命中/偏离/反转，偏离时一句话说明哪一步证据改变了方向）。触发哪条就补哪项：前提检查（实验或证据缺口、下一步）、层级论证、记录引用（或史料缺口）。**结论落点由目标仓书面规则决定**：目标仓规则要求特性文档时，将排查结论写入 worktree 中的特性文档（特性文档约定见 worktree-isolation skill 步骤 4 内联段），首次写入时用 `create_linked_resource(type: "file", groupId: "<分组键>")` 注册（groupId 可选）。写完后调 `sync_docs`（root_dir 传 worktree 绝对路径）立即入库，并用 `link_memory` 声明"当前讨论 produced 本文档"——让"这文档怎么来的"之后可被 get_related 拼出链。目标仓无文档规则时，结论落 PR 描述或对话汇报（附 file:line 锚点），不新增文档、不长篇。
 5. **需要修复时**：转入 `worktree-isolation` 流程创建 worktree，在 worktree 内修复并提交。
 
    5a. **固化失败（动手修之前）**：根因确认后、写修复代码之前，先把「失败证据」固化成可重跑的形态：
@@ -78,4 +78,4 @@ category: technique
 | 产出 | 下一步 | 执行者 |
 |------|--------|--------|
 | 排查结论（需修复） | worktree-isolation 流程（排查结论已写入特性文档） | 当前獭 |
-| 排查结论（无需修复） | 记录到特性文档或 memory | 当前獭 |
+| 排查结论（无需修复） | 记录到特性文档（目标仓规则要求时）或 memory | 当前獭 |

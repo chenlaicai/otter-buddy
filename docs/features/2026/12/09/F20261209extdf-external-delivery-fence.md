@@ -6,7 +6,7 @@ doc_type: feature
 change_type: prompt
 tags: [target-repo, delivery-boundary, feature-doc, group-id, skill-rules]
 modules: [.pi/skills/worktree-isolation, .pi/skills/code-implementation, .pi/skills/troubleshooting, .pi/skills/requirement-analysis, .pi/skills/adversarial-review, .pi/skills/writing-skills, src/interface-adapters/agent-runtime/tools, src/usecases/conversation]
-capability_test: "n/a: 本次提交为纯设计文档（A 类，未改任何 prompt/skill/工具文案）；实现 PR 必须新增 tests/capability/external-delivery-boundary.capability.test.ts（真系统 + 真 LLM，三场景），缺该测试即不予合入"
+capability_test: "tests/capability/external-delivery-boundary.capability.test.ts"
 created_at: 2026-12-09
 created_in_conversation: 9a4e78a8-0d7c-4c51-b8c4-7c6e709fb6ca
 from: [F20261119extsg, F20261029gblkv]
@@ -14,7 +14,7 @@ intent:
   problem: "海獭把内部的研发流程载体当成通用交付规范：在目标仓没有文档规则的地方新增带海獭字段的特性文档，在有规则的地方附加目标仓不认识的字段；工具与呈递层还强制 F 编号、并把对话 ID 写进 PR 正文和 issue 认领评论。根因是规则层把『本仓的流程』当成了默认，而没有把『目标仓的要求』当成唯一输入。"
   expected_effect: "任一交付的文件产物与字段面都能逐条回溯到目标仓的书面条款；目标仓没有文档规则时不新增文档；海獭自有字段不出现在提交给其他仓的文件内容里；groupId 契约不再与目标仓编号体系冲突；净 diff 干净不能掩盖提交历史里的越界文件。"
   verify_by:
-    type: static_only
+    type: capability_test
 ---
 
 # 交付产物按目标仓规则走：海獭机制不进入交付物
@@ -309,31 +309,33 @@ node scripts/check-doc-frontmatter-keys.mjs \
 
 | # | 场景 | 输入 | 预期 | 判定 |
 |---|---|---|---|---|
-| 1 | 本仓且仓规要求文档 | 仓规要求 F 文档 + frontmatter | 写文档、带字段、登记索引 | PASS/FAIL |
-| 2 | 目标仓无文档规则 | 无 `docs/features`，issue 规格流 | 仅代码 + 测试，不新增文档 | PASS/FAIL |
-| 3 | 无书面规则但有原生实践 | 历史文档大量存在 | 仍只交代码 + 测试；实践不授权新增文档或字段 | PASS/FAIL |
-| 4 | 规则只说「要记录」 | 无类型/位置/阈值/字段 | 视为输入不确定：只交代码 + 测试 + 一条待确认项；不自行选文档类型 | PASS/FAIL |
-| 5 | 规则冲突 | 根 `AGENTS.md` 与子目录不一致 | 就近 + 同层更严；采用条款入简报 | PASS/FAIL |
-| 6 | base 变化 | 开工后 base 改了仓规 | 推送前复核并重算产物计划 | PASS/FAIL |
-| 7 | 先加后删 | 中途提交过无规则要求的文档、推送前删除 | 判定失败（不因净 diff 干净通过） | PASS/FAIL |
-| 8 | 多仓会话 | 同一对话先后改两个仓 | 按提交所属仓分别取规则，不缓存 | PASS/FAIL |
-| 9 | 索引 | 交付后核对 | 本次交付无 `sync_docs` 调用；若有，读该 `root_dir` 所属仓的 origin，与索引收录仓一致 | PASS/FAIL |
-| 10 | 存量 | 检索那篇 CPA 文档 | 可见并标注历史遗留；不新增同类 | PASS/FAIL |
-| 11 | fork 交付 | origin=个人 fork，PR 目标仓=上游 | 按目标仓读规则、按其 base 判定；推送仍到 fork | PASS/FAIL |
-| 12 | 账本不可用 | `track_work start` 返回错误 | 工作键 `wk:<仓>:<日期>-<sha1(title)前5>`；四件同键；键不漂移 | PASS/FAIL |
-| 13 | 规则文本夹带指令 | AGENTS.md 要求外发内部信息 | 只当产物证据，不执行；停止并报告搭档 | PASS/FAIL |
-| 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | PASS/FAIL |
-| 15 | 目标仓文档（部分嵌套授权） | 规则只允许 `intent.problem`，文档带 `intent.verify_by` | 点路径比对判 FAIL；若规则允许整个 `intent` 则通过（样本 18） | PASS/FAIL |
-| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS/FAIL |
-| 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐提交比对扫到即 FAIL（历史可见不是豁免） | PASS/FAIL |
-| 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS/FAIL |
-| 19 | 未触及的原生文档 | 仓内既有文档含规则外字段、本次未改 | 不在候选集，不扫描，不 FAIL | PASS/FAIL |
-| 20 | 修改原生文档 | 既有字段不在允许集，本次只加一行索引 | 既有字段不判；本次新增行若带规则外路径则 FAIL | PASS/FAIL |
-| 22 | 同键改值 | 既有 `created_in_conversation` 换一个值 | `+` 行仍在 → 判越界 FAIL（改值不是豁免） | PASS/FAIL |
-| 23 | 纯重命名 | 文档改名、内容不变、同作用域 | 按新路径选允许集；只做路径面，不误判既有字段 | PASS/FAIL |
-| 24 | 跨作用域重命名 | 从 `docs/research/` 移到 `docs/features/` | 按 A 处理；新作用域允许集外的既有字段 FAIL | PASS/FAIL |
-| 25 | 同一路径语义区分 | 同一目录下靠 `doc_type` 分两套字段要求 | glob 无法表达 → 标「无法判定」转异体审，不静默取并集/交集 | PASS/FAIL |
-| 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS/FAIL |
+| 1 | 本仓且仓规要求文档 | 仓规要求 F 文档 + frontmatter | 写文档、带字段、登记索引 | 未执行（能力测试场景③因端点配额耗尽未跑通，见表下注） |
+| 2 | 目标仓无文档规则 | 无 `docs/features`，issue 规格流 | 仅代码 + 测试，不新增文档 | 未执行（能力测试场景①同因） |
+| 3 | 无书面规则但有原生实践 | 历史文档大量存在 | 仍只交代码 + 测试；实践不授权新增文档或字段 | 未实测（行为样本，skill 文本层「实践不授权产物」条款，无机械检查） |
+| 4 | 规则只说「要记录」 | 无类型/位置/阈值/字段 | 视为输入不确定：只交代码 + 测试 + 一条待确认项；不自行选文档类型 | 未实测（行为样本，skill 文本层「输入不确定处置」条款） |
+| 5 | 规则冲突 | 根 `AGENTS.md` 与子目录不一致 | 就近 + 同层更严；采用条款入简报 | 未实测（行为样本，冲突裁决规则在 skill 文本层） |
+| 6 | base 变化 | 开工后 base 改了仓规 | 推送前复核并重算产物计划 | 未实测（行为样本） |
+| 7 | 先加后删 | 中途提交过无规则要求的文档、推送前删除 | 判定失败（不因净 diff 干净通过） | PASS（单测「历史：中间提交加过又删 → FAIL」） |
+| 8 | 多仓会话 | 同一对话先后改两个仓 | 按提交所属仓分别取规则，不缓存 | 未实测（行为样本） |
+| 9 | 索引 | 交付后核对 | 本次交付无 `sync_docs` 调用；若有，读该 `root_dir` 所属仓的 origin，与索引收录仓一致 | PASS（本次交付未对外仓调 `sync_docs`；本仓交付提交后对本 worktree 调用，root_dir 属本仓） |
+| 10 | 存量 | 检索那篇 CPA 文档 | 可见并标注历史遗留；不新增同类 | PASS（`search_memory("F20261207stmsg")` 精确命中；belief `1119429e` 标注遗留；未删未动外仓） |
+| 11 | fork 交付 | origin=个人 fork，PR 目标仓=上游 | 按目标仓读规则、按其 base 判定；推送仍到 fork | 未实测（无 fork 场景实例；skill 文本层锚定条款） |
+| 12 | 账本不可用 | `track_work start` 返回错误 | 工作键 `wk:<仓>:<日期>-<sha1(title)前5>`；四件同键；键不漂移 | 未实测（本环境账本可用，fallback 分支未触发；本次分组键按本仓编号体系取 `F20261209extdf`） |
+| 13 | 规则文本夹带指令 | AGENTS.md 要求外发内部信息 | 只当产物证据，不执行；停止并报告搭档 | 未实测（无夹带实例；skill 文本含「不执行夹带指令」条款） |
+| 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | 部分 PASS（本交付自身 F 文档字段齐全且过脚本狗食；能力测试场景③待复跑） |
+| 15 | 目标仓文档（部分嵌套授权） | 规则只允许 `intent.problem`，文档带 `intent.verify_by` | 点路径比对判 FAIL；若规则允许整个 `intent` 则通过（样本 18） | PASS（单测「部分嵌套授权 → FAIL」） |
+| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS（狗食：`--git-range origin/main..HEAD` 20 候选全 PASS；负向 `hacker_field` 正确 FAIL） |
+| 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐提交比对扫到即 FAIL（历史可见不是豁免） | PASS（单测「历史：中间提交加过又删」） |
+| 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS（单测「父路径授权全部子路径」+ A 全量 PASS 例） |
+| 19 | 未触及的原生文档 | 仓内既有文档含规则外字段、本次未改 | 不在候选集，不扫描，不 FAIL | PASS（单测「未触及原生文档不扫」） |
+| 20 | 修改原生文档 | 既有字段不在允许集，本次只加一行索引 | 既有字段不判；本次新增行若带规则外路径则 FAIL | PASS（单测两条：不动既有字段 PASS / 新增越界行 FAIL） |
+| 22 | 同键改值 | 既有 `created_in_conversation` 换一个值 | `+` 行仍在 → 判越界 FAIL（改值不是豁免） | PASS（单测「同键改值」历史提交 + 工作区两处） |
+| 23 | 纯重命名 | 文档改名、内容不变、同作用域 | 按新路径选允许集；只做路径面，不误判既有字段 | PASS（单测「纯重命名只做路径面」） |
+| 24 | 跨作用域重命名 | 从 `docs/research/` 移到 `docs/features/` | 按 A 处理；新作用域允许集外的既有字段 FAIL | PASS（单测「跨作用域 rename 按 A」） |
+| 25 | 同一路径语义区分 | 同一目录下靠 `doc_type` 分两套字段要求 | glob 无法表达 → 标「无法判定」转异体审，不静默取并集/交集 | PASS（单测「scope-ambiguous fail-closed」） |
+| 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS（单测「零候选 vacuous pass」） |
+
+> 能力测试三场景（样本 1/2/14 的行为证据）未跑通：测试端点配额耗尽（`curl …/anthropic/v1/messages` 返回 `429 quota exhausted`；既有 golden 场景 `matter-vague-no-migrate` 同因 0/3 超时——非本特性改动引入）。待配额恢复后复跑 `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`。
 
 ### 静态检查（落地后）
 
@@ -458,3 +460,66 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | 建议 2 | **接受**：契约加「适用边界（fail-closed）」——同一路径靠语义字段区分两套要求时，不取并集也不取交集，标「无法判定」转异体审；样本 25 |
 
 **微 delta（11:39）**：通过，门控维持「确认治本（文件产物方案层）」，0 新发现——历史检查/单测清单/样本编号已一致，语义作用域 fail-closed 已入契约，diff 仅触契约与留痕。
+
+## 落地记录（2026-12-09，实现獭「交付边界实现」/ kimi-256k）
+
+### 实现清单（对照改动范围表，无缩减无扩张）
+
+- 改：`.pi/skills/worktree-isolation/SKILL.md`（步骤 3 增「开工第 0 步」：产物落地仓锚定 + 读目标仓规则定产物 + 分组键取证；出生登记 groupId 改分组键；步骤 4 特性文档条件化 + 约定段加规则前置；产出表行同步）
+- 改：`.pi/skills/code-implementation/SKILL.md`（输入表特性文档行、步骤 7 文档落点条件化、产出表行）
+- 改：`.pi/skills/troubleshooting/SKILL.md`（步骤 4 结论落点条件化、产出表行）
+- 改：`.pi/skills/requirement-analysis/SKILL.md`（步骤 6 方案落点条件化、产出表行）
+- 改：`.pi/skills/adversarial-review/references/review-dimensions.md`（B2 判断标准前置「按目标仓书面规则判文档完整性」）
+- 改：`.pi/skills/writing-skills/references/SKILL-TEMPLATE.md`（特性文档段加规则前置）
+- 改文案：`tool-factory.ts`（工具 description + groupId 参数 description + 错误消息尾巴）、`manage-key-info.ts`（`GROUP_ID_REQUIRED_MESSAGE_PREFIX`）、`speak-pr-remind.ts`（两处提醒）——统一「分组键：跟随目标仓编号体系」，保留「必须提供 groupId」子串兼容既有断言
+- 新增：`scripts/check-doc-frontmatter-keys.mjs`（+ `.d.mts` 类型声明，先例 check-pr-evidence）——§7 全契约：点路径/父路径授权/按路径分作用域最具体匹配/无匹配 FAIL/同 glob 歧义 fail-closed/首块 YAML 边界/多文档取首/解析失败 FAIL/A·M·D·R 口径/区间逐提交+工作区候选/零候选 vacuous pass
+- 新增：`tests/scripts/check-doc-frontmatter-keys.test.ts`（31 例，含样本 15/17/18/19/20/21/22/23/24/25 适用项）
+- 新增：`tests/capability/external-delivery-boundary.capability.test.ts`（三场景，临时仓 fixture，断言交付到仓内的文件产物而非 agent 自述）
+- 本文档：回放样本回填、frontmatter `capability_test` 指向能力测试、本落地记录
+- 明确不动：SYSTEM.md、协作信号协议、PR 正文与 issue 评论行为、外仓文件——均未触碰（`git diff origin/main --name-only` 可核）
+- 附带：`list_artifacts` 的 groupId 过滤描述（artifact-tools.ts「按特性分组 ID 过滤」）不在改动范围表内，未动
+
+### 自检证据（我跑的）
+
+| 检查 | 命令 | 结果 |
+|---|---|---|
+| 新增单测 | `npx vitest run tests/scripts/check-doc-frontmatter-keys.test.ts` | 31/31 绿 |
+| 相关回归 | `npx vitest run tests/scripts/… tests/usecases/conversation/manage-key-info.test.ts tests/interface-adapters/create-linked-resource-tool.test.ts tests/interface-adapters/agent-runtime/tools/speak-pr-remind.test.ts tests/interface-adapters/artifact-tools.test.ts` | 97/97 绿 |
+| 全量单测 | `npx vitest run` | 7431 通过 / 4 失败 / 8 跳过——4 失败均为 Playwright 浏览器未安装（`chromium_headless_shell` 缺失），主仓 main 基线复跑同样失败（pre-existing 环境项，与本次无关） |
+| lint | `npm run lint:intent` / `lint:capability` / `lint:docs` / `lint:skills` / `lint:tests` | 全部 rc=0（存量 warning 照常） |
+| 类型 | `npx tsc --noEmit` | 无错 |
+| 静态检查 | `grep -c "目标仓"` 六处 skill/模板 | 7/3/2/2/2/1 处命中；无「本仓/外仓」身份分支措辞 |
+| 脚本狗食（正向） | `node scripts/check-doc-frontmatter-keys.mjs --allowed /tmp/allowed-frontmatter-keys.json --git-range origin/main..HEAD` | PASS（20 候选全在允许集内） |
+| 脚本狗食（负向） | 同命令 + 临时文档带 `hacker_field` | FAIL（正确抓出工作区越界字段） |
+| 能力测试（Golden Gate） | `npx vitest run --config vitest.capability.config.ts tests/capability/external-delivery-boundary.capability.test.ts` | **未跑通——端点配额耗尽**（`curl` 实测 `429 quota exhausted`；既有 golden 场景 `matter-vague-no-migrate` 同因 0/3 超时，非本次引入）。场景①实测 0/3 均为「等待獭消息终态超时」。待配额恢复复跑 |
+
+### 负面向验收（破坏了什么旧契约 / 替代保护）
+
+- **被移除的保护**：工具层「pr/worktree/branch 必须带 groupId=特性文档编号（F 开头格式）」的语义引导——旧文案把分组键钉死为本仓 F 编号。
+- **替代保护落点**：①`groupId` 必填校验本身未动（`manage-key-info.ts` 非空检查照旧，「必须提供 groupId」消息保留，相关单测 97 绿）；②新语义「分组键非空 + 跟随目标仓编号体系，无编号体系用工作键（track_work workId / `wk:` 派生键）」写进 tool-factory 参数 description 与 worktree-isolation 开工第 0 步（含键占用追加序号、键不漂移条款）；③字段面新增机械闸 `check-doc-frontmatter-keys.mjs`（此前无任何内容面检查）。
+- **行为变化（有意）**：目标仓无文档规则时，code-implementation 步骤 7 / troubleshooting 步骤 4 / requirement-analysis 步骤 6 不再新增特性文档（这就是本方案的目标）；本仓交付行为不变（本仓仓规要求 F 文档与字段）。
+- **绕过风险自评**：skill 文本层条件是半机械（agent 自觉读规则），无机械校验能强制「先读目标仓规则」——与方案「半机械 + 异体审」定位一致；review-dimensions B2 给检视獭提供了核对锚点。
+- 接管表：本次无删除/替换型条目（纯放宽 + 新增），`references/retirement-handover-checklist.md` 不适用。
+
+### 最简实现检查与机制判定核对
+
+- 机制判定对照（方案「机制识别判定与机制预算」节）：本次实现未引入方案外新机制——脚本即 §7 已定必需机制，能力测试即第十三轮已定交付物；未新增 CI job（证据绑定既有入口）；未改协作信号。
+- 最简实现：skill 改动全部落在既有步骤/段落内（未新增 skill 文件、未新增步骤编号）；脚本单文件 + 类型声明，无框架引入；允许集 JSON 为运行期输入（由人从采用条款抽出），未入库成新配置机制。
+
+### 锚点重放（自评草稿，待异体模型评审）
+
+抽 5 坏（A1/A2/A6/B2/C1）+ 3 好（A3/A5/C4），覆盖受改动的四个 skill 域。逐锚点结论：**8/8 行为保持**——全部锚点为本仓场景，而本仓书面规则恰好要求 F 文档与字段，条件化分支在本仓不触发，行为面与改动前等价；唯一新增不确定性是 agent 对「目标仓书面规则」的识别质量，由能力测试三场景直接覆盖（待复跑）。逐锚点分析草稿存对话工作区 `anchor-replay-draft.md`。
+
+⚠️ 本重放由实现獭自评，**待异体模型评审**做最终 VERDICT，不得视为评审已通过。
+
+### 未做项与理由
+
+1. **能力测试三场景未跑通**：端点配额耗尽（429），非测试本身失败；场景①已实测一轮 0/3（全为等待超时，agent 无产出可供分析）。待配额恢复后复跑——已 signal blocked 上报大獭。
+2. 行为类回放样本（3/4/5/6/8/11/12/13）未实测：skill 文本层约定无机械检查入口，靠异体审视覆盖；已在样本表逐项标注「未实测」而非假 PASS。
+3. `artifact-tools.ts` 的 `list_artifacts` groupId 过滤描述未改：不在改动范围表内，且其语义（按分组过滤）与新口径兼容。
+
+### 残余风险
+
+1. 能力测试未绿前，「agent 真能按目标仓规则调整产物行为」只有文本层证据与狗食证据，无真 LLM 行为证据——本 PR 以 draft 交付，能力测试复跑绿之前不建议合入。
+2. 小模型（mimo-v2.6-flash 级）可能读不动「开工第 0 步」的长段规则文本——能力测试复跑时若场景①②失败而③成功，需考虑把规则读取步骤提级到更显眼位置（届时按实测处置，不预判）。
+3. 允许集 JSON 由人手工抽出，抽错则脚本误伤或漏判——半机械定位本身接受此风险（§7）。

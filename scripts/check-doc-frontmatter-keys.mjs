@@ -1,0 +1,407 @@
+#!/usr/bin/env node
+/**
+ * check-doc-frontmatter-keys —— 交付产物字段面检查（F20261209extdf §7 契约落地）。
+ *
+ * 判据一句话：提交到目标仓的文档，其 frontmatter 点路径必须逐条落在目标仓书面规则
+ * 允许的字段集内（允许集由人从采用条款抽出，本脚本不做语义判断——半机械）。
+ *
+ * 契约要点（与特性文档 §7 一致）：
+ * - 允许集按路径 glob 分作用域：[{glob, allowed:[点路径]}]，最具体匹配优先；
+ *   无匹配 → 该文件属于「规则未要求的产物」→ FAIL。
+ * - 同路径语义作用域无法表达时 fail-closed：两个并列最具体 glob 命中同一文件
+ *   （如想靠 doc_type 区分两套字段）→ 不取并集也不取交集，标「无法判定」FAIL。
+ * - 点路径模型：YAML 展开为点路径（intent.problem）；允许父路径即授权全部子路径。
+ * - YAML 边界：只认首块 frontmatter（^---$ 到下一 ^---$）；正文 --- 不作分隔；
+ *   多 YAML 文档只解析首文档；无 frontmatter 的 md 跳过内容面；解析失败 → FAIL。
+ * - 候选集 = 区间内每个提交 --name-status 触及的 .md + 工作区未提交改动；
+ *   未触及的原生文档不扫；零候选 → vacuous pass。
+ * - 口径：A 全量；M 查所有 + 行（同键改值也判，未出现在 + 行的既有字段不判）；
+ *   D 只做路径面；R 按新路径选允许集（纯 rename 只做路径面，rename+内容改按 M，
+ *   跨作用域 rename 按 A）。
+ *
+ * 用法：
+ *   node scripts/check-doc-frontmatter-keys.mjs --allowed <json> --git-range <base>..HEAD [--cwd <repo>]
+ * 退出码：0 通过（含 vacuous pass）；1 越界/无法判定；2 用法或配置错误。
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { loadAll } from "js-yaml";
+
+// ---------- 纯函数（单测直接 import） ----------
+
+/** 提取首块 frontmatter 的 YAML 文本；无 frontmatter 返回 null。
+ *  只认文件开头的 ^---$ 到下一 ^---$；正文中的 --- 不作分隔。 */
+export function extractFrontmatter(text) {
+  const lines = text.split(/\r?\n/);
+  if (lines[0] !== "---") return null;
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i] === "---") return lines.slice(1, i).join("\n");
+  }
+  return null; // 起始 --- 无闭合：按无 frontmatter 处理由调用方决定（此处返回 null）
+}
+
+/** 解析 frontmatter YAML 为对象。多文档只取首文档。解析失败抛错（调用方转 FAIL）。 */
+export function parseFrontmatter(text) {
+  const raw = extractFrontmatter(text);
+  if (raw === null) return null;
+  const docs = [];
+  loadAll(raw, (d) => docs.push(d));
+  const first = docs[0];
+  if (first === null || first === undefined) return {};
+  if (typeof first !== "object" || Array.isArray(first)) {
+    throw new Error("frontmatter 不是键值对象");
+  }
+  return first;
+}
+
+/** 对象递归展开为点路径 → 值（JSON 串）映射。数组与标量为叶子（不下降数组）。 */
+export function expandDotPaths(obj, prefix = "", out = new Map()) {
+  for (const [k, v] of Object.entries(obj)) {
+    const p = prefix ? `${prefix}.${k}` : k;
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      expandDotPaths(v, p, out);
+    } else {
+      out.set(p, JSON.stringify(v));
+    }
+  }
+  return out;
+}
+
+/** glob → RegExp。** 跨段，* 段内，? 单字符。全匹配。 */
+export function globToRegExp(glob) {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") {
+      if (glob[i + 1] === "*") {
+        re += ".*";
+        i++;
+      } else {
+        re += "[^/]*";
+      }
+    } else if (c === "?") {
+      re += "[^/]";
+    } else {
+      re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** 具体度评分：段数优先，其次非通配字符数（越大越具体）。 */
+function specificity(glob) {
+  const segments = glob.split("/").length;
+  const literals = glob.replace(/[*?]/g, "").length;
+  return segments * 10000 + literals;
+}
+
+/** 按路径选允许集。
+ *  返回 { status:"ok", entry } / { status:"no-match" } / { status:"ambiguous", entries }。
+ *  并列最具体且允许集不同 → ambiguous（fail-closed，不取并集也不取交集）。 */
+export function selectAllowed(filePath, scopes) {
+  const matched = scopes.filter((s) => s.regex.test(filePath));
+  if (matched.length === 0) return { status: "no-match" };
+  const best = Math.max(...matched.map((s) => s.score));
+  const top = matched.filter((s) => s.score === best);
+  const key = (s) => JSON.stringify([...s.allowed].sort());
+  const distinct = new Set(top.map(key));
+  if (top.length > 1 && distinct.size > 1) return { status: "ambiguous", entries: top };
+  return { status: "ok", entry: top[0] };
+}
+
+/** 点路径是否被允许集授权（父路径授权全部子路径）。 */
+export function isAllowed(dotPath, allowedSet) {
+  let p = dotPath;
+  for (;;) {
+    if (allowedSet.has(p)) return true;
+    const idx = p.lastIndexOf(".");
+    if (idx < 0) return false;
+    p = p.slice(0, idx);
+  }
+}
+
+/** 越界路径列表。 */
+export function offendingPaths(dotPaths, allowedSet) {
+  return [...dotPaths].filter((p) => !isAllowed(p, allowedSet));
+}
+
+/** M 口径的「触及路径」：post 中新增或值变化的路径（= diff + 行的键路径）。
+ *  未出现在 post 的既有字段不判。 */
+export function touchedDotPaths(preMap, postMap) {
+  const out = [];
+  for (const [p, v] of postMap) {
+    if (!preMap.has(p) || preMap.get(p) !== v) out.push(p);
+  }
+  return out;
+}
+
+// ---------- git 侧（注入 exec 便于测试） ----------
+
+const defaultExec = (cwd, args) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+
+function tryGit(exec, cwd, args) {
+  try {
+    return exec(cwd, args);
+  } catch {
+    return null;
+  }
+}
+
+/** 解析 --name-status 输出为 [{status, path, oldPath?, score?}]（只保留 .md）。 */
+export function parseNameStatus(text) {
+  const out = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    const st = parts[0];
+    if (st.startsWith("R")) {
+      const [oldPath, newPath] = [parts[1], parts[2]];
+      if (newPath?.endsWith(".md") || oldPath?.endsWith(".md")) {
+        out.push({ status: "R", score: parseInt(st.slice(1), 10), oldPath, path: newPath });
+      }
+    } else if (["A", "M", "D"].includes(st)) {
+      if (parts[1]?.endsWith(".md")) out.push({ status: st, path: parts[1] });
+    }
+  }
+  return out;
+}
+
+function frontmatterPathsOf(content) {
+  // 返回 { map } / { skip: true }（无 frontmatter）；解析失败抛错（调用方转 FAIL）
+  const raw = extractFrontmatter(content);
+  if (raw === null) {
+    if (content.split(/\r?\n/)[0] === "---") throw new Error("frontmatter 起始 --- 无闭合");
+    return { skip: true };
+  }
+  const obj = parseFrontmatter(content); // 可能抛错
+  return { map: expandDotPaths(obj) };
+}
+
+/**
+ * 对单个候选文件做内容/路径判定。
+ * @param entry {status,path,oldPath?,score?}
+ * @param scopes 编译后的允许集
+ * @param getContent(ref, filePath) → string | null（null=读不到）
+ * @param preRef / postRef 取内容用的引用（commit sha 或 "WORKTREE"）
+ * @returns 违规数组（空 = 通过），每项 { reason, detail }
+ */
+export function checkEntry(entry, scopes, getContent, preRef, postRef) {
+  const violations = [];
+  const scopeOf = (p) => selectAllowed(p, scopes);
+  const pathSide = (p) => {
+    const s = scopeOf(p);
+    if (s.status === "no-match") {
+      violations.push({ reason: "path-no-match", detail: `${p} 无匹配 glob——规则未要求的产物` });
+      return null;
+    }
+    if (s.status === "ambiguous") {
+      violations.push({
+        reason: "scope-ambiguous",
+        detail: `${p} 命中并列最具体 glob（${s.entries.map((e) => e.glob).join(" | ")}）——语义作用域无法表达，标「无法判定」转异体审`,
+      });
+      return null;
+    }
+    return s.entry;
+  };
+
+  const fullCheck = (p, ref) => {
+    const scope = pathSide(p);
+    if (!scope) return;
+    const content = getContent(ref, p);
+    if (content === null) {
+      violations.push({ reason: "read-failed", detail: `${p} @${ref} 读取失败` });
+      return;
+    }
+    let fm;
+    try {
+      fm = frontmatterPathsOf(content);
+    } catch (e) {
+      violations.push({ reason: "parse-failed", detail: `${p} frontmatter 解析失败（fail-closed）：${e.message}` });
+      return;
+    }
+    if (fm.skip) return; // 无 frontmatter 的 md 跳过内容面
+    const bad = offendingPaths([...fm.map.keys()], scope.allowed);
+    if (bad.length > 0) {
+      violations.push({ reason: "keys-out-of-allowed", detail: `${p} 越界字段：${bad.join(", ")}` });
+    }
+  };
+
+  const modifyCheck = (preP, postP, preR, postR) => {
+    const scope = pathSide(postP);
+    if (!scope) return;
+    const post = getContent(postR, postP);
+    if (post === null) {
+      violations.push({ reason: "read-failed", detail: `${postP} @${postR} 读取失败` });
+      return;
+    }
+    const pre = preP ? getContent(preR, preP) : null;
+    let postFm;
+    try {
+      postFm = frontmatterPathsOf(post);
+    } catch (e) {
+      violations.push({ reason: "parse-failed", detail: `${postP} frontmatter 解析失败（fail-closed）：${e.message}` });
+      return;
+    }
+    if (postFm.skip) return;
+    let preMap = new Map();
+    if (pre !== null) {
+      try {
+        const preFm = frontmatterPathsOf(pre);
+        if (!preFm.skip) preMap = preFm.map;
+      } catch {
+        preMap = new Map(); // 旧版解析失败：全部 post 路径视为触及（更严方向）
+      }
+    }
+    const touched = touchedDotPaths(preMap, postFm.map);
+    const bad = offendingPaths(touched, scope.allowed);
+    if (bad.length > 0) {
+      violations.push({ reason: "keys-out-of-allowed", detail: `${postP} 本次新增/改值字段越界：${bad.join(", ")}` });
+    }
+  };
+
+  if (entry.status === "A") {
+    fullCheck(entry.path, postRef);
+  } else if (entry.status === "M") {
+    modifyCheck(entry.path, entry.path, preRef, postRef);
+  } else if (entry.status === "D") {
+    pathSide(entry.path); // D 只做路径面
+  } else if (entry.status === "R") {
+    const oldScope = scopeOf(entry.oldPath);
+    const newScope = scopeOf(entry.path);
+    const crossScope =
+      oldScope.status !== newScope.status ||
+      (oldScope.status === "ok" && newScope.status === "ok" && oldScope.entry !== newScope.entry);
+    if (crossScope) {
+      fullCheck(entry.path, postRef); // 跨作用域 rename 按 A：既有字段也须在允许集内
+    } else if (entry.score === 100) {
+      pathSide(entry.path); // 纯 rename 只做路径面
+    } else {
+      modifyCheck(entry.oldPath, entry.path, preRef, postRef); // rename+内容改按 M
+    }
+  }
+  return violations;
+}
+
+/** 编译允许集配置。 */
+export function compileScopes(json) {
+  if (!Array.isArray(json) || json.length === 0) {
+    throw new Error("allowed 配置必须是非空数组 [{glob, allowed:[...]}]");
+  }
+  return json.map((s) => {
+    if (!s.glob || !Array.isArray(s.allowed)) throw new Error("每项需 {glob, allowed[]}");
+    return {
+      glob: s.glob,
+      allowed: new Set(s.allowed),
+      regex: globToRegExp(s.glob),
+      score: specificity(s.glob),
+    };
+  });
+}
+
+/** 主流程：range 内逐提交 + 工作区。返回 { ok, violations, candidates, vacuous }。 */
+export function run({ cwd, scopes, range, exec = defaultExec }) {
+  const violations = [];
+  let candidates = 0;
+
+  const shas = range
+    ? (tryGit(exec, cwd, ["rev-list", "--reverse", range]) ?? "")
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  for (const sha of shas) {
+    const ns = tryGit(exec, cwd, ["show", sha, "--name-status", "--format=", "-M", "--", "*.md"]);
+    if (ns === null) {
+      violations.push({ where: sha, reason: "git-failed", detail: `git show ${sha} 失败` });
+      continue;
+    }
+    for (const entry of parseNameStatus(ns)) {
+      candidates++;
+      const getContent = (ref, p) => {
+        const out = tryGit(exec, cwd, ["show", `${ref}:${p}`]);
+        return out === null ? null : out;
+      };
+      for (const v of checkEntry(entry, scopes, getContent, `${sha}^`, sha)) {
+        violations.push({ where: sha.slice(0, 9), ...v });
+      }
+    }
+  }
+
+  // 工作区未提交改动（tracked M/D/R）+ 未跟踪 .md（按 A）
+  const headOk = tryGit(exec, cwd, ["rev-parse", "--verify", "HEAD"]) !== null;
+  const wtEntries = [];
+  if (headOk) {
+    const ns = tryGit(exec, cwd, ["diff", "--name-status", "-M", "HEAD", "--", "*.md"]);
+    if (ns) wtEntries.push(...parseNameStatus(ns));
+  }
+  const untracked = (tryGit(exec, cwd, ["ls-files", "--others", "--exclude-standard", "--", "*.md"]) ?? "")
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const p of untracked) wtEntries.push({ status: "A", path: p });
+
+  for (const entry of wtEntries) {
+    candidates++;
+    const getContent = (ref, p) => {
+      if (ref === "WORKTREE") {
+        try {
+          return fs.readFileSync(path.join(cwd, p), "utf8");
+        } catch {
+          return null;
+        }
+      }
+      const out = tryGit(exec, cwd, ["show", `${ref}:${p}`]);
+      return out === null ? null : out;
+    };
+    for (const v of checkEntry(entry, scopes, getContent, "HEAD", "WORKTREE")) {
+      violations.push({ where: "工作区", ...v });
+    }
+  }
+
+  return { ok: violations.length === 0, violations, candidates, vacuous: candidates === 0 };
+}
+
+// ---------- CLI ----------
+
+function parseArgs(argv) {
+  const args = { cwd: process.cwd() };
+  for (let i = 2; i < argv.length; i++) {
+    if (argv[i] === "--allowed") args.allowed = argv[++i];
+    else if (argv[i] === "--git-range") args.range = argv[++i];
+    else if (argv[i] === "--cwd") args.cwd = argv[++i];
+  }
+  return args;
+}
+
+const isMain = process.argv[1] && import.meta.url === `file://${path.resolve(process.argv[1])}`;
+if (isMain) {
+  const args = parseArgs(process.argv);
+  if (!args.allowed) {
+    console.error("用法：node scripts/check-doc-frontmatter-keys.mjs --allowed <json> --git-range <base>..HEAD [--cwd <repo>]");
+    process.exit(2);
+  }
+  let scopes;
+  try {
+    scopes = compileScopes(JSON.parse(fs.readFileSync(args.allowed, "utf8")));
+  } catch (e) {
+    console.error(`[配置错误] ${e.message}`);
+    process.exit(2);
+  }
+  const result = run({ cwd: args.cwd, scopes, range: args.range ?? null });
+  if (result.vacuous) {
+    console.log("[PASS] vacuous pass：本次未新增/修改文档（零候选）");
+    process.exit(0);
+  }
+  if (result.ok) {
+    console.log(`[PASS] ${result.candidates} 个候选文档全部在允许集内`);
+    process.exit(0);
+  }
+  console.error(`[FAIL] ${result.violations.length} 处越界：`);
+  for (const v of result.violations) {
+    console.error(`  [${v.where}] ${v.reason}: ${v.detail}`);
+  }
+  process.exit(1);
+}
