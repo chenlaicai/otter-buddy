@@ -6,7 +6,7 @@ doc_type: feature
 change_type: prompt
 tags: [target-repo, delivery-boundary, feature-doc, group-id, skill-rules]
 modules: [.pi/skills/worktree-isolation, .pi/skills/code-implementation, .pi/skills/troubleshooting, .pi/skills/requirement-analysis, .pi/skills/adversarial-review, .pi/skills/writing-skills, src/interface-adapters/agent-runtime/tools, src/usecases/conversation]
-capability_test: "n/a: 本特性为规则方案文档，落地只改 skill/prompt 与三处工具文案，无新增可执行用例；验证以回放样本走查 + 文本静态检查执行（见验证段）"
+capability_test: "n/a: 本次提交为纯设计文档（A 类，未改任何 prompt/skill/工具文案）；实现 PR 必须新增 tests/capability/external-delivery-boundary.capability.test.ts（真系统 + 真 LLM，三场景），缺该测试即不予合入"
 created_at: 2026-12-09
 created_in_conversation: 9a4e78a8-0d7c-4c51-b8c4-7c6e709fb6ca
 from: [F20261119extsg, F20261029gblkv]
@@ -193,13 +193,18 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 5. **内容面 · 历史检查**：字段可能中途加过又删掉，路径面看不到。判定方式：对 `<base>..HEAD` 里**每个提交的每份文档版本**分别取 frontmatter 点路径，只要任一版本出现允许集外的路径即失败——不按固定字段名匹配（那等于重建黑名单），而是每个版本全量比对：
 
 ```bash
-# 参考实现（落地时新增，半机械：允许集由人从 §3 采用条款抽出）
 node scripts/check-doc-frontmatter-keys.mjs \
   --allowed .otter/allowed-frontmatter-keys.json \
-  --git-range <落地仓>/<base>..HEAD --glob '*.md'
-# 契约：解析 YAML frontmatter→点路径；父路径授权子路径；
-#       工作区文件 + 区间内每个提交的文档版本都查；输出越界路径与来源 commit/文件
+  --git-range <落地仓>/<base>..HEAD
 ```
+
+脚本契约（落地时必须实现，不是可选附件）：
+
+- **允许集按路径分作用域**：JSON 为 `[{"glob":"docs/features/**","allowed":["id","intent.problem",…]}, {"glob":"docs/research/**","allowed":[…]}]`，按最小匹配取**最具体的 glob**；无匹配 → 该文件属于「规则未要求的产物」，FAIL。
+- **点路径与授权**：YAML 解析后展开为点路径；允许父路径即授权其全部子路径。
+- **YAML 边界**：只认文件**首块** frontmatter（`^---$` 开头到下一 `^---$`）；正文中的 `---` 不作分隔；多个 YAML 文档只解析首文档；**无 frontmatter 的 md 跳过**（不算文档产物）；有 frontmatter 但解析失败 → FAIL（fail-closed）。
+- **检查范围**：工作区文件 + `<base>..HEAD` 每个提交的文档版本；输出越界路径、来源 commit 与文件。
+- **单测**：点路径展开、父路径授权、分作用域最具体匹配、多文档/无 frontmatter/解析失败三种边界、区间逐版本扫描。
 
 5. **内部索引**：见下。
 
@@ -218,8 +223,8 @@ node scripts/check-doc-frontmatter-keys.mjs \
 
 ## 影响范围
 
-- 受影响：所有仓的文件产物计划（开发、排查、方案、审视各路径）；三处工具文案（groupId 口径）。
-- 不受影响：本仓代码行为、DB、目标仓文件、审视异体原则；PR 正文/issue 评论的协作信号协议（独立议题）；认领脚本与清理流程的现行判据。
+- 受影响：所有仓的文件产物计划（开发、排查、方案、审视各路径）；三处工具文案（groupId 口径）；本仓新增一个检查脚本 `scripts/check-doc-frontmatter-keys.mjs` 与其单测、一项能力测试。
+- 不受影响：既有代码路径、DB、目标仓文件、审视异体原则；PR 正文/issue 评论的协作信号协议（独立议题）；认领脚本与清理流程的现行判据。
 - 落地即生效，无迁移成本。
 
 ## 风险与约束
@@ -286,7 +291,7 @@ node scripts/check-doc-frontmatter-keys.mjs \
 
 ### 回放样本（dry-run，检视獭复核）
 
-> 方案阶段只定义样本与预期，不填结果；落地后逐项执行并在同表回填 PASS/FAIL，结论随实现 PR 交付。
+> 方案阶段只定义样本与预期，不填结果；落地后逐项执行并在同表回填 PASS/FAIL，结论随实现 PR 交付。回放样本之外，能力测试（真系统 + 真 LLM，`tests/capability/external-delivery-boundary.capability.test.ts`）与脚本单测（`tests/scripts/check-doc-frontmatter-keys.test.ts`）为实现完成的必要证据——本特性改的是 LLM 交付行为，属 B 类，不能声明 `n/a`。
 
 | # | 场景 | 输入 | 预期 | 判定 |
 |---|---|---|---|---|
@@ -329,7 +334,10 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | `src/interface-adapters/agent-runtime/tools/tool-factory.ts` | 改文案 | `groupId` description 改为分组键口径 |
 | `src/usecases/conversation/manage-key-info.ts` | 改文案 | 错误前缀改为分组键口径 |
 | `src/interface-adapters/agent-runtime/tools/speak-pr-remind.ts` | 改文案 | 呈递提醒改为分组键口径 |
-| 测试 | 加/改 | groupId 文案断言按新口径；skill 文本静态检查（无「本仓/外仓」身份分支、无无条件 F 文档要求）；新增 `scripts/check-doc-frontmatter-keys.mjs`（点路径模型，见 §7）；可选，不阻塞 |
+| `scripts/check-doc-frontmatter-keys.mjs` | 新增 | 必需机制（契约见 §7）：点路径、按路径分作用域、逐版本扫描、fail-closed
+| `tests/scripts/check-doc-frontmatter-keys.test.ts` | 新增 | 脚本单测：点路径/父路径/作用域/边界形态/区间扫描
+| `tests/capability/external-delivery-boundary.capability.test.ts` | 新增 | 能力测试（真系统 + 真 LLM）：①规则无文档要求时不新增文档；②规则允许 F 文档但不允许海獭字段时字段不出现；③本仓交付仍产出 F 文档与字段
+| groupId 文案断言 | 改 | 按新口径更新现有断言 |
 
 > `core-workflow`、`companion` 对特性文档的引导都指向 worktree-isolation 内联段，改一处自动生效。
 
@@ -390,4 +398,14 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | 严重 1 | **接受**：字段模型改为点路径（`intent.problem`），父路径授权子路径；终态比对按点路径集合；样本 15 改为「只允许 `intent.problem`、带 `verify_by` 判 FAIL」，新增样本 18「允许整个 intent 不误判」 |
 | 严重 2 | **接受**：历史检查改为逐提交逐版本全量比对（每个 commit 的每份文档取 frontmatter 点路径 ⊆ 允许集），不按字段名匹配；给出参考实现契约（`scripts/check-doc-frontmatter-keys.mjs`）；样本 17 改为「中间提交带 capability_test、推送前删掉」 |
 
-**第十三轮 delta 待回填**：（结论与逐条核对结果记于此）
+**第十三轮 delta（11:17）**：判「疑似治标」，1 严重 + 2 建议——①新脚本成为必需检查，却被写成「测试/可选」且 `capability_test: n/a`，与本仓 `docs/README.md:40-52`（prompt 类必须能力测试）冲突；②单一 allowed JSON 与 §3 的作用域规则无映射；③YAML 边界未进契约。
+
+处置（v3.3）：
+
+| # | 处置 |
+|---|---|
+| 严重 1 | **接受**：脚本升为必需交付物 + 单测；新增能力测试 `tests/capability/external-delivery-boundary.capability.test.ts`（真系统 + 真 LLM，三个场景）；frontmatter `capability_test` 改为指向它；影响范围更正「新增脚本与测试」 |
+| 建议 1 | **接受**：允许集按路径 glob 分作用域，最具体匹配优先；无匹配即 FAIL |
+| 建议 2 | **接受**：契约补 YAML 边界——只认首块、正文 `---` 不分隔、多文档只解析首文档、无 frontmatter 跳过、解析失败 FAIL |
+
+**第十四轮 delta 待回填**：（结论与逐条核对结果记于此）
