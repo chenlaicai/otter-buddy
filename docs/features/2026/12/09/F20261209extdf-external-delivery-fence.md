@@ -191,8 +191,9 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 3. **内容面 · 字段路径模型**：字段按**点路径**展开（`intent.problem`、`intent.verify_by`），**允许集里出现父路径即授权其全部子路径**（允许 `intent` = 其下全通过；允许 `intent.problem` = `intent.verify_by` 仍越界）。只比顶层键会漏掉嵌套字段的部分授权，模型必须是点路径。
 4. **内容面 · 终态检查（候选集 = 本次触及的文档，不是整棵树）**：
    - 候选 = `<range>` 的 `git diff --name-status`（A/M/R/D）+ 工作区未提交改动里的 `.md`；**未被本次触及的原生文档不扫**，否则「无 glob 匹配即 FAIL」会误伤它们。
+   - 重命名（R）：按**新路径**选允许集；纯重命名（内容未变）只做路径面；重命名且内容有改 → 按 M 处理；**跨作用域重命名**（新旧路径的允许集不同）按 A 处理——文档现在住在新规则下，既有字段也必须在允许集内。
    - 新增文件（A）：全量 frontmatter 点路径 ⊆ 允许集，无匹配 glob → FAIL。
-   - 修改文件（M）：只检查本次 diff 在 frontmatter 区**新增行**引入的点路径 ⊆ 允许集；原有字段视为该仓既有事实，不判。
+   - 修改文件（M）：检查本次 diff 在 frontmatter 区**所有 `+` 行**的点路径 ⊆ 允许集（同键改值也会留下 `+` 行，同样要判）；未出现在 `+` 行的既有字段视为该仓既有事实，不判。
    - 零候选（纯代码交付）→ vacuous pass，并记录「本次未新增/修改文档」。
 5. **内容面 · 历史检查**：字段可能中途加过又删掉，路径面看不到。判定方式：对 `<base>..HEAD` 的每个提交，按该提交的 `--name-status` 取它**触及的**文档：新增（A）全量比对，修改（M）只比对新增行引入的点路径；任一提交出现允许集外路径即失败——不按固定字段名匹配（那等于重建黑名单）。
 
@@ -207,7 +208,7 @@ node scripts/check-doc-frontmatter-keys.mjs \
 - **允许集按路径分作用域**：JSON 为 `[{"glob":"docs/features/**","allowed":["id","intent.problem",…]}, {"glob":"docs/research/**","allowed":[…]}]`，按最小匹配取**最具体的 glob**；无匹配 → 该文件属于「规则未要求的产物」，FAIL。
 - **点路径与授权**：YAML 解析后展开为点路径；允许父路径即授权其全部子路径。
 - **YAML 边界**：只认文件**首块** frontmatter（`^---$` 开头到下一 `^---$`）；正文中的 `---` 不作分隔；多个 YAML 文档只解析首文档；**无 frontmatter 的 md 跳过**（不算文档产物）；有 frontmatter 但解析失败 → FAIL（fail-closed）。
-- **检查范围与候选集**：候选 = 区间内每个提交 `--name-status` 触及的 `.md` + 工作区未提交改动；A 全量、M 只查新增行、D 只做路径面；未触及的原生文档不扫；零候选 → vacuous pass。输出越界路径、来源 commit 与文件。
+- **检查范围与候选集**：候选 = 区间内每个提交 `--name-status` 触及的 `.md` + 工作区未提交改动；A 全量、M 查所有 `+` 行（含同键改值）、D 只做路径面、R 按新路径选允许集（纯 rename 只做路径面，跨作用域 rename 按 A）；未触及的原生文档不扫；零候选 → vacuous pass。输出越界路径、来源 commit 与文件。
 - **单测**：点路径展开、父路径授权、分作用域最具体匹配、多文档/无 frontmatter/解析失败三种边界、A/M 两种比对口径、零候选 vacuous pass、区间逐版本扫描。
 
 5. **内部索引**：见下。
@@ -300,9 +301,9 @@ node scripts/check-doc-frontmatter-keys.mjs \
 > | 证据 | 入口 | 判定 |
 > |---|---|---|
 > | 脚本单测 | `npm test`（vitest，含 `tests/scripts/check-doc-frontmatter-keys.test.ts`） | 全绿 |
-> | 能力测试 | `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`（真系统 + 真 LLM） | 三场景通过 |
+> | 能力测试 | `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`（真系统 + 真 LLM，不进 CI） | 三场景通过；输出与 rc 贴 PR，标「agent 陈述（未由 CI 复验）」 |
 > | 文档字段声明 | `npm run lint:capability`（`capability_test` 指向的测试文件必须存在） | 通过 |
-> | CI 机器锚点 | `test-capability` job 的 golden selftest | 绿；run 链接进 PR 证据段 |
+> | CI 机器锚点 | `golden-selftest` job（zero-LLM，只证闸装置正常，**不运行本特性三场景**） | 绿；run 链接进 PR 证据段 |
 > | PR 证据 | 按 R3 证据包四段，机器锚点与 agent 陈述分层 | 齐备 |
 
 | # | 场景 | 输入 | 预期 | 判定 |
@@ -327,6 +328,9 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS/FAIL |
 | 19 | 未触及的原生文档 | 仓内既有文档含规则外字段、本次未改 | 不在候选集，不扫描，不 FAIL | PASS/FAIL |
 | 20 | 修改原生文档 | 既有字段不在允许集，本次只加一行索引 | 既有字段不判；本次新增行若带规则外路径则 FAIL | PASS/FAIL |
+| 22 | 同键改值 | 既有 `created_in_conversation` 换一个值 | `+` 行仍在 → 判越界 FAIL（改值不是豁免） | PASS/FAIL |
+| 23 | 纯重命名 | 文档改名、内容不变、同作用域 | 按新路径选允许集；只做路径面，不误判既有字段 | PASS/FAIL |
+| 24 | 跨作用域重命名 | 从 `docs/research/` 移到 `docs/features/` | 按 A 处理；新作用域允许集外的既有字段 FAIL | PASS/FAIL |
 | 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS/FAIL |
 
 ### 静态检查（落地后）
@@ -432,4 +436,14 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | 严重 1 | **接受**：候选集 = 区间每个提交 `--name-status` 触及的 `.md` + 工作区未提交改动；A 全量、M 只查新增行、D 只做路径面；未触及原生文档不扫；零候选 vacuous pass 并记录；样本 19/20/21 覆盖 |
 | 建议 1 | **接受**：证据绑定到既有入口——`npm test`、`npm run test:capability:only <file>`、`npm run lint:capability`、CI `test-capability` job 的 golden selftest；PR 按 R3 证据包分层。不新增 CI 机制 |
 
-**第十五轮 delta 待回填**：（结论与逐条核对结果记于此）
+**第十五轮 delta（11:31）**：判「疑似治标」，1 严重 + 2 建议——①R 状态进了候选集但没有配对与内容语义；②M 的「新增行」与「原有字段不判」对同键改值有相反读法；③CI 锚点写错 job 名，且该 job 不运行新场景。
+
+处置（v3.5）：
+
+| # | 处置 |
+|---|---|
+| 严重 1 | **接受**：R 定义补齐——按新路径选允许集；纯 rename 只做路径面；rename+内容改按 M；跨作用域 rename 按 A（既有字段也须在允许集内）；样本 23/24 |
+| 建议 1 | **接受**：M 改成「所有 `+` 行都查」——同键改值也判；「原有字段不判」仅指未出现在 `+` 行的；样本 22 |
+| 建议 2 | **接受**：CI 锚点更正为 `golden-selftest` 并注明它只证闸装置正常、不跑本特性三场景；真 LLM 证据来自 `test:capability:only` 的本地输出，PR 中标「agent 陈述（未由 CI 复验）」 |
+
+**第十六轮 delta 待回填**：（结论与逐条核对结果记于此）
