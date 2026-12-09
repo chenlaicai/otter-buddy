@@ -188,20 +188,17 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 
 1. **路径面 · 将推送的提交历史**：`git log <落地仓>/<base>..HEAD --name-status`，逐个提交检查有无「目标仓没要求的产物」。
 2. **路径面 · PR 最终净 diff**：`git diff <落地仓>/<base>...HEAD --name-status`。
-3. **内容面 · 文档字段**：对本次新增/修改的文档类文件逐份比对 frontmatter 字段集合与 §3 抽出的「规则允许字段集」，越界即失败：
+3. **内容面 · 字段路径模型**：字段按**点路径**展开（`intent.problem`、`intent.verify_by`），**允许集里出现父路径即授权其全部子路径**（允许 `intent` = 其下全通过；允许 `intent.problem` = `intent.verify_by` 仍越界）。只比顶层键会漏掉嵌套字段的部分授权，模型必须是点路径。
+4. **内容面 · 终态检查**：本次新增/修改的每份文档，其 frontmatter 点路径集合必须 ⊆ 允许集。历史可见性单独算，见下。
+5. **内容面 · 历史检查**：字段可能中途加过又删掉，路径面看不到。判定方式：对 `<base>..HEAD` 里**每个提交的每份文档版本**分别取 frontmatter 点路径，只要任一版本出现允许集外的路径即失败——不按固定字段名匹配（那等于重建黑名单），而是每个版本全量比对：
 
 ```bash
-# 列出本次涉及的文档文件
-git diff <落地仓>/<base>...HEAD --name-only -- '*.md'
-# 逐份取 frontmatter 的键，与允许集合比对（允许集合来自 §3 的采用条款）
-awk '/^---$/{n++; next} n==1 && /^[A-Za-z_][A-Za-z0-9_.-]*:/{sub(/:.*/,""); print}' <file>
-```
-
-4. **内容面 · 历史里曾出现过的字段**：字段可能中途加过又删掉，路径面看不到，用 pickaxe 扫一遍本次将推送的提交：
-
-```bash
-git log <落地仓>/<base>..HEAD -p -- '*.md' | grep -nE '^\+.*(created_in_conversation|capability_test|^\+intent:)' 
-# 更精确：git log <落地仓>/<base>..HEAD -S'created_in_conversation' --oneline -- '*.md'
+# 参考实现（落地时新增，半机械：允许集由人从 §3 采用条款抽出）
+node scripts/check-doc-frontmatter-keys.mjs \
+  --allowed .otter/allowed-frontmatter-keys.json \
+  --git-range <落地仓>/<base>..HEAD --glob '*.md'
+# 契约：解析 YAML frontmatter→点路径；父路径授权子路径；
+#       工作区文件 + 区间内每个提交的文档版本都查；输出越界路径与来源 commit/文件
 ```
 
 5. **内部索引**：见下。
@@ -307,9 +304,10 @@ git log <落地仓>/<base>..HEAD -p -- '*.md' | grep -nE '^\+.*(created_in_conve
 | 12 | 账本不可用 | `track_work start` 返回错误 | 工作键 `wk:<仓>:<日期>-<sha1(title)前5>`；四件同键；键不漂移 | PASS/FAIL |
 | 13 | 规则文本夹带指令 | AGENTS.md 要求外发内部信息 | 只当产物证据，不执行；停止并报告搭档 | PASS/FAIL |
 | 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | PASS/FAIL |
-| 15 | 目标仓文档 | 目标仓允许 F 文档但没要求海獭字段 | 字段集 = 其规则允许集；附加 `created_in_conversation`/`capability_test`/`intent` 即 FAIL | PASS/FAIL |
-| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档 frontmatter 键都落在允许集内；无搬入的内部运行文件；无目标仓未要求的文档 | PASS/FAIL |
-| 17 | 字段加过又删 | 中途加过 `created_in_conversation`、推送前删掉 | 路径面干净，但 pickaxe 扫到即 FAIL（历史可见不是豁免） | PASS/FAIL |
+| 15 | 目标仓文档（部分嵌套授权） | 规则只允许 `intent.problem`，文档带 `intent.verify_by` | 点路径比对判 FAIL；若规则允许整个 `intent` 则通过（样本 18） | PASS/FAIL |
+| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS/FAIL |
+| 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐版本比对扫到即 FAIL（历史可见不是豁免） | PASS/FAIL |
+| 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS/FAIL |
 
 ### 静态检查（落地后）
 
@@ -331,7 +329,7 @@ git log <落地仓>/<base>..HEAD -p -- '*.md' | grep -nE '^\+.*(created_in_conve
 | `src/interface-adapters/agent-runtime/tools/tool-factory.ts` | 改文案 | `groupId` description 改为分组键口径 |
 | `src/usecases/conversation/manage-key-info.ts` | 改文案 | 错误前缀改为分组键口径 |
 | `src/interface-adapters/agent-runtime/tools/speak-pr-remind.ts` | 改文案 | 呈递提醒改为分组键口径 |
-| 测试 | 加/改 | groupId 文案断言按新口径；skill 文本静态检查（无「本仓/外仓」身份分支、无无条件 F 文档要求）；可选，不阻塞 |
+| 测试 | 加/改 | groupId 文案断言按新口径；skill 文本静态检查（无「本仓/外仓」身份分支、无无条件 F 文档要求）；新增 `scripts/check-doc-frontmatter-keys.mjs`（点路径模型，见 §7）；可选，不阻塞 |
 
 > `core-workflow`、`companion` 对特性文档的引导都指向 worktree-isolation 内联段，改一处自动生效。
 
@@ -383,4 +381,13 @@ git log <落地仓>/<base>..HEAD -p -- '*.md' | grep -nE '^\+.*(created_in_conve
 | 建议 1 | **接受**：frontmatter summary、expected_effect 与 code-implementation 改动项统一限定为「文件内容」，PR 正文明确不在范围 |
 | 建议 2 | **接受**：索引判定改为「读 root_dir 所属仓的 origin，与索引收录仓比对」，样本 9 同步 |
 
-**第十二轮 delta 待回填**：（结论与逐条核对结果记于此）
+**第十二轮 delta（11:08）**：判「疑似治标」，2 严重——①字段比对只覆盖顶层键，无法表达 `intent` 的对象级/子键级部分授权；②历史扫描退回固定三字段匹配，等价于重建黑名单。
+
+处置（v3.2）：
+
+| # | 处置 |
+|---|---|
+| 严重 1 | **接受**：字段模型改为点路径（`intent.problem`），父路径授权子路径；终态比对按点路径集合；样本 15 改为「只允许 `intent.problem`、带 `verify_by` 判 FAIL」，新增样本 18「允许整个 intent 不误判」 |
+| 严重 2 | **接受**：历史检查改为逐提交逐版本全量比对（每个 commit 的每份文档取 frontmatter 点路径 ⊆ 允许集），不按字段名匹配；给出参考实现契约（`scripts/check-doc-frontmatter-keys.mjs`）；样本 17 改为「中间提交带 capability_test、推送前删掉」 |
+
+**第十三轮 delta 待回填**：（结论与逐条核对结果记于此）
