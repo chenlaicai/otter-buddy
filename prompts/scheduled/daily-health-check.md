@@ -6,6 +6,7 @@ budget_bytes: 10750
 回顾昨日对话，按情绪/系统/獭行为拆 issue（label: daily-review）；自己干或派小獭。没信号不报；只查本系统，memory 先核实归属。
 
 > `<主仓>`=獭主仓绝对路径（cwd=对话工作区，R4.5）。
+> **证据/导出文件落点**：体检/对账产生的证据文件（TSV、导出、中间产物）一律落 `<主仓>/data/evidence/`（持久、随 data/ 整目录 gitignored、issue 可引用为锚点）；禁落 /tmp（易失）、对话工作区（归档即毁）、主仓其他位置（历史污染实证）。
 ## 必须检查的数据源（先跑完再分析）
 **sqlite3 直查前置纪律**：`curl -s http://localhost:3000/api/settings` 确认 dbPath（data/ 可能残留废弃库）；关键数字双源验证，单源标「未交叉验证」。
 
