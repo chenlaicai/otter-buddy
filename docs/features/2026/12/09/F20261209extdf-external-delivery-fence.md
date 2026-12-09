@@ -523,3 +523,25 @@ node scripts/check-doc-frontmatter-keys.mjs \
 1. 能力测试未绿前，「agent 真能按目标仓规则调整产物行为」只有文本层证据与狗食证据，无真 LLM 行为证据——本 PR 以 draft 交付，能力测试复跑绿之前不建议合入。
 2. 小模型（mimo-v2.6-flash 级）可能读不动「开工第 0 步」的长段规则文本——能力测试复跑时若场景①②失败而③成功，需考虑把规则读取步骤提级到更显眼位置（届时按实测处置，不预判）。
 3. 允许集 JSON 由人手工抽出，抽错则脚本误伤或漏判——半机械定位本身接受此风险（§7）。
+
+### 首轮对抗审视处置（2026-12-09 13:40，commit `ac1bbb05c`）
+
+PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建议。逐条处置：
+
+| 编号 | 发现 | 处置 |
+|---|---|---|
+| D1 | PR 标题缺 `[module][type]` | 改为 `[F20261209extdf][skill][Feature Update] …`（`check-pr-title.cjs` 本地验过再改） |
+| D2 | HEAD 缺 `Modification-Class: mechanism-addition` | 两个实现提交均补 trailer（amend + 新提交） |
+| D3 | 无效 git range 被吞成零候选仍 PASS | 脚本 fail-closed 重写：非 git 仓 / range 无效 / diff/ls-files 失败一律 `git-failed` 非零退出；vacuous 只剩「命令全成功且真无触及」。实测：无效 range rc=1、非 repo rc=1，输出含「检查未能执行」。补单测 3 例 |
+| D4 | `hacker: {}` 空对象展开为零路径漏检 | 空对象展开为路径叶子（路径本身算存在）。实测：`hacker: {}` rc=1 被抓。补单测 3 例（含 `intent.verify_by: {}` 部分嵌套授权） |
+| D5 | 脚本零调用，未进交付链 | ①本仓机械托底：`scripts/allowed-frontmatter-keys.json`（按全仓 frontmatter 键实测分布抽取）+ `npm run check:doc-frontmatter` + CI job；②外仓半机械：开工第 0 步补「交付前字段面机械扫描」可执行动作（抽允许集→跑脚本→rc=0 才 push→输出贴汇报），脚本加 `--allowed-file`/`--repo-root`；③能力测试把脚本当 oracle（每场景用该场景规则的允许集跑） |
+| D6 | 后续硬门仍无条件要 F 文档，前后矛盾 | 6 处贯通：code-implementation Output 行、RA 机制预算四问承载 ×3、review-dimensions 检查步骤、troubleshooting 四问承载 + 产出表——统一「目标仓规则要文档才产才验；不要则以对话留痕替代，不构成发现」 |
+| D7 | 能力测试绕过 worktree 入口 + 喂答案 + 断言弱 | prompt 去掉规则路径/字段清单（只给「按该仓规则交付」）；删掉「不要建 worktree」（机制落点就在开工第 0 步）；断言硬化：全部新文档逐一断言、frontmatter 非空、id/title/summary 齐、场景③ intent 三子键齐、空数组不算通过；脚本当 oracle |
+| D8 | Golden Gate 仍无通过结果 | 端点 13:41 复验仍 `429 quota exhausted`；测试已按新断言语义就位，待配额恢复复跑（PR Verification 留有命令）；不把外部原因写成通过 |
+| 建议1 | `list_artifacts` 仍写「特性分组 ID」 | 采纳：改「按分组键过滤（目标仓特性编号或工作键，如 track_work 的 workId / wk: 前缀键）」 |
+
+**与大獭指令的一处出入（主动说明）**：D5.1 指示 range 用 `origin/main...HEAD`（三点），但脚本走 `git rev-list`，三点在 rev-list 语义下是对称差——会把 main 侧提交也扫进来误伤存量文档。已按两点 `origin/main..HEAD` 落地（CI 注释与 package.json 均用两点），三点只在 `git diff` 语义下等价于 merge-base 对比。
+
+**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送，远端 head `ac1bbb05c`。
+
+**处置后实测**（我跑的）：相关单测 102/102 绿（36 新脚本单测 + 66 相关回归）；`npm run check:doc-frontmatter`（origin/main..HEAD，25 候选）PASS；三项负向实测（无效 range / 空对象 / hacker_field）全部 rc=1；`tsc --noEmit` 与 eslint（新测试文件+脚本）无错。
