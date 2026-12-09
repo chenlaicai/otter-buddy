@@ -491,7 +491,8 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 |---|---|---|
 | 新增单测 | `npx vitest run tests/scripts/check-doc-frontmatter-keys.test.ts` | 41/41 绿（首轮 31 例，delta 补到 41） |
 | 相关回归 | `npx vitest run tests/scripts/… tests/usecases/conversation/manage-key-info.test.ts tests/interface-adapters/create-linked-resource-tool.test.ts tests/interface-adapters/agent-runtime/tools/speak-pr-remind.test.ts tests/interface-adapters/artifact-tools.test.ts` | 122/122 绿（rebase 后含 main 新增集成测试） |
-| 全量单测 | `npx vitest run` | 7431 通过 / 4 失败 / 8 跳过——4 失败均为 Playwright 浏览器未安装（`chromium_headless_shell` 缺失），主仓 main 基线复跑同样失败（pre-existing 环境项，与本次无关） |
+| 全量单测（本地，**历史记录**） | `npx vitest run`（本地环境） | 7431 通过 / 4 失败 / 8 跳过——4 失败均为 Playwright 浏览器未安装（`chromium_headless_shell` 缺失），主仓 main 基线复跑同样失败（pre-existing 环境项）。**此行为本地历史数据，不是 CI 结果** |
+| 全量单测（CI 实测） | run `48300866642` 的 `Run tests` step | **589 files / 7631 passed / 2 skipped**（success；与本地历史行并存，以本行为准） |
 | lint | `npm run lint:intent` / `lint:capability` / `lint:docs` / `lint:skills` / `lint:tests` | 全部 rc=0（存量 warning 照常） |
 | 类型 | `npx tsc --noEmit` | 无错 |
 | 静态检查 | `grep -c "目标仓"` 六处 skill/模板 | 7/3/2/2/2/1 处命中；无「本仓/外仓」身份分支措辞 |
@@ -523,6 +524,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 1. **正式端点能力测试未跑通**：test-default 配额耗尽（429）；替代端点两轮实测见验证节（首轮 ③ 2/3、最终树 3/3），但**不冒充正式 Golden Gate**。待配额恢复后按原命令复跑。
 2. 行为类回放样本（3/4/5/6/8/11/12/13）未实测：skill 文本层约定无机械检查入口，靠异体审视覆盖；已在样本表逐项标注「未实测」而非假 PASS。
 3. （已处置，保留记录）`artifact-tools.ts` 的 `list_artifacts` groupId 过滤描述已在 delta 同步为分组键口径。
+4. **观察项（本轮不补）**：4 个早期提交 `c94422194` / `03d8ace65` / `1cea8650d` / `576ed2425` 缺 `Modification-Class` trailer。补它们需 reword 并重写其后全部提交，现有 CI/证据锚点（commit sha 引用）会失效；检视獭判定不阻断、大獭同意。机械兜底另轮加提交说明检查，不夹带进本 PR。
 
 ### 残余风险
 
