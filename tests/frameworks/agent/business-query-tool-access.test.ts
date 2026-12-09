@@ -37,7 +37,7 @@ function registeredUniverse(opts: { withHealthSnapshotRepo: boolean }): string[]
   }
 }
 
-describe("F20261203bizqr 业务查询工具：注册与角色可见性", () => {
+describe("F20261209bizqr 业务查询工具：注册与角色可见性", () => {
   it("注册全集（healthSnapshotRepo 注入时）含 find_pr_artifacts 与 get_rhi_score_history", () => {
     const names = registeredUniverse({ withHealthSnapshotRepo: true });
     expect(names).toContain("find_pr_artifacts");

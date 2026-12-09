@@ -1,10 +1,10 @@
 ---
-id: F20261203bizqr
+id: F20261209bizqr
 title: 海獭用业务工具查 PR 登记产物和健康分历史
 summary: 为已获内部系统查阅权限的大獭补齐精确 PR 产物查询和 RHI 健康分历史读取；数据来自中枢拥有的现有业务查询，不经执行机、库文件或通用 SQL。
 change_type: feature
 created_in_conversation: f3567df1-e24b-49cd-a020-cdb39572f853
-created_at: 2026-12-03
+created_at: 2026-12-09
 capability_test: "n/a: 2026-12-09 搭档在对话 a23f0f4a 选择 B，验收以自动化测试为依据；真实模型实考不再作为本特性合入门"
 causal_links:
   from: [F20261113recon, F20261201danom]
@@ -140,7 +140,7 @@ delta 2 复核（review `PRR_kwDOTRRoSs8AAAABcHvycg`，基于 head `492a80096`�
 ## 12/05 续做：验收链接通（零模型，真实验收仍未运行）
 
 - **rebase**：main 已推进到 `65484c280`（#2112 收尾），候选 rebase 重放 16 提交（唯一冲突 pi-session-factory：#2112 `otterType` × 本 PR `healthSnapshotRepo` 两参并存合并），force-with-lease（精确旧远端 `c60856d5c`）推送，head `0082834f6`。确定性重跑：build rc=0 + 离线 30/30 + 注册/权限/业务读 74 + #2112 路径 46，合计 **150 用例绿**。CI check job 144942701115 失败原因=head_not_covered（CI 运行时无该 head review），非产品测试红。
-- **隔离基线**：`F20261203bizqr-validation-base`（detached 65484c280，大獭登记）node_modules 离线安装 + build 绿，tracked 零改动。
+- **隔离基线**：detached 65484c280（大獭登记的独立基线 worktree），node_modules 离线安装 + build 绿，tracked 零改动。
 - **最终入口落地**：`run-validation-20261205.mjs`（工作区）——单次直接启动四阶段（3 业务 → 8 锚点 → Golden 基线 → Golden 候选），preflight（SHA/clean/哈希/0600/符号链接/占位符/既存输出全拒）+ 共享 60min 单调计时 + 进程组清理 + 结构化 events.jsonl；替身模式零网络。反证经最终入口全绿（reviews/stunt-cli-proof-20261205.log）：成功顺序、429/NO/UNJ 即停、缺证据拒绝、基线红候选不启动、缺样本拒绝、共享超时组杀、SIGTERM 子孙清空。
 - **双侧官方写入路径**：基线无 LLM 跑 golden selftest 官方 append 落隔离文件、主仓 data/metrics 前后哈希不变（reviews/golden-base-official-selftest.jsonl/.log）；候选侧主套件隔离测试 3/3。
 - **冻结文件**：reviews/2114-run-freeze.json（机读：双侧 SHA、15 项文件哈希、绝对命令、阈值）+ reviews/2114-run-manifest-20261205.md（人读）。**真实 DS Flash 验收未运行**，放行属大獭独立复核后裁决；发现 2 保持开放。
@@ -177,3 +177,8 @@ delta 2 复核（review `PRR_kwDOTRRoSs8AAAABcHvycg`，基于 head `492a80096`�
 - **当前验收契约**：以目标、离线与可见性自动化测试 **11 文件 142 用例全绿**及 build 通过为验收依据；`verify_by=human_judge` 记录本次搭档批准的口径调整，真实模型 capability、Golden 与真实出站不再作为本 PR 合入门。此前失败日志和「未通过」结论原样保留，**不改写成真实模型已通过**。
 - **发现终态**：发现 2 =「搭档批准的验收口径调整，关闭」；发现 15 =「真实出站证明随验收口径调整移出本 PR 合入范围，关闭；假上游机制证据保留，真实出站仍未证明」。建议 17 的冻结台重建是 A 路线前提，B 路线下无需执行。
 - **已接受残余风险**：真实模型可能仍因工具说明、发现性或调用习惯而用不好工具；该风险由搭档选择 B 接受，后续以真实使用反馈校准，不在本次伪称消除。
+
+## 12/09 定稿编号顺延
+
+- **规则与现场**：搭档在合入前指出创建日编号未顺延。按 F20260914prdb 与 F20261103prdbg 的定稿模型，跨日 PR 在审视闭环后、 squash 合入前统一改名到合入当天。
+- **本次随迁**：PR 标题、特性文档路径、frontmatter `id` 与 `created_at` 统一为 2026-12-09；本 PR 仓内测试标题同步。旧提交标题与分支名保留历史，不做历史重写；已合入特性文档中的创建日编号是交付时点快照，按历史文档不可变规则保留。

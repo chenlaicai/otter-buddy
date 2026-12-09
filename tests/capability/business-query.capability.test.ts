@@ -36,7 +36,7 @@ function utcDate(daysAgo: number): string {
   return new Date(T0 - daysAgo * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
-describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
+describe("F20261209bizqr 业务查询冷启动（真 LLM）", () => {
   let ctx: CapabilityContext;
   let convA: string; // PR 登记所在对话
   const observedTools = new Set(["find_pr_artifacts", "list_artifacts", "get_rhi_score_history"]);
