@@ -99,7 +99,7 @@ export async function fetchAuthoritativeDbPath(port, httpGet = httpGetLoopback) 
   }
   const abs = parsed?.dbPathAbsolute;
   if (typeof abs !== "string" || abs.length === 0) {
-    throw new QueryDbError("运行服务的 /api/settings 缺少 dbPathAbsolute 字段——服务版本过旧（需含 F20261203qdbro 投影字段），拒绝回退解析相对路径");
+    throw new QueryDbError("运行服务的 /api/settings 缺少 dbPathAbsolute 字段——服务版本过旧（需含 F20261209qdbro 投影字段），拒绝回退解析相对路径");
   }
   if (!path.isAbsolute(abs)) {
     throw new QueryDbError(`服务自报的 dbPathAbsolute 不是绝对路径（${abs}），拒绝打开`);

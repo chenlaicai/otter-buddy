@@ -1,11 +1,11 @@
 ---
-id: F20261203qdbro
+id: F20261209qdbro
 title: 系统 SQLite 只读查询入口：服务自报权威路径、只读打开、证明不了即拒
 summary: 给海獭查系统 SQLite 一个机械安全的脚本入口——库路径不由脚本猜或复刻配置，而是经既有本机声明式身份通道询问运行中的服务，由服务进程自报绝对路径（settings 投影新增 dbPathAbsolute 字段）；拿不到权威路径/路径不绝对/文件不存在均报错退出且不读任何库；better-sqlite3 readonly+fileMustExist 打开（永不建文件）。发现层挂 core-workflow/troubleshooting skill 与定时体检提示词。不恢复通用守卫/白名单，不开匿名接口，不扩大 SQL 权限面。
 change_type: feature
 capability_test: "tests/scripts/query-system-db.test.ts"
 created_in_conversation: f3567df1-e24b-49cd-a020-cdb39572f853
-created_at: 2026-12-03
+created_at: 2026-12-09
 causal_links:
   from: [F20261028sqldb, F20261030gblkv]
 tags: [sqlite, readonly, scripts, guard, diagnosis-entry]
@@ -95,7 +95,7 @@ intent:
 1. **定位服务**：读脚本所在仓库根 `config/config.yaml` 的 `server.port`——唯一保留的配置直读，仅用于**定位**服务而非判定库路径。缺配置文件/非法 YAML/显式非法端口 → 报错退出不发请求（认不准就停，不猜缺省）；有效配置显式省略端口 → 沿用服务同款缺省 3000。已声明为维护债（见设计取舍表）。
 2. **取权威路径**：`GET http://127.0.0.1:<port>/api/settings`，头 `X-Otter-User-Id: otter-db-inspect` + `X-Otter-User-Role: admin`（既有本机声明式通道）。**传输纪律（N1 处置）**：固定回环直连——实现用裸 `http.get`（不经全局 fetch/代理环境变量），显式禁环境代理与重定向（3xx 一律当失败，不跟随），超时（默认 3s）与非 2xx 均报错；身份头只发 `127.0.0.1` 本机端点，任何情况下不带出本站。**拒绝条件**（任一命中即非零退出、不读任何库，报错含 HTTP 状态/缺失项，不含库内容）：
    - 连接失败 / 非 200（401/403/5xx）→「无法从运行服务取得权威库路径」；
-   - 响应缺 `dbPathAbsolute` 字段 →「服务版本过旧，需含 F20261203qdbro 投影字段」（不给回退到相对 dbPath 自行 resolve——那是 cwd 陷阱）；
+   - 响应缺 `dbPathAbsolute` 字段 →「服务版本过旧，需含 F20261209qdbro 投影字段」（不给回退到相对 dbPath 自行 resolve——那是 cwd 陷阱）；
    - `dbPathAbsolute` 非绝对路径 → 拒绝。
 3. **只读打开**：`fs.existsSync` 前置 + `new Database(P, { readonly: true, fileMustExist: true })`——不存在即报错且**不创建任何文件**；写语句被 SQLite 层 SQLITE_READONLY 拒绝（已实测）。
 4. **SQL 形状早错（UX 层）**：trim 后须以 `SELECT`/`WITH`/`EXPLAIN` 开头；不放行裸 `PRAGMA`（表结构走 `SELECT sql FROM sqlite_master` 或 `pragma_table_info()` 表值函数，已实测可用）；单语句由 `db.prepare()` 机械保证（多语句抛错，已实测）。
@@ -273,4 +273,11 @@ better-sqlite3@^13：missing+fileMustExist 抛 `SQLITE_CANTOPEN` 且不建文件
 | `.pi/skills/core-workflow/SKILL.md` | M | 查库入口发现小节（11/26 类工作流归属） |
 | `.pi/skills/troubleshooting/SKILL.md` | M | 查库入口发现小节（12/1 类工作流归属） |
 | `prompts/scheduled/daily-health-check.md` | M | 第 10 行修正（原裸 curl 已 401 失效 → 指向脚本） |
-| `docs/features/2026/12/03/F20261203qdbro-sqlite-inspection-readonly.md` | A | 本文档 |
+| `docs/features/2026/12/09/F20261209qdbro-sqlite-inspection-readonly.md` | A | 本文档 |
+
+## 12/09 救活与定稿顺延
+
+- **接管**：原驱动对话超过 24 小时无活动，搭档在对话 a23f0f4a 选择全做方案，由开发獭-2114 接续；PR Driver 与接管声明已更新。
+- **main 对齐**：四个原提交无冲突 rebase 到 `35f51245f`（含 #2114 与 #2142）。自动合并保留 #2142 的证据落点约定与 prompt 预算，同时保留本 PR 的只读查库入口；目标、纪律锁与日期测试 5 文件 64 用例全绿，build 与 prompt 体积闸通过。
+- **定稿改名**：按 F20260914prdb 与 F20261103prdbg，在合入前把 PR 标题、特性文档路径、frontmatter `id`/`created_at` 和运行时旧版本提示统一顺延至 2026-12-09。旧分支名与中间提交标题保留历史；#2142 已合入文档中的创建日编号是历史快照，按历史文档不可变规则保留。
+- **验收边界**：既有三轮代码审视发现全部闭环；Golden Gate 继续按原主仓同错证据标为环境阻塞、非通过，不因 rebase 或改名改写历史。
