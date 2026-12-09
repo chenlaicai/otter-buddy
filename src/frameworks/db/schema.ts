@@ -162,6 +162,14 @@ function createConversationTables(db: Database.Database): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
+
+    CREATE TABLE IF NOT EXISTS conversation_runtime_routes (
+      conversation_id TEXT PRIMARY KEY,
+      mode TEXT NOT NULL CHECK (mode = 'room'),
+      epoch INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (conversation_id) REFERENCES conversations(id)
+    );
   `);
   // 对话绑定移除（统一注册制）：存量库 DROP current_machine_id 列（幂等——新库建表
   // 已无该列，ALTER 抛错忽略；存量对话绑定语义由动作级 machine 显式参数取代）

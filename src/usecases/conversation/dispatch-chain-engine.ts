@@ -49,6 +49,7 @@ export interface InvokeFnParams {
   /** 本次 yield 派工角色；由链引擎逐 hop 显式传递 */
   assignmentRole?: "reviewer";
   yieldEntryId?: string;
+  roomAssignmentKey?: string;
   onYieldCommitted: PublishCommittedYield;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
@@ -84,6 +85,11 @@ interface ChainInput {
   triggerSenderName?: string | null;
   ledgerSource?: "chain" | "router" | "retry";
   excludeMessageIds?: Set<string>;
+  /** Cold-open recovery resumes the original assignment, not a new user turn. */
+  initialYieldEntryId?: string;
+  initialRoomAssignmentKey?: string;
+  /** Recovery must report a rejected hop instead of mistaking it for a dispatched assignment. */
+  failOnInvokeError?: boolean;
   requiredExecutionMachineIds?: string[];
 }
 
@@ -91,6 +97,7 @@ interface ChainHop {
   otterId: string;
   depth: number;
   yieldEntryId?: string;
+  roomAssignmentKey?: string;
   assignmentRole?: "reviewer";
   steerText?: string;
   committedYield?: boolean;
@@ -124,7 +131,7 @@ interface HopSettlement {
   next?: ChainHop;
   usage?: TokenUsage;
   telemetryGap?: boolean;
-  wiringError?: MissingYieldPublisherError;
+  wiringError?: Error;
 }
 
 interface CommittedYieldRow {
@@ -177,7 +184,7 @@ export class DispatchChainEngine {
       };
       /** 链式派工的目标忙碌判定与同 session followUp 注入。
        *  factory 与 session 保持架构边界；旧测试/装配缺省时维持直接 invoke。 */
-      isRunning?: (otterId: string) => boolean;
+      isRunning?: (otterId: string, conversationId?: string) => boolean;
       followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string; requiredExecutionMachineIds?: string[] }) => Promise<boolean>;
       /** 系统条目写入（单飞行拒绝的人话通知）。
        *  可选——未注入时通知降级为纯日志，拒绝仍由 rejected 结果通道承载。 */
@@ -234,10 +241,12 @@ export class DispatchChainEngine {
     const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(conversationId) ? "restricted" as const : undefined) };
     const reminder = this.buildStopWordReminder(input);
     const inbox = new ChainInbox();
-    const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({ otterId, depth: 1 }));
+    const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({
+      otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
+    }));
     const running = new Set<string>();
     const seen = new Set<string>();
-    const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as MissingYieldPublisherError | undefined };
+    const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as Error | undefined };
 
     while (pending.length || running.size) {
       // Each target has one slot. In-chain returns stay pending without taking the SDK's
@@ -266,7 +275,7 @@ export class DispatchChainEngine {
 
   private observeSettlement(
     input: ChainInput,
-    observation: { depth: number; tokens: Required<TokenUsage>; telemetryGap: boolean; wiringError?: MissingYieldPublisherError },
+    observation: { depth: number; tokens: Required<TokenUsage>; telemetryGap: boolean; wiringError?: Error },
     settlement: HopSettlement,
     pending: ChainHop[],
   ): void {
@@ -370,6 +379,9 @@ export class DispatchChainEngine {
     if (result.status === "rejected") {
       this.logRejectedTarget(result, hop.otterId, input.conversationId);
       if (result.reason instanceof DelegationInFlightError) await this.notifyDelegationRejection(hop.otterId, input.conversationId);
+      if (input.failOnInvokeError) {
+        return { wiringError: result.reason instanceof Error ? result.reason : new Error(String(result.reason)) };
+      }
       return { wiringError: result.reason instanceof MissingYieldPublisherError ? result.reason : undefined };
     }
     if (result.value.delegated) return {};
@@ -417,7 +429,7 @@ export class DispatchChainEngine {
 
   private async invokeHop(input: ChainInput, hop: ChainHop, reminder: string | null, onYieldCommitted: PublishCommittedYield): Promise<InvokeFnResult> {
     const { conversationId, senderId, userMessageContent, externalProfile, images, triggerMessageId, requiredExecutionMachineIds } = input;
-    const { otterId, assignmentRole, yieldEntryId, steerText } = hop;
+    const { otterId, assignmentRole, yieldEntryId, roomAssignmentKey, steerText } = hop;
     const roster = await this.buildRoster(conversationId, senderId);
     const excludeIds = new Set(hop.depth === 1 ? input.excludeMessageIds : undefined);
     if (triggerMessageId) excludeIds.add(triggerMessageId);
@@ -431,13 +443,13 @@ export class DispatchChainEngine {
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
-      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds,
+      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds,
     });
   }
 
   /** 忙碌目标转 SDK 队列；仅真实 queued 才返回 delegated 进程内结果。 */
   private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, requiredExecutionMachineIds?: string[]): Promise<InvokeFnResult | null> {
-    if (!this.deps.isRunning?.(otterId) || !this.deps.followUp) return null;
+    if (!this.deps.isRunning?.(otterId, conversationId) || !this.deps.followUp) return null;
     let delegated = false;
     try {
       delegated = await this.deps.followUp(otterId, `## 链式派工\n${fullMessage}`, { delegated: true, conversationId, ...(requiredExecutionMachineIds && { requiredExecutionMachineIds }) });

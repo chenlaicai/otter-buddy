@@ -17,6 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/chord/sqlite";
 import {
   ROOT_CONVERSATION_ID,
+  type ConversationId,
   type Cursor,
   type EntryRecord,
   type Storage,
@@ -72,9 +73,9 @@ const ENTRY_PAGE_SIZE = 500;
  * 基座读侧原语：返回根会话当前世代的原始 EntryRecord，分页直至尾端。
  * 只依赖 Storage 公共契约；换存储实现或改 SQLite schema 不要求消费者跟随修改。
  */
-export async function readDurableActiveEntries(storage: Storage): Promise<EntryRecord[]> {
+export async function readDurableActiveEntries(storage: Storage, conversationId = ROOT_CONVERSATION_ID): Promise<EntryRecord[]> {
   const boundary = await storage.findLatestHeadMarker(
-    ROOT_CONVERSATION_ID,
+    conversationId,
     undefined,
     BACKGROUND_CONTEXT,
   );
@@ -83,7 +84,7 @@ export async function readDurableActiveEntries(storage: Storage): Promise<EntryR
   do {
     const page = await storage.scanEntries(
       {
-        conversationId: ROOT_CONVERSATION_ID,
+        conversationId,
         minEntryId: boundary?.head,
         order: "ascending",
       },
@@ -137,15 +138,24 @@ export function projectDurableSessionEntries(entries: readonly EntryRecord[]): S
   return out;
 }
 
+/** File-level readonly open: missing files and migrations never become implicit writes. */
+export async function openExistingDurableStorageReadOnly(file: string): Promise<Storage> {
+  const database = new ReadonlySqliteDatabase(new Database(path.resolve(file), { readonly: true, fileMustExist: true }));
+  try {
+    return await SqliteStorage.open(database);
+  } catch (error) {
+    await database.close();
+    throw error;
+  }
+}
+
 /** 既有 durable 库的零 Harness 只读入口；schema 检查失败响亮抛给工厂降级归因。 */
-export async function readDurableActiveSessionEntries(file: string): Promise<SessionEntryShape[] | undefined> {
+export async function readDurableActiveSessionEntries(file: string, conversationId?: ConversationId): Promise<SessionEntryShape[] | undefined> {
   const resolved = path.resolve(file);
   if (!existsSync(resolved)) return undefined;
-  const storage = await SqliteStorage.open(
-    new ReadonlySqliteDatabase(new Database(resolved, { readonly: true, fileMustExist: true })),
-  );
+  const storage = await openExistingDurableStorageReadOnly(resolved);
   try {
-    return projectDurableSessionEntries(await readDurableActiveEntries(storage));
+    return projectDurableSessionEntries(await readDurableActiveEntries(storage, conversationId));
   } finally {
     await storage.close(BACKGROUND_CONTEXT);
   }

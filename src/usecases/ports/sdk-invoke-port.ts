@@ -110,6 +110,8 @@ export interface InvokeOptions {
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
+  /** Host-issued assignment from a committed room yield. */
+  roomAssignmentKey?: string;
   /** 宿主按本 invoke 记录的取消；SDK signal 可能尚未同步。 */
   isHostAborted?: () => boolean;
 }
@@ -122,6 +124,8 @@ export interface SessionEntryLike {
 }
 
 export interface SdkInvokePort {
+  /** Persisted routing fact for a conversation; absence means the legacy per-otter runtime. */
+  getExecutionRoute?(conversationId: string): { mode: 'room'; epoch: number } | undefined;
   invoke(otterId: string, message: string, options?: InvokeOptions): Promise<AgentRunResult>;
   /** →泛化：统一合成影子通道——临时 inMemory session 直调 LLM。
    *  不走 invoke/锁/池/共享 jsonl。modelOverride（可选）= 合成跟随新世模型。
@@ -130,13 +134,13 @@ export interface SdkInvokePort {
   /** 统一交接——获取 per-otter 锁（冻结窗口；waiter 超时交接模式 120s）。可选 */
   acquireSessionLock?(otterId: string): Promise<() => void>;
   /** 统一交接——只读当前 session 全部 entries（jsonl 切片原料；空/缺失返回 undefined）。可选 */
-  readCurrentSessionEntries?(otterId: string): Promise<SessionEntryLike[] | undefined>;
+  readCurrentSessionEntries?(otterId: string, conversationId?: string): Promise<SessionEntryLike[] | undefined>;
   /** 当前 session jsonl 文件绝对路径（保留段截断标记的原文落点锚）。
    *  唯一调用时点 = 交接收集期（restartSession 之前）——此后 agent_sessions 账本翻到新世，
    *  再查即得新世文件（错误锚）。可选：mock 缺省时锚降级不阻塞交接。 */
-  getCurrentSessionFile?(otterId: string): Promise<string | undefined>;
+  getCurrentSessionFile?(otterId: string, conversationId?: string): Promise<string | undefined>;
   /** 查询 otter 是否有进行中的 invoke（忙碌判定——手动重启 409 / UI 置灰数据源）。可选 */
-  isRunning?(otterId: string): boolean;
+  isRunning?(otterId: string, conversationId?: string): boolean;
   /** 精确活跃的普通池 invoke，不回退到仅按 otter 判断。 */
   isActivePooledInvoke?(otterId: string, invokeId: string): boolean;
   /** 中断指定 Otter 的 Agent 生成（messageId 用于定位并发 session） */

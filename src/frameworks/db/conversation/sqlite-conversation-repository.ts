@@ -115,6 +115,11 @@ export class SqliteConversationRepository implements ConversationRepository {
         conversation.createdAt, conversation.updatedAt,
       );
 
+      // Only conversations created through the post-room repository path get a route row.
+      // Legacy rows deliberately have no route and remain on the per-otter runtime.
+      this.db.prepare(`INSERT INTO conversation_runtime_routes (conversation_id, mode, epoch, created_at)
+        VALUES (?, 'room', 1, ?)`).run(conversation.id, conversation.createdAt);
+
       if (otterIds && otterIds.length > 0) {
         const stmt = this.db.prepare(
           "INSERT INTO conversation_otters (conversation_id, otter_id) VALUES (?, ?)",

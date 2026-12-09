@@ -1,15 +1,14 @@
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { WatchHandle } from "@earendil-works/chord/watch";
-import type { EntryId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
 import {
   Harness, GenerationTask, InboxDoc, LiveDoc, ToolTask, UsageDoc, createRegistry,
   defineExtension, hook, section, type AgentChange, type Conversation, type ConversationView,
-  type Registry, type ToolHooks, type ToolRegistration,
+  type Registry, type ToolHooks, type ToolRegistration, type HarnessOptions,
 } from "@earendil-works/pi-durable";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { createMachineScopedCodingTools } from "./machine-scoped-coding-tools";
-import { createPlaceholderExecutionEnv } from "./placeholder-execution-env";
 import type { ExecutionMachinePoolSnapshot } from "@usecases/ports/execution-machine";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
@@ -27,6 +26,9 @@ import { contextTokensFromUsage } from "./durable-event-stream";
 import { DurableToolSearch } from "./durable-tool-search";
 import type { InvokeRegister } from "./tool-builder";
 import { accumulateTokenUsage, diffTokenUsage, emptyTokenUsage, type TokenUsage } from "@usecases/conversation/token-usage";
+import type { RoomSessionAttachment } from "./room-runtime";
+import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
+import { buildDurableHarnessOptions } from "./durable-harness-options";
 
 export interface DurablePromptOptions { images?: Array<{ type: "image"; data: string; mimeType: string }> }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
@@ -59,6 +61,15 @@ export interface DurableSessionOptions {
   afterTool?: ToolHooks["afterTool"];
   /** 执行机池快照回调（机器必选参数的 fail-closed 校验清单源；缺省时 gate 降级文案）。 */
   machinePool?: () => Promise<ExecutionMachinePoolSnapshot>;
+  room?: {
+    attach(input: {
+      harness: Pick<HarnessOptions, "registry" | "env" | "settings">;
+      agent: AgentChange;
+      context: Context;
+    }): Promise<RoomSessionAttachment>;
+  };
+  /** Stable assignment issued by the committed room yield for this invoke. */
+  roomAssignmentKey?: string;
 }
 
 /** One per-otter store/writer. Never share a conversation across otters. */
@@ -87,6 +98,7 @@ export class DurableSession {
   /** SDK coding 工具面：machinePool 装配时为执行机壳（machine 必选），缺省退回 SDK 原生
    *  （旧测试/旧装配零变化；生产装配经 app.ts 恒注入 machinePool，生产语义恒为机器必选）。 */
   private readonly codingTools: ReturnType<typeof createCodingTools> | ReturnType<typeof createMachineScopedCodingTools>;
+  private readonly codingExtension: ReturnType<typeof defineExtension>;
   /** SDK 侧会话 cwd（env 工厂最近一次收到的 EnvTarget.cwd）——执行机壳重建 env 用。
    *  时序由 SDK 保证：每个工具调用先构造 env 再 execute，wrapper 读到的必是本调用的 cwd。 */
   private lastEnvCwd?: string;
@@ -97,6 +109,7 @@ export class DurableSession {
   private hasBoundInvoke = false;
   private renderedPrompt = "";
   private extraTools: ToolRegistration[] = [];
+  private roomAttachment?: RoomSessionAttachment;
 
   private constructor(private readonly options: DurableSessionOptions) {
     this.model = options.model;
@@ -105,7 +118,7 @@ export class DurableSession {
     this.contextWindow = options.model.contextWindow;
     this.deferredTools = options.tools.customTools.filter(t => options.tools.toolExposure?.[t.name] === "deferred").map(t => t.name);
     this.otterExtension = defineExtension({
-      name: "otter",
+      name: options.room ? `otter:${options.otterId}` : "otter",
       // Why: Durable executes the one prompt compiled at the invoke boundary; it must
       // not reconstruct policy from legacy identity, skill, or MCP side channels.
       sections: [section("otter", () => this.renderedPrompt, { tag: false })],
@@ -148,55 +161,53 @@ export class DurableSession {
         conversationId: () => otterInvokeStorage.getStore()?.currentConversationId,
       })
       : createCodingTools();
+    this.codingExtension = options.room
+      ? defineExtension({ name: `otter-coding:${options.otterId}`, tools: this.codingTools.tools })
+      : this.codingTools as never;
     this.registry = createRegistry();
-    this.registry.install(this.codingTools as never);
-    this.registry.install(this.otterExtension);
+    this.registry.install(this.codingExtension); this.registry.install(this.otterExtension);
+    if (options.room) this.registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
   }
 
   static async open(options: DurableSessionOptions): Promise<DurableSession> {
     const session = new DurableSession(options);
     await session.ensureDir();
-    const storage = await openNodeSqliteStorage(options.file);
-    session.harness = await Harness.open(storage, {
-      models: options.models,
-      registry: session.registry,
-      env: async ({ cwd }) => {
-        // 记录 SDK 会话 cwd：执行机壳按显式 machine 重建 env 时需同源 cwd（执行机壳的
-        // 环境替换发生在工具 execute 内，此处构造的占位 env 会被其丢弃——轻对象无副作用）。
-        if (cwd !== undefined) session.lastEnvCwd = cwd;
-        // 统一注册制：无默认机——SDK 契约要求 env 工厂恒成功（构造先于工具 execute，
-        // 失败会炸全部工具含纯中枢工具），返回占位 env（方法调用 fail-closed 抛错）。
-        // 真执行路径：SDK 四工具在机器壳内按显式 machine 重建 env；workspace/upload
-        // 走 ActionRunner——均不经过占位 env。
-        return createPlaceholderExecutionEnv(cwd ?? options.cwd);
-      },
-      settings: {
-        retry: { enabled: true, maxRetries: 4, baseDelayMs: 1000, maxAgentDelayMs: 30000 },
-        stream: { timeoutMs: 600000, maxRetries: 0 },
-        compaction: options.model.contextWindow ? {
-          enabled: true,
-          reserveTokens: Math.min(16384, Math.floor(options.model.contextWindow * 0.1)),
-          keepRecentTokens: Math.min(20000, Math.floor(options.model.contextWindow * 0.2)),
-          backgroundTokens: 0,
-        } : { enabled: false },
-      },
-    }, options.context);
+    if (!options.room) {
+      const storage = await openNodeSqliteStorage(options.file);
+      session.harness = await Harness.open(storage, buildDurableHarnessOptions({
+        models: options.models, model: options.model, cwd: options.cwd,
+        registry: session.registry, onCwd: cwd => { session.lastEnvCwd = cwd; },
+      }), options.context);
+    }
     if (options.mcp) {
       const tools = await options.mcp.registrations();
       session.extraTools = tools;
-      session.registry.install(defineExtension({ name: "mcp-native", tools }));
+      session.registry.install(defineExtension({ name: options.room ? `mcp-native:${options.otterId}` : "mcp-native", tools }));
     }
     // tool_search 只在「实际存在 deferred 工具」时注册（deferred customTools 或 deferred MCP）。
     // extraTools 在 open() 阶段才就位，故在此处动态创建并安装（构造时无法知道 MCP 的 deferred 面）。
     // direct-only MCP / restricted external 不注册空候选 tool_search，保持工具声明面与 deferred 检索语义一致。
     if (!options.tools.readOnly && (session.deferredTools.length > 0 || session.extraTools.some(t => t.deferred === true))) {
-      session.toolSearchExtension = defineExtension({ name: "tool-search", tools: [new DurableToolSearch(() => session.toolSearchCandidates(), options.logger).registration()] });
+      session.toolSearchExtension = defineExtension({ name: options.room ? `tool-search:${options.otterId}` : "tool-search", tools: [new DurableToolSearch(() => session.toolSearchCandidates(), options.logger).registration()] });
       session.registry.install(session.toolSearchExtension);
     }
     const change = session.agentChange();
-    session.conversation = await session.harness.root(options.context, { agent: change });
+    if (options.room) {
+      session.roomAttachment = await options.room.attach({
+        harness: buildDurableHarnessOptions({
+          models: options.models, model: options.model, cwd: options.cwd,
+          registry: session.registry, onCwd: cwd => { session.lastEnvCwd = cwd; },
+        }),
+        agent: change,
+        context: options.context,
+      });
+      session.harness = session.roomAttachment.harness;
+      session.conversation = session.roomAttachment.conversation;
+    } else {
+      session.conversation = await session.harness.root(options.context, { agent: change });
+    }
     await session.reconcileToolsAfterReopen(change, options.context);
-    await session.recoverAfterReopen();
+    if (!options.room) await session.recoverAfterReopen();
     return session;
   }
 
@@ -241,7 +252,9 @@ export class DurableSession {
     return {
       model: { provider: this.options.model.provider, modelId: this.options.model.id },
       ...(this.options.thinkingLevel ? { thinkingLevel: this.options.thinkingLevel as never } : {}),
-      extensions: { add: [this.codingTools, this.otterExtension, ...(this.toolSearchExtension ? [this.toolSearchExtension] : []), ...(this.options.mcp ? [defineExtension({ name: "mcp-native", tools: this.extraTools })] : [])] },
+      extensions: this.options.room
+        ? [this.codingExtension, this.otterExtension, ...(this.toolSearchExtension ? [this.toolSearchExtension] : []), ...(this.options.mcp ? [defineExtension({ name: `mcp-native:${this.options.otterId}`, tools: this.extraTools })] : [])]
+        : { add: [this.codingExtension, this.otterExtension, ...(this.toolSearchExtension ? [this.toolSearchExtension] : []), ...(this.options.mcp ? [defineExtension({ name: "mcp-native", tools: this.extraTools })] : [])] },
       tools: [
         ...(this.codingTools.tools ?? []).filter(tool => this.options.tools.codingTools.includes(tool.name)),
         ...this.customToolRegistrations().filter(tool => this.options.tools.toolExposure?.[tool.name] !== "deferred"),
@@ -350,10 +363,11 @@ export class DurableSession {
     return () => { this.listeners.delete(listener); };
   }
 
-  updateOptions(next: { currentInvokeId?: string; renderedPrompt?: string }): void {
+  updateOptions(next: { currentInvokeId?: string; renderedPrompt?: string; roomAssignmentKey?: string }): void {
     this.currentInvokeId = next.currentInvokeId;
     this.hasBoundInvoke = true;
     if (next.renderedPrompt !== undefined) this.renderedPrompt = next.renderedPrompt;
+    this.options.roomAssignmentKey = next.roomAssignmentKey;
   }
 
   get mcpInstructions(): string {
@@ -420,7 +434,8 @@ export class DurableSession {
     // running 状态与当前工具调用 id 都必须在 finally 清回——残留的 running
     // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
     try {
-    const submission = await this.conversation.submit({ type: "input", content: this.promptInput(text, options) as never, whenBusy: "reject" }, context);
+    const input = this.promptInput(text, options);
+    const submission = await this.admitPrompt(input, context);
     const settled = await submission.wait(context);
     // A final terminate boundary can place queued inputs and start a successor run.
     // Keep the current invoke/abort/tool ownership alive until durable has drained it .
@@ -441,6 +456,33 @@ export class DurableSession {
       if (scope) scope.currentToolCallId = undefined;
     }
   }
+
+  private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context) {
+    return this.roomAttachment && this.options.roomAssignmentKey
+      ? this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
+      : this.conversation.submit({ type: "input", content: input as never, whenBusy: "reject" }, context);
+  }
+
+  private async reacquireRoomSubmission(key: string, input: string | { content: Array<Record<string, unknown>> }, context: Context) {
+    const submissionId = await this.roomAttachment!.claim(key, input, context);
+    const submission = await this.harness.submission(submissionId, context);
+    if (!submission) throw new Error(`Room claim has no submission: ${key}`);
+    return submission;
+  }
+
+  async acceptRoomAssignment(assignment: Omit<RoomAssignment, "from">, context: Context = BACKGROUND_CONTEXT) {
+    if (!this.roomAttachment) throw new Error("Not attached to a room"); return this.roomAttachment.accept(assignment, context);
+  }
+
+  async recordRoomProgress(key: string, text: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    if (!this.roomAttachment) throw new Error("Not attached to a room"); await this.roomAttachment.progress(key, text, context);
+  }
+
+  async settleRoomAssignment(key: string, projection: { entryId: string; text: string } | undefined, context: Context = BACKGROUND_CONTEXT): Promise<RoomResult | undefined> {
+    if (!this.roomAttachment) throw new Error("Not attached to a room"); return this.roomAttachment.settle(key, projection, context);
+  }
+
+  get roomConversationId(): ConversationId | undefined { return this.roomAttachment?.conversation.id; }
 
   private measureInvocationUsage(
     before: Awaited<ReturnType<DurableSession["usage"]>>,
@@ -541,7 +583,8 @@ export class DurableSession {
     this.closeRequested = true;
     if (this.isStreaming) await this.abort(context).catch(() => undefined);
     await this.watcher?.stop();
-    await this.harness.close(context);
+    if (this.roomAttachment) await this.roomAttachment.release();
+    else await this.harness.close(context);
     await this.options.mcp?.close();
     this._state = "closed";
   }

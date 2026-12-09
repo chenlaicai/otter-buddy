@@ -209,7 +209,7 @@ export function createDispatchChainEngine(repos: Repositories, uc: UseCases, app
     settingsRepo: repos.settings,
     metrics: options?.agentMetrics,
     // 链调度主防线——同獭忙碌时委托 SDK 队列，不撞锁。
-    isRunning: options?.agentGateway ? (otterId) => options.agentGateway!.isRunning(otterId) : undefined,
+    isRunning: options?.agentGateway ? (otterId, conversationId) => options.agentGateway!.isRunning(otterId, conversationId) : undefined,
     followUp: options?.agentGateway ? async (otterId, text, followOptions) => {
       if (followOptions?.delegated) return options.agentGateway!.followUp(otterId, text, {
         delegated: true,

@@ -125,7 +125,7 @@ export function initUseCases(deps: UseCaseDeps): UseCases {
     repos.otter,
     invokeRepo,
   );
-  const sendEntry = buildSendEntry({ entryRepo, invokeRepo, repos, logger, resolveDeps, onEntryProjectionEnqueued });
+  const sendEntry = buildSendEntry({ entryRepo, invokeRepo, repos, logger, resolveDeps, onEntryProjectionEnqueued, agentGateway });
   return {
     manageConversation, manageMemory, manageTerminology, searchMemory, scanDarkEntries,
     queryMessage, manageReadState, manageParticipant, manageKeyInfo, recordSearchQuery,
@@ -272,9 +272,12 @@ function buildSendEntry(opts: {
   logger: Logger;
   resolveDeps: ResolveTargetsDeps;
   onEntryProjectionEnqueued?: (entryId: string) => void;
+  agentGateway: PiSessionFactory;
 }): SendEntry {
   return new SendEntry(opts.entryRepo, opts.invokeRepo, opts.repos.otter, opts.repos.conversation, {
     logger: opts.logger,
+    acceptRoomYield: fence => opts.agentGateway.acceptRoomYield(fence),
+    recordRoomProgress: input => opts.agentGateway.recordRoomProgress(input),
     resolveDeps: opts.resolveDeps,
     ...(opts.onEntryProjectionEnqueued ? { onEntryProjectionEnqueued: opts.onEntryProjectionEnqueued } : {}),
     // unfurl 预抓取钩子（非阻断——逐 URL 后台抓取，失败落 failed 记录）

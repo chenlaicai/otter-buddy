@@ -21,7 +21,8 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository, SuccessfulInvokeEnd } from "./entry-repository";
+import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
+import { isRoomInvoke, roomYieldKey } from "@entities/conversation/execution-mode";
 import { assertExternalYieldAllowed } from "./yield-assignment";
 import type { InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
@@ -150,6 +151,8 @@ export class SendEntry {
      *  两个钩子均为非阻断语义：失败仅 warn，持久 pending 由启动与巡检兜底。 */
     private readonly aux: {
       logger: Logger;
+      acceptRoomYield?: (fence: RoomYieldFence) => Promise<RoomYieldReceipt>;
+      recordRoomProgress?: (input: { invokeId: string; entryId: string; text: string }) => Promise<void>;
       resolveDeps?: ResolveTargetsDeps;
       onEntryProjectionEnqueued?: (entryId: string) => void;
       unfurlPrefetch?: (urls: string[]) => void;
@@ -324,7 +327,8 @@ export class SendEntry {
     }
 
     const now = new Date().toISOString();
-    const external = input.invokeId && (await this.invokeRepo.getInvokeById(input.invokeId))?.metadata?.externalProfile === 'restricted';
+    const sourceInvoke = input.invokeId ? await this.invokeRepo.getInvokeById(input.invokeId) : null;
+    const external = sourceInvoke?.metadata?.externalProfile === 'restricted';
 
     const entry: Entry = {
       id: crypto.randomUUID(),
@@ -358,8 +362,23 @@ export class SendEntry {
     });
 
     this.triggerEntryProjection(created.id);
+    await this.recordRoomSpeakProgress(sourceInvoke, created.id, input.body);
 
     return { entry: created };
+  }
+
+  private async recordRoomSpeakProgress(
+    invoke: Awaited<ReturnType<InvokeRepository["getInvokeById"]>>,
+    entryId: string,
+    text: string,
+  ): Promise<void> {
+    if (!invoke || !isRoomInvoke(invoke) || !this.aux.recordRoomProgress) return;
+    if (typeof invoke.metadata?.roomAssignmentKey !== 'string') return;
+    await this.aux.recordRoomProgress({ invokeId: invoke.id, entryId, text }).catch(error => {
+      this.aux.logger.warn('Room progress commit failed after the speak projection', {
+        invokeId: invoke.id, entryId, error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录（yield 工具调用时）
@@ -399,8 +418,25 @@ export class SendEntry {
     };
 
     const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
-    const committed = await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
+    const hasRoomTargets = input.yieldTargets.some(target => target !== 'user');
+    const committed = isRoomInvoke(invoke) && hasRoomTargets
+      ? await this.commitRoomYield({ ...input, endEntry, yieldEntry }, signal, isHostAborted)
+      : await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
     return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke };
+  }
+
+  private async commitRoomYield(input: SuccessfulInvokeEnd & { yieldEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
+    const accept = this.aux.acceptRoomYield;
+    if (!accept || !this.entryRepo.reserveRoomYield || !this.entryRepo.projectRoomYield) {
+      throw new DomainError('房间没有可用的执行所有者；不转回旧派工。', 'validation');
+    }
+    if (signal?.aborted || isHostAborted?.()) throw new DomainError('本轮已中断，未授权派工。', 'validation');
+    const fence = await this.entryRepo.reserveRoomYield({
+      ...input, key: roomYieldKey(input.endEntry.conversationId, input.endEntry.invokeId!, input.speakEntryId),
+    });
+    if (!fence) throw new DomainError('本轮不能派工：来源发言已更新/终结，或成员/角色不允许。', 'validation');
+    const receipt = await accept(fence);
+    return this.entryRepo.projectRoomYield(fence, receipt);
   }
 
   async closeInvoke(input: Omit<CreateInvokeEndEntryInput, "status" | "body"> & { speakEntryId: string }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<Entry> {
