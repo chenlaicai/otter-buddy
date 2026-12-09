@@ -4,7 +4,7 @@ doc_type: feature
 change_type: fix
 capability_test: "n/a: 纯代码路径（rate-limit-error 识别正则），非 prompt/skill 软代码，无 LLM 行为 golden 场景可跑；验证载体 = rate-limit-error.test.ts 新增 2 用例（修复前红/修复后绿）+ 既有 18 用例零回归 + tsc 0 error"
 title: "Codex 配额耗尽方言识别：修复「usage limit has been reached」宾语在前语序未命中致首哑兜底链静默"
-summary: "2026-12-09 Codex 渠道配额耗尽报「Codex error: The usage limit has been reached」（宾语在前、动词在后语序），matchRateLimitError 两条相关正则均要求动词在前或下划线连写，全部 MISS → 返回 null → healing 落账 / 会话告警 / 首哑兜底（F20260916fst4）/ 定时任务降级（F20260922smfb）四条下游全静默，检视獭首哑无人收尸。修复＝QUOTA_EXHAUSTED_PATTERNS 补一条双向语序正则（/usage[ _-]?limit[^\n]{0,40}(reached|hit|exceeded)/i），其余行为零改动。同族第三次方言补丁（9/18 kimi、12/02 GLM、本次 Codex）。"
+summary: "2026-12-09 Codex 渠道配额耗尽报「Codex error: The usage limit has been reached」（宾语在前、动词在后语序），matchRateLimitError 两条相关正则均要求动词在前或下划线连写，全部 MISS → 返回 null → healing 落账 / 会话告警 / 首哑兜底（F20260916fst4）/ 定时任务降级（F20260922smfb）四条下游全静默，检视獭首哑无人收尸。修复＝QUOTA_EXHAUSTED_PATTERNS 补一条双向语序正则（/usage[ _]?limit[^\n]{0,40}(reached|hit|exceeded)/i），其余行为零改动。同族第三次方言补丁（9/18 kimi、12/02 GLM、本次 Codex）。"
 intent:
   problem: "Codex 渠道配额耗尽时报「Codex error: The usage limit has been reached」——usage limit 在前、动词 reached 在后；现有 /usage_limit_reached/i 要求下划线连写（原文空格分词）MISS，/(reached|hit|exceeded)[^\\n]{0,40}usage[ _-]?limit/i 要求动词在前 MISS。matchRateLimitError 返回 null，首哑信号不构造、大獭不被唤醒、healing 不落账，小獭首哑即死无人收尸。"
   expected_effect: "同一错误串（含 Durable turn unanswered: model_error 包裹形态）matchRateLimitError 返回 exhausted=true；首哑场景（count=1 + small + exhausted）重新触发大獭唤醒；既有方言（kimi 403 / GLM 1113 / OpenAI insufficient_quota）与瞬时限流负向用例全部零回归。"
@@ -45,8 +45,8 @@ modules:
 
 `src/usecases/conversation/agent-turn-orchestrator/rate-limit-error.ts` 的 `QUOTA_EXHAUSTED_PATTERNS` 对 Codex 方言 `The usage limit has been reached` 全部 MISS：
 
-- `/usage_limit_reached/i`（file line 24）要求下划线连写，Codex 原文是空格分词 `usage limit` → MISS
-- `/(reached|hit|exceeded)[^\n]{0,40}usage[ _-]?limit/i`（file line 41）要求动词在前，Codex 语序是宾语在前（`usage limit ... been reached`）→ MISS
+- `/usage_limit_reached/i`（file line 23）要求下划线连写，Codex 原文是空格分词 `usage limit` → MISS
+- `/(reached|hit|exceeded)[^\n]{0,40}usage[ _-]?limit/i`（file line 38）要求动词在前，Codex 语序是宾语在前（`usage limit ... been reached`）→ MISS
 
 `matchRateLimitError` 返回 null → 三条/四条下游全静默：
 
@@ -154,6 +154,18 @@ npx tsc --noEmit  → EXIT 0
 - **定时任务降级**（F20260922smfb）：scheduler-service.ts:2361 `matchRateLimitError(errorMessage)` → `exhausted` 才降级，本次修复后恢复。**无需额外改动**。
 - **content_filter 换模型续跑**（F20261110cfrec）：走独立识别器 `isContentFilterError`（content-filter-error.ts），不依赖 `matchRateLimitError`，与本次修改正交。issue body「影响」段将其列为受影响项属分类表述不精确——配额耗尽走的是首哑兜底 + 定时任务降级，不涉及 content_filter 专属续跑路径。此处仅澄清，无代码改动。
 
-## 对抗审视处置（预留）
+## 已知局限
 
-（待检视獭发现后逐条填：发现 / 更好或更差判断 / 四分类响应 / 回读证据）
+- **否定语义可误判**（与整表既有设计同病，非本次引入）：`QUOTA_EXHAUSTED_PATTERNS` 为文本正则表，不做否定语义过滤，「usage limit was NOT reached」会被判 exhausted=true。但匹配面仅限终态 api_error 文本（非任意文本），provider 终态错误中出现否定句的概率极低；既有动词在前正则对「You have NOT reached your usage limit」同样误命中。经对抗审视，收紧（动词侧加否定前瞻）会漏掉真实方言语序变体、且只治单条正则反致表内不一致，故不做、不立 issue（写不出值得排期的完成条件）。若未来出现否定句实证，再转结构化判定（见 Discovered Issues 中期方向）。
+
+## 对抗审视处置
+
+首轮（检视獭-codq，apig-glm-5.3，异模型）结论：0 严重、3 建议。处置如下：
+
+| # | 发现 | 大獭裁决 | 处置结果 |
+|---|---|---|---|
+| 1 | 否定语义可误判（「usage limit was NOT reached」→exhausted:true，整表既有同病） | 不修，反驳 | 如实记录于「已知局限」段，不立 issue（写不出值得排期的完成条件） |
+| 2 | URL 连字符形态误命中（`…/usage-limit-reached` 被当配额耗尽，新正则独有扩大面） | 修 | 新正则去连字符分隔符 `[ _-]?`→`[ _]?`，配负向测试锁住（`Visit https://x.com/usage-limit-reached` → null） |
+| 3 | 特性文档根因段行号漂移（引 24/41，实为 23/38/39） | 修 | 行号修正为 23/38（新正则 :39），summary 中新正则 pattern 同步 `[ _]?` |
+
+回读证据：处置 2 后 tsx 实跑 `"Visit https://x.com/usage-limit-reached for details"` → null；`"Codex error: The usage limit has been reached"` → `{"exhausted":true}`（未回归）；目标测试 21/21 绿；tsc 0 error。

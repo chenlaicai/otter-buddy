@@ -36,7 +36,7 @@ const QUOTA_EXHAUSTED_PATTERNS: readonly RegExp[] = [
   /(每周|每月)[^\n]{0,12}(上限|限额|重置)/, // 智谱每周/每月上限文案
   /access_terminated_error/i, // kimi 403 配额型终态 type——周配额耗尽报 403 而非 429（实证 .otter-buddy.log 2026-09-18，首哑因此未触发）
   /(reached|hit|exceeded)[^\n]{0,40}usage[ _-]?limit/i, // kimi "You've reached your weekly (7-day) usage limit"（动词在前语序）
-  /usage[ _-]?limit[^\n]{0,40}(reached|hit|exceeded)/i, // Codex "The usage limit has been reached"（宾语在前语序，双向补洞）
+  /usage[ _]?limit[^\n]{0,40}(reached|hit|exceeded)/i, // Codex "The usage limit has been reached"（宾语在前语序，双向补洞；不含连字符，避免 URL usage-limit 形态误命中）
 ];
 
 /** 瞬时限流：SDK 重试耗尽后上抛（含裸 429 status 码） */

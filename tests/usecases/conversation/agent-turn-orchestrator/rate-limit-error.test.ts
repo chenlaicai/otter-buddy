@@ -73,6 +73,11 @@ describe("matchRateLimitError", () => {
     expect(m!.exhausted).toBe(true);
   });
 
+  it("URL 连字符形态「usage-limit-reached」不误判配额耗尽（收窄后）", () => {
+    const m = matchRateLimitError("Visit https://x.com/usage-limit-reached for details");
+    expect(m).toBeNull();
+  });
+
   it("智谱 1113 余额不足（余额包耗尽）判配额耗尽——2026-12-02 GLM 渠道实证文本", () => {
     // 实证：2026-12-02 04:39 隔离獭首哑，entries 原文（此前被判瞬时限流 → 首哑信号未触发）
     const msg =
