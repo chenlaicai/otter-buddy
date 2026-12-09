@@ -1,11 +1,11 @@
 ---
-id: F20261207tskfr
+id: F20261209rmhns
 title: '一间聊天室一个 Pi Harness：生产路由与恢复'
 summary: 新对话持久登记房间路由；同房共享一个 Durable Harness，各獭保留独立 Conversation、模型和工具面；派工、进度、结果落房间账，冷开续接未认领任务。
 doc_type: feature
 change_type: feature
 capability_test: 'n/a: 路由、账本和恢复是确定性代码逻辑，使用 A 类集成测试与真实模型端到端验收'
-created_at: '2026-12-08'
+created_at: '2026-12-09'
 created_in_conversation: 82f71e1a-a8b0-4e0f-916e-5e219624483c
 from: [F20261207tskfr]
 modules: [conversation, session]
