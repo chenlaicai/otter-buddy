@@ -93,7 +93,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
 
   it('不打标（缺省）→ 不登记（防泛滥=机械）', async () => {
     const { ctx } = makeCtx(repo);
-    const result = await runYield(ctx, { to: ['user'], outcome: 'request_user', reason: '请提供缺失日期' });
+    const result = await runYield(ctx, { to: ['user'], reason: '请提供缺失日期' });
 
     expect(result.terminate).toBe(true);
     expect(result.content[0].text).not.toContain('已登记 M-');

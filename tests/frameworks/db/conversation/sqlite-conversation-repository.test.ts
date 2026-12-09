@@ -24,6 +24,15 @@ function insertOtter(db: Database.Database, id: string): void {
   `).run(id);
 }
 
+/** 插入待办（活动状态投影的唯一等待来源） */
+function insertMatter(db: Database.Database, conversationId: string, state: "WAITING_PARTNER" | "DONE_PENDING_CONFIRM"): void {
+  const now = "2026-07-22T00:00:00Z";
+  db.prepare(`
+    INSERT INTO matters (id, conversation_id, title, state, created_at, updated_at)
+    VALUES (?, ?, '测试待办', ?, ?, ?)
+  `).run(`m-${conversationId}-${state}`, conversationId, state, now, now);
+}
+
 /** 构造测试用 Conversation 实体 */
 function conversationFixture(overrides: Partial<Conversation> = {}): Conversation {
   return {
@@ -344,7 +353,7 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     expect(item.lastMessagePreview).toBe("[错误] 模型调用失败");
   });
 
-  it("多对话并发时各自独立派生状态", async () => {
+  it("多对话并发时各自独立派生状态（等待中只由待办驱动）", async () => {
     await repo.create(conversationFixture({ id: "conv-a", createdAt: "2026-07-22T00:00:00Z" }));
     await invokeRepo.createInvoke({
       id: "inv-a", conversationId: "conv-a", otterId: "otter-1", turnId: "turn-a",
@@ -354,7 +363,12 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     } as never);
 
     await repo.create(conversationFixture({ id: "conv-b", createdAt: "2026-07-22T00:01:00Z" }));
-    await entryRepo.createEntryAtomic(entryFixture({ id: "e-b", conversationId: "conv-b", entryType: "yield", metadata: { userActionRequired: true } }));
+    insertMatter(db, "conv-b", "WAITING_PARTNER");
+
+    // conv-d：历史 yield 条目带 userActionRequired，投影不再认它 → idle
+    //（yield 收敛为单一 to 参数后，交回搭档本身不表达「要不要人动手」）
+    await repo.create(conversationFixture({ id: "conv-d", createdAt: "2026-07-22T00:01:30Z" }));
+    await entryRepo.createEntryAtomic(entryFixture({ id: "e-d", conversationId: "conv-d", entryType: "yield", yieldTargets: ["user"], metadata: { userActionRequired: true } }));
 
     await repo.create(conversationFixture({ id: "conv-c", createdAt: "2026-07-22T00:02:00Z" }));
 
@@ -363,6 +377,7 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     expect(byId["conv-a"]).toBe("processing");
     expect(byId["conv-b"]).toBe("awaiting_user");
     expect(byId["conv-c"]).toBe("idle");
+    expect(byId["conv-d"]).toBe("idle");
   });
 
   it("事故链路回归（#1249）：孤儿 running invoke 被 reconcile 清理后，左栏状态从 processing 恢复 awaiting_user", async () => {
@@ -371,7 +386,7 @@ describe("SqliteConversationRepository - listConversationsWithMeta 活动状态�
     // 根因修复 = （bootTs 守卫 + 周期清理）；本用例锁死事故链路末端的
     // 状态一致性：reconcile 清理后，同一对话的派生状态必须回到 awaiting_user。
     await repo.create(conversationFixture());
-    await entryRepo.createEntryAtomic(entryFixture({ entryType: "yield", yieldTargets: ["user"], metadata: { userActionRequired: true } }));
+    insertMatter(db, "conv-1", "WAITING_PARTNER");
     await invokeRepo.createInvoke({
       id: "inv-orphan", conversationId: "conv-1", otterId: "otter-1", turnId: "turn-1",
       status: "running", triggerType: "user_message", triggerSource: "web",

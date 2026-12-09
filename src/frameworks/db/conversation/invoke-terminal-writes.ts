@@ -49,7 +49,7 @@ function routingBindings(yieldEntry?: Entry) {
     routed: 1,
     targets: targets.length ? JSON.stringify(targets) : null,
     role,
-    externalAllowed: targets.length === 1 && targets[0] === 'user' && !role && !yieldEntry.metadata?.userActionRequired ? 1 : 0,
+    externalAllowed: targets.length === 1 && targets[0] === 'user' && !role ? 1 : 0,
   };
 }
 

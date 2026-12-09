@@ -36,7 +36,7 @@ function gate() {
   return { promise, resolve };
 }
 
-function pauseAtOtterLookup<K extends "closeInvoke" | "createYieldEntry">(client: ReturnType<typeof buildOtterToolClient>, otterRepo: ReturnType<typeof initRepositories>["otter"], method: K) {
+function pauseAtOtterLookup<K extends "createYieldEntry">(client: ReturnType<typeof buildOtterToolClient>, otterRepo: ReturnType<typeof initRepositories>["otter"], method: K) {
   const entered = gate();
   const resume = gate();
   const original = client.conversation.entry[method];
@@ -238,8 +238,8 @@ function makeSpeakAndYield(id: string, scenario: Scenario, { tools, toolContext,
     if (target === null && scenario.closeRace === "failure-before-close") throw new Error("fixture queue failure after speak");
     const anchor = toolContext.lastSpeakMessageId;
     const args = {
-      ...(target === null ? { to: ["user"], outcome: "close" } : { to: [target] }),
-      ...(target === "user" && { outcome: "request_user", reason: "请确认是否继续。" }),
+      ...(target === null ? { to: ["user"] } : { to: [target] }),
+      ...(target === "user" && { expects_partner_decision: true, reason: "请确认是否继续。" }),
       ...(assignmentRole && { assignmentRole }),
       ...(l2 && { expects_partner_decision: true }),
     };
@@ -372,7 +372,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
       if (!abortAfterYield) {
         if (scenario.closeQueuedTurn) await closeQueuedWork(scenario.closeRace, {
           close: (signal) => speakAndYield(queue.shift()!, null, undefined, signal),
-          pause: () => pauseAtOtterLookup(client, repos.otter, "closeInvoke"),
+          pause: () => pauseAtOtterLookup(client, repos.otter, "createYieldEntry"),
           abortHost: () => invoker.abort(id, invokeId),
           abortHttp: async () => {
             await seedOtherInvoke(repos, sendEntry, invokeId);
@@ -495,8 +495,11 @@ it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被�
   expect(result.oldWorkPending).toBe(true);
   expect(result.startsBeforeRelease).toEqual(["a", "c"]);
   expect(result.starts).toEqual(["a", "c"]);
-  expect(result.sourceTargets).toEqual([["c"]]);
-  expect(result.sourceInvoke).toMatchObject({ status: "completed", talkingStonePassedTo: ["c"] });
+  // 收尾已并入普通交回：同一 invoke 先派工给 c，再交回搭档
+  expect(result.sourceTargets).toEqual([["c"], ["user"]]);
+  expect(result.sourceInvoke).toMatchObject({ status: "completed" });
+  // 收尾也落一棒：终态只保留最后一个目标，旧首棒不被重复唤醒
+  expect(result.sourceInvoke?.talkingStonePassedTo).toHaveLength(1);
   expect(result.speaks).toContain("已接纳的旧任务");
   expect(result.sourceEnds).toHaveLength(2);
 });
@@ -510,9 +513,12 @@ it.each([
 ] as const)("复用同一 invoke 的 $closeRace 只记录一个续轮终态", async ({ closeRace, status, httpStatuses = [] }) => {
   const result = await runDrainScenario({ closeQueuedTurn: true, closeRace });
   expect(result.starts).toEqual(["a", "c"]);
-  expect(result.sourceTargets).toEqual([["c"]]);
+  // 首棒必是 c；收尾那一棒只有在成功提交后才有（中止/失败场景不落）
+  expect(result.sourceTargets[0]).toEqual(["c"]);
+  expect(result.sourceTargets.length === 1 || result.sourceTargets[1]?.[0] === "user").toBe(true);
   expect(result.httpStatuses).toEqual(httpStatuses);
-  expect(result.sourceInvoke).toMatchObject({ status, talkingStonePassedTo: ["c"] });
+  expect(result.sourceInvoke).toMatchObject({ status });
+  expect(result.sourceInvoke?.talkingStonePassedTo).toHaveLength(1);
   expect(result.sourceEnds).toHaveLength(2);
   const terminal = result.sourceEnds[0]!;
   expect(terminal.metadata?.invokeStatus ?? "completed").toBe(status);
@@ -560,7 +566,6 @@ it("真实 L2 先交棒、停止迟到：只留一次目标、事项和已完成
   const result = await runDrainScenario({ routedRace: "l2-after-commit" });
   expect(result.starts).toEqual(["a"]);
   expect(result.sourceTargets).toEqual([["user"]]);
-  expect(result.sourceYields[0]?.metadata).toMatchObject({ userActionRequired: true });
   expect(result.matters).toHaveLength(1);
   expect(result.matters[0]).toMatchObject({ state: "WAITING_PARTNER" });
   expect(result.sourceInvoke?.status).toBe("completed");

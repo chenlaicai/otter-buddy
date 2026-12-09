@@ -45,7 +45,7 @@ import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
-import { checkSpeakGate, checkYieldGate, decisionCardPresent, hasDecisionRequestWide, hasPrReference } from "@usecases/conversation/pr-card-gate";
+import { checkSpeakGate, checkYieldGate, hasDecisionRequestWide, hasPrReference } from "@usecases/conversation/pr-card-gate";
 
 
  
@@ -250,10 +250,13 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
 /** （改造）：yield 成功后记账派工——行动权首次/再次交给目标獭。
  *  markDispatched 只刷 created 状态行：首次派工时间戳不被后续多轮交棒刷新。 */
 export function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
-  const { to, outcome, assignmentRole, expects_partner_decision: decision, reason } = params;
+  const { to, assignmentRole, expects_partner_decision: decision, reason } = params;
   if (!Array.isArray(to) || to.some(name => typeof name !== "string" || !name.trim())) {
     // to 缺失/畸形同属截断症状面（首键不是 to 时整个 to 丢失），同样附引导+实收回显
     return errorResponse(`[错误] to 必须是参与者名称数组。${buildYieldTransmissionLossHint(Object.keys(params))}`);
+  }
+  if (params.outcome !== undefined) {
+    return errorResponse("[错误] yield 只指定收件人：outcome 参数已移除，交回搭档用 {to: ['user']}；要搭档动手时用 expects_partner_decision 打 L2 标。");
   }
   if (assignmentRole !== undefined && assignmentRole !== "reviewer") {
     return errorResponse("[错误] assignmentRole 目前仅支持 reviewer（独立检视派工）。");
@@ -263,7 +266,7 @@ export function validateYieldParams(params: Record<string, unknown>, restricted:
     return error ? errorResponse(error) : null;
   }
   const routeError = validateFullYieldRoute({
-    to, outcome, assignmentRole, decision, reason, receivedKeys: Object.keys(params),
+    to, assignmentRole, decision, reason, receivedKeys: Object.keys(params),
   });
   return routeError ? errorResponse(routeError) : null;
 }
@@ -281,27 +284,20 @@ function buildYieldTransmissionLossHint(receivedKeys: string[]): string {
   const keys = receivedKeys.length ? receivedKeys.join("/") : "（空）";
   return `（本次实收参数键：${keys}——若你还传了其他参数，说明参数在传输中丢失：已知间歇故障，原样重试大概率仍丢失，请完整重写整个 yield 调用；连续 2 次仍失败请立即 restart_otter 熔断重启，不要继续空转重试）`;
 }
-// eslint-disable-next-line complexity -- 三路互斥且兼容现有明确 L2 触发
-export function validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason, receivedKeys }: {
-  to: string[]; outcome: unknown; assignmentRole: unknown; decision: unknown; reason: unknown;
+export function validateFullYieldRoute({ to, assignmentRole, decision, reason, receivedKeys }: {
+  to: string[]; assignmentRole: unknown; decision: unknown; reason: unknown;
   /** 报错点实收参数键（回显对账用）——调用方传 Object.keys(params) */
   receivedKeys: string[];
 }): string | null {
   const hint = buildYieldTransmissionLossHint(receivedKeys);
   if (decision !== undefined && typeof decision !== "boolean") return "[错误] expects_partner_decision 必须是布尔值。";
   if (reason !== undefined && typeof reason !== "string") return "[错误] reason 必须是字符串。";
-  if (outcome === "close") {
-    return to.length === 1 && to[0] === "user" && assignmentRole === undefined && decision === undefined ? null
-      : `[错误] 收尾也要写明对象：close 用 {to: ['user'], outcome: 'close'}，不能携带派工或拍板参数。${hint}`;
+  if (assignmentRole !== undefined && !to.some(id => id !== "user")) {
+    return `[错误] assignmentRole 只用于獭间派工，交回搭档时不带派工角色。${hint}`;
   }
-  if (to.includes("user")) {
-    if (outcome !== "request_user" && !(outcome === undefined && decision === true)) {
-      return `[错误] 真需搭档行动才请求接棒：outcome: 'request_user' 或 expects_partner_decision: true；只告知且本轮确已可收尾则用 to: ['user'], outcome: 'close'。${hint}`;
-    }
-    return typeof reason === "string" && reason.trim() ? null : `[错误] 请求搭档行动须填非空 reason，并在 speak 正文说明具体动作。${hint}`;
-  }
-  return to.length && outcome === undefined && decision !== true ? null
-    : `[错误] 獭间交棒须给实际收件人，不填 outcome；request_user 和 L2 拍板必须有 user 目标。${hint}`;
+  if (to.includes("user")) return null; // 交回搭档：reason 仅建议，不再强制
+  return to.length && decision !== true ? null
+    : `[错误] 獭间交棒须给实际收件人；L2 拍板必须有 user 目标。${hint}`;
 }
 
 /** 检视者完成交棒即自动计一轮；角色来自当前 invoke，工作来自链级 trace。 */
@@ -323,6 +319,7 @@ async function recordCompletedReviewRoundOnYield(
 
 async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string[]): Promise<void> {
   for (const id of resolvedIds) {
+    if (id === "user") continue; // 派工台账只记獭；交回搭档不是派工
     await ctx.client.dispatch.markDispatched({
       otterId: id,
       conversationId: ctx.conversationId,
@@ -461,38 +458,22 @@ async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string
   return null;
 }
 
-/** 同回合累计而非只看末条：close 不能消解本轮新呈递，獭间检视回传仍不走拍板闸。 */
-function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>): string | null {
-  const closing = params.outcome === "close";
-  if (!closing && !(params.to as string[]).includes("user")) return null;
+/** 同回合累计而非只看末条，獭间检视回传仍不走拍板闸。
+ *  PR + 请求拍板必须带 L2 标（受限/夜审档没有该参数，跳过）——恢复单一 to 参数后，
+ *  「等你拍板」的可见性只由 matter 承载，不强制 L2 会让呈递退化成列表绿点。 */
+function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean): string | null {
+  if (!(params.to as string[]).includes("user")) return null;
   const speaks = ctx.speakBodiesThisTurn ?? [];
   const reason = params.reason as string | undefined;
   const error = checkYieldGate(speaks, reason, cardFenceValues);
-  if (error || !closing) return error;
-  // 命中呈递措辞但没有授权卡已被主闸拒绝；有卡的呈递也不能被 close 隐去。
-  if (decisionCardPresent(speaks, cardFenceValues)) {
-    return "[错误] 这轮已发出拍板请求或授权卡，不能仅收尾；请用 outcome: 'request_user' 明确搭档需做什么。";
+  if (error) return error;
+  if (legacyUserReturn) return null;
+  const texts = [...speaks, typeof reason === "string" ? reason : ""].join("\n");
+  if (!hasPrReference(texts) || !hasDecisionRequestWide(texts)) return null;
+  if (params.expects_partner_decision !== true) {
+    return "[错误] 呈 PR 请搭档拍板必须打 L2 标：加 expects_partner_decision: true（系统自动登记待办，让「等你拍板」在列表可见），并确保决策卡与残留披露齐全。";
   }
   return null;
-}
-
-async function closeYieldTurn(ctx: ToolContext, reviewedSpeakId: string | undefined, signal?: AbortSignal, graceNote?: string): Promise<ToolResponse> {
-  if (signal?.aborted) return errorResponse("[错误] 本轮已中断，未收尾。");
-  if (ctx.lastSpeakMessageId !== reviewedSpeakId) return errorResponse("[错误] 复核期间发言已更新，请只调用 yield 重试收尾。");
-  let end;
-  const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, otterId, conversationId, emitEvent, isHostAborted } = ctx;
-  if (!invokeId || !speakEntryId) return errorResponse("[错误] 本轮尚未落账 speak，无法收尾。");
-  try {
-    end = await ctx.client.conversation.entry.closeInvoke({ conversationId, invokeId, otterId, speakEntryId, closedWith: ["user"] }, signal, isHostAborted);
-  } catch (err) {
-    return errorResponse(`[错误] 无法收尾：${err instanceof Error ? err.message : String(err)}`);
-  }
-  if (ctx.currentInvokeId === invokeId && ctx.lastSpeakMessageId === speakEntryId) ctx.lastSpeakMessageId = undefined;
-  emitEvent?.({ event: "invoke.end", data: {
-    invokeId, otterId, status: "completed", endedAt: end.createdAt, invokeEndEntryId: end.id,
-    endBody: end.body, otterName: end.senderName, otterType: "big", otterColor: null,
-  } });
-  return { ...textResponse(`[系统控制信号] 本轮已收尾，交回搭档（未标记需要动作）。${graceNote ? ` ${graceNote}` : ""}`), terminate: true };
 }
 
 /** yield 成功路径的后置动作（检视轮次记账/派工台账/L2 matter 登记/重置发言标记）——
@@ -561,20 +542,16 @@ const FULL_YIELD_PARAMETERS = {
     to: {
       type: "array",
       items: { type: "string" },
-      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象，close 固定 ['user']。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
-    },
-    outcome: {
-      type: "string", enum: ["close", "request_user"],
-      description: "close = 全权大獭在完成本轮可执行步骤后收尾：to 固定 ['user']，交回搭档但不标记需要动作（reason 可省）；request_user = 真等搭档具体答复或批准，to 必须含 user，reason 非空。纯獭间交棒不填 outcome。",
+      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
     },
     reason: {
       type: "string",
-      description: "给 user 接棒时必填：还缺什么、请搭档具体做什么。也要在 speak 正文说清，reason 不会作为用户气泡展示。",
+      description: "给 user 接棒时建议填写：交给搭档的是什么。也要在 speak 正文说清，reason 不会作为用户气泡展示。",
     },
     assignmentRole: {
       type: "string", enum: ["reviewer"],
       description: "本次派工角色；派给独立检视者时传 reviewer。角色随本次 yield 传递，完成交回后系统自动累计检视轮次，无需额外上报。",
-},
+    },
     expects_partner_decision: {
       type: "boolean",
       description: "（仅 to 包含 'user' 时有意义）true = 本交棒是 L2 显式拍板项（必须等搭档显式动作，不是默认通过模式）——系统自动登记 matter 到本对话待办板（state=WAITING_PARTNER，owner=你），板上钉住不被消息流顶走。R8 默认通过模式（『我推荐 X，今天内无异议就开工』）与待办互斥：携带默认通过语义的 yield 不打标、不登记。",
@@ -587,8 +564,7 @@ const ROUTED_YIELD_PARAMETERS = {
   ...FULL_YIELD_PARAMETERS,
   properties: {
     ...FULL_YIELD_PARAMETERS.properties,
-    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。子任务交回召唤者，检视按流程回传。" },
-    outcome: { type: "string", enum: ["request_user"], description: "真需搭档答复或批准才用 request_user，to 含 user，reason 非空；獭间交棒不填 outcome。" },
+    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。子任务交回召唤者，检视按流程回传；真需搭档答复或审批时用 expects_partner_decision 打 L2 标。" },
   },
 };
 
@@ -604,8 +580,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
     description: legacyUserReturn
       ? "交棒工具——先 speak 再单独 yield；本受限档只能交回 to: ['user']。"
       : routedOnly
-        ? "交棒工具——先 speak 再单独 yield。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时用 outcome: request_user，to 含 user，reason 非空，正文说清具体动作；L2 保持原审批流程。獭间交棒只填实际收件人。"
-        : "回合终结工具——先 speak 再单独 yield。进展不是终点：授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒或提前 close。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。普通答疑或已交付、仅告知的回合，非本轮检视者的大獭用 {to: ['user'], outcome: 'close'}——交回搭档，但不标记需要动作。真需搭档答复/审批时用 {to: ['user'], outcome: 'request_user', reason: '具体动作'}，speak 首句明确要做什么；L2 仍按原审批流程与 expects_partner_decision 打标。呈 PR 拍板时当前 head 必须有独立检视通过回执，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
+        ? "交棒工具——先 speak 再单独 yield，只做一件事：结束本轮，并指定交给谁。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true 打 L2 标（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人。"
+        : "回合终结工具——先 speak 再单独 yield。yield 只做一件事：结束本轮，并指定交给谁。交给搭档用 to: ['user']；派工/回传交具体獭。授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒；确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。呈 PR 拍板时当前 head 必须有独立检视通过回执，且必须打 L2 标，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -617,7 +593,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       if (paramsError) return paramsError;
       const recipients = params.to as string[];
       const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, conversationId, otterId, emitEvent, onYieldCommitted, isHostAborted } = ctx;
-      const prCardGateError = runYieldPrCardGate(ctx, params);
+      const prCardGateError = runYieldPrCardGate(ctx, params, legacyUserReturn);
       if (prCardGateError) return errorResponse(prCardGateError);
       const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
       if (reviewClosureError) return errorResponse(reviewClosureError);
@@ -625,7 +601,6 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
       const prRemind = await runYieldPrRemindGate(ctx, logger);
       if (prRemind.reject) return errorResponse(prRemind.reject);
-      if (params.outcome === "close") return closeYieldTurn(ctx, speakEntryId, signal, prRemind.graceNote);
 
       const active = await ctx.client.conversation.participant.getActive(conversationId);
       const { resolvedIds, error } = validateAndResolve(recipients, active);
@@ -638,7 +613,6 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       try {
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
           conversationId, invokeId, otterId, speakEntryId, yieldTargets: resolvedIds,
-          userActionRequired: !legacyUserReturn && resolvedIds.includes("user"),
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
         }, signal, isHostAborted);
       } catch (err) {
