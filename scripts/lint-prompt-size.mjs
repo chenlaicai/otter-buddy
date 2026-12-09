@@ -125,7 +125,7 @@ for (const prompt of CORE_PROMPTS) {
   const bytes = Buffer.byteLength(content, "utf8");
   if (bytes > prompt.budgetBytes) {
     violations += 1;
-    console.error(`✗ ${prompt.path}: ${bytes}B 超 ratchet ${prompt.budgetBytes}B——核心常驻 prompt 只准降，不准随改动顺带增长`);
+    console.error(`✗ ${prompt.path}: ${bytes}B 超 ratchet ${prompt.budgetBytes}B——核心常驻 prompt 只准降。新增内容先过牵引力三问：①每轮都需要吗？②删掉会真实改变行为吗？③是行为指令还是元信息/决策史？——元信息与决策史归特性文档和 git 历史，场景型 know-how 归工具描述或对应 skill；确需增长加 X 减 X 等量出清，预算上调必须单独评审`);
   }
   if (prompt.requiresSignalParam && !(content.includes("speak") && content.includes("`signal` 结构化参数"))) {
     violations += 1;
