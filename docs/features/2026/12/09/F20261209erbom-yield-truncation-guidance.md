@@ -83,16 +83,16 @@ intent:
 ### 失败用例证据（bugfix）
 
 - 修复前：`npx vitest run tests/interface-adapters/yield-route-validation.test.ts tests/usecases/conversation/agent-turn-orchestrator/retry-policy.test.ts` → 10 failed / 41 passed（validateFullYieldRoute 未导出、buildNoYieldFailBody 不存在、三处文案无引导）。
-- 修复后：同命令 → 54 passed（delta 2 后 59）。
+- 修复后：同命令（route + retry 两文件）→ 54 passed（delta 2 后 55）；三目标文件口径见下节「回归」（59）。
 - 现场复现不可行说明：截断发生在 kimi 服务端/模型侧，无法在测试环境复现真实截断流；固化的失败证据 = 对「截断症状参数形」（仅 to 到达 / reason 缺失 / close 带非 user 目标）的新断言修复前全红、修复后全绿。
 
 ### 回归
 
-- `npx vitest run tests/interface-adapters/ tests/usecases/`（270 文件 / 3391 用例）：3389 passed / 1 skipped / 1 failed——唯一失败 `tests/interface-adapters/github/issue-binding.test.ts > OPEN 放行` 为并行负载下 5s 超时；**pre-existing 基线证据**：main 仓单跑该文件 7/7 绿 + 本 worktree 单跑 7/7 绿 + 失败仅出现在 270 文件并行全量跑（三点共同支持负载型抖动，与本次改动路径无耦合）。
+- `npx vitest run tests/interface-adapters/ tests/usecases/`：rebase 前时点跑 270 文件 / 3391 用例 → 3389 passed / 1 skipped / 1 failed，唯一失败 `tests/interface-adapters/github/issue-binding.test.ts > OPEN 放行` 为并行负载下 5s 超时；**pre-existing 基线证据**：main 仓单跑该文件 7/7 绿 + 本 worktree 单跑 7/7 绿 + 失败仅出现在并行全量跑（三点共同支持负载型抖动，与本次改动路径无耦合）。当前 head 同命令复跑：**275 文件 / 3486 用例 / 0 failed**——反向佐证上述抖动结论。
 - `npx tsc --noEmit`：通过；`npm run lint:intent`：100%。
 - `tests/interface-adapters/agent-runtime/tools/yield-close.test.ts`（既有 yield 行为锁）13/13 通过。
 - delta 1 复跑（rebase 后 + 建议 1/4 落地）：目标 16 文件 187 用例全绿；check-pr-anchor-discipline 本地复跑绿。
-- delta 2 复跑（实收回显 + 累计口径测试落地）：目标三文件 59 用例全绿（yield-route-validation 10 + retry-policy 45 + toolcall-count-fallback 4）；tsc 通过。新增用例：空参数对象回显「（空）」1 例 + orchestrator 累计口径 2 例；另在既有两例补实收键断言（to→「实收参数键：to」、受限档 to=[]→「实收参数键：to」）。
+- delta 2 复跑（实收回显 + 累计口径测试落地）：目标三文件 59 用例全绿（yield-route-validation 10 + retry-policy 45 + toolcall-count-fallback 4）；tsc 通过。新增用例：空参数对象回显「（空）」1 例 + orchestrator 累计口径 2 例；另在既有两例补实收键断言（to 非数组/缺失例 →「实收参数键：outcome」；受限档 to=[] 例 →「实收参数键：to」）；第一例（to=["user"]+outcome 缺失 →「实收参数键：to」）的断言在 delta 1 已落地。
 
 ### 验收标准
 
