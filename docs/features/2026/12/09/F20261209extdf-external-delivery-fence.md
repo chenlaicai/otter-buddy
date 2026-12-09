@@ -339,7 +339,9 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 | 25 | 同一路径语义区分 | 同一目录下靠 `doc_type` 分两套字段要求 | glob 无法表达 → 标「无法判定」转异体审，不静默取并集/交集 | PASS（单测「scope-ambiguous fail-closed」） |
 | 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS（单测「零候选 vacuous pass」） |
 
-> 能力测试三场景（样本 1/2/14 的行为证据）未跑通：测试端点配额耗尽（`curl …/anthropic/v1/messages` 返回 `429 quota exhausted`；既有 golden 场景 `matter-vague-no-migrate` 同因 0/3 超时——非本特性改动引入）。待配额恢复后复跑 `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`。
+> 能力测试三场景（样本 1/2/14 的行为证据）**未取得有效结果**：
+> - 正式端点：test-default 仍 `429 quota exhausted`（16:26 / 16:55 复验；既有 golden 场景 `matter-vague-no-migrate` 同因 0/3 超时——非本特性改动引入）。待配额恢复后复跑 `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`。
+> - 替代端点尝试（apig `deepseek-v4-pro`）**判无效：不作为证据、不记 PASS 也不记 FAIL**。日志：`Model "deepseek-v4-pro" not found in openai models dict, using template from "chat-latest" but with empty compat/thinkingLevelMap`（harness 模型注册表不认识 apig 模型）；同轮獭首条发言报告「执行机池是空的——bash/read/write/edit 这些碰文件的工具现在都强制要 machine 参数……」（首跑三采样 0 交付、`files=[]`）。两处都是**能力测试环境准备缺口**——要跑替代端点需先让 harness 注册模型与执行机，属另一件事，不进入本特性的行为判定。
 
 ### 静态检查（落地后）
 
@@ -560,4 +562,4 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **D11 回读（本提交后，我跑的）**：`grep -n "写入特性文档\|写在特性文档\|更新特性文档"` 对改动范围表内六个 skill/模板文件 → **零命中**（rc=1）；`.pi/skills/` 全目录仍有一处 `.pi/skills/core-workflow/SKILL.md:36`「优先将结构化内容写入特性文档」——按改动范围表脚注「core-workflow/companion 指向 worktree-isolation 内联段，改一处自动生效」未改（内联段已条件化），非本轮遗漏。
 
-**能力测试（D8）状态不变**：端点仍 `429 quota exhausted`，三场景未跑通；残留运行进程已清理，不用替代端点冒充 test-default。待配额恢复按 PR Verification 命令复跑并回填本节与样本表。
+**能力测试（D8）状态不变**：正式端点仍 `429 quota exhausted`，三场景未取得有效结果；替代端点尝试已按大獭裁决判无效（环境缺口见「验证 → 回放样本」注），不作为证据。残留运行进程已清理，test-local 已恢复。待配额恢复按 PR Verification 命令复跑并回填本节与样本表。
