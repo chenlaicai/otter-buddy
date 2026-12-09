@@ -56,6 +56,12 @@ export interface BootOptions {
    * 写入「今天」的 health_index 行（已由离线测试实证），污染按日缺采样断言。
    */
   startRhiWorker?: boolean;
+  /**
+   * 注入内联本机执行机（devices/online_sessions 行 + Registry 注册）。
+   * 默认关闭：共享 bootCapabilityApp 的其余用例必须保留「机器池为空」的真实
+   * fail-closed 状态；需要獭真调文件工具的用例显式 opt-in。
+   */
+  localExecutionMachine?: boolean;
 }
 
 function repoRoot(): string {
@@ -257,8 +263,8 @@ export async function bootCapabilityApp(options: BootOptions = {}): Promise<Capa
       startScheduler: false,
       startRhiWorker: options.startRhiWorker ?? true,
     });
-    /** 有 LLM 的能力测试会驱动真獭干活：必须先有可见且可解析的执行机。 */
-    if (llm.available) seedLocalExecutionMachine(built);
+    /** 显式 opt-in：需要驱动真獭调文件工具的用例才注入；其余用例保留空池 fail-closed 真实状态。 */
+    if (llm.available && options.localExecutionMachine) seedLocalExecutionMachine(built);
     // Why: the real entrypoint runs deferred workers after listen; capability must use the same delivery path.
     await built.postListenInit();
     if (!options.recordingGatewayUrl) {

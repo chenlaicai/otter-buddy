@@ -135,7 +135,7 @@ describe("F20261209extdf：交付产物按目标仓规则走（真系统 + 真 L
   let ctx: CapabilityContext;
 
   beforeAll(async () => {
-    ctx = await bootCapabilityApp();
+    ctx = await bootCapabilityApp({ localExecutionMachine: true });
   });
 
   afterAll(() => {

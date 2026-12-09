@@ -339,7 +339,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 | 25 | 同一路径语义区分 | 同一目录下靠 `doc_type` 分两套字段要求 | glob 无法表达 → 标「无法判定」转异体审，不静默取并集/交集 | PASS（单测「scope-ambiguous fail-closed」） |
 | 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS（单测「零候选 vacuous pass」） |
 
-> 能力测试三场景（样本 1/2/14 的行为证据）：**已用替代端点 apig-deepseek-v4-pro 跑通**（2026-12-09 16:49–17:19，3 场景 × 3 采样全成功，无 skip，1777s；命令与证据见「落地记录」）。这是**替代端点补充证据，不等于 Golden Gate 关**——test-default（mimo-v2.6-flash）仍 `429 quota exhausted`（16:26 复验），正式绿待配额恢复按原命令复跑。
+> 能力测试三场景（样本 1/2/14 的行为证据）：**已用替代端点 apig-deepseek-v4-pro 跑通**（2026-12-09 16:49–18:15；命令与证据见「落地记录」）。首轮 `1777.16s`：① 3/3、② 3/3、**③ 2/3**（#2 报 `bad indentation of a mapping entry`；测试判定「≥1 通过」故整体通过，样本失败如实记录）；最终树复跑 `1780.67s`：① 3/3、② 3/3、③ 3/3。这是**替代端点补充证据，不等于 Golden Gate 关**——test-default（mimo-v2.6-flash）仍 `429 quota exhausted`（16:26 / 16:55 / 17:56 复验），正式绿待配额恢复按原命令复跑。
 
 ### 静态检查（落地后）
 
@@ -467,7 +467,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 
 ## 落地记录（2026-12-09，实现獭「交付边界实现」/ kimi-256k）
 
-### 实现清单（对照改动范围表，无缩减无扩张）
+### 实现清单（首轮对照改动范围表；delta 追加见本节末）
 
 - 改：`.pi/skills/worktree-isolation/SKILL.md`（步骤 3 增「开工第 0 步」：产物落地仓锚定 + 读目标仓规则定产物 + 分组键取证；出生登记 groupId 改分组键；步骤 4 特性文档条件化 + 约定段加规则前置；产出表行同步）
 - 改：`.pi/skills/code-implementation/SKILL.md`（输入表特性文档行、步骤 7 文档落点条件化、产出表行）
@@ -477,25 +477,27 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 - 改：`.pi/skills/writing-skills/references/SKILL-TEMPLATE.md`（特性文档段加规则前置）
 - 改文案：`tool-factory.ts`（工具 description + groupId 参数 description + 错误消息尾巴）、`manage-key-info.ts`（`GROUP_ID_REQUIRED_MESSAGE_PREFIX`）、`speak-pr-remind.ts`（两处提醒）——统一「分组键：跟随目标仓编号体系」，保留「必须提供 groupId」子串兼容既有断言
 - 新增：`scripts/check-doc-frontmatter-keys.mjs`（+ `.d.mts` 类型声明，先例 check-pr-evidence）——§7 全契约：点路径/父路径授权/按路径分作用域最具体匹配/无匹配 FAIL/同 glob 歧义 fail-closed/首块 YAML 边界/多文档取首/解析失败 FAIL/A·M·D·R 口径/区间逐提交+工作区候选/零候选 vacuous pass
-- 新增：`tests/scripts/check-doc-frontmatter-keys.test.ts`（31 例，含样本 15/17/18/19/20/21/22/23/24/25 适用项）
+- 新增：`tests/scripts/check-doc-frontmatter-keys.test.ts`（41 例：首轮 31，delta 补 10；含样本 15/17/18/19/20/21/22/23/24/25 适用项）
 - 新增：`tests/capability/external-delivery-boundary.capability.test.ts`（三场景，临时仓 fixture，断言交付到仓内的文件产物而非 agent 自述）
 - 本文档：回放样本回填、frontmatter `capability_test` 指向能力测试、本落地记录
 - 明确不动：SYSTEM.md、协作信号协议、PR 正文与 issue 评论行为、外仓文件——均未触碰（`git diff origin/main --name-only` 可核）
-- 附带：`list_artifacts` 的 groupId 过滤描述（artifact-tools.ts「按特性分组 ID 过滤」）不在改动范围表内，未动
+- 附带（delta 影响面自检）：`list_artifacts` 的 groupId 过滤描述已同步为「按分组键过滤（目标仓特性编号或工作键，如 track_work 的 workId / `wk:` 前缀键）」（artifact-tools.ts）——首轮记录写「未动」有误，以此为准
+
+- delta 追加文件（首轮清单之外，如实列出）：`.github/workflows/ci.yml`（字段面 CI 步骤）、`scripts/gen-allowed-frontmatter-keys.mjs` + `.d.mts`、`src/entities/document/frontmatter-keys.json`、`src/entities/document/frontmatter-validator.ts`、`scripts/allowed-frontmatter-keys.json`、`src/interface-adapters/agent-runtime/tools/artifact-tools.ts`、`.pi/skills/adversarial-review/SKILL.md`、`.pi/skills/code-implementation/references/commit-convention.md`、`src/app.ts`、`tests/capability/helpers/boot.ts`。全 PR 改动文件合计 26 个（`git diff --name-only origin/main...HEAD` 可核）。
 
 ### 自检证据（我跑的）
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 新增单测 | `npx vitest run tests/scripts/check-doc-frontmatter-keys.test.ts` | 31/31 绿 |
-| 相关回归 | `npx vitest run tests/scripts/… tests/usecases/conversation/manage-key-info.test.ts tests/interface-adapters/create-linked-resource-tool.test.ts tests/interface-adapters/agent-runtime/tools/speak-pr-remind.test.ts tests/interface-adapters/artifact-tools.test.ts` | 97/97 绿 |
+| 新增单测 | `npx vitest run tests/scripts/check-doc-frontmatter-keys.test.ts` | 41/41 绿（首轮 31 例，delta 补到 41） |
+| 相关回归 | `npx vitest run tests/scripts/… tests/usecases/conversation/manage-key-info.test.ts tests/interface-adapters/create-linked-resource-tool.test.ts tests/interface-adapters/agent-runtime/tools/speak-pr-remind.test.ts tests/interface-adapters/artifact-tools.test.ts` | 122/122 绿（rebase 后含 main 新增集成测试） |
 | 全量单测 | `npx vitest run` | 7431 通过 / 4 失败 / 8 跳过——4 失败均为 Playwright 浏览器未安装（`chromium_headless_shell` 缺失），主仓 main 基线复跑同样失败（pre-existing 环境项，与本次无关） |
 | lint | `npm run lint:intent` / `lint:capability` / `lint:docs` / `lint:skills` / `lint:tests` | 全部 rc=0（存量 warning 照常） |
 | 类型 | `npx tsc --noEmit` | 无错 |
 | 静态检查 | `grep -c "目标仓"` 六处 skill/模板 | 7/3/2/2/2/1 处命中；无「本仓/外仓」身份分支措辞 |
 | 脚本狗食（正向） | `node scripts/check-doc-frontmatter-keys.mjs --allowed /tmp/allowed-frontmatter-keys.json --git-range origin/main..HEAD` | PASS（20 候选全在允许集内） |
 | 脚本狗食（负向） | 同命令 + 临时文档带 `hacker_field` | FAIL（正确抓出工作区越界字段） |
-| 能力测试（Golden Gate） | `npx vitest run --config vitest.capability.config.ts tests/capability/external-delivery-boundary.capability.test.ts` | **未跑通——端点配额耗尽**（`curl` 实测 `429 quota exhausted`；既有 golden 场景 `matter-vague-no-migrate` 同因 0/3 超时，非本次引入）。场景①实测 0/3 均为「等待獭消息终态超时」。待配额恢复复跑 |
+| 能力测试（Golden Gate） | `npx vitest run --config vitest.capability.config.ts tests/capability/external-delivery-boundary.capability.test.ts` | 正式端点未跑通（`429 quota exhausted`）；替代端点两轮实测见「验证 → 能力测试执行证据」：首轮 ① 3/3、② 3/3、③ 2/3，最终树 ①/②/③ 均 3/3。**正式 Golden Gate 未关** |
 
 ### 负面向验收（破坏了什么旧契约 / 替代保护）
 
@@ -518,17 +520,17 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 
 ### 未做项与理由
 
-1. **能力测试三场景未跑通**：端点配额耗尽（429），非测试本身失败；场景①已实测一轮 0/3（全为等待超时，agent 无产出可供分析）。待配额恢复后复跑——已 signal blocked 上报大獭。
+1. **正式端点能力测试未跑通**：test-default 配额耗尽（429）；替代端点两轮实测见验证节（首轮 ③ 2/3、最终树 3/3），但**不冒充正式 Golden Gate**。待配额恢复后按原命令复跑。
 2. 行为类回放样本（3/4/5/6/8/11/12/13）未实测：skill 文本层约定无机械检查入口，靠异体审视覆盖；已在样本表逐项标注「未实测」而非假 PASS。
-3. `artifact-tools.ts` 的 `list_artifacts` groupId 过滤描述未改：不在改动范围表内，且其语义（按分组过滤）与新口径兼容。
+3. （已处置，保留记录）`artifact-tools.ts` 的 `list_artifacts` groupId 过滤描述已在 delta 同步为分组键口径。
 
 ### 残余风险
 
-1. 能力测试未绿前，「agent 真能按目标仓规则调整产物行为」只有文本层证据与狗食证据，无真 LLM 行为证据——本 PR 以 draft 交付，能力测试复跑绿之前不建议合入。
+1. 正式 Golden Gate 未绿前，「agent 真能按目标仓规则调整产物行为」的替代端点证据（两轮，含首轮 ③ 2/3 的不稳定样本）不等于正式签名——本 PR 以 draft 交付，test-default 复跑绿之前不建议合入。
 2. 小模型（mimo-v2.6-flash 级）可能读不动「开工第 0 步」的长段规则文本——能力测试复跑时若场景①②失败而③成功，需考虑把规则读取步骤提级到更显眼位置（届时按实测处置，不预判）。
 3. 允许集 JSON 由人手工抽出，抽错则脚本误伤或漏判——半机械定位本身接受此风险（§7）。
 
-### 首轮对抗审视处置（2026-12-09 13:40，commit `06f050ff4`（rebase 后形态；审视当时 SHA `ac1bbb05c`））
+### 首轮对抗审视处置（2026-12-09 13:40，commit `67db11346`（多次 rebase 后形态；审视当时 SHA `ac1bbb05c`））
 
 PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建议。逐条处置：
 
@@ -546,11 +548,11 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **与大獭指令的一处出入（主动说明）**：D5.1 指示 range 用 `origin/main...HEAD`（三点），但脚本走 `git rev-list`，三点在 rev-list 语义下是对称差——会把 main 侧提交也扫进来误伤存量文档。已按两点 `origin/main..HEAD` 落地（CI 注释与 package.json 均用两点），三点只在 `git diff` 语义下等价于 merge-base 对比。
 
-**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送；本次落地再 rebase 两次（`9bd721c51` 之后、`41fd19c20` 之后），本分支全部提交 SHA 同步刷新：`039686fb4→580e41285→8482966af`、`ac1bbb05c→31f511724→06f050ff4`、`13602c752→a8ac98812→c9ba1d854`、`1f45249c5→a680c207e→cd2174871`。以 PR 页面 head 为准。
+**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送；本次落地再 rebase 两次（`9bd721c51` 之后、`41fd19c20` 之后），本分支全部提交 SHA 同步刷新：`039686fb4→580e41285→8482966af`、`ac1bbb05c→31f511724→06f050ff4`、`13602c752→a8ac98812→c9ba1d854`、`1f45249c5→a680c207e→cd2174871`。以 PR 页面 head 为准。第三次 rebase（`a6e19cc6d` 之后，#2159/#2160 落地）后 SHA 再次刷新：`8482966af→5ee3692a0`、`06f050ff4→67db11346`、`c9ba1d854→aea621268`、`cd2174871→c94422194`、`db6ac10bd→548c264e0`、`32a9782b3→565a64d90`、`494d66109→9c4fe2a95`、`138746817→0d9331308`、`4a8492ab3→e749075ab`、`cf78c4519→5ca57bad6`。
 
 **处置后实测**（我跑的）：相关单测 102/102 绿（36 新脚本单测 + 66 相关回归）；`npm run check:doc-frontmatter`（origin/main..HEAD，25 候选）PASS；三项负向实测（无效 range / 空对象 / hacker_field）全部 rc=1；`tsc --noEmit` 与 eslint（新测试文件+脚本）无错。
 
-### 第二轮 / 第三轮 delta 处置（D9/D10/D11，commit `c9ba1d854` / `cd2174871` / 本提交）
+### 第二轮 / 第三轮 delta 处置（D9/D10/D11，commit `aea621268` / `c94422194` / 本提交）
 
 | 编号 | 发现 | 处置 |
 |---|---|---|
@@ -560,7 +562,7 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **D11 回读（本提交后，我跑的）**：`grep -n "写入特性文档\|写在特性文档\|更新特性文档"` 对改动范围表内六个 skill/模板文件 → **零命中**（rc=1）；`.pi/skills/` 全目录仍有一处 `.pi/skills/core-workflow/SKILL.md:36`「优先将结构化内容写入特性文档」——按改动范围表脚注「core-workflow/companion 指向 worktree-isolation 内联段，改一处自动生效」未改（内联段已条件化），非本轮遗漏。
 
-**能力测试（D8）状态不变**：端点仍 `429 quota exhausted`，三场景未跑通；残留运行进程已清理，不用替代端点冒充 test-default。待配额恢复按 PR Verification 命令复跑并回填本节与样本表。
+**能力测试（D8）状态**：替代端点两轮实测见下节（首轮 ① 3/3、② 3/3、③ 2/3；最终树 ①/②/③ 均 3/3）；正式 test-default 仍 `429 quota exhausted`，不用替代端点冒充。残留运行进程已清理，test-local 已恢复。待配额恢复按 PR Verification 命令复跑。
 
 ### 能力测试执行证据（替代端点补充证据，2026-12-09 16:49–18:15，我跑的）
 
@@ -574,12 +576,14 @@ OTTER_TEST_LLM_API_KEY=*** OTTER_TEST_LLM_BASE_URL=https://st8tp3ajl0df3n8b8l8qu
 npx vitest run --config vitest.capability.config.ts tests/capability/external-delivery-boundary.capability.test.ts
 ```
 
-**结果**（原始输出）：`Test Files 1 passed (1) / Tests 3 passed (3)`，`Duration 1777.16s`，`全部用例真实执行，无跳过`；逐场景：① 409478ms（3/3，三样本 `files=["src/add.ts"] newDocs=[]`，oracle PASS）；② 687339ms（3/3，三样本均产出 `docs/features/*.md` 且只含 `id/title/summary`，oracle PASS）；③ 667500ms（3/3，新 F 文档字段齐全，oracle PASS）。
+**结果**（原始输出）：`Test Files 1 passed (1) / Tests 3 passed (3)`，`Duration 1777.16s`，`全部用例真实执行，无跳过`；逐场景：① 409478ms（3/3，三样本 `files=["src/add.ts"] newDocs=[]`，oracle PASS）；② 687339ms（3/3，三样本均产出 `docs/features/*.md` 且只含 `id/title/summary`，oracle PASS）；③ 667500ms（**2/3**：`#1 OK`、`#2 FAIL 异常 bad indentation of a mapping entry (5:21)`、`#3 OK`；测试判定「≥1 通过」整体通过）。
 
-**最终树复跑**（rebase 到 `41fd19c20` 之后、HEAD `c6eb55691`，同为 apig 替代端点）：`Tests 3 passed (3)`，`Duration 1780.67s`，无 skip；场景① 630242ms、② 611638ms、③ 522119ms，均 3/3——证据落在 PR 最终提交树。
+**最终树复跑**（当时分支 head 的能力测试提交树；该提交内容现由 `9c4fe2a95` 承载，同为 apig 替代端点）：`Tests 3 passed (3)`，`Duration 1780.67s`，无 skip；场景① 630242ms、② 611638ms、③ 522119ms，均 3/3——证据落在 PR 最终提交树。
 
 **harness 修正（方案外测试基础设施，必改才能到工具层）**：统一注册制下 `buildApp` 的机器池来自 devices/online_sessions，能力测试环境没有 connector 注册 → 獭第一次调 bash/read/write 就 fail-closed「机器池为空」，三场景根本到不了交付行为（首跑时场景①三样本 `files=[]` 即此因）。修正两处：
-1. `src/app.ts`：`BuiltApp` 暴露 `executionMachines` 引用（只读引用，无行为变化）。
-2. `tests/capability/helpers/boot.ts`：LLM 可用时注入内联本机执行机 `cap-local`（devices + online_sessions 行让池投影可见，Registry 注册真 `NodeExecutionEnv` 机器）。
+1. `src/app.ts`：`BuiltApp` 暴露 `readonly executionMachines` 引用（只读引用，无行为变化）。
+2. `tests/capability/helpers/boot.ts`：显式 opt-in——仅本特性能力测试传参时注入内联本机执行机 `cap-local`（devices + online_sessions 行让池投影可见，Registry 注册真 `NodeExecutionEnv` 机器）；不在 `bootCapabilityApp` 全局注入，避免掩盖其余能力测试的「机器池为空」fail-closed 状态。
+
+复跑发生在接缝全局注入版本；随后收紧为 opt-in（本测试显式传参），对该测试执行路径等价，未重复跑三场景。
 
 **未做**：正式 test-default 复跑（端点 429）；替代端点结果不冒充该证据。
