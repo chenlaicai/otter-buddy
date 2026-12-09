@@ -49,6 +49,8 @@ export interface MatterSweepResult {
   stalled: MatterSweepStall[];
   /** 无载体 OPEN（登记载体闸的漏网/存量祖父债——要求 owner/搭档当场三选一处置，语义强于「提醒」） */
   carrierlessOpen: MatterSweepStall[];
+  /** 停滞/无载体节截断标记——命中 limit 时置真（repo 多取一条探测溢出），输出提示不静默漏件 */
+  truncated: { stalled: boolean; carrierlessOpen: boolean };
   /** 超阈 yield 条目（候选漏登记——调用方按 originMessageId 去重后决定补登记） */
   unregisteredYields: MatterSweepStalledRow[];
   scannedAt: string;
@@ -56,6 +58,9 @@ export interface MatterSweepResult {
 
 /** 24h 基准（跨日未收尾；阈值常量集中在此，便于后续调整） */
 const STALL_THRESHOLD_HOURS = 24;
+
+/** 单节清单上限（与 repo limit 默认值对齐——repo 多取一条做溢出探测） */
+const SWEEP_LIMIT = 200;
 
 export class MatterSweep {
   constructor(private readonly repo: MatterRepository) {}
@@ -70,10 +75,22 @@ export class MatterSweep {
     const stallThreshold = new Date(now.getTime() - STALL_THRESHOLD_HOURS * 3_600_000).toISOString();
     const yieldSince = new Date(now.getTime() - yieldLookbackDays * 24 * 3_600_000).toISOString();
 
-    const stalled = await this.repo.stalledOpen(nowIso, stallThreshold);
-    const carrierlessOpen = await this.repo.carrierlessOpen(nowIso, stallThreshold);
+    // repo 多取一条做溢出探测——命中 limit 截断并置标记（输出提示，不静默漏件）
+    const stalledRaw = await this.repo.stalledOpen(nowIso, stallThreshold);
+    const carrierlessRaw = await this.repo.carrierlessOpen(nowIso, stallThreshold);
     const unregisteredYields = await this.repo.unregisteredYieldsToUser(yieldSince);
 
-    return { stalled, carrierlessOpen, unregisteredYields, scannedAt: nowIso };
+    const stalledTruncated = stalledRaw.length > SWEEP_LIMIT;
+    const carrierlessTruncated = carrierlessRaw.length > SWEEP_LIMIT;
+    const stalled = stalledTruncated ? stalledRaw.slice(0, SWEEP_LIMIT) : stalledRaw;
+    const carrierlessOpen = carrierlessTruncated ? carrierlessRaw.slice(0, SWEEP_LIMIT) : carrierlessRaw;
+
+    return {
+      stalled,
+      carrierlessOpen,
+      truncated: { stalled: stalledTruncated, carrierlessOpen: carrierlessTruncated },
+      unregisteredYields,
+      scannedAt: nowIso,
+    };
   }
 }

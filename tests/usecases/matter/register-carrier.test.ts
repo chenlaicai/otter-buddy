@@ -79,8 +79,8 @@ describe('RegisterMatter 载体闸（登记即声明载体）', () => {
       .rejects.toThrow(/无引用对象/);
   });
 
-  it('OPEN + partner_board 无 ref：登记成功（搭档手动登记回执场景）', async () => {
-    const m = await register({ ...base, carrierKind: 'partner_board' });
+  it('OPEN + partner_board 无 ref + origin=partner-manual：登记成功（搭档手动登记回执场景）', async () => {
+    const m = await register({ ...base, carrierKind: 'partner_board', origin: 'partner-manual' });
     expect(m.carrierKind).toBe('partner_board');
     expect(m.carrierRef).toBeNull();
   });
@@ -100,6 +100,18 @@ describe('RegisterMatter 载体闸（登记即声明载体）', () => {
       conversationId: 'conv-1', title: '拍板事项 2', initialState: 'WAITING_PARTNER',
       carrierKind: 'partner_board',
     });
+    expect(m.carrierKind).toBe('partner_board');
+    expect(m.carrierRef).toBeNull();
+  });
+
+  it('origin 收窄：OPEN + partner_board 无 origin 被拒（獭主动登记强制真载体）', async () => {
+    await expect(register({ ...base, carrierKind: 'partner_board' }))
+      .rejects.toThrow(/仅限搭档手动登记回执/);
+    expect(await repo.findByConversation('conv-1', undefined, 10)).toHaveLength(0);
+  });
+
+  it('origin 收窄：OPEN + partner_board + origin=partner-manual 过（搭档回执路径合法）', async () => {
+    const m = await register({ ...base, carrierKind: 'partner_board', origin: 'partner-manual' });
     expect(m.carrierKind).toBe('partner_board');
     expect(m.carrierRef).toBeNull();
   });

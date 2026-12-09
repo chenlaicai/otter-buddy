@@ -64,15 +64,24 @@ describe('register_matter 工具（F20261006mlp2 严重1——「+」登记入�
     expect(await repo.findByConversation('conv-reg', undefined, 10)).toHaveLength(0);
   });
 
-  it('搭档手动登记场景：carrier_kind=partner_board（无 ref）登记成功，回执含载体', async () => {
+  it('搭档手动登记场景：carrier_kind=partner_board + origin=partner-manual 登记成功，回执含载体', async () => {
     const tool = createRegisterMatterTool(makeCtx(repo), repo);
-    const res = await tool.execute('call-1c', { title: '搭档记的一件事', carrier_kind: 'partner_board' });
+    const res = await tool.execute('call-1c', { title: '搭档记的一件事', carrier_kind: 'partner_board', origin: 'partner-manual' });
     expect(res.isError).toBeFalsy();
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
     expect(text).toContain('partner_board（搭档看板）');
     const rows = await repo.findByConversation('conv-reg', undefined, 10);
     expect(rows[0].carrierKind).toBe('partner_board');
     expect(rows[0].carrierRef).toBeNull();
+  });
+
+  it('獭主动登记 partner_board 无 origin 被拒：强制真载体', async () => {
+    const tool = createRegisterMatterTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-1e', { title: '獭偷懒登记', carrier_kind: 'partner_board' });
+    expect(res.isError).toBeTruthy();
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('仅限搭档手动登记回执');
+    expect(await repo.findByConversation('conv-reg', undefined, 10)).toHaveLength(0);
   });
 
   it('载体形态非法报错：scheduled_task 配非 hex ref', async () => {

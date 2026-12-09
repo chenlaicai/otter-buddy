@@ -115,4 +115,81 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     expect(updated.carrierKind).toBe('issue');
     expect(updated.carrierRef).toBe('#2157');
   });
+
+  it('写边界收窄：同态 patch 携 payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf 一律拒绝不落库', async () => {
+    const matter = await seedCarrierlessOpen();
+    const transition = new TransitionMatter(repo);
+    const forbidden = [
+      { payload: '{"x":1}' },
+      { resolution: '#9999' },
+      { closureKind: 'fact' as const },
+      { waitingOn: 'partner' },
+      { waitingFor: '等搭档' },
+      { onBehalfOf: 'partner' },
+    ];
+    for (const extra of forbidden) {
+      await expect(transition.execute({
+        matterId: matter.id, to: 'OPEN', actor: 'otter-other',
+        carrierKind: 'issue', carrierRef: '#2157', ...extra,
+      })).rejects.toThrow(/同态补救只接受 carrier_kind\/carrier_ref 两列/);
+    }
+    // 全部未落库——载体与原字段均无变化
+    const after = await repo.findById(matter.id);
+    expect(after!.carrierKind).toBeNull();
+    expect(after!.closureKind).toBeNull();
+    expect(after!.resolution).toBeNull();
+    expect(after!.waitingOn).toBeNull();
+  });
+
+  it('两步绕宣告权不可能：同态预写 closureKind=fact 被拒，后续直关仍走原宣告权判定', async () => {
+    // WAITING_PARTNER L2 decision 型（closure_kind=null 视同 decision）
+    const seeded = await new RegisterMatter(repo).execute({
+      conversationId: 'conv-1', title: '拍板事项', initialState: 'WAITING_PARTNER',
+      ownerOtterId: 'otter-owner', level: 'L2', waitingOn: 'partner',
+    });
+    const transition = new TransitionMatter(repo);
+    // 第一步：同态 patch 预写 fact（宣告权分流输入）——被白名单拒绝
+    await expect(transition.execute({
+      matterId: seeded.id, to: 'WAITING_PARTNER', actor: 'otter-owner',
+      carrierKind: 'issue', carrierRef: '#2157', closureKind: 'fact',
+    })).rejects.toThrow(/同态补救只接受/);
+    // 预写未落库
+    expect((await repo.findById(seeded.id))!.closureKind).toBeNull();
+    // 第二步：真迁 CLOSED 携机器证据——decision 型 WAITING_PARTNER 直关仍被宣告权拒绝
+    await expect(transition.execute({
+      matterId: seeded.id, to: 'CLOSED', actor: 'otter-owner', resolution: '#2164',
+    })).rejects.toThrow(/宣告权拒绝/);
+    expect((await repo.findById(seeded.id))!.state).toBe('WAITING_PARTNER');
+  });
+
+  it('显式 carrierKind=null 被拒：清空载体不是补救', async () => {
+    const seeded = await new RegisterMatter(repo).execute({
+      conversationId: 'conv-1', title: '有载体事项 3', initialState: 'OPEN',
+      carrierKind: 'issue', carrierRef: '#2157',
+    });
+    await expect(new TransitionMatter(repo).execute({
+      matterId: seeded.id, to: 'OPEN', actor: 'otter-owner',
+      carrierKind: null,
+    })).rejects.toThrow(/清空载体不是补救/);
+    expect((await repo.findById(seeded.id))!.carrierKind).toBe('issue');
+  });
+
+  it('同态补救后其余字段原样保留（窄 patch——只写 carrier 两列）', async () => {
+    // seed 带 waitingFor/payload 的 OPEN 件，补载体后这些字段不变
+    const seeded = await new RegisterMatter(repo).execute({
+      conversationId: 'conv-1', title: '带上下文事项', initialState: 'OPEN',
+      carrierKind: 'partner_board', origin: 'partner-manual',
+      waitingFor: '等搭档看一眼',
+      payload: '{"brief":"三层"}',
+    });
+    const updated = await new TransitionMatter(repo).execute({
+      matterId: seeded.id, to: 'OPEN', actor: 'otter-owner',
+      carrierKind: 'scheduled_task', carrierRef: 'a15eb464',
+    });
+    expect(updated.carrierKind).toBe('scheduled_task');
+    expect(updated.carrierRef).toBe('a15eb464');
+    expect(updated.waitingFor).toBe('等搭档看一眼');
+    expect(updated.payload).toBe('{"brief":"三层"}');
+    expect(updated.state).toBe('OPEN');
+  });
 });

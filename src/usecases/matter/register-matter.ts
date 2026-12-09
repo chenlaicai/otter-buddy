@@ -38,6 +38,9 @@ export interface RegisterMatterInput {
   carrierKind?: MatterCarrierKind | null;
   /** 载体引用：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 必须为 null */
   carrierRef?: string | null;
+  /** 登记来源：'partner-manual' 仅搭档手动登记回执（板上「+」）——partner_board 载体的合法前提；
+   * 獭主动登记（不传）时 partner_board 被拒（强制真载体——标记存在可区分，偷懒通道收窄） */
+  origin?: string | null;
 }
 
 /** matter 人可读短锚（M-xxx + UUID 拼接——跨 session 稳定引用，比消息 ID 轻、比 F 文档 ID 短） */
@@ -118,6 +121,16 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   // 载体闸：OPEN 初始态必填显式载体（病灶在入口——登记时就无载体，sweep 提醒挡不住）；
   // WAITING_PARTNER 不强制（未传时 execute 自动 stamp partner_board，载体=搭档看板固有承载）
   assertCarrier(input.carrierKind, input.carrierRef, input.initialState === 'OPEN');
+  // partner_board 归属收窄：仅搭档手动登记回执（origin=partner-manual）可落——獭主动登记填
+  // partner_board = 把触发责任推给搭档注意力的偷懒通道，强制 scheduled_task/issue（半机械+异体审：
+  // origin 标记可被獭伪造，板上透出搭档可戳破——收窄至「有意识伪造才可达」）
+  if (input.initialState === 'OPEN' && input.carrierKind === 'partner_board' && input.origin !== 'partner-manual') {
+    throw new DomainError(
+      '载体校验失败：partner_board（搭档看板）仅限搭档手动登记回执（origin=partner-manual）——'
+      + '獭主动登记须用真载体：scheduled_task（携任务 ID）或 issue（携 #号）',
+      'validation',
+    );
+  }
 }
 
 export class RegisterMatter {

@@ -189,7 +189,7 @@ export class SqliteMatterRepository implements MatterRepository {
          OR (state = 'WAITING_OTTER' AND updated_at <= ?)
       ORDER BY updated_at ASC
       LIMIT ?
-    `).all(stallThresholdIso, stallThresholdIso, stallThresholdIso, limit) as Array<Pick<MatterRow,
+    `).all(stallThresholdIso, stallThresholdIso, stallThresholdIso, limit + 1) as Array<Pick<MatterRow,
       'id' | 'conversation_id' | 'title' | 'owner_otter_id' | 'level' | 'state' | 'waiting_on' | 'waiting_for' | 'created_at' | 'updated_at'>>;
     return rows.map(r => ({
       id: r.id,
@@ -220,7 +220,7 @@ export class SqliteMatterRepository implements MatterRepository {
       WHERE state = 'OPEN' AND carrier_kind IS NULL AND updated_at <= ?
       ORDER BY updated_at ASC
       LIMIT ?
-    `).all(stallThresholdIso, limit) as Array<Pick<MatterRow,
+    `).all(stallThresholdIso, limit + 1) as Array<Pick<MatterRow,
       'id' | 'conversation_id' | 'title' | 'owner_otter_id' | 'level' | 'state' | 'waiting_on' | 'waiting_for' | 'created_at' | 'updated_at'>>;
     return rows.map(r => ({
       id: r.id,

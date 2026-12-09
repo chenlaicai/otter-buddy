@@ -305,4 +305,34 @@ describe('MatterSweep（F20261008mlp3 P3——未闭环扫描升格）', () => {
     // 存量口径：stalled 仍按原规则命中（不受 carrier 扩展影响）
     expect(result.stalled.map(m => m.id)).toContain('m-cl-6');
   });
+
+});
+
+/** 截断探测（独立 describe 控行数——201 件 seed 验证 LIMIT limit+1 溢出标记，不静默漏件） */
+describe('MatterSweep 截断探测', () => {
+  let repo: SqliteMatterRepository;
+
+  beforeEach(() => {
+    const db = new Database(':memory:');
+    initSchema(db);
+    repo = new SqliteMatterRepository(db);
+  });
+
+  it('截断探测：201 件无载体 OPEN 截到 200 并置 truncated 标记（不静默漏件）', async () => {
+    for (let i = 0; i < 201; i++) {
+      seedMatter(repo, { id: `m-tr-${i}`, title: `无载体批量件 ${i}`, state: 'OPEN', updatedAt: isoDaysAgo(2) });
+    }
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.carrierlessOpen).toHaveLength(200);
+    expect(result.truncated.carrierlessOpen).toBe(true);
+  });
+
+  it('未超限：truncated 标记为假', async () => {
+    seedMatter(repo, { id: 'm-tr-small', title: '单件无载体', state: 'OPEN', updatedAt: isoDaysAgo(2) });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.truncated.carrierlessOpen).toBe(false);
+    expect(result.truncated.stalled).toBe(false);
+  });
 });

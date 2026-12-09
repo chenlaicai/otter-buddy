@@ -239,10 +239,14 @@ function formatCarrier(kind: MatterCarrierKind, ref: string | null): string {
 }
 
 /** register 的载体参数解析（拆出控 buildRegisterParams 复杂度）：非法枚举值当未传——让 usecase 闸统一报「三选一」 */
-function parseRegisterCarrier(params: Record<string, unknown>): { carrierKind: MatterCarrierKind | undefined; carrierRef: string | null } {
+function parseRegisterCarrier(params: Record<string, unknown>): { carrierKind: MatterCarrierKind | undefined; carrierRef: string | null; origin: string | null } {
   const kind = (params.carrier_kind as string | undefined)?.trim();
   const carrierKind = kind === 'scheduled_task' || kind === 'issue' || kind === 'partner_board' ? kind : undefined;
-  return { carrierKind, carrierRef: (params.carrier_ref as string | undefined)?.trim() || null };
+  return {
+    carrierKind,
+    carrierRef: (params.carrier_ref as string | undefined)?.trim() || null,
+    origin: (params.origin as string | undefined)?.trim() || null,
+  };
 }
 
 /** 无载体 OPEN 节输出（拆出控 sweep exec 语句数——语义强于停滞「提醒」：点名要求当场三选一处置） */
@@ -310,7 +314,7 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
   };
   return {
     name: "register_matter",
-    description: "登记本对话一件待办（matters 表——准入路径 2：搭档手动登记）. When: 搭档在待办板点「+」合成 html-matter-action register 回执、獭被唤醒后照做登记（initialState=OPEN）；或獭在对话里识别搭档说「回头再说/记下这件事」主动登记. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=#号）/partner_board（搭档看板，无 ref）。搭档手动登记回执自带 partner_board；獭主动登记须用 scheduled_task/issue——填 partner_board 等于把触发责任推给搭档注意力，属偷懒通道（板上可见搭档可戳破）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）",
+    description: "登记本对话一件待办（matters 表——准入路径 2：搭档手动登记）. When: 搭档在待办板点「+」合成 html-matter-action register 回执、獭被唤醒后照做登记（initialState=OPEN）；或獭在对话里识别搭档说「回头再说/记下这件事」主动登记. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——仅限搭档回执路径；獭主动登记强制 scheduled_task/issue，填 partner_board 被拒）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）",
     parameters: {
       type: "object",
       properties: {
@@ -319,8 +323,9 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
         level: { type: "string", enum: ["L1", "L2"], description: "决策分级（缺省不标；L0 不产生 matter——准入白名单产生不了）" },
         closure_kind: { type: "string", enum: ["fact", "decision"], description: "闭环口径（可选）：fact=事实型（交付物机器可验证——PR MERGED/issue CLOSED，L2 闭环 owner 可携证据直关）/decision=判断型（保留搭档确认闸）；缺省不标（视同 decision）" },
         waiting_for: { type: "string", description: "在等什么动作（一句话，可选）" },
-        carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体（必填，三选一）：scheduled_task=定时任务承载（携 carrier_ref=任务 UUID/短锚）；issue=正式 issue 承载（携 carrier_ref=#号）；partner_board=搭档看板承载（仅限搭档手动登记回执场景，无 ref）" },
+        carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体（必填，三选一）：scheduled_task=定时任务承载（携 carrier_ref=任务 UUID/短锚）；issue=正式 issue 承载（携 carrier_ref=issue 编号）；partner_board=搭档看板承载（仅限搭档手动登记回执——须携 origin=partner-manual，无 ref）" },
         carrier_ref: { type: "string", description: "载体引用：scheduled_task=任务 UUID 或 8 位短锚；issue=井号加 issue 编号；partner_board 不填" },
+        origin: { type: "string", description: "登记来源（可选）：'partner-manual'=搭档手动登记回执（板上「+」）——partner_board 载体的合法前提；獭主动登记不传" },
       },
       required: ["title", "carrier_kind"],
     },
@@ -349,12 +354,18 @@ export function createMatterSweepTool(ctx: ToolContext, matterRepo: MatterReposi
 
     const lines: string[] = [];
     lines.push(...formatCarrierlessSection(result.carrierlessOpen));
+    if (result.truncated.carrierlessOpen) {
+      lines.push("（已达 200 件上限——清单截断，尚有未显示的无载体件；请优先处置最早登记者）");
+    }
 
     lines.push("");
     if (result.stalled.length > 0) {
       lines.push(`停滞 matter（${result.stalled.length} 件）：`);
       for (const m of result.stalled) {
         lines.push(formatStallLine(m));
+      }
+      if (result.truncated.stalled) {
+        lines.push("（已达 200 件上限——清单截断，尚有未显示的停滞件）");
       }
     } else {
       lines.push("停滞 matter：无");

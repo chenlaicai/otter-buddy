@@ -65,7 +65,7 @@ issue #2157：两件 OPEN matter 被搭档当场点破无承载（2026-12-09 15:
 ## 机制准入三问（R8.5）
 
 1. **决策者变了么：空（不变）**。登记闸只强制「写明载体」，三选一取舍仍由登记獭/owner/搭档决定；sweep 升级只把「无载体」显性化单列呈三省吾身，不自动迁移任何状态（「只提醒不处置」边界保留）
-2. **靠自觉还是靠守卫**：机械——①OPEN 无载体登记拒绝（usecase 校验）；②ref 形态正则；③carrierlessOpen 确定性 SQL。半机械+异体审（如实标注）：①ref 真实性（任务/issue 真实存在）不可库内校验（issue 在 GitHub 侧；scheduled task 跨 repo 依赖过重）——板上 DTO 透出靠搭档戳破；②sweep「当场处置」是措辞+prompt 纪律，实际处置动作在人/owner；③獭偷懒填 partner_board 绕过真载体不可机械拦截——工具描述写明边界，板上透出可戳破
+2. **靠自觉还是靠守卫**：机械——①OPEN 无载体登记拒绝（usecase 校验）；②ref 形态正则；③carrierlessOpen 确定性 SQL。半机械+异体审（如实标注）：①ref 真实性（任务/issue 真实存在）不可库内校验（issue 在 GitHub 侧；scheduled task 跨 repo 依赖过重）——板上 DTO 透出靠搭档戳破；②sweep「当场处置」是措辞+prompt 纪律，实际处置动作在人/owner；③origin 标记可伪造——OPEN+partner_board 无 origin 机械拒绝（收窄至「有意识伪造才可达」），板上透出可戳破
 3. **深潜成本降了吗：降**。list_matters 输出 + 右栏 DTO/载体行直接显示「载体: scheduled_task:a15eb464…」；sweep 新节把无载体债单列点名
 
 ## 载体派生规则表
@@ -88,13 +88,14 @@ issue #2157：两件 OPEN matter 被搭档当场点破无承载（2026-12-09 15:
 3. **transition 强制补 carrier**——过重，把补救通道堵死（补救应是可选项不是新闸）
 4. **carrierRef 存在性校验**——issue 在 GitHub 侧无从库内校验；scheduled task 跨 repo 依赖过重。只做非空+形态，真实性列债①
 5. **'放弃' 作为 carrier 枚举值**——放弃是终态不是载体
+6. **「登记后 24h 内补上」宽限期备选（issue 原文附带）**——宽限期把病灶合法化 24h：「先登记后忘补」板上又出现无载体件，sweep 点名要等 24h 才触发，等于给永久挂板开了定时窗口；「先拒后补」把摩擦集中在登记当场，思想成本最低——且补救通道（transition patch）本就不限时，宽限期是重复机制
 
 ## 债（选定方向引入，如实写不写成收获）
 
 1. **carrierRef 真实性不校验**：只机械校验非空+形态，不校验任务/issue 真实存在——假值可被填。兜底=板上 DTO/载体行透出+搭档戳破（半机械+异体审）
 2. **登记摩擦增加**：路径 2 从 1 必填参数变 2 必填（title+carrier_kind，ref 随 kind 联动必填）——机制意图本身（提高无承载登记成本到必须想清楚谁触发）
 3. **补救通道依赖 owner 活着**：祖父件补救要求 owner 獭回到对应对话执行；owner 死对话的只能靠搭档在 sweep 点名后板上处置
-4. **獭可填 partner_board 绕过真载体**：不可机械拦截（工具层无法区分「搭档回执触发」与「獭主动登记」）——工具描述写明边界+板上透出，半机械+异体审
+4. **origin 标记可被獭伪造**：回执 JSON 的 origin=partner-manual 标记存在且本 PR 启用（OPEN+partner_board 无 origin 机械拒绝——獭主动登记强制真载体），但标记本身可被獭显式伪造——收窄至「有意识伪造才可达」，板上载体行透出搭档可戳破（半机械+异体审）
 
 ## 验收断言（机械断言）
 
@@ -110,6 +111,11 @@ issue #2157：两件 OPEN matter 被搭档当场点破无承载（2026-12-09 15:
 | 存量补救 | transition_matter(to=OPEN 同态, carrier patch) | carrier 落库，sweep 不再点名；partner_board patch 联动清空 ref |
 | ref 单传报错 | transition_matter(carrier_ref 无 carrier_kind) | DomainError「必须搭配 carrier_kind」 |
 | 真迁移不破坏载体 | OPEN→WAITING_OTTER 未传 carrier | carrier 存量保留 |
+| 同态 patch 写边界收窄 | to=OPEN 携 carrier patch + payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf 任一 | DomainError「同态补救只接受 carrier 两列」，全部不落库 |
+| 两步绕宣告权不可能 | 同态预写 closureKind=fact 被拒后真迁 CLOSED | 预写未落库；decision 型 WAITING_PARTNER 直关仍被宣告权拒绝 |
+| 清空载体被拒 | transition 携 carrierKind=null | DomainError「清空载体不是补救」 |
+| origin 收窄 | register OPEN + partner_board 无 origin | DomainError「仅限搭档手动登记回执」；携 origin=partner-manual 过 |
+| 截断不静默 | 201 件无载体 OPEN | 截到 200 且 truncated 标记真，输出提示「清单截断」 |
 | 板上回执自带载体 | 点「+」登记 | 回执 JSON 含 `"carrier_kind":"partner_board"`（MattersPanel.test.tsx 锁定） |
 | 载体行显示 | 打开待办板 | 有载体件显示「载体：定时任务 a15eb464 / issue #2157」；无载体件不渲染该行（透出即点名） |
 
@@ -124,6 +130,14 @@ issue #2157：两件 OPEN matter 被搭档当场点破无承载（2026-12-09 15:
 
 agent 陈述（未复验标注）：无——全部经本 session 工具返回核实。
 
-## 对抗审视处置（预留）
+## 对抗审视处置
 
-待检视獭报告后按条处置并 delta 复核，本节更新处置记录。
+首轮（检视獭，2026-12-09 21:42）：1 严重 + 4 建议，大獭 21:49 五条裁决全采纳处置：
+
+1. **严重·同态 patch 写边界未限定（已实证两步绕 L2 宣告权）**——修：同态补救白名单收窄（payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf 显式传入一律 DomainError 拒绝；carrierKind=null 显式传入拒「清空载体不是补救」）；patch 构造换 buildCarrierOnlyPatch 专用窄 patch（只写 carrier 两列+resolvedBy 审计+updatedAt，其余兜底存量）。测试锁定：6 个白名单字段逐一举证不落库；两步绕宣告权场景（预写 fact 被拒 → 真迁 CLOSED 仍被宣告权拒）钉死。
+2. **origin 可区分未用（采纳更好方向）**——回执 origin=partner-manual 标记接入：OPEN+partner_board 无 origin 机械拒绝（獭主动登记强制 scheduled_task/issue），origin 参数进工具面与 usecase；文档「无法区分」改述为「标记存在、本 PR 启用」（债④收窄至「有意识伪造才可达」）。
+3. **prompt 体积申报（采纳）**——PR body 补 B8 申报段（净增 1259B、理由、无等量出清原因）。
+4. **24h 宽限未记录（采纳）**——取舍段第 6 条补被否理由（宽限期把病灶合法化 24h，补救通道本就不限时）。
+5. **limit 200 静默截断（采纳轻量修）**——repo 两查询 LIMIT 取 limit+1 溢出探测；usecase 截断置 truncated 标记；工具输出「清单截断」提示。测试锁定：201 件截 200 标记真。
+
+delta 复核待检视獭。
