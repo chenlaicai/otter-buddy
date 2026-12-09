@@ -154,6 +154,14 @@ describe("FileActionExecutor", () => {
     const tempFile = await ctx.executor.run("file.createTempFile", input({ prefix: "otter-test-", suffix: ".txt" }), { actionId: "fp-8" });
     expect(tempFile.status).toBe("succeeded");
     await rm((tempFile as { result: string }).result, { force: true });
+    // flushDir：目录 fsync 成功且不入账；对文件路径报 not_directory
+    await ctx.executor.run("file.write", input({ path: "flushdir/f.txt", content: "x" }), { actionId: "fp-9" });
+    const flushedDir = await ctx.executor.run("file.flushDir", input({ path: "flushdir" }), { actionId: "fp-10" });
+    expect(flushedDir).toEqual({ status: "succeeded", result: null });
+    const flushedFileAsDir = await ctx.executor.run("file.flushDir", input({ path: "flushdir/f.txt" }), { actionId: "fp-11" });
+    expect(flushedFileAsDir.status).toBe("failed");
+    expect((flushedFileAsDir as { errorCode: string }).errorCode).toBe("not_directory");
+    expect(await ctx.ledger!.getByActionId("fp-10")).toBeNull();
     // 路径类/读类不入账
     expect(await ctx.ledger!.getByActionId("fp-1")).toBeNull();
   });
