@@ -211,7 +211,10 @@ export interface TurnCallbacks {
 export interface RouteContext {
   input: TurnInput;
   result: InvokeResultShape;
+  /** 当前 attempt 的工具调用数（重试提醒等「上一次行动」语义用） */
   toolCallCount: number;
+  /** 同一 invoke 跨 attempt 累计工具调用数——终态文案用（末次 attempt 零调用时不回退误标，12/09 实证） */
+  cumulativeToolCallCount?: number;
   driver: AttemptDriver;
   callbacks: TurnCallbacks;
   startTime: number;

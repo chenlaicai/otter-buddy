@@ -249,10 +249,11 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
 
 /** （改造）：yield 成功后记账派工——行动权首次/再次交给目标獭。
  *  markDispatched 只刷 created 状态行：首次派工时间戳不被后续多轮交棒刷新。 */
-function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
+export function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
   const { to, outcome, assignmentRole, expects_partner_decision: decision, reason } = params;
   if (!Array.isArray(to) || to.some(name => typeof name !== "string" || !name.trim())) {
-    return errorResponse("[错误] to 必须是参与者名称数组。");
+    // to 缺失/畸形同属截断症状面（首键不是 to 时整个 to 丢失），同样附引导+实收回显
+    return errorResponse(`[错误] to 必须是参与者名称数组。${buildYieldTransmissionLossHint(Object.keys(params))}`);
   }
   if (assignmentRole !== undefined && assignmentRole !== "reviewer") {
     return errorResponse("[错误] assignmentRole 目前仅支持 reviewer（独立检视派工）。");
@@ -261,29 +262,46 @@ function validateYieldParams(params: Record<string, unknown>, restricted: boolea
     const error = restrictedYieldParamError(params, to);
     return error ? errorResponse(error) : null;
   }
-  const routeError = validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason });
+  const routeError = validateFullYieldRoute({
+    to, outcome, assignmentRole, decision, reason, receivedKeys: Object.keys(params),
+  });
   return routeError ? errorResponse(routeError) : null;
 }
 
 // 路由参数只表达谁继续行动，不替模型判断任务是否确已交付。
+/**
+ * 参数传输丢失引导（2026-12-09 实证，现场见当日特性文档）：kimi 流式间歇性只交付
+ * function_call 参数的首个键（落地为合法 JSON，如 {to:["user"]}，无解析错误标记），
+ * outcome/reason 静默丢失。模型收到校验拒绝时无法区分「没传」与「传了但丢了」——
+ * 报错点持有实收参数（可观测事实），回显实收键让模型与自己的意图客观对账，不靠自述；
+ * 判别成立后的唯一有效恢复是完整重写或 restart_otter 熔断（原样重试对同形调用近乎
+ * 确定性复现截断，现场 8-13 连发）。
+ */
+function buildYieldTransmissionLossHint(receivedKeys: string[]): string {
+  const keys = receivedKeys.length ? receivedKeys.join("/") : "（空）";
+  return `（本次实收参数键：${keys}——若你还传了其他参数，说明参数在传输中丢失：已知间歇故障，原样重试大概率仍丢失，请完整重写整个 yield 调用；连续 2 次仍失败请立即 restart_otter 熔断重启，不要继续空转重试）`;
+}
 // eslint-disable-next-line complexity -- 三路互斥且兼容现有明确 L2 触发
-function validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason }: {
+export function validateFullYieldRoute({ to, outcome, assignmentRole, decision, reason, receivedKeys }: {
   to: string[]; outcome: unknown; assignmentRole: unknown; decision: unknown; reason: unknown;
+  /** 报错点实收参数键（回显对账用）——调用方传 Object.keys(params) */
+  receivedKeys: string[];
 }): string | null {
+  const hint = buildYieldTransmissionLossHint(receivedKeys);
   if (decision !== undefined && typeof decision !== "boolean") return "[错误] expects_partner_decision 必须是布尔值。";
   if (reason !== undefined && typeof reason !== "string") return "[错误] reason 必须是字符串。";
   if (outcome === "close") {
     return to.length === 1 && to[0] === "user" && assignmentRole === undefined && decision === undefined ? null
-      : "[错误] 收尾也要写明对象：close 用 {to: ['user'], outcome: 'close'}，不能携带派工或拍板参数。";
+      : `[错误] 收尾也要写明对象：close 用 {to: ['user'], outcome: 'close'}，不能携带派工或拍板参数。${hint}`;
   }
   if (to.includes("user")) {
     if (outcome !== "request_user" && !(outcome === undefined && decision === true)) {
-      return "[错误] 真需搭档行动才请求接棒：outcome: 'request_user' 或 expects_partner_decision: true；只告知且本轮确已可收尾则用 to: ['user'], outcome: 'close'。";
+      return `[错误] 真需搭档行动才请求接棒：outcome: 'request_user' 或 expects_partner_decision: true；只告知且本轮确已可收尾则用 to: ['user'], outcome: 'close'。${hint}`;
     }
-    return typeof reason === "string" && reason.trim() ? null : "[错误] 请求搭档行动须填非空 reason，并在 speak 正文说明具体动作。";
+    return typeof reason === "string" && reason.trim() ? null : `[错误] 请求搭档行动须填非空 reason，并在 speak 正文说明具体动作。${hint}`;
   }
   return to.length && outcome === undefined && decision !== true ? null
-    : "[错误] 獭间交棒须给实际收件人，不填 outcome；request_user 和 L2 拍板必须有 user 目标。";
+    : `[错误] 獭间交棒须给实际收件人，不填 outcome；request_user 和 L2 拍板必须有 user 目标。${hint}`;
 }
 
 /** 检视者完成交棒即自动计一轮；角色来自当前 invoke，工作来自链级 trace。 */
@@ -532,7 +550,7 @@ async function runYieldPrRemindGate(
 function restrictedYieldParamError(params: Record<string, unknown>, recipients: string[]): string | null {
   const forbidden = ["expects_partner_decision", "assignmentRole", "outcome"].find(key => params[key] !== undefined);
   if (forbidden) return `[错误] 受限外部会话不支持 ${forbidden} 参数（不在本对话边界内）。`;
-  if (recipients.length === 0 || recipients.some(name => name !== "user")) return "[错误] 受限外部会话只能 yield 给 'user'，不能把行动权交给其他海獭。";
+  if (recipients.length === 0 || recipients.some(name => name !== "user")) return `[错误] 受限外部会话只能 yield 给 'user'，不能把行动权交给其他海獭。${buildYieldTransmissionLossHint(Object.keys(params))}`;
   return null;
 }
 

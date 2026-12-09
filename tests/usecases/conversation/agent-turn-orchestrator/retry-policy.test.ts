@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { buildYieldRetryMsg, buildAutoRetryMsg, buildRetryFailBody, isRetryableGuardAbort, isTimeoutGuardReason, buildGuardAbortBody, GUARD_BOUNCE_MAX, GUARD_BOUNCE_WINDOW_MS, buildGuardBounceMsg, buildGuardBounceFailBody, buildGuardBounceEscalationMsg, buildUserAbortBody, buildTimeoutRetryExhaustedMsg } from "@usecases/conversation/agent-turn-orchestrator/retry-policy";
+import { buildYieldRetryMsg, buildNoYieldFailBody, buildAutoRetryMsg, buildRetryFailBody, isRetryableGuardAbort, isTimeoutGuardReason, buildGuardAbortBody, GUARD_BOUNCE_MAX, GUARD_BOUNCE_WINDOW_MS, buildGuardBounceMsg, buildGuardBounceFailBody, buildGuardBounceEscalationMsg, buildUserAbortBody, buildTimeoutRetryExhaustedMsg } from "@usecases/conversation/agent-turn-orchestrator/retry-policy";
 
 describe("buildYieldRetryMsg", () => {
   it("hasOrphanText=true 时返回旁白流失专项文案", () => {
@@ -23,6 +23,19 @@ describe("buildYieldRetryMsg", () => {
     expect(msg).not.toContain("speak");
   });
 
+  it("toolCallCount>0 分支附参数传输丢失识别与熔断引导（F20261209erbom）", () => {
+    // 案发现场：yield 被参数校验连续拒绝（模型侧参数截断，仅 to 到达），
+    // 模型看到「未用 yield 结束」只能空转重试 8-13 次。修复后文案须点破两种可能并给出熔断出口。
+    const msg = buildYieldRetryMsg(5, false);
+    expect(msg).toContain("参数在传输中丢失");
+    expect(msg).toContain("restart_otter");
+  });
+
+  it("toolCallCount=0 分支不附传输丢失引导（无工具调用，无截断嫌疑）", () => {
+    const msg = buildYieldRetryMsg(0, false);
+    expect(msg).not.toContain("参数在传输中丢失");
+  });
+
   it("hasOrphanText 优先于 toolCallCount 判定", () => {
     // 即使 toolCallCount>0，有旁白流失时也应走专项文案
     const msg = buildYieldRetryMsg(5, true);
@@ -33,6 +46,28 @@ describe("buildYieldRetryMsg", () => {
     const msg = buildYieldRetryMsg(0);
     expect(msg).toContain("没有调用任何工具");
     expect(msg).not.toContain("草稿");
+  });
+});
+
+describe("buildNoYieldFailBody（F20261209erbom）", () => {
+  it("stopReason=length → 截断专项文案（原有语义不变）", () => {
+    const body = buildNoYieldFailBody({ truncated: true, toolCallCount: 3 });
+    expect(body).toContain("token 上限截断");
+    expect(body).not.toContain("参数传输丢失");
+  });
+
+  it("toolCallCount>0 → 区分「有调用但未交棒」，点名参数传输丢失故障与恢复路径", () => {
+    // 现场：终态气泡「重试后仍未调用 yield 工具」误导排查方向（实际调用了 8 次都被校验拒绝）
+    const body = buildNoYieldFailBody({ truncated: false, toolCallCount: 8 });
+    expect(body).toContain("未形成有效交棒");
+    expect(body).toContain("参数传输丢失");
+    expect(body).toContain("restart_otter");
+    expect(body).not.toContain("未调用 yield 工具");
+  });
+
+  it("toolCallCount=0 → 保留原文案（确证未调用）", () => {
+    const body = buildNoYieldFailBody({ truncated: false, toolCallCount: 0 });
+    expect(body).toContain("重试后仍未调用 yield 工具");
   });
 });
 
