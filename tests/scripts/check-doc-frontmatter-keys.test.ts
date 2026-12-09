@@ -164,6 +164,79 @@ describe("name-status 解析", () => {
   });
 });
 
+// ---------- D9：外仓入口定位（目标仓无 node_modules / 无脚本本体） ----------
+
+describe("CLI 绝对路径调 mock 目标仓（D9）", () => {
+  const SCRIPT = path.resolve(__dirname, "../../scripts/check-doc-frontmatter-keys.mjs");
+  const ALLOWED = path.resolve(__dirname, "../../scripts/allowed-frontmatter-keys.json");
+
+  function spawn(dir: string, range: string): { rc: number; out: string } {
+    try {
+      const out = execFileSync(
+        "node",
+        [SCRIPT, "--allowed-file", ALLOWED, "--repo-root", dir, "--git-range", range],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], cwd: os.tmpdir() },
+      );
+      return { rc: 0, out };
+    } catch (e) {
+      const err = e as { status?: number; stdout?: string; stderr?: string };
+      return { rc: err.status ?? 1, out: `${err.stdout ?? ""}${err.stderr ?? ""}` };
+    }
+  }
+
+  it("mock 目标仓（无 node_modules、无脚本）：合规交付 rc=0", () => {
+    const dir = initRepo(); // 裸 git 仓：无 node_modules、无脚本副本
+    writeDoc(dir, "docs/features/2026/12/09/F20261209abcde-t.md", "---\nid: F20261209abcde\ntitle: t\nsummary: s\n---\n");
+    commitAll(dir, "add doc");
+    const r = spawn(dir, `${baseSha(dir)}..HEAD`);
+    expect(r.rc).toBe(0);
+    expect(r.out).toContain("PASS");
+  });
+
+  it("mock 目标仓：越界字段（退役 status）rc=1 且指认字段", () => {
+    const dir = initRepo();
+    writeDoc(dir, "docs/features/2026/12/09/F20261209abcde-t.md", "---\nid: F20261209abcde\ntitle: t\nsummary: s\nstatus: draft\n---\n");
+    commitAll(dir, "add doc with retired key");
+    const r = spawn(dir, `${baseSha(dir)}..HEAD`);
+    expect(r.rc).toBe(1);
+    expect(r.out).toContain("status");
+  });
+
+  it("mock 目标仓：无效 range rc=1；有效零候选 vacuous rc=0", () => {
+    const dir = initRepo();
+    expect(spawn(dir, "HEAD~0..HEAD").rc).toBe(0);
+    expect(spawn(dir, "HEAD~0..HEAD").out).toContain("vacuous pass");
+    expect(spawn(dir, "no-such..HEAD").rc).toBe(1);
+  });
+});
+
+// ---------- D10：允许集与真相源一致 ----------
+
+describe("允许集派生一致性（D10）", () => {
+  it("scripts/allowed-frontmatter-keys.json == 真相源派生结果", async () => {
+    const { deriveAllowedConfig } = await import("../../scripts/gen-allowed-frontmatter-keys.mjs");
+    const truth = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../../src/entities/document/frontmatter-keys.json"), "utf8"),
+    );
+    const committed = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../../scripts/allowed-frontmatter-keys.json"), "utf8"),
+    );
+    expect(committed).toEqual(deriveAllowedConfig(truth));
+  });
+
+  it("回归守卫：退役 status 不在允许集，书面支持的 supersedes 在", () => {
+    const committed = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../../scripts/allowed-frontmatter-keys.json"), "utf8"),
+    ) as Array<{ glob: string; allowed: string[] }>;
+    const features = committed.find((s) => s.glob === "docs/features/**")!;
+    const research = committed.find((s) => s.glob === "docs/research/**")!;
+    expect(features.allowed).not.toContain("status");
+    expect(research.allowed).not.toContain("status");
+    expect(features.allowed).toContain("supersedes");
+    expect(research.allowed).toContain("supersedes");
+  });
+});
+
 // ---------- git 集成（临时仓真跑 run()） ----------
 
 function git(cwd: string, args: string[]): string {

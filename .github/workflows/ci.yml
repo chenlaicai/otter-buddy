@@ -71,9 +71,13 @@ jobs:
         run: npm ci
 
       # 交付产物字段面机械闸（F20261209extdf）：本分支触及的 .md 的 frontmatter
-      # 点路径必须落在仓规允许集内（scripts/allowed-frontmatter-keys.json）。
+      # 点路径必须落在仓规允许集内（scripts/allowed-frontmatter-keys.json——
+      # 由 src/entities/document/frontmatter-keys.json 派生，先查漂移再跑闸）。
       # range 用两点：rev-list 语义下三点是对称差，会扫到 main 侧提交。
       # 依赖 js-yaml——必须在 npm ci 之后。
+      - name: Check allowed-set derivation in sync
+        run: node scripts/gen-allowed-frontmatter-keys.mjs --check
+
       - name: Check doc frontmatter keys against allowed set
         run: |
           git fetch origin main 2>/dev/null || true

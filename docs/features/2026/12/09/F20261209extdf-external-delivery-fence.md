@@ -198,16 +198,20 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 5. **内容面 · 历史检查**：字段可能中途加过又删掉，路径面看不到。判定方式：对 `<base>..HEAD` 的每个提交，按该提交的 `--name-status` 取它**触及的**文档，比对口径与终态检查一致——A 全量、M 比对所有 `+` 行（含同键改值）、D 只做路径面、R 按新路径（纯 rename 路径面、跨作用域按 A）；任一提交出现允许集外路径即失败——不按固定字段名匹配（那等于重建黑名单）。
 
 ```bash
-node scripts/check-doc-frontmatter-keys.mjs \
-  --allowed .otter/allowed-frontmatter-keys.json \
-  --git-range <落地仓>/<base>..HEAD
+node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
+  --allowed-file <允许集.json> \
+  --repo-root <落地仓路径> \
+  --git-range <base>..HEAD
 ```
+
+**脚本与依赖由 otter-buddy 仓提供，绝对路径调用**（目标仓零安装，`--repo-root` 只指认「审谁的 diff」——D9 教训：相对路径调用等于把「读规则」变成「读我们的仓」）。**range 语义（D10 轮大獭确认）**：脚本走 `git rev-list`，两点 `A..B` =「B 有而 A 没有的提交」；三点 `A...B` 在 rev-list 语义下是**对称差**（会把 main 侧独有提交也扫进来误伤存量文档），三点取 merge-base 的语义只在 `git diff` 成立——本脚本契约固定**两点**。
 
 脚本契约（落地时必须实现，不是可选附件）：
 
 - **允许集按路径分作用域**：JSON 为 `[{"glob":"docs/features/**","allowed":["id","intent.problem",…]}, {"glob":"docs/research/**","allowed":[…]}]`，按最小匹配取**最具体的 glob**；无匹配 → 该文件属于「规则未要求的产物」，FAIL。
 - **适用边界（fail-closed）**：脚本只支持「能按路径区分」的规则。若同一路径下还要靠 `doc_type` 等语义字段区分两套字段要求，选择器表达不了——不取并集也不取交集，标为「无法判定」并转异体审（记录哪份允许集冲突）。
-- **点路径与授权**：YAML 解析后展开为点路径；允许父路径即授权其全部子路径。
+- **点路径与授权**：YAML 解析后展开为点路径；允许父路径即授权其全部子路径。**空对象算该路径本身存在**（`hacker: {}` 展开为叶子 `hacker`——否则空容器展开为零路径静默绕过，D4 实测抓出过）。
+- **fail-closed（执行面）**：cwd 非 git 仓 / `--git-range` 无效 / `git rev-list`/`diff`/`ls-files` 失败 → 一律记 `git-failed` 违规并非零退出、输出「检查未能执行」；**不得**把命令失败折成空候选 vacuous pass（D3 实测抓出过）——vacuous 只剩「命令全部成功且确实无触及」一种。
 - **YAML 边界**：只认文件**首块** frontmatter（`^---$` 开头到下一 `^---$`）；正文中的 `---` 不作分隔；多个 YAML 文档只解析首文档；**无 frontmatter 的 md 跳过**（不算文档产物）；有 frontmatter 但解析失败 → FAIL（fail-closed）。
 - **检查范围与候选集**：候选 = 区间内每个提交 `--name-status` 触及的 `.md` + 工作区未提交改动；A 全量、M 查所有 `+` 行（含同键改值）、D 只做路径面、R 按新路径选允许集（纯 rename 只做路径面，跨作用域 rename 按 A）；未触及的原生文档不扫；零候选 → vacuous pass。输出越界路径、来源 commit 与文件。
 - **单测**：点路径展开、父路径授权、分作用域最具体匹配、多文档/无 frontmatter/解析失败三种边界、A/M/R/A(跨作用域)/D 各比对口径、同键改值、零候选 vacuous pass、区间逐提交扫描、**同路径语义作用域无法表达时必须 fail-closed（见下条）**。
