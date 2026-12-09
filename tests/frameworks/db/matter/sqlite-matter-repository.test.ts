@@ -19,6 +19,8 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     ownerOtterId: null,
     level: null,
     closureKind: null,
+    carrierKind: null,
+    carrierRef: null,
     state: 'OPEN',
     waitingOn: null,
     waitingFor: null,

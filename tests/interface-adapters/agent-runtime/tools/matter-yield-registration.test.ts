@@ -176,6 +176,8 @@ describe('transition_matter 代执行（§3.5 通道 A 工具面——S1 修复�
       ownerOtterId: 'otter-owner',
       level: 'L2',
       closureKind: null,
+      carrierKind: null,
+      carrierRef: null,
       state: 'WAITING_PARTNER',
       waitingOn: 'partner',
       waitingFor: '选 A/B',

@@ -30,6 +30,8 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     ownerOtterId: OWNER,
     level: 'L1',
     closureKind: null,
+    carrierKind: null,
+    carrierRef: null,
     state: 'OPEN',
     waitingOn: null,
     waitingFor: null,
@@ -429,6 +431,7 @@ describe('RegisterMatter 准入校验', () => {
 
     const m2 = await register.execute({
       conversationId: 'conv-1', title: '回头再说事项', initialState: 'OPEN',
+      carrierKind: 'issue', carrierRef: '#2157',
     });
     expect(m2.state).toBe('OPEN');
     expect(m2.waitingOn).toBeNull();

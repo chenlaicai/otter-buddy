@@ -18,6 +18,8 @@ const OPEN: Matter = {
   ownerOtterId: "owner-1",
   level: "L2",
   closureKind: null,
+  carrierKind: null,
+  carrierRef: null,
   state: "WAITING_PARTNER",
   waitingOn: "partner",
   waitingFor: "拍板",
@@ -50,6 +52,7 @@ function makeRepo(all: Matter[]): MatterRepository {
     reopenForDissolvedOwner: async () => 0,
     // 补 stalledOpen/unregisteredYieldsToUser stub 还原单断言
     stalledOpen: async () => [],
+    carrierlessOpen: async () => [],
     unregisteredYieldsToUser: async () => [],
   } as MatterRepository;
 }

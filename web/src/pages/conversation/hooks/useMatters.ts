@@ -59,12 +59,14 @@ export function buildMatterActionBody(matter: MatterDTO, action: MatterAction): 
   )
 }
 
-/** 「+」登记回执 body（准入路径 2——搭档手动登记 initialState=OPEN，由被唤醒獭调 RegisterMatter） */
+/** 「+」登记回执 body（准入路径 2——搭档手动登记 initialState=OPEN，由被唤醒獭调 RegisterMatter）。
+ * 载体声明：搭档手动登记的事由搭档注意力承载（搭档看板=载体，stalled 口径仍盯）——
+ * 回执自带 partner_board 载体，獭调 register_matter 时照传；獭主动登记须用 scheduled_task/issue。 */
 export function buildMatterRegisterBody(title: string): string {
   return (
     `【待办·登记一件事】${title} —— 请登记到本对话待办板（initialState=OPEN，准入路径 2：搭档手动登记）。\n\n` +
     `\`\`\`html-matter-action register="true" initial_state="OPEN"\n` +
-    `{"title":"${title.replace(/"/g, "'")}","initial_state":"OPEN","origin":"partner-manual"}\n` +
+    `{"title":"${title.replace(/"/g, "'")}","initial_state":"OPEN","origin":"partner-manual","carrier_kind":"partner_board"}\n` +
     `\`\`\``
   )
 }

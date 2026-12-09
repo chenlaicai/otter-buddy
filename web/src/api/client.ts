@@ -468,6 +468,9 @@ export interface MatterDTO {
   ownerOtterId: string | null
   level: 'L1' | 'L2' | null
   closureKind: 'fact' | 'decision' | null
+  /** 载体声明——「这件事靠谁/什么触发」一眼可见；null=无载体祖父债 */
+  carrierKind: 'scheduled_task' | 'issue' | 'partner_board' | null
+  carrierRef: string | null
   state: string
   waitingOn: string | null
   waitingFor: string | null

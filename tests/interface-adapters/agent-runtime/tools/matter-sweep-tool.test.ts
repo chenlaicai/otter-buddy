@@ -34,6 +34,8 @@ function seedMatter(
     conversationId: string;
     title: string;
     state: string;
+    carrierKind: string | null;
+    carrierRef: string | null;
     updatedAt: string;
   }>,
 ): void {
@@ -42,13 +44,16 @@ function seedMatter(
     INSERT INTO matters (
       id, conversation_id, title, origin_message_id, owner_otter_id,
       level, state, waiting_on, waiting_for, payload, resolution, resolved_by,
+      carrier_kind, carrier_ref,
       created_at, updated_at, closed_at
-    ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)
+    ) VALUES (?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, ?, NULL)
   `).run(
     overrides.id ?? crypto.randomUUID(),
     overrides.conversationId ?? 'conv-1',
     overrides.title ?? '测试事项',
     overrides.state ?? 'OPEN',
+    overrides.carrierKind ?? null,
+    overrides.carrierRef ?? null,
     overrides.updatedAt ?? NOW,
     overrides.updatedAt ?? NOW,
   );
@@ -141,6 +146,31 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
     expect(text).toContain('停滞 matter：无');
     expect(text).toContain('候选漏登记 yield：无');
+  });
+
+  it('执行面：无载体 OPEN 单列点名（语义强于停滞提醒——含三选一处置口径）', async () => {
+    const twoDaysAgo = new Date(Date.parse(NOW) - 2 * 24 * 3_600_000).toISOString();
+    seedMatter(repo, { id: 'dddddddd-0000-0000-0000-000000000004', title: '无载体祖父债', state: 'OPEN', updatedAt: twoDaysAgo });
+    seedMatter(repo, { id: 'eeeeeeee-0000-0000-0000-000000000005', title: '有载体豁免件', state: 'OPEN', carrierKind: 'issue', carrierRef: '#2157', updatedAt: twoDaysAgo });
+    const tool = createMatterSweepTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-5', { now: NOW });
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('无载体 OPEN 待处置（1 件');
+    expect(text).toContain('M-dddddddd');
+    expect(text).toContain('无载体祖父债');
+    expect(text).toContain('当场三选一处置');
+    // 豁免件仍命中停滞节（stalled 口径不受 carrier 影响）——只是不在无载体节
+    expect(text).toContain('M-eeeeeeee');
+    expect(text).toContain('有载体豁免件');
+  });
+
+  it('执行面：无载体节空时显示「无」', async () => {
+    const twoDaysAgo = new Date(Date.parse(NOW) - 2 * 24 * 3_600_000).toISOString();
+    seedMatter(repo, { id: 'ffffffff-0000-0000-0000-000000000006', title: '有载体件', state: 'OPEN', carrierKind: 'scheduled_task', carrierRef: 'a15eb464', updatedAt: twoDaysAgo });
+    const tool = createMatterSweepTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-6', { now: NOW });
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('无载体 OPEN 待处置：无');
   });
 
   it('参数校验：now 非法时间戳报错', async () => {

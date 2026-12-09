@@ -47,6 +47,8 @@ export interface MatterSweepStalledRow {
 /** 扫描结果汇总 */
 export interface MatterSweepResult {
   stalled: MatterSweepStall[];
+  /** 无载体 OPEN（登记载体闸的漏网/存量祖父债——要求 owner/搭档当场三选一处置，语义强于「提醒」） */
+  carrierlessOpen: MatterSweepStall[];
   /** 超阈 yield 条目（候选漏登记——调用方按 originMessageId 去重后决定补登记） */
   unregisteredYields: MatterSweepStalledRow[];
   scannedAt: string;
@@ -69,8 +71,9 @@ export class MatterSweep {
     const yieldSince = new Date(now.getTime() - yieldLookbackDays * 24 * 3_600_000).toISOString();
 
     const stalled = await this.repo.stalledOpen(nowIso, stallThreshold);
+    const carrierlessOpen = await this.repo.carrierlessOpen(nowIso, stallThreshold);
     const unregisteredYields = await this.repo.unregisteredYieldsToUser(yieldSince);
 
-    return { stalled, unregisteredYields, scannedAt: nowIso };
+    return { stalled, carrierlessOpen, unregisteredYields, scannedAt: nowIso };
   }
 }

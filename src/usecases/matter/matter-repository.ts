@@ -25,8 +25,10 @@ export interface MatterRepository {
     id: string,
     fromState: Matter['state'],
     /** 可迁移字段（与 SQL UPDATE 列一一对应——勿加字段不留 SQL 列：接口-实现漂移即潜伏缺陷）。
-     * closure_kind：迁移补标留痕，patch 未传时 SQLite 端 COALESCE 保留存量值 */
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind'>> & { updatedAt: string; closedAt?: string | null },
+     * closure_kind：迁移补标留痕，patch 未传时 SQLite 端 COALESCE 保留存量值。
+     * carrier_kind/carrier_ref：补救通道——patch 里永远是最终值（usecase 层兜底存量），
+     * SQL 直接写，显式清空（partner_board 清 ref）可表达 */
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef'>> & { updatedAt: string; closedAt?: string | null },
   ): Promise<Matter | null>;
   /**
    * 等待方消亡规则（等待方生命周期规则①）：owner 獭被解散 →
@@ -40,6 +42,12 @@ export interface MatterRepository {
    * 只读；调用方（三省吾身大獭）负责提醒，不做自动处置。
    */
   stalledOpen(nowIso: string, stallThresholdIso: string, limit?: number): Promise<MatterSweepStall[]>;
+
+  /**
+   * 无载体 OPEN 扫描（登记载体闸的配套兜底）：state=OPEN 且 carrier_kind IS NULL 且超阈。
+   * 只读；调用方点名要求当场三选一处置，不做自动处置。
+   */
+  carrierlessOpen(nowIso: string, stallThresholdIso: string, limit?: number): Promise<MatterSweepStall[]>;
 
   /**
    * 漏登记的 L2 待裁决项发现（准入路径 3 兜底——可执行化）。

@@ -10,6 +10,9 @@ export interface MatterDTO {
   level: 'L1' | 'L2' | null;
   /** 闭环口径——fact=机器可验证事实可 owner 携证据直关；decision/null=搭档确认闸 */
   closureKind: 'fact' | 'decision' | null;
+  /** 载体声明——「这件事靠谁/什么触发」一眼可见（深潜成本落点）；null=无载体祖父债 */
+  carrierKind: 'scheduled_task' | 'issue' | 'partner_board' | null;
+  carrierRef: string | null;
   state: string;
   waitingOn: string | null;
   waitingFor: string | null;
@@ -31,6 +34,8 @@ export function toMatterDTO(matter: Matter): MatterDTO {
     ownerOtterId: matter.ownerOtterId,
     level: matter.level,
     closureKind: matter.closureKind,
+    carrierKind: matter.carrierKind,
+    carrierRef: matter.carrierRef,
     state: matter.state,
     waitingOn: matter.waitingOn,
     waitingFor: matter.waitingFor,

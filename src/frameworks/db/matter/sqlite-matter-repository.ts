@@ -16,6 +16,8 @@ export interface MatterRow {
   owner_otter_id: string | null;
   level: string | null;
   closure_kind: string | null;
+  carrier_kind: string | null;
+  carrier_ref: string | null;
   state: string;
   waiting_on: string | null;
   waiting_for: string | null;
@@ -37,6 +39,8 @@ export function rowToMatter(row: MatterRow): Matter {
     ownerOtterId: row.owner_otter_id,
     level: (row.level as Matter['level']) ?? null,
     closureKind: (row.closure_kind as Matter['closureKind']) ?? null,
+    carrierKind: (row.carrier_kind as Matter['carrierKind']) ?? null,
+    carrierRef: row.carrier_ref ?? null,
     state: row.state as Matter['state'],
     waitingOn: row.waiting_on,
     waitingFor: row.waiting_for,
@@ -47,6 +51,11 @@ export function rowToMatter(row: MatterRow): Matter {
     updatedAt: row.updated_at,
     closedAt: row.closed_at,
   };
+}
+
+/** nullable patch 值归一（拆出控 transition 复杂度——patch 由 usecase 兑底最终值，undefined 仅防御） */
+function orNull<T>(v: T | null | undefined): T | null {
+  return v ?? null;
 }
 
 /** 查询过滤 WHERE 片段（AND 拼接，参数数组同步返回） */
@@ -72,9 +81,9 @@ export class SqliteMatterRepository implements MatterRepository {
     this.db.prepare(`
       INSERT INTO matters (
         id, conversation_id, title, origin_message_id, owner_otter_id,
-        level, closure_kind, state, waiting_on, waiting_for, payload, resolution, resolved_by,
+        level, closure_kind, carrier_kind, carrier_ref, state, waiting_on, waiting_for, payload, resolution, resolved_by,
         created_at, updated_at, closed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       matter.id,
       matter.conversationId,
@@ -83,6 +92,8 @@ export class SqliteMatterRepository implements MatterRepository {
       matter.ownerOtterId,
       matter.level,
       matter.closureKind,
+      matter.carrierKind,
+      matter.carrierRef,
       matter.state,
       matter.waitingOn,
       matter.waitingFor,
@@ -112,21 +123,25 @@ export class SqliteMatterRepository implements MatterRepository {
   async transition(
     id: string,
     fromState: Matter['state'],
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind'>> & { updatedAt: string; closedAt?: string | null },
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef'>> & { updatedAt: string; closedAt?: string | null },
   ): Promise<Matter | null> {
     const result = this.db.prepare(`
       UPDATE matters SET
         state = ?, waiting_on = ?, waiting_for = ?, payload = ?,
-        resolution = ?, resolved_by = ?, closure_kind = COALESCE(?, closure_kind), updated_at = ?, closed_at = ?
+        resolution = ?, resolved_by = ?, closure_kind = COALESCE(?, closure_kind),
+        carrier_kind = ?, carrier_ref = ?,
+        updated_at = ?, closed_at = ?
       WHERE id = ? AND state = ?
     `).run(
       patch.state!,
-      patch.waitingOn ?? null,
-      patch.waitingFor ?? null,
-      patch.payload ?? null,
-      patch.resolution ?? null,
-      patch.resolvedBy ?? null,
-      patch.closureKind ?? null,
+      orNull(patch.waitingOn),
+      orNull(patch.waitingFor),
+      orNull(patch.payload),
+      orNull(patch.resolution),
+      orNull(patch.resolvedBy),
+      orNull(patch.closureKind),
+      orNull(patch.carrierKind),
+      orNull(patch.carrierRef),
       patch.updatedAt,
       patch.closedAt !== undefined ? patch.closedAt : null,
       id,
@@ -175,6 +190,37 @@ export class SqliteMatterRepository implements MatterRepository {
       ORDER BY updated_at ASC
       LIMIT ?
     `).all(stallThresholdIso, stallThresholdIso, stallThresholdIso, limit) as Array<Pick<MatterRow,
+      'id' | 'conversation_id' | 'title' | 'owner_otter_id' | 'level' | 'state' | 'waiting_on' | 'waiting_for' | 'created_at' | 'updated_at'>>;
+    return rows.map(r => ({
+      id: r.id,
+      conversationId: r.conversation_id,
+      title: r.title,
+      ownerOtterId: r.owner_otter_id,
+      level: (r.level as Matter['level']) ?? null,
+      state: r.state as Matter['state'],
+      waitingOn: r.waiting_on,
+      waitingFor: r.waiting_for,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      stalledHours: Math.max(0, Math.round((Date.parse(nowIso) - Date.parse(r.updated_at)) / 3_600_000)),
+    }));
+  }
+
+  /**
+   * 无载体 OPEN 扫描（登记载体闸的配套兜底——确定性查询）。
+   * 口径：state=OPEN 且 carrier_kind IS NULL 且超阈（24h 基准）——「登记时就没写载体」的祖父债务。
+   * 只读；调用方（三省吾身大獭）负责点名要求当场三选一处置（补载体/转 issue/放弃），不做自动处置。
+   * 语义区别于 stalledOpen：那边是「停滞提醒」（有载体但没人动），这边是「无载体待处置」（机制闸漏网/存量债）。
+   */
+  async carrierlessOpen(nowIso: string, stallThresholdIso: string, limit = 200): Promise<MatterSweepStall[]> {
+    const rows = this.db.prepare(`
+      SELECT id, conversation_id, title, owner_otter_id, level, state,
+             waiting_on, waiting_for, created_at, updated_at
+      FROM matters
+      WHERE state = 'OPEN' AND carrier_kind IS NULL AND updated_at <= ?
+      ORDER BY updated_at ASC
+      LIMIT ?
+    `).all(stallThresholdIso, limit) as Array<Pick<MatterRow,
       'id' | 'conversation_id' | 'title' | 'owner_otter_id' | 'level' | 'state' | 'waiting_on' | 'waiting_for' | 'created_at' | 'updated_at'>>;
     return rows.map(r => ({
       id: r.id,
