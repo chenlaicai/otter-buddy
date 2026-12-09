@@ -107,11 +107,11 @@ function validateSummary(summary: unknown, errors: string[]): void {
   }
 }
 
-/** 退役字段集合（真相源 frontmatter-keys.json#retired，F20261209extdf D10 派生化）。 */
+/** 退役字段集合（从 frontmatter-keys.json 的 retired 派生化，防手抄漂移）。 */
 const RETIRED_FRONTMATTER_KEYS: readonly string[] = frontmatterKeys.retired;
 
 /** 退役字段检查：frontmatter 出现 retired 键（无论值）→ error 阻断，机械拦住，不依赖执行者读 skill。
- *  status 已退役（#2050）：文档合入即不可变，生命周期状态无法演进；
+ *  status 已退役：文档合入即不可变，生命周期状态无法演进；
  *  归档（archived）是 sync 在磁盘文档消失时写入 DB 的系统行为，作者不可声明。 */
 function validateStatusRetired(fm: Record<string, unknown>, kind: "feature" | "research", errors: string[]): void {
   for (const key of RETIRED_FRONTMATTER_KEYS) {

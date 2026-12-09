@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * check-doc-frontmatter-keys —— 交付产物字段面检查（F20261209extdf §7 契约落地）。
+ * check-doc-frontmatter-keys —— 交付产物字段面检查：按目标仓书面规则校验文档 frontmatter 的可见性契约。
  *
  * 判据一句话：提交到目标仓的文档，其 frontmatter 点路径必须逐条落在目标仓书面规则
  * 允许的字段集内（允许集由人从采用条款抽出，本脚本不做语义判断——半机械）。
  *
- * 契约要点（与特性文档 §7 一致）：
+ * 契约要点：
  * - 允许集按路径 glob 分作用域：[{glob, allowed:[点路径]}]，最具体匹配优先；
  *   无匹配 → 该文件属于「规则未要求的产物」→ FAIL。
  * - 同路径语义作用域无法表达时 fail-closed：两个并列最具体 glob 命中同一文件

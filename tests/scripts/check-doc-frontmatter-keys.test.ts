@@ -1,5 +1,5 @@
 /**
- * check-doc-frontmatter-keys 单测（F20261209extdf §7 契约）。
+ * check-doc-frontmatter-keys 单测：按目标仓书面规则校验字段面契约。
  *
  * 覆盖：点路径展开 / 父路径授权子路径 / 分作用域最具体匹配 / 多文档·无 frontmatter·
  * 解析失败三种边界 / A·M·D·R·跨作用域 rename 各口径 / 同键改值 / 零候选 vacuous pass /
@@ -164,7 +164,7 @@ describe("name-status 解析", () => {
   });
 });
 
-// ---------- D9：外仓入口定位（目标仓无 node_modules / 无脚本本体） ----------
+// ---------- 外仓入口定位（目标仓无 node_modules / 无脚本本体） ----------
 
 describe("CLI 绝对路径调 mock 目标仓（D9）", () => {
   const SCRIPT = path.resolve(__dirname, "../../scripts/check-doc-frontmatter-keys.mjs");
@@ -210,7 +210,7 @@ describe("CLI 绝对路径调 mock 目标仓（D9）", () => {
   });
 });
 
-// ---------- D10：允许集与真相源一致 ----------
+// ---------- 允许集与真相源一致 ----------
 
 describe("允许集派生一致性（D10）", () => {
   it("scripts/allowed-frontmatter-keys.json == 真相源派生结果", async () => {

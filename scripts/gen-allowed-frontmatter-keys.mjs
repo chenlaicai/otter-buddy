@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * gen-allowed-frontmatter-keys —— 从单一真相源派生本仓字段面允许集（F20261209extdf D10）。
+ * gen-allowed-frontmatter-keys —— 从单一真相源派生本仓字段面允许集（手抄两份必然漂移）。
  *
  * 真相源：src/entities/document/frontmatter-keys.json（validator 同源消费 retired 键）。
  * 产物：scripts/allowed-frontmatter-keys.json（check-doc-frontmatter-keys 与 CI 闸的输入）。
