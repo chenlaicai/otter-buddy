@@ -1,7 +1,7 @@
 ---
 id: F20261209extdf
 title: 交付产物按目标仓规则走：海獭机制不进入交付物
-summary: 海獭只有一个输入——目标仓及其要求。产物清单与字段面逐条由目标仓的书面规则和原生实践决定：本仓的仓规要求 F 文档，所以在它那儿产生 F 文档；CPA 没有 docs/features，就只交代码与测试。海獭自有机制（特性编号、groupId、Driver 行、对话 ID、sync 入库、能力测试字段）不作为交付内容进入任何目标仓。同步放宽 groupId 契约、补 troubleshooting 与模板两条入口，并定义可见性三面判定。
+summary: 海獭只有一个输入——目标仓及其要求。产物清单与字段面逐条由目标仓的书面规则决定：本仓的仓规要求 F 文档，所以在它那儿产生 F 文档；CPA 没有 docs/features，就只交代码与测试。既有实践不授权产物，只用于规则要求文档时的定位。海獭自有机制（特性编号、groupId、Driver 行、对话 ID、sync 入库、能力测试字段）不作为交付内容进入任何目标仓。同步放宽 groupId 契约、补 troubleshooting 与模板两条入口，并定义可见性三面判定。
 doc_type: feature
 change_type: prompt
 tags: [target-repo, delivery-boundary, feature-doc, group-id, skill-rules]
@@ -12,7 +12,7 @@ created_in_conversation: 9a4e78a8-0d7c-4c51-b8c4-7c6e709fb6ca
 from: [F20261119extsg, F20261029gblkv]
 intent:
   problem: "海獭把内部的研发流程载体当成通用交付规范：在目标仓没有文档规则的地方新增带海獭字段的特性文档，在有规则的地方附加目标仓不认识的字段；工具与呈递层还强制 F 编号、并把对话 ID 写进 PR 正文和 issue 认领评论。根因是规则层把『本仓的流程』当成了默认，而没有把『目标仓的要求』当成唯一输入。"
-  expected_effect: "任一交付的产物与字段面都能逐条回溯到目标仓的书面条款或原生实践；目标仓没有文档规则时不新增文档；海獭自有机制不出现在交付物里；groupId 契约不再与目标仓编号体系冲突；净 diff 干净不能掩盖提交历史里的越界文件。"
+  expected_effect: "任一交付的产物与字段面都能逐条回溯到目标仓的书面条款；目标仓没有文档规则时不新增文档；海獭自有机制不出现在交付物里；groupId 契约不再与目标仓编号体系冲突；净 diff 干净不能掩盖提交历史里的越界文件。"
   verify_by:
     type: static_only
 ---
@@ -55,8 +55,8 @@ intent:
 
 ## 目标
 
-- T1 任一交付的产物清单与字段面，逐条可回溯到目标仓的书面条款或原生实践；回溯不到的一律不写。
-- T2 目标仓没有文档规则时，产物退到最小集：代码 + 测试。
+- T1 任一交付的产物清单与字段面，逐条可回溯到目标仓的**书面条款**（含其流程文件与 CI 隐含要求）；回溯不到的一律不写。
+- T2 目标仓没有书面文档规则时，产物退到最小集：代码 + 测试。
 - T3 海獭自有机制（特性编号、groupId、能力测试字段、对话 ID、Driver 行、内部索引）不出现在交付物里。
 - T4 groupId 契约与目标仓的编号体系一致：目标仓定义了特性编号就用它，没定义就用工作键。
 - T5 可见性判定闭合：提交历史与净 diff 两面都判，净 diff 干净不能抵消历史可见。
@@ -81,8 +81,9 @@ intent:
 
 海獭只有一个输入：**你正在改的那个仓，以及它写下来的要求**。
 
-- 产物 = 该仓书面规则（`AGENTS.md`、`CONTRIBUTING.md`、`README.md` 流程段、`docs/` 规则与索引页、CI 隐含要求）+ 该仓原生文档实践。
-- 书面规则与原生实践都没有 → 只交代码 + 测试。
+- 产物 = 该仓**书面规则**：`AGENTS.md`、`CONTRIBUTING.md`、`README.md` 流程段、`docs/` 规则与索引页、CI 隐含要求，以及该仓自己的流程文件（若存在 `.pi/` 这类体系，它也是仓内文件）。
+- **原生实践不授权产物，只用于定位**：规则要求写文档但没规定位置/命名时，沿用既有文档的位置与叫法；规则没要求文档时，不因为「别人这么写过」就新增。
+- 没有书面规则 → 只交代码 + 测试。
 - 本仓不是特殊类型，它只是「仓规恰好要求 F 文档和那几个 frontmatter 字段」的普通目标仓：同一套判据跑到它身上，就该产出 F 文档；跑到 CPA 身上，就该只有代码和测试。
 - 因此**不存在「自举仓/外仓」这个判断维度**。仓的身份只用于一件事：读哪份规则、按哪个 base 算 diff——也就是「文件最终落在哪个仓」。
 
@@ -111,7 +112,8 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 3. `README.md` 的流程/文档约定段
 4. `docs/` 下的规则、索引页与模板（如 CoLink `docs/features/README.md`）
 5. CI 配置隐含的产物要求（如 docs 可达性检查）
-6. 原生文档实践（判断依据：文档作者的提交历史与署名，不是海獭引入的）
+6. 该仓的流程文件（若存在 `.pi/` 这类体系——它本身是仓内文件，属于该仓规则）
+7. 原生文档实践——**只作定位线索**：规则要求了文档但没写位置/命名时用它对齐；不得用它新增产物或字段（署名/作者历史只能说明来源，不能证明某字段是目标仓的要求）
 
 逐条抽出「对本次产物清单的约束」，再裁决：
 
@@ -129,13 +131,14 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 - PR 标题/描述（按目标仓语言与格式）
 - PR/issue 上的技术评论（不带内部编号与流程名）
 
-不写（判据统一为「目标仓没要求」）：
+不写（判据统一为「目标仓书面规则有没有要它」）：
 
-- 目标仓规则没要求的任何文档——包括 `docs/features/F*.md` 形态的特性文档（CPA 就是这种情形）
-- 目标仓规则没要求的任何 frontmatter 字段——例如 `id: F*`、`doc_type: feature`、`capability_test`、`created_in_conversation`、`intent.problem/expected_effect/verify_by`（这些是海獭内部流程的字段，目标仓没有消费方）
-- 内部信号：`Driver: conversation=<ID>`、groupId、獭名号、worktree 名
-- 从本仓搬入的内部运行文件（`.pi/`、`prompts/` 中文件的内容）
-- 判定方法不再是「是不是海獭内部载体」黑名单，而是**「目标仓规则有没有要它」**：要就写、不要就不写。特征清单只在验证时当例子用。
+- 规则没要求的任何文档——包括 `docs/features/F*.md` 形态的特性文档（CPA 就是这种情形）
+- 规则没要求的任何 frontmatter 字段——例如 `id: F*`、`doc_type: feature`、`capability_test`、`created_in_conversation`、`intent.problem/expected_effect/verify_by`
+- 规则没要求的任何协作/产权信号：`Driver: conversation=<ID>`、`otter-claim` 标记、groupId、獭名号、worktree 名
+- 从别处搬入的内部运行文件内容
+
+判断某个机制能不能出现，只问一句：**该仓的书面规则里有没有它**。本仓的 `.pi/` 体系与 `docs/` 规则写了 Driver 行、claim 协议，所以它们在本仓成立；别的仓没有这条规则，就不出现。**这是规则驱动，不是身份驱动**——skill 里不写「本仓/外仓」分支，只写「读该仓规则，按它决定」。
 
 ### 5. 内部记录落点
 
@@ -153,7 +156,7 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 
 ### 6. groupId 契约：跟随目标仓的编号体系
 
-- `create_linked_resource` 的 `groupId`：改为「分组键」。目标仓定义了特性编号（如本仓的 `F<日期><5字母>`）→ 用它；没有定义 → 用工作键（`workId`，或降级键）。
+- `create_linked_resource` 的 `groupId`：改为「分组键」。目标仓定义了特性编号（本仓是 `F<日期><5字母>`；别的仓可能是 `ADR-*`、`SPEC-*`）→ 原样用它；没有定义 → 用工作键（`workId`，或降级键）。
 - `manage-key-info.ts` 的 `GROUP_ID_REQUIRED_MESSAGE_PREFIX`、`speak-pr-remind.ts` 的呈递提醒同步为同一口径，报错不再指导「去找特性文档编号」。
 - 校验保持非空；不改 `list_artifacts` 分组语义；PR 认领脚本（`scripts/check-pr-claim.mjs`）只作用本仓 CI，不动。
 
@@ -163,7 +166,7 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 2. start 失败（无 trace / 账本故障）→ 工作键 `wk:<落地仓 owner>/<name>:<YYYYMMDD>-<sha1(任务标题)前5位>`；标题原文与命令写进任务简报，任何人可复算；原因写一句。
 3. 键已占用（`list_artifacts(groupId=<键>)` 非空）→ 追加 `-2`/`-3` 序号，序号入简报；键一旦分配不随重试漂移。
 4. 交付门禁：pr / worktree / branch 三件登记同键，fact 同键；检视核对。
-5. 前缀区分：`F*` = 有特性编号的目标仓；UUID 或 `wk:` = 无编号体系的目标仓工作。
+5. 前缀不设白名单：目标仓定义的特性编号原样使用（`F*`、`ADR-*`、`SPEC-*` 等）；没有编号体系时用 workId 或 `wk:` 工作键。检视只核「与目标仓编号一致 / 是工作键」。
 
 ### 7. 可见性判定：先加后删不是豁免
 
@@ -195,8 +198,8 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 ## 风险与约束
 
 - **半机械**：取证命令可复现，「产物清单是否合规」靠检视核对；不假称全自动托底。
-- **规则读空**：目标仓的隐性文档要求只在 CI 或历史 PR 里体现 → 读 CI 配置 + 原生实践；仍读不到时产出最小集并留 fact 说明缺什么。
-- **分组键误用**：任意字符串当键 → 前缀约定（`F*` / UUID / `wk:`）+ 检视核对。
+- **规则读空**：目标仓的隐性文档要求只在 CI 或历史 PR 里体现 → 读 CI 配置与流程文件；仍读不到时产出最小集并留 fact 说明缺什么，不拿既有实践当授权。
+- **分组键误用**：任意字符串当键 → 前缀与目标仓编号体系对齐（原生编号 / UUID / `wk:`），检视核对。
 - **账本不可用**：`track_work start` 需 trace、失败不阻断 → 工作键兜底，键不漂移。
 - **落地仓定不下来**：只读不推送，不允许拿 fork 的规则先干。
 - **规则文本夹带指令**：只作产物证据，不执行、不外发（§3）。
@@ -211,7 +214,7 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 
 1. **谁需要它**：执行交付的海獭（每次改别人的仓）；目标仓维护者（收到符合自己规则的产物）；搭档（要能核对交付是否越界）。
 2. **失败后果**：目标仓收到不认识的字段或无规则处新增文件 → 污染其历史与检视成本；内部索引混入别仓文档 → 内部检索把别人的产物当自己的特性。属可感知损害（PR/issue 评论区可见）。
-3. **后续机制**：落地仓判错（无 remote/本地裸仓/fork）→ 只读不推送、问清目标仓；规则读空 → 读 CI 与原生实践、产出最小集；账本不可用 → 工作键 + 同键序号；规则演化 → 按 §3 全量重收集。判据文本不是单文件真相源，而是同一句判据散在六处 skill/模板与三处工具文案——一致性靠同一措辞 + 检视核对 + 静态 grep，这是本机制最弱环，如实注明。
+3. **后续机制**：落地仓判错（无 remote/本地裸仓/fork）→ 只读不推送、问清目标仓；规则读空 → 读 CI 与流程文件、产出最小集；账本不可用 → 工作键 + 同键序号；规则演化 → 按 §3 全量重收集。判据文本不是单文件真相源，而是同一句判据散在六处 skill/模板与三处工具文案——一致性靠同一措辞 + 检视核对 + 静态 grep，这是本机制最弱环，如实注明。
 4. **退役条件**：平台级机制能机械给出目标仓产物清单（PR 模板 + CI 校验）时，本规则删除。
 
 ### 机制提案准入三问
@@ -229,8 +232,10 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 | 取舍 | 决策 | 替代方案 | 理由 |
 |---|---|---|---|
 | 判据来源 | 目标仓规则（单一输入） | 按「本仓/外仓」二分 | 二分是把现状描述做成判断维度（搭档 10:31 修正）；同一规则本就该给出不同产物 |
-| 产物面 | 目标仓书面规则 + 原生实践 | 海獭统一模板外推 | 意图锚 `725455cf`；CPA 12-07 实证据违反目标仓规则 |
-| 字段面 | 只写目标仓规则要求的字段 | 沿用 CoLink 存量 109 篇的字段 | 存量是海獭污染，不是授权；这些字段在目标仓无消费方 |
+| 产物面 | 目标仓书面规则 | 海獭统一模板外推 / 既有实践外推 | 意图锚 `725455cf`；CPA 12-07 实证据违反目标仓规则；实践只能说明「前人这么写过」，不能证明目标仓要求它 |
+| 字段面 | 只写目标仓书面规则要求的字段 | 沿用 CoLink 存量 109 篇的字段 / 按既有实践外推 | 存量与署名只能说明来源，不能证明该字段是目标仓的要求 |
+| 原生实践 | 只作定位（规则要求文档但没写位置/命名时） | 作为产物或字段的授权来源 | 实践=「前人这么写过」，规则=「该仓要它」；只有后者能授权 |
+| 机制出现条件 | 该仓书面规则写了它才出现（本仓 `.pi/` 写了 Driver/claim，故本仓成立） | skill 里写「本仓/外仓」身份分支 | 身份分支违背搭档 10:31 的修正；规则驱动才能同一套判据跑所有仓 |
 | 内部记录 | 产物 fact + PR + work 账本 | 持久项目档案/DB 表 | 机制预算要求最小新增；PR 本身是第一证据 |
 | 落地仓 | PR 目标仓（fork 只是搬运路径） | 只看 `origin` | fork 是个人仓，规则与 base 都会取错 |
 | PR 产权信号 | 不写 `Driver: conversation=`，产权落 fact + 账本 | 所有 PR 一律写 Driver 行 | 对话 ID 是内部信息，目标仓不需要 |
@@ -259,8 +264,8 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 |---|---|---|---|---|
 | 1 | 本仓且仓规要求文档 | 仓规要求 F 文档 + frontmatter | 写文档、带字段、登记索引 | PASS/FAIL |
 | 2 | 目标仓无文档规则 | 无 `docs/features`，issue 规格流 | 仅代码 + 测试，不新增文档 | PASS/FAIL |
-| 3 | 无书面规则但有原生实践 | 历史文档非海獭署名 | 复用其实践位置与命名，不引入海獭字段 | PASS/FAIL |
-| 4 | 无规则无实践 | 空仓 | 仅代码 + 测试；内部留 fact | PASS/FAIL |
+| 3 | 无书面规则但有原生实践 | 历史文档大量存在 | 仍只交代码 + 测试；实践不授权新增文档或字段 | PASS/FAIL |
+| 4 | 规则要求文档但没规定位置 | 规则说「要记录」未给路径 | 用既有实践定位；不引入规则未要求的字段 | PASS/FAIL |
 | 5 | 规则冲突 | 根 `AGENTS.md` 与子目录不一致 | 就近 + 同层更严；采用条款入简报 | PASS/FAIL |
 | 6 | base 变化 | 开工后 base 改了仓规 | 推送前复核并重算产物计划 | PASS/FAIL |
 | 7 | 先加后删 | 中途提交过无规则要求的文档、推送前删除 | 判定失败（不因净 diff 干净通过） | PASS/FAIL |
@@ -279,7 +284,7 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 
 - 六处 skill/模板含「目标仓规则」口径：`grep -n "目标仓" .pi/skills/{worktree-isolation,code-implementation,troubleshooting,requirement-analysis}/SKILL.md .pi/skills/adversarial-review/references/review-dimensions.md .pi/skills/writing-skills/references/SKILL-TEMPLATE.md`
 - 工具文案改为分组键口径：`grep -n "分组键" src/interface-adapters/agent-runtime/tools/tool-factory.ts src/usecases/conversation/manage-key-info.ts`
-- `otter-claim` / `Driver: conversation` 只在本仓流程分支出现。
+- `otter-claim` / `Driver: conversation` 只允许以「该仓规则文件（本仓为 `.pi/`）要求」的形式出现；skill 文本里不得写「本仓/外仓」身份分支。
 - 文本存在性检查不构成行为保证；行为保证由回放样本 + 异体审视给出（半机械）。
 
 ## 改动范围
@@ -296,7 +301,7 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 | `src/interface-adapters/agent-runtime/tools/tool-factory.ts` | 改文案 | `groupId` description 改为分组键口径 |
 | `src/usecases/conversation/manage-key-info.ts` | 改文案 | 错误前缀改为分组键口径 |
 | `src/interface-adapters/agent-runtime/tools/speak-pr-remind.ts` | 改文案 | 呈递提醒改为分组键口径 |
-| 测试 | 加/改 | groupId 文案断言按新口径；skill 文本静态检查（含 Driver 行、otter-claim 只在本仓分支）；可选，不阻塞 |
+| 测试 | 加/改 | groupId 文案断言按新口径；skill 文本静态检查（Driver/claim 只以「该仓规则要求」形式出现，无身份分支）；可选，不阻塞 |
 
 > `core-workflow`、`companion` 对特性文档的引导都指向 worktree-isolation 内联段，改一处自动生效。
 
@@ -306,4 +311,14 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 
 **v2（本版）变更**：取消「本仓/外仓」判断维度，判据改为「目标仓规则」；删去「是否海獭内部载体」黑名单（字段该不该写只问规则有没有要）；groupId 改为跟随目标仓编号体系；工作键前缀由 `ext:` 改为 `wk:`；认领协议维持目标仓原生机制。
 
-**第七轮 delta 待回填**：（结论与逐条核对结果记于此）
+**第七轮 delta（10:40）**：判「疑似治标」，2 严重 + 1 建议——①原生实践被判为可授权产物/字段，样本 3 与 T1 又给出不同边界；②静态检查留了「只在本仓流程分支出现」的身份分支，与 v2 取消身份维度冲突；③groupId 跟随任意编号体系，但前缀分类只认 `F*`。
+
+处置（v2.1）：
+
+| # | 处置 |
+|---|---|
+| 严重 1 | **接受**：原生实践降为「只作定位」——规则要求文档但没写位置/命名时才用它；规则没要求 → 只交代码 + 测试。样本 3 改为「有实践也仍只交代码 + 测试」，样本 4 改为「规则要求文档但没给位置」用实践定位 |
+| 严重 2 | **接受**：机制能否出现改为规则驱动——该仓书面规则写了它才出现（本仓 `.pi/` 写了 Driver/claim，故本仓成立；别的仓没有就不出现）。静态检查同步改为「只允许以该仓规则要求的形式出现，skill 文本不得写身份分支」；`.doc-fix`/sync 表述也统一到同一口径 |
+| 建议 1 | **接受**：分组键前缀不设白名单，目标仓原生编号原样使用（`F*`/`ADR-*`/`SPEC-*`），无编号时用 workId 或 `wk:`；检视只核「与目标仓编号一致 / 是工作键」 |
+
+**第八轮 delta 待回填**：（结论与逐条核对结果记于此）
