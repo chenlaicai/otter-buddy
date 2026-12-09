@@ -13,6 +13,9 @@
  * - 新增：factory（PiSessionFactory 窄接口：isRunning/followUp/steerSession）
  * - routePendingSignals → routeSignal（事件驱动路由）
  * - 档位概念移除：NORMAL/URGENT/HALT → followUp（默认）/ steer（标急）/ abort（session 方法调用）
+ * - 回补（2026-12-09）：附件注入载荷重建——entries 重构把 09-07 的附件注入整段删掉，
+ *   web 带附件消息在路由器路径退化为纯文本（图片/文档均不达模型）。补回：SignalView
+ *   带 attachmentIds 持久投影，消费信号时从 attachments 重建载荷（IM 已提交载荷同模式）。
  */
 import type { Entry, SenderType } from "@entities/conversation/entry";
 import type { EntryRepository } from "./entry-repository";
@@ -20,6 +23,7 @@ import type { ConversationRepository } from "./conversation-repository";
 import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
+import type { AttachmentInjectionService, InjectionPayload } from "./attachment-injection-service";
 import type { Logger } from "@usecases/ports/logger";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 import { USER_DISPLAY_NAME_KEY } from "@usecases/settings/settings-keys";
@@ -46,6 +50,13 @@ export function resolveSignalSenderLabel(
 ): string {
   if (isExternalSenderId(senderId)) return externalSenderLabel(senderId, senderName);
   return senderName?.trim() || partnerLabel?.trim() || senderId;
+}
+
+/** entry.attachments → 附件 ID 列表投影（空集返回 undefined；自 entryToSignalView 拆出控复杂度） */
+function attachmentIdsOf(entry: Entry): string[] | undefined {
+  const refs = entry.attachments;
+  if (!refs || refs.length === 0) return undefined;
+  return refs.map(a => a.id);
 }
 
 /**
@@ -101,6 +112,8 @@ export interface SignalView {
   injectionMode?: "steer" | "followUp";
   /** 销账写回通道（entry metadata 或 message signal_meta） */
   markConsumed: (action: "followed_up" | "steered") => Promise<void>;
+  /** 附件 ID 持久投影（user entry.attachments → id 列表）——附件注入载荷重建数据源。 */
+  attachmentIds?: string[];
 }
 
 export type RouteAction =
@@ -146,6 +159,8 @@ export class SignalRouter {
       settingsRepo?: { get(key: string): Promise<string | null | undefined> };
       /** LRU 热池窄接口（isRunning/followUp/steerSession） */
       factory: SignalRouterSessionFactory;
+      /** 附件注入载荷重建（可选——未装配时带附件信号降级纯文本，与装配前行为等价） */
+      attachmentInjection?: AttachmentInjectionService;
     },
   ) {}
 
@@ -259,35 +274,63 @@ export class SignalRouter {
       ?? await resolveExternalConversationProfile(this.deps.conversationRepo, conversationId, this.deps.logger);
     const externalLabel = externalProfile === "restricted";
 
+    // 附件注入载荷重建（每目标一次——消费点各异：热池注入只取文档块，invoke 取图+块）。
+    const injection = await this.rebuildInjection(signal);
+
     // 2. 目标是否在热池且运行中
     if (!externalProfile && this.deps.factory.isRunning(targetId)) {
-      // 实测修复：followUp/steer 注入成功后必须销账（consumed 标记）——
-      // 否则 resume 补扫与历史扫描会把已注入的信号当成「待处理」再次点火（09-09 实测三句回复根因）。
-      // 销账动作与注入动作同事务语义：注入成功即写 consumed，失败则不写（下次重试）。
-
-      /** （test13 拍板 + followUp 按钮）：默认 steer（插话即时生效，打断
-       *  当前生成）；用户显式选 followUp（副按钮「排队」）时排队等当前轮说完再接。
-       *  mode 来自 entry.metadata.injectionMode（sendMessage 请求体透传落库） */
-      if (signal.injectionMode === "followUp") {
-        const followed = await this.deps.factory.followUp(targetId, await this.buildSignalText(signal, externalLabel));
-        if (followed) {
-          this.deps.logger.info("[signal-router] followUp 注入成功（用户显式排队）", { conversationId, messageId: signal.id, targetId });
-          return "followed_up";
-        }
-        this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
-      } else {
-        const steered = await this.deps.factory.steerSession(targetId, await this.buildSteerText(signal, externalLabel), steerOptions);
-        if (steered) {
-          this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
-          return "steered";
-        }
-        // steer 返回 false = 未在池/已停流，降级 invokeFn
-        this.deps.logger.info("[signal-router] steer 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
-      }
+      const hotAction = await this.tryHotPoolInjection(signal, { conversationId, targetId, externalLabel, injection, steerOptions });
+      if (hotAction) return hotAction;
     }
 
     // 3. 空闲/不在池 → invokeFn 点火
-    return this.invokeTarget(conversationId, targetId, signal, externalProfile);
+    return this.invokeTarget(conversationId, targetId, signal, externalProfile, injection);
+  }
+
+  /**
+   * 热池注入尝试（followUp/steer 分支，自 routeSignalForTarget 拆出控复杂度）。
+   * 销账动作与注入动作同事务语义：注入成功即写 consumed，失败则不写（下次重试）
+   * ——否则 resume 补扫与历史扫描会把已注入的信号当成「待处理」再次点火（09-09 实测三句回复根因）。
+   * @returns 注入成功的动作；null = 不可达，调用方降级 invokeFn
+   */
+  private async tryHotPoolInjection(
+    signal: SignalView,
+    opts: {
+      conversationId: string;
+      targetId: string;
+      externalLabel: boolean;
+      injection: InjectionPayload | undefined;
+      steerOptions?: SteerSessionOptions;
+    },
+  ): Promise<"followed_up" | "steered" | null> {
+    const { conversationId, targetId, externalLabel, injection, steerOptions } = opts;
+    // 图片降级告警：热池 steer/followUp 只接受文本（SDK 接口限制）——图片不达模型，warn 留痕防静默丢图。
+    if (injection?.images && injection.images.length > 0) {
+      this.deps.logger.warn("[signal-router] 热池注入仅文本，图片附件降级丢失", {
+        conversationId, messageId: signal.id, targetId, imageCount: injection.images.length,
+      });
+    }
+
+    /** （test13 拍板 + followUp 按钮）：默认 steer（插话即时生效，打断
+     *  当前生成）；用户显式选 followUp（副按钮「排队」）时排队等当前轮说完再接。
+     *  mode 来自 entry.metadata.injectionMode（sendMessage 请求体透传落库） */
+    if (signal.injectionMode === "followUp") {
+      const followed = await this.deps.factory.followUp(targetId, this.withDocumentBlock(await this.buildSignalText(signal, externalLabel), injection?.documentBlock));
+      if (followed) {
+        this.deps.logger.info("[signal-router] followUp 注入成功（用户显式排队）", { conversationId, messageId: signal.id, targetId });
+        return "followed_up";
+      }
+      this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
+      return null;
+    }
+    const steered = await this.deps.factory.steerSession(targetId, this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock), steerOptions);
+    if (steered) {
+      this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
+      return "steered";
+    }
+    // steer 返回 false = 未在池/已停流，降级 invokeFn
+    this.deps.logger.info("[signal-router] steer 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
+    return null;
   }
 
   /**
@@ -300,7 +343,8 @@ export class SignalRouter {
     signal: SignalView,
     _retryAttachmentIds?: string[],
   ): Promise<"retry_invoked"> {
-    await this.invokeTarget(conversationId, targetOtterId, signal);
+    const injection = await this.rebuildInjection(signal);
+    await this.invokeTarget(conversationId, targetOtterId, signal, signal.externalProfile, injection);
     return "retry_invoked";
   }
 
@@ -332,6 +376,8 @@ export class SignalRouter {
       sequenceNum: entry.sequenceNum,
       injectionMode: entry.metadata?.injectionMode,
       markConsumed: async (action) => this.markEntrySignalConsumed(entry, action),
+      // 附件 ID 投影——注入载荷重建数据源（持久化真相源，替代入口内存载荷）
+      attachmentIds: attachmentIdsOf(entry),
     };
   }
 
@@ -395,6 +441,36 @@ export class SignalRouter {
   }
 
   /**
+   * 附件注入载荷重建：入口内存载荷（validateAndBuild）在路由器路径不可得，
+   * 消费信号时从 entry.attachments 持久投影重建——与 IM buildCommittedInjection 同模式。
+   * 降级语义：无附件/未装配/重建失败 → undefined → 纯文本（不阻断链路，warn 留痕）。
+   */
+  private async rebuildInjection(signal: SignalView): Promise<InjectionPayload | undefined> {
+    const attachmentIds = signal.attachmentIds;
+    if (!attachmentIds || attachmentIds.length === 0) return undefined;
+    if (!this.deps.attachmentInjection?.available) {
+      this.deps.logger.warn("[signal-router] 带附件信号但附件注入服务未装配，降级纯文本", {
+        messageId: signal.id, attachmentCount: attachmentIds.length,
+      });
+      return undefined;
+    }
+    try {
+      return await this.deps.attachmentInjection.buildInjectionPayload(attachmentIds);
+    } catch (err) {
+      this.deps.logger.warn("[signal-router] 附件注入载荷重建失败，降级纯文本", {
+        messageId: signal.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+  }
+
+  /** document 文本块拼接（与 message-controller/agent-dispatch-service 同语义：追加在消息文本后） */
+  private withDocumentBlock(text: string, documentBlock?: string): string {
+    return documentBlock ? `${text}\n\n${documentBlock}` : text;
+  }
+
+  /**
    * 点火一次 invoke（链引擎承载）。
    * fire-and-forget：入口不被 invoke 时长阻塞。
    */
@@ -403,8 +479,12 @@ export class SignalRouter {
     otterId: string,
     signal: SignalView,
     externalProfile: "restricted" | undefined = signal.externalProfile,
+    injection?: InjectionPayload,
   ): Promise<"invoked"> {
-    const userMessageContent = await this.buildSignalText(signal, externalProfile === "restricted");
+    const userMessageContent = this.withDocumentBlock(
+      await this.buildSignalText(signal, externalProfile === "restricted"),
+      injection?.documentBlock,
+    );
     // fire-and-forget
     void (async () => {
       try {
@@ -413,6 +493,7 @@ export class SignalRouter {
           userMessageContent,
           senderId: signal.senderId,
           ...(externalProfile && { externalProfile }),
+          ...(injection?.images && injection.images.length > 0 ? { images: injection.images } : {}),
           initialTargets: [otterId],
           invokeFn: (params) => this.deps.invokeFn(params),
           triggerMessageId: signal.id,
