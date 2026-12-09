@@ -59,6 +59,7 @@ describe("validateFullYieldRoute 传输丢失引导（F20261209erbom）", () => 
     const text = (resp?.content[0] as { text: string }).text;
     expect(text).toContain("to 必须是参与者名称数组");
     for (const marker of HINT_MARKERS) expect(text).toContain(marker);
+    expect(text).toContain("实收参数键：outcome");
   });
 
   it("受限档收件人缺失（截断症状）→ 同样附引导", () => {
@@ -66,6 +67,15 @@ describe("validateFullYieldRoute 传输丢失引导（F20261209erbom）", () => 
     const text = (resp?.content[0] as { text: string }).text;
     expect(text).toContain("只能 yield 给 'user'");
     for (const marker of HINT_MARKERS) expect(text).toContain(marker);
+    // to 存在但为空数组：回显里键在、只回显键名
+    expect(text).toContain("实收参数键：to");
+  });
+
+  it("空参数对象（全键丢失）→ 回显「（空）」", () => {
+    const resp = validateYieldParams({}, false);
+    const text = (resp?.content[0] as { text: string }).text;
+    expect(text).toContain("to 必须是参与者名称数组");
+    expect(text).toContain("实收参数键：（空）");
   });
 
   it("受限档禁内部编排参数（模型真填了 outcome，非截断）→ 不附引导", () => {

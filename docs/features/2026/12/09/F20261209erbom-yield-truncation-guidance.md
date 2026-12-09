@@ -83,7 +83,7 @@ intent:
 ### 失败用例证据（bugfix）
 
 - 修复前：`npx vitest run tests/interface-adapters/yield-route-validation.test.ts tests/usecases/conversation/agent-turn-orchestrator/retry-policy.test.ts` → 10 failed / 41 passed（validateFullYieldRoute 未导出、buildNoYieldFailBody 不存在、三处文案无引导）。
-- 修复后：同命令 → 54 passed（delta 2 后 58）。
+- 修复后：同命令 → 54 passed（delta 2 后 59）。
 - 现场复现不可行说明：截断发生在 kimi 服务端/模型侧，无法在测试环境复现真实截断流；固化的失败证据 = 对「截断症状参数形」（仅 to 到达 / reason 缺失 / close 带非 user 目标）的新断言修复前全红、修复后全绿。
 
 ### 回归
@@ -92,7 +92,7 @@ intent:
 - `npx tsc --noEmit`：通过；`npm run lint:intent`：100%。
 - `tests/interface-adapters/agent-runtime/tools/yield-close.test.ts`（既有 yield 行为锁）13/13 通过。
 - delta 1 复跑（rebase 后 + 建议 1/4 落地）：目标 16 文件 187 用例全绿；check-pr-anchor-discipline 本地复跑绿。
-- delta 2 复跑（实收回显 + 累计口径测试落地）：目标三文件 58 用例全绿（yield-route-validation 10 + retry-policy 45 + toolcall-count-fallback 4）；tsc 通过。
+- delta 2 复跑（实收回显 + 累计口径测试落地）：目标三文件 59 用例全绿（yield-route-validation 10 + retry-policy 45 + toolcall-count-fallback 4）；tsc 通过。新增用例：空参数对象回显「（空）」1 例 + orchestrator 累计口径 2 例；另在既有两例补实收键断言（to→「实收参数键：to」、受限档 to=[]→「实收参数键：to」）。
 
 ### 验收标准
 
