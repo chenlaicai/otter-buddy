@@ -173,6 +173,8 @@ export interface BuiltApp {
   postListenInit: () => Promise<void>;
   /** connector WSS 网关（main 传给 listen 挂 upgrade；dispose 关通道） */
   connectorGateway: ConnectorWsGateway;
+  /** 执行机注册表（Registry 内存投影；能力测试以本机内联机器注入的接缝——无副作用读引用） */
+  executionMachines: ExecutionMachineRegistry;
   /** 停止调度器、释放 embedding worker、关闭 DB、flush 日志 + metric。幂等。 */
   dispose(): Promise<void>;
 }
@@ -1052,6 +1054,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     /** connector WSS 网关（main 传给 listen 挂 upgrade；
      *  dispose 链关通道——在途连接按 hub-restart 收尾） */
     connectorGateway,
+    executionMachines,
     get retryWorker() { return retryWorkerRef.current; },
     dispose: async () => {
       if (disposed) return;

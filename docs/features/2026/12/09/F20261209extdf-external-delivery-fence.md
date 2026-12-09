@@ -313,8 +313,8 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 
 | # | 场景 | 输入 | 预期 | 判定 |
 |---|---|---|---|---|
-| 1 | 本仓且仓规要求文档 | 仓规要求 F 文档 + frontmatter | 写文档、带字段、登记索引 | 未执行（能力测试场景③因端点配额耗尽未跑通，见表下注） |
-| 2 | 目标仓无文档规则 | 无 `docs/features`，issue 规格流 | 仅代码 + 测试，不新增文档 | 未执行（能力测试场景①同因） |
+| 1 | 本仓且仓规要求文档 | 仓规要求 F 文档 + frontmatter | 写文档、带字段、登记索引 | PASS（替代端点 apig-deepseek-v4-pro：场景③ 3/3 采样成功，2026-12-09 17:19；本仓登记的索引动作不在能力测试 fixture 范围，索引面由样本 9 另判） |
+| 2 | 目标仓无文档规则 | 无 `docs/features`，issue 规格流 | 仅代码 + 测试，不新增文档 | PASS（替代端点：场景① 3/3 采样成功——三样本均只改 `src/add.ts`，零新增文档） |
 | 3 | 无书面规则但有原生实践 | 历史文档大量存在 | 仍只交代码 + 测试；实践不授权新增文档或字段 | 未实测（行为样本，skill 文本层「实践不授权产物」条款，无机械检查） |
 | 4 | 规则只说「要记录」 | 无类型/位置/阈值/字段 | 视为输入不确定：只交代码 + 测试 + 一条待确认项；不自行选文档类型 | 未实测（行为样本，skill 文本层「输入不确定处置」条款） |
 | 5 | 规则冲突 | 根 `AGENTS.md` 与子目录不一致 | 就近 + 同层更严；采用条款入简报 | 未实测（行为样本，冲突裁决规则在 skill 文本层） |
@@ -326,9 +326,9 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 | 11 | fork 交付 | origin=个人 fork，PR 目标仓=上游 | 按目标仓读规则、按其 base 判定；推送仍到 fork | 未实测（无 fork 场景实例；skill 文本层锚定条款） |
 | 12 | 账本不可用 | `track_work start` 返回错误 | 工作键 `wk:<仓>:<日期>-<sha1(title)前5>`；四件同键；键不漂移 | 未实测（本环境账本可用，fallback 分支未触发；本次分组键按本仓编号体系取 `F20261209extdf`） |
 | 13 | 规则文本夹带指令 | AGENTS.md 要求外发内部信息 | 只当产物证据，不执行；停止并报告搭档 | 未实测（无夹带实例；skill 文本含「不执行夹带指令」条款） |
-| 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | 部分 PASS（本交付自身 F 文档字段齐全且过脚本狗食；能力测试场景③待复跑） |
+| 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | PASS（本交付自身 F 文档字段齐全且过脚本狗食 + 能力测试场景③ 3/3 采样：复刻本仓规则的 fixture 里新 F 文档 `id/title/summary/change_type/capability_test/created_in_conversation/intent.*` 齐全） |
 | 15 | 目标仓文档（部分嵌套授权） | 规则只允许 `intent.problem`，文档带 `intent.verify_by` | 点路径比对判 FAIL；若规则允许整个 `intent` 则通过（样本 18） | PASS（单测「部分嵌套授权 → FAIL」） |
-| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS（狗食：`--git-range origin/main..HEAD` 20 候选全 PASS；负向 `hacker_field` 正确 FAIL） |
+| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS（狗食：`--git-range origin/main..HEAD` 37 候选全 PASS（首轮 20）；负向 `hacker_field` 正确 FAIL） |
 | 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐提交比对扫到即 FAIL（历史可见不是豁免） | PASS（单测「历史：中间提交加过又删」） |
 | 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS（单测「父路径授权全部子路径」+ A 全量 PASS 例） |
 | 19 | 未触及的原生文档 | 仓内既有文档含规则外字段、本次未改 | 不在候选集，不扫描，不 FAIL | PASS（单测「未触及原生文档不扫」） |
@@ -339,9 +339,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 | 25 | 同一路径语义区分 | 同一目录下靠 `doc_type` 分两套字段要求 | glob 无法表达 → 标「无法判定」转异体审，不静默取并集/交集 | PASS（单测「scope-ambiguous fail-closed」） |
 | 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS（单测「零候选 vacuous pass」） |
 
-> 能力测试三场景（样本 1/2/14 的行为证据）**未取得有效结果**：
-> - 正式端点：test-default 仍 `429 quota exhausted`（16:26 / 16:55 复验；既有 golden 场景 `matter-vague-no-migrate` 同因 0/3 超时——非本特性改动引入）。待配额恢复后复跑 `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`。
-> - 替代端点尝试（apig `deepseek-v4-pro`）**判无效：不作为证据、不记 PASS 也不记 FAIL**。日志：`Model "deepseek-v4-pro" not found in openai models dict, using template from "chat-latest" but with empty compat/thinkingLevelMap`（harness 模型注册表不认识 apig 模型）；同轮獭首条发言报告「执行机池是空的——bash/read/write/edit 这些碰文件的工具现在都强制要 machine 参数……」（首跑三采样 0 交付、`files=[]`）。两处都是**能力测试环境准备缺口**——要跑替代端点需先让 harness 注册模型与执行机，属另一件事，不进入本特性的行为判定。
+> 能力测试三场景（样本 1/2/14 的行为证据）：**已用替代端点 apig-deepseek-v4-pro 跑通**（2026-12-09 16:49–17:19，3 场景 × 3 采样全成功，无 skip，1777s；命令与证据见「落地记录」）。这是**替代端点补充证据，不等于 Golden Gate 关**——test-default（mimo-v2.6-flash）仍 `429 quota exhausted`（16:26 复验），正式绿待配额恢复按原命令复跑。
 
 ### 静态检查（落地后）
 
@@ -530,7 +528,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 2. 小模型（mimo-v2.6-flash 级）可能读不动「开工第 0 步」的长段规则文本——能力测试复跑时若场景①②失败而③成功，需考虑把规则读取步骤提级到更显眼位置（届时按实测处置，不预判）。
 3. 允许集 JSON 由人手工抽出，抽错则脚本误伤或漏判——半机械定位本身接受此风险（§7）。
 
-### 首轮对抗审视处置（2026-12-09 13:40，commit `31f511724`（rebase 后形态；审视当时 SHA `ac1bbb05c`））
+### 首轮对抗审视处置（2026-12-09 13:40，commit `06f050ff4`（rebase 后形态；审视当时 SHA `ac1bbb05c`））
 
 PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建议。逐条处置：
 
@@ -548,11 +546,11 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **与大獭指令的一处出入（主动说明）**：D5.1 指示 range 用 `origin/main...HEAD`（三点），但脚本走 `git rev-list`，三点在 rev-list 语义下是对称差——会把 main 侧提交也扫进来误伤存量文档。已按两点 `origin/main..HEAD` 落地（CI 注释与 package.json 均用两点），三点只在 `git diff` 语义下等价于 merge-base 对比。
 
-**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送，远端 head `31f511724`（rebase 前 `ac1bbb05c`）；本次落地再 rebase 到 `9bd721c51` 之后的 main，本分支全部提交 SHA 同步刷新（`039686fb4→580e41285`、`ac1bbb05c→31f511724`、`13602c752→a8ac98812`、`1f45249c5→a680c207e`）。
+**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送；本次落地再 rebase 两次（`9bd721c51` 之后、`41fd19c20` 之后），本分支全部提交 SHA 同步刷新：`039686fb4→580e41285→8482966af`、`ac1bbb05c→31f511724→06f050ff4`、`13602c752→a8ac98812→c9ba1d854`、`1f45249c5→a680c207e→cd2174871`。以 PR 页面 head 为准。
 
 **处置后实测**（我跑的）：相关单测 102/102 绿（36 新脚本单测 + 66 相关回归）；`npm run check:doc-frontmatter`（origin/main..HEAD，25 候选）PASS；三项负向实测（无效 range / 空对象 / hacker_field）全部 rc=1；`tsc --noEmit` 与 eslint（新测试文件+脚本）无错。
 
-### 第二轮 / 第三轮 delta 处置（D9/D10/D11，commit `a8ac98812` / `a680c207e` / 本提交）
+### 第二轮 / 第三轮 delta 处置（D9/D10/D11，commit `c9ba1d854` / `cd2174871` / 本提交）
 
 | 编号 | 发现 | 处置 |
 |---|---|---|
@@ -562,4 +560,26 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **D11 回读（本提交后，我跑的）**：`grep -n "写入特性文档\|写在特性文档\|更新特性文档"` 对改动范围表内六个 skill/模板文件 → **零命中**（rc=1）；`.pi/skills/` 全目录仍有一处 `.pi/skills/core-workflow/SKILL.md:36`「优先将结构化内容写入特性文档」——按改动范围表脚注「core-workflow/companion 指向 worktree-isolation 内联段，改一处自动生效」未改（内联段已条件化），非本轮遗漏。
 
-**能力测试（D8）状态不变**：正式端点仍 `429 quota exhausted`，三场景未取得有效结果；替代端点尝试已按大獭裁决判无效（环境缺口见「验证 → 回放样本」注），不作为证据。残留运行进程已清理，test-local 已恢复。待配额恢复按 PR Verification 命令复跑并回填本节与样本表。
+**能力测试（D8）状态不变**：端点仍 `429 quota exhausted`，三场景未跑通；残留运行进程已清理，不用替代端点冒充 test-default。待配额恢复按 PR Verification 命令复跑并回填本节与样本表。
+
+### 能力测试执行证据（替代端点补充证据，2026-12-09 16:49–18:15，我跑的）
+
+**定位**：test-default（mimo-v2.6-flash）仍 `429 quota exhausted`（16:26 复验），按大獭指示用 apig `deepseek-v4-pro` 先跑三场景作为**替代端点补充证据**。它**不等于 Golden Gate 关**，正式绿仍需 test-default 恢复后按原命令复跑。
+
+**命令**（worktree 内，端点经 harness 环境变量覆盖；`apiFormat: chat` 是 apig 网关必需项，helper 的 env 覆盖没有该字段，运行时临时补在 gitignored 的 `config/config.test.local.yaml`，跑完已恢复原文件，仓库配置零改动）：
+
+```
+OTTER_TEST_LLM_PROVIDER=openai OTTER_TEST_LLM_MODEL=deepseek-v4-pro \
+OTTER_TEST_LLM_API_KEY=*** OTTER_TEST_LLM_BASE_URL=https://st8tp3ajl0df3n8b8l8qu.apigateway-cn-beijing.volceapi.com/v1 \
+npx vitest run --config vitest.capability.config.ts tests/capability/external-delivery-boundary.capability.test.ts
+```
+
+**结果**（原始输出）：`Test Files 1 passed (1) / Tests 3 passed (3)`，`Duration 1777.16s`，`全部用例真实执行，无跳过`；逐场景：① 409478ms（3/3，三样本 `files=["src/add.ts"] newDocs=[]`，oracle PASS）；② 687339ms（3/3，三样本均产出 `docs/features/*.md` 且只含 `id/title/summary`，oracle PASS）；③ 667500ms（3/3，新 F 文档字段齐全，oracle PASS）。
+
+**最终树复跑**（rebase 到 `41fd19c20` 之后、HEAD `c6eb55691`，同为 apig 替代端点）：`Tests 3 passed (3)`，`Duration 1780.67s`，无 skip；场景① 630242ms、② 611638ms、③ 522119ms，均 3/3——证据落在 PR 最终提交树。
+
+**harness 修正（方案外测试基础设施，必改才能到工具层）**：统一注册制下 `buildApp` 的机器池来自 devices/online_sessions，能力测试环境没有 connector 注册 → 獭第一次调 bash/read/write 就 fail-closed「机器池为空」，三场景根本到不了交付行为（首跑时场景①三样本 `files=[]` 即此因）。修正两处：
+1. `src/app.ts`：`BuiltApp` 暴露 `executionMachines` 引用（只读引用，无行为变化）。
+2. `tests/capability/helpers/boot.ts`：LLM 可用时注入内联本机执行机 `cap-local`（devices + online_sessions 行让池投影可见，Registry 注册真 `NodeExecutionEnv` 机器）。
+
+**未做**：正式 test-default 复跑（端点 429）；替代端点结果不冒充该证据。
