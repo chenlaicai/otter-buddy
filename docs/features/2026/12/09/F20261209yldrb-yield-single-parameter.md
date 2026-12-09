@@ -347,9 +347,11 @@ processing > awaiting_user > idle
 - 本改动涉及的 19 个测试文件逐一通过：`yield-handoff.test.ts`(13)、`pr-card-gate-speak-yield.test.ts`(13)、`speak-pr-remind.test.ts`(19)、`matter-yield-registration.test.ts`(9)、`sqlite-conversation-repository.test.ts`(40)、`dispatch-committed-yield-e2e.test.ts`(33)、`dispatch-chain-drain-e2e.test.ts`(1)、`room-yield.test.ts`(3)、`room-dispatch-integration.test.ts`(1)。
 - 全仓 grep `userActionRequired|closedWith`：仅剩新测试里对历史数据的显式断言与投影注释；`outcome` 在 yield 面仅剩「已移除」的拒绝提示与受限档 forbidden 列表（防御）。
 
-**agent 陈述（未复验）**
+**能力层 golden（已在检视轮 2 后补跑）**
 
-- 能力层 golden `yield-handoff-protocol` 未能完成验证：本机 worktree 环境 3 次采样全部「等待獭消息终态超时（300s）」，同一 harness 跑无关场景 `seriousness-mode-switch` 也超时 → 判定为环境问题（非本改动回归），需在能力层环境恢复后补跑。golden 自身 selftest 断言已按新语义更新（`tsp.every(t => t === 'user')`）。
+- `yield-handoff-protocol` 跑通：3/3 采样成功（`completed=true / hasContent=true / yieldTool=true / tsp=["user"] / speakTool=true`），记录行落在 `data/metrics/golden-results.jsonl`（`golden_id=yield-handoff-protocol`, `model=deepseek-v4.1-flash`, `n=3`, `successes=3`, `passed=true`）。
+- 首次采样超时的根因查清了：`config/config.test.local.yaml` 的测试端点模型（mimo-v2.6-flash）已不可用，不是本改动回归——把测试端点换成当前可用的 ds flash（openai 兼容网关）后一次通过，golden 断言与场景未改。同 harness 之前跑无关场景也超时，与该结论一致。
+- 复跑操作备注：golden 记录的 `model` 字段默认取 golden 模块的静态校准标签（这里会写 `mimo`），复跑时用 `OTTER_TEST_LLM_MODEL=<实际模型>` 覆盖，记录才能如实反映执行模型。
 - `matter_sweep` 候选池 +91% 的规模效应、`state-inventory` 交接档案「进行中」收窄的实际体感，均待上线后观察，本 PR 未做实测。
 
 ### delta 修复（检视轮 1 → 2）
@@ -367,4 +369,4 @@ processing > awaiting_user > idle
 | 建议 3 | `checkYieldGate` 与 tool-factory 各算一遍「PR 引用 + 请求措辞」，词表改一侧会漂移 | 抽出 `isPrPresentationRequest()` 供两处共用（行为不变，`pr-card-gate` 既有测试全绿） |
 | 建议 4 | #2153 也改 `tool-factory.ts` | 记录为合并时需 rebase 的撞车点 |
 | S1 | CI 红：PR body 缺「## 测试改动声明」段 | PR body 补该段（删除/放宽容量的测试改动需显式声明） |
-| S3 | 能力层 golden 记录缺失（`results.jsonl` 无本 PR 记录） | 环境无法产出真实采样（见上「未复验」）；如实记录，不伪造记录来满足闸门 |
+| S3 | 能力层 golden 记录缺失（`results.jsonl` 无本 PR 记录） | 已解：换到可用测试端点后补跑 `yield-handoff-protocol`，3/3 通过并落记录（见「能力层 golden」段）。首轮无记录的原因是测试端点模型不可用，非本改动回归 |
