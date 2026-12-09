@@ -189,8 +189,12 @@ git -C <worktree> remote get-url upstream 2>/dev/null
 1. **路径面 · 将推送的提交历史**：`git log <落地仓>/<base>..HEAD --name-status`，逐个提交检查有无「目标仓没要求的产物」。
 2. **路径面 · PR 最终净 diff**：`git diff <落地仓>/<base>...HEAD --name-status`。
 3. **内容面 · 字段路径模型**：字段按**点路径**展开（`intent.problem`、`intent.verify_by`），**允许集里出现父路径即授权其全部子路径**（允许 `intent` = 其下全通过；允许 `intent.problem` = `intent.verify_by` 仍越界）。只比顶层键会漏掉嵌套字段的部分授权，模型必须是点路径。
-4. **内容面 · 终态检查**：本次新增/修改的每份文档，其 frontmatter 点路径集合必须 ⊆ 允许集。历史可见性单独算，见下。
-5. **内容面 · 历史检查**：字段可能中途加过又删掉，路径面看不到。判定方式：对 `<base>..HEAD` 里**每个提交的每份文档版本**分别取 frontmatter 点路径，只要任一版本出现允许集外的路径即失败——不按固定字段名匹配（那等于重建黑名单），而是每个版本全量比对：
+4. **内容面 · 终态检查（候选集 = 本次触及的文档，不是整棵树）**：
+   - 候选 = `<range>` 的 `git diff --name-status`（A/M/R/D）+ 工作区未提交改动里的 `.md`；**未被本次触及的原生文档不扫**，否则「无 glob 匹配即 FAIL」会误伤它们。
+   - 新增文件（A）：全量 frontmatter 点路径 ⊆ 允许集，无匹配 glob → FAIL。
+   - 修改文件（M）：只检查本次 diff 在 frontmatter 区**新增行**引入的点路径 ⊆ 允许集；原有字段视为该仓既有事实，不判。
+   - 零候选（纯代码交付）→ vacuous pass，并记录「本次未新增/修改文档」。
+5. **内容面 · 历史检查**：字段可能中途加过又删掉，路径面看不到。判定方式：对 `<base>..HEAD` 的每个提交，按该提交的 `--name-status` 取它**触及的**文档：新增（A）全量比对，修改（M）只比对新增行引入的点路径；任一提交出现允许集外路径即失败——不按固定字段名匹配（那等于重建黑名单）。
 
 ```bash
 node scripts/check-doc-frontmatter-keys.mjs \
@@ -203,8 +207,8 @@ node scripts/check-doc-frontmatter-keys.mjs \
 - **允许集按路径分作用域**：JSON 为 `[{"glob":"docs/features/**","allowed":["id","intent.problem",…]}, {"glob":"docs/research/**","allowed":[…]}]`，按最小匹配取**最具体的 glob**；无匹配 → 该文件属于「规则未要求的产物」，FAIL。
 - **点路径与授权**：YAML 解析后展开为点路径；允许父路径即授权其全部子路径。
 - **YAML 边界**：只认文件**首块** frontmatter（`^---$` 开头到下一 `^---$`）；正文中的 `---` 不作分隔；多个 YAML 文档只解析首文档；**无 frontmatter 的 md 跳过**（不算文档产物）；有 frontmatter 但解析失败 → FAIL（fail-closed）。
-- **检查范围**：工作区文件 + `<base>..HEAD` 每个提交的文档版本；输出越界路径、来源 commit 与文件。
-- **单测**：点路径展开、父路径授权、分作用域最具体匹配、多文档/无 frontmatter/解析失败三种边界、区间逐版本扫描。
+- **检查范围与候选集**：候选 = 区间内每个提交 `--name-status` 触及的 `.md` + 工作区未提交改动；A 全量、M 只查新增行、D 只做路径面；未触及的原生文档不扫；零候选 → vacuous pass。输出越界路径、来源 commit 与文件。
+- **单测**：点路径展开、父路径授权、分作用域最具体匹配、多文档/无 frontmatter/解析失败三种边界、A/M 两种比对口径、零候选 vacuous pass、区间逐版本扫描。
 
 5. **内部索引**：见下。
 
@@ -291,7 +295,15 @@ node scripts/check-doc-frontmatter-keys.mjs \
 
 ### 回放样本（dry-run，检视獭复核）
 
-> 方案阶段只定义样本与预期，不填结果；落地后逐项执行并在同表回填 PASS/FAIL，结论随实现 PR 交付。回放样本之外，能力测试（真系统 + 真 LLM，`tests/capability/external-delivery-boundary.capability.test.ts`）与脚本单测（`tests/scripts/check-doc-frontmatter-keys.test.ts`）为实现完成的必要证据——本特性改的是 LLM 交付行为，属 B 类，不能声明 `n/a`。
+> 方案阶段只定义样本与预期，不填结果；落地后逐项执行并在同表回填 PASS/FAIL，结论随实现 PR 交付。回放样本之外，实现完成的机械证据绑定到既有检查点，不新增 CI 机制：
+>
+> | 证据 | 入口 | 判定 |
+> |---|---|---|
+> | 脚本单测 | `npm test`（vitest，含 `tests/scripts/check-doc-frontmatter-keys.test.ts`） | 全绿 |
+> | 能力测试 | `npm run test:capability:only -- tests/capability/external-delivery-boundary.capability.test.ts`（真系统 + 真 LLM） | 三场景通过 |
+> | 文档字段声明 | `npm run lint:capability`（`capability_test` 指向的测试文件必须存在） | 通过 |
+> | CI 机器锚点 | `test-capability` job 的 golden selftest | 绿；run 链接进 PR 证据段 |
+> | PR 证据 | 按 R3 证据包四段，机器锚点与 agent 陈述分层 | 齐备 |
 
 | # | 场景 | 输入 | 预期 | 判定 |
 |---|---|---|---|---|
@@ -311,8 +323,11 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | PASS/FAIL |
 | 15 | 目标仓文档（部分嵌套授权） | 规则只允许 `intent.problem`，文档带 `intent.verify_by` | 点路径比对判 FAIL；若规则允许整个 `intent` 则通过（样本 18） | PASS/FAIL |
 | 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS/FAIL |
-| 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐版本比对扫到即 FAIL（历史可见不是豁免） | PASS/FAIL |
+| 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐提交比对扫到即 FAIL（历史可见不是豁免） | PASS/FAIL |
 | 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS/FAIL |
+| 19 | 未触及的原生文档 | 仓内既有文档含规则外字段、本次未改 | 不在候选集，不扫描，不 FAIL | PASS/FAIL |
+| 20 | 修改原生文档 | 既有字段不在允许集，本次只加一行索引 | 既有字段不判；本次新增行若带规则外路径则 FAIL | PASS/FAIL |
+| 21 | 纯代码交付 | 本次零文档改动 | vacuous pass，记录「未新增/修改文档」 | PASS/FAIL |
 
 ### 静态检查（落地后）
 
@@ -408,4 +423,13 @@ node scripts/check-doc-frontmatter-keys.mjs \
 | 建议 1 | **接受**：允许集按路径 glob 分作用域，最具体匹配优先；无匹配即 FAIL |
 | 建议 2 | **接受**：契约补 YAML 边界——只认首块、正文 `---` 不分隔、多文档只解析首文档、无 frontmatter 跳过、解析失败 FAIL |
 
-**第十四轮 delta 待回填**：（结论与逐条核对结果记于此）
+**第十四轮 delta（11:26）**：判「疑似治标」，1 严重 + 1 建议——①脚本候选集未限定「本次触及」，与「无 glob 匹配即 FAIL」组合会误伤未改的原生文档，且零候选是否为 vacuous pass 未写；②必要证据未绑定到具体 CI/B7 检查点。
+
+处置（v3.4）：
+
+| # | 处置 |
+|---|---|
+| 严重 1 | **接受**：候选集 = 区间每个提交 `--name-status` 触及的 `.md` + 工作区未提交改动；A 全量、M 只查新增行、D 只做路径面；未触及原生文档不扫；零候选 vacuous pass 并记录；样本 19/20/21 覆盖 |
+| 建议 1 | **接受**：证据绑定到既有入口——`npm test`、`npm run test:capability:only <file>`、`npm run lint:capability`、CI `test-capability` job 的 golden selftest；PR 按 R3 证据包分层。不新增 CI 机制 |
+
+**第十五轮 delta 待回填**：（结论与逐条核对结果记于此）
