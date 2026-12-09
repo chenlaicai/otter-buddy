@@ -350,7 +350,7 @@ processing > awaiting_user > idle
 **能力层 golden（已在检视轮 2 后补跑）**
 
 - `yield-handoff-protocol` 跑通：3/3 采样成功（`completed=true / hasContent=true / yieldTool=true / tsp=["user"] / speakTool=true`），记录行落在 `data/metrics/golden-results.jsonl`（`golden_id=yield-handoff-protocol`, `model=deepseek-v4.1-flash`, `n=3`, `successes=3`, `passed=true`）。
-- 首次采样超时的定位：`config/config.test.local.yaml` 的测试端点模型（mimo-v2.6-flash）发不出可用响应。可复验的证据是行为差异——同一 harness 跑无关场景也超时；换成当前可用的 ds flash（openai 兼容网关）后一次通过，golden 断言与场景未改。**局限（如实标注）**：具体失败层（模型下线 / 鉴权 / 其他）未记录错误码，只确证「主机可达、模型请求无果」，半年后复述根因时不要写成网络不可达。
+- 首次采样超时的定位：`config/config.test.local.yaml` 的测试端点模型（mimo-v2.6-flash）发不出可用响应。可复验的证据是行为差异——本次另跑无关场景同样超时（该次观察未落记录，仅有本次的失败记录行）；换成当前可用的 ds flash（openai 兼容网关）后一次通过，golden 断言与场景未改。**局限（如实标注）**：具体失败层（模型下线 / 鉴权 / 其他）未记录错误码，只确证「主机可达、模型请求无果」，半年后复述根因时不要写成网络不可达。
 - 复跑操作备注：golden 记录的 `model` 字段默认取 golden 模块的静态校准标签（这里会写 `mimo`），复跑时用 `OTTER_TEST_LLM_MODEL=<实际模型>` 覆盖，记录才能如实反映执行模型。
 - `matter_sweep` 候选池 +91% 的规模效应、`state-inventory` 交接档案「进行中」收窄的实际体感，均待上线后观察，本 PR 未做实测。
 
