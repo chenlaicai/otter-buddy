@@ -18,7 +18,7 @@ import { toRetryLabel } from "@usecases/ports/agent-metrics-port";
 import { getTraceContext } from "@usecases/ports/trace-context";
 import type { ExitReason } from "./exit-classifier";
 import { classifyExit, exitKindToOutcome } from "./exit-classifier";
-import { isRetryableGuardAbort, isTimeoutGuardReason, buildRetryFailBody, buildGuardAbortBody, buildUserAbortBody, buildYieldRetryMsg, buildAutoRetryMsg, buildCircuitBreakFailBody, buildCircuitBreakSystemMsg, GUARD_BOUNCE_MAX, GUARD_BOUNCE_WINDOW_MS, buildGuardBounceMsg, buildGuardBounceFailBody, buildGuardBounceEscalationMsg, buildTimeoutRetryExhaustedMsg, buildGuardBounceSuspectedFpMsg, buildGuardBounceSuspectedFpRetryMsg } from "./retry-policy";
+import { isRetryableGuardAbort, isTimeoutGuardReason, buildRetryFailBody, buildGuardAbortBody, buildUserAbortBody, buildYieldRetryMsg, buildNoYieldFailBody, buildAutoRetryMsg, buildCircuitBreakFailBody, buildCircuitBreakSystemMsg, GUARD_BOUNCE_MAX, GUARD_BOUNCE_WINDOW_MS, buildGuardBounceMsg, buildGuardBounceFailBody, buildGuardBounceEscalationMsg, buildTimeoutRetryExhaustedMsg, buildGuardBounceSuspectedFpMsg, buildGuardBounceSuspectedFpRetryMsg } from "./retry-policy";
 // api_error 终态限流识别 + 告警文案（配额黑盒修复）
 import { matchRateLimitError, buildRateLimitSystemMsg, buildRateLimitDescription } from "./rate-limit-error";
 // api_error 终态窗口超限识别 + 告警文案（注入超窗黑盒修复——与 同骨架）
@@ -68,6 +68,8 @@ export class AgentTurnOrchestrator {
     let currentInput = input;
     let tokenUsageDelta: TurnResult["tokenUsageDelta"];
     let tokenUsageComplete = true;
+    // 同一 invoke 跨 attempt 累计工具调用数——终态文案用（见 buildNoYieldFailBody 注释）
+    let cumulativeToolCallCount = 0;
 
     // 主循环：重试时更新 currentInput 继续
     while (true) {
@@ -107,6 +109,7 @@ export class AgentTurnOrchestrator {
 
       if (result.tokenUsageDelta === undefined) tokenUsageComplete = false;
       tokenUsageDelta = addTokenUsage(tokenUsageDelta, result.tokenUsageDelta);
+      cumulativeToolCallCount += toolCallCount;
       // invoke 成功检测——yield 工具置 invoke completed（离开 running 即成功）
       const completedResult = await this.tryCompleteInvoke(
         currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
@@ -155,6 +158,7 @@ export class AgentTurnOrchestrator {
         input: currentInput,
         result,
         toolCallCount,
+        cumulativeToolCallCount,
         driver,
         callbacks,
         startTime,
@@ -1051,11 +1055,13 @@ export class AgentTurnOrchestrator {
     }
 
     // 失败文案带真实死因——lastStopReason=length 时写明「输出被 token 上限截断」，
-    // 不再用误导性的「未调用 yield」（9/22 事故：开口即截断的 no_yield 死循环，文案完全误导排查方向）
-    const truncated = ctx.result.lastStopReason === 'length';
-    const failBody = truncated
-      ? "[系统] 模型输出被 token 上限截断（stopReason=length），未能完成发言——上下文可能已接近窗口上限，建议重启獭生或换更大窗口模型"
-      : "[系统] 重试后仍未调用 yield 工具";
+    // 不再用误导性的「未调用 yield」（9/22 事故：开口即截断的 no_yield 死循环，文案完全误导排查方向）；
+    // toolCallCount>0 时区分「有调用但未交棒」（12/09 实证，现场见当日特性文档：
+    // yield 连续被校验拒绝，终态气泡「未调用 yield」再次误导排查方向）
+    const failBody = buildNoYieldFailBody({
+      truncated: ctx.result.lastStopReason === 'length',
+      toolCallCount: ctx.cumulativeToolCallCount ?? ctx.toolCallCount,
+    });
 
     this.logger.warn('Yield retry exhausted, failing invoke', {
       invokeId: ctx.input.invokeId,

@@ -114,3 +114,42 @@ describe("#1116 err 路径 toolCallCount 兜底语义（无快照=0，快照优�
     expect(callbacks.endBodies[0]).toContain("5 次工具调用");
   });
 });
+
+describe("no_yield 终态文案用跨 attempt 累计工具调用数（12/09 实证误标修复）", () => {
+  // 案发现场：attempt1 yield 被参数校验连续拒绝（有工具调用）、末次 attempt 零调用——
+  // 单 attempt 口径会把终态气泡回退误标为「重试后仍未调用 yield 工具」（与事实相反）
+  it("attempt1 有 8 次调用、末次 attempt 零调用 → 终态写「未形成有效交棒」且带累计数", async () => {
+    const orchestrator = new AgentTurnOrchestrator(createTestLogger(), undefined);
+    const callbacks = makeCallbacks();
+    const driver = {
+      invoke: async (input: TurnInput) => ({ result: { text: "" }, toolCallCount: input.retryCount === 0 ? 8 : 0 }),
+      abort: () => {},
+      getInternalAbortReason: () => undefined,
+      isUserAborted: () => false,
+      getRetryErrorMessage: () => undefined,
+    } as unknown as AttemptDriver;
+
+    await orchestrator.executeTurn(makeInput(), driver, callbacks);
+
+    const failed = callbacks.endBodies.find((b) => b.includes("未形成有效交棒"));
+    expect(failed).toBeTruthy();
+    expect(failed).toContain("8 次工具调用");
+    expect(callbacks.endBodies.every((b) => !b.includes("重试后仍未调用 yield 工具"))).toBe(true);
+  });
+
+  it("两次 attempt 均无工具调用 → 保留「重试后仍未调用 yield 工具」原文案", async () => {
+    const orchestrator = new AgentTurnOrchestrator(createTestLogger(), undefined);
+    const callbacks = makeCallbacks();
+    const driver = {
+      invoke: async () => ({ result: { text: "" }, toolCallCount: 0 }),
+      abort: () => {},
+      getInternalAbortReason: () => undefined,
+      isUserAborted: () => false,
+      getRetryErrorMessage: () => undefined,
+    } as unknown as AttemptDriver;
+
+    await orchestrator.executeTurn(makeInput(), driver, callbacks);
+
+    expect(callbacks.endBodies.some((b) => b.includes("重试后仍未调用 yield 工具"))).toBe(true);
+  });
+});

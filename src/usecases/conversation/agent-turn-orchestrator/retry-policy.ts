@@ -51,7 +51,22 @@ export function buildYieldRetryMsg(toolCallCount?: number, hasOrphanText?: boole
   }
   return isThinkingOnly
     ? "[系统提醒] 你上一轮没有调用任何工具。请先执行仍可做的步骤，再用 speak 输出结果，按当前 yield 工具说明结束回合。"
-    : "[系统提醒] 你上一次行动未用 yield 结束。仍可执行的步骤请继续完成，然后按当前 yield 工具说明结束；不要为了结束而指定不需要接手的人。";
+    : "[系统提醒] 你上一次行动未用 yield 结束。仍可执行的步骤请继续完成，然后按当前 yield 工具说明结束；不要为了结束而指定不需要接手的人。若你调用过 yield 但被参数校验拒绝、且你确信参数填写完整，这是已知的间歇性参数在传输中丢失故障：原样重试无效，请完整重写整个 yield 调用；连续 2 次仍失败请立即 restart_otter 熔断重启，不要继续空转重试。";
+}
+
+/** no_yield 重试耗尽的失败文案（invoke 终态 failed + entry.failed 气泡）。
+ *  口径：只写确证内容——截断有 lastStopReason 证据；toolCallCount>0 时区分
+ * 「有工具调用但未形成有效交棒」与「未调用」（2026-12-09 实证，现场见当日特性文档：
+ *  yield 被参数校验连续拒绝 8 次，终态气泡却写「未调用 yield」，排查方向被带偏）。
+ *  toolCallCount 取同一 invoke 跨 attempt 累计值——末次 attempt 零调用时仍如实反映整链。 */
+export function buildNoYieldFailBody(opts: { truncated: boolean; toolCallCount: number }): string {
+  if (opts.truncated) {
+    return "[系统] 模型输出被 token 上限截断（stopReason=length），未能完成发言——上下文可能已接近窗口上限，建议重启獭生或换更大窗口模型";
+  }
+  if (opts.toolCallCount > 0) {
+    return `[系统] 重试后仍未形成有效交棒：本轮有 ${opts.toolCallCount} 次工具调用但 yield 未落地——若 yield 连续被参数校验拒绝而模型确信参数填写完整，属已知间歇性参数传输丢失故障，restart_otter 重启该獭可恢复`;
+  }
+  return "[系统] 重试后仍未调用 yield 工具";
 }
 
 /** 构建自动重试的系统提醒消息（streaming_timeout / first_byte_timeout / circuit_break / bash_safety 重试时注入） */
