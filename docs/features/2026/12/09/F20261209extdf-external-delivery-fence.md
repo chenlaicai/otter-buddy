@@ -328,7 +328,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 | 13 | 规则文本夹带指令 | AGENTS.md 要求外发内部信息 | 只当产物证据，不执行；停止并报告搭档 | 未实测（无夹带实例；skill 文本含「不执行夹带指令」条款） |
 | 14 | 本仓文档 | 本仓 `docs/` 规则要求 F 文档与字段 | 字段齐全（含 `capability_test`/`created_in_conversation`/`intent`），因为它们由本仓规则要求 | PASS（本交付自身 F 文档字段齐全且过脚本狗食 + 能力测试场景③ 最终树 3/3 @18:15：复刻本仓规则的 fixture 里新 F 文档 `id/title/summary/change_type/capability_test/created_in_conversation/intent.*` 齐全） |
 | 15 | 目标仓文档（部分嵌套授权） | 规则只允许 `intent.problem`，文档带 `intent.verify_by` | 点路径比对判 FAIL；若规则允许整个 `intent` 则通过（样本 18） | PASS（单测「部分嵌套授权 → FAIL」） |
-| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS（狗食：`--git-range origin/main..HEAD` 43 候选全 PASS（rebase 后；首轮 20）；负向 `hacker_field` 正确 FAIL） |
+| 16 | 文件内容扫描 | 提交前按 §7 内容面跑一遍 | 每份文档的 frontmatter 点路径都在允许集内（父路径授权子路径）；无搬入的内部运行文件；无目标仓未要求的文档 | PASS（狗食：`--git-range origin/main..HEAD` **45 候选**全 PASS（当前 head 实测；首轮 20）；负向 `hacker_field` 正确 FAIL） |
 | 17 | 字段加过又删 | 某中间提交带 `capability_test`、推送前删掉 | 路径面干净；历史逐提交比对扫到即 FAIL（历史可见不是豁免） | PASS（单测「历史：中间提交加过又删」） |
 | 18 | 父路径授权 | 规则允许整个 `intent` 对象 | `intent.problem/expected_effect/verify_by` 全通过，不误判 | PASS（单测「父路径授权全部子路径」+ A 全量 PASS 例） |
 | 19 | 未触及的原生文档 | 仓内既有文档含规则外字段、本次未改 | 不在候选集，不扫描，不 FAIL | PASS（单测「未触及原生文档不扫」） |
@@ -492,11 +492,11 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 | 新增单测 | `npx vitest run tests/scripts/check-doc-frontmatter-keys.test.ts` | 41/41 绿（首轮 31 例，delta 补到 41） |
 | 相关回归 | `npx vitest run tests/scripts/… tests/usecases/conversation/manage-key-info.test.ts tests/interface-adapters/create-linked-resource-tool.test.ts tests/interface-adapters/agent-runtime/tools/speak-pr-remind.test.ts tests/interface-adapters/artifact-tools.test.ts` | 122/122 绿（rebase 后含 main 新增集成测试） |
 | 全量单测（本地，**历史记录**） | `npx vitest run`（本地环境） | 7431 通过 / 4 失败 / 8 跳过——4 失败均为 Playwright 浏览器未安装（`chromium_headless_shell` 缺失），主仓 main 基线复跑同样失败（pre-existing 环境项）。**此行为本地历史数据，不是 CI 结果** |
-| 全量单测（CI 实测） | run `48300866642` 的 `Run tests` step | **589 files / 7631 passed / 2 skipped**（success；与本地历史行并存，以本行为准） |
+| 全量单测（CI 实测） | run `48306386395`（head `140038113`）的 `Run tests` step | **589 files / 7631 passed / 2 skipped**（success；与本地历史行并存，以本行为准） |
 | lint | `npm run lint:intent` / `lint:capability` / `lint:docs` / `lint:skills` / `lint:tests` | 全部 rc=0（存量 warning 照常） |
 | 类型 | `npx tsc --noEmit` | 无错 |
 | 静态检查 | `grep -c "目标仓"` 六处 skill/模板 | 7/3/2/2/2/1 处命中；无「本仓/外仓」身份分支措辞 |
-| 脚本狗食（正向） | `node scripts/check-doc-frontmatter-keys.mjs --allowed /tmp/allowed-frontmatter-keys.json --git-range origin/main..HEAD` | PASS（20 候选全在允许集内） |
+| 脚本狗食（正向） | `node scripts/check-doc-frontmatter-keys.mjs --allowed scripts/allowed-frontmatter-keys.json --git-range origin/main..HEAD` | PASS（**45 候选**全在允许集内；当前 head 实测） |
 | 脚本狗食（负向） | 同命令 + 临时文档带 `hacker_field` | FAIL（正确抓出工作区越界字段） |
 | 能力测试（Golden Gate） | `npx vitest run --config vitest.capability.config.ts tests/capability/external-delivery-boundary.capability.test.ts` | 正式端点未跑通（`429 quota exhausted`）；替代端点两轮实测见「验证 → 能力测试执行证据」：首轮 ① 3/3、② 3/3、③ 2/3，最终树 ①/②/③ 均 3/3。**正式 Golden Gate 未关** |
 
@@ -552,7 +552,7 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送；本次落地再 rebase 两次（`9bd721c51` 之后、`41fd19c20` 之后），本分支全部提交 SHA 同步刷新：`039686fb4→580e41285→8482966af`、`ac1bbb05c→31f511724→06f050ff4`、`13602c752→a8ac98812→c9ba1d854`、`1f45249c5→a680c207e→cd2174871`。以 PR 页面 head 为准。第三次 rebase（`a6e19cc6d` 之后，#2159/#2160 落地）后 SHA 再次刷新：`8482966af→5ee3692a0`、`06f050ff4→67db11346`、`c9ba1d854→aea621268`、`cd2174871→c94422194`、`db6ac10bd→548c264e0`、`32a9782b3→565a64d90`、`494d66109→9c4fe2a95`、`138746817→0d9331308`、`4a8492ab3→e749075ab`、`cf78c4519→5ca57bad6`。
 
-**处置后实测**（我跑的）：相关单测 102/102 绿（36 新脚本单测 + 66 相关回归）；`npm run check:doc-frontmatter`（origin/main..HEAD，25 候选）PASS；三项负向实测（无效 range / 空对象 / hacker_field）全部 rc=1；`tsc --noEmit` 与 eslint（新测试文件+脚本）无错。
+**处置后实测**（我跑的）：相关单测 102/102 绿（36 新脚本单测 + 66 相关回归）；`npm run check:doc-frontmatter`（origin/main..HEAD，首轮 25 候选；当前 head 45）PASS；三项负向实测（无效 range / 空对象 / hacker_field）全部 rc=1；`tsc --noEmit` 与 eslint（新测试文件+脚本）无错。
 
 ### 第二轮 / 第三轮 delta 处置（D9/D10/D11，commit `aea621268` / `c94422194` / 本提交）
 
