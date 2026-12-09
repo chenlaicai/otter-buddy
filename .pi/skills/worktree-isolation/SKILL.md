@@ -4,7 +4,7 @@ description: >-
   Precondition: MUST trigger BEFORE modifying or committing any git-tracked file.
   Use when: 准备提交任何 git 追踪文件（代码、文档、配置、lockfile）.
   Not for: 非 git 追踪文件（memory、.env、local config）. 功能开发 → code-implementation.
-  Output: worktree + commit（按提交模板）+ 特性文档（docs/features/）+ PR 链接交搭档.
+  Output: worktree + commit（按提交模板）+ 特性文档（目标仓规则要求时，docs/features/）+ PR 链接交搭档.
 co_loads: []
 category: technique
 ---
@@ -72,7 +72,7 @@ category: technique
    - **位置**：worktree 中（`<worktree>/docs/features/<yyyy>/<mm>/<dd>/F<date><id>-<title>.md`），随代码一起提交到 PR
    - **协调**：首次写入时用 `create_linked_resource(type: "file", groupId: "<特性ID>")` 注册（groupId 可选），所有参与者通过 `list_artifacts` 发现并追加
    - **时机**：有需要记录的内容就追加，但最终提交前必须有特性文档并通过对应 gate；可选的是过程中的记录时机，不是交付物本身
-   - **角色**：任何参与者（大獭/小獭）都可以创建和更新特性文档，无角色约束
+   - **角色**：任何参与者（大獭/小獭）都可以创建与维护特性文档（按目标仓规则），无角色约束
    - **格式**：参考 docs/features/ 下已有文档的 frontmatter。核心字段：`id`、`title`（人类可读描述，不用英文 slug——slug 放文件名）、`summary`、`change_type` + `capability_test`（change_type 为 feature/prompt 时声明，指向 `tests/capability/` 用例或 `n/a: 理由`）+ `created_in_conversation`；可选 `doc_type`/`causal_links`/`tags`/`modules`/`created_at`；新文档不写 `status` 字段
    - **入库与关系**：写完/改完文档后调 `sync_docs`（root_dir 传 worktree 绝对路径）立即入库，并用 `link_memory` 声明"当前讨论 produced 本文档"；`created_in_conversation` 填当前对话 ID**历史文档不可变（铁律）**：`git log --oneline -- <file>` 已在 main 出现过的特性/研究文档，禁止 M/D——后续内容/设计变更一律新建文档记录（frontmatter from/supersedes 关联前文）。**机械拦截边界**：lint-historical-docs 是 otter-buddy 单仓机制（.githooks/pre-commit 调 scripts/lint-historical-docs.mjs）——本仓有 pre-commit 机械拦截；**其他仓无该 hook、零机械校验，铁律靠执行者自查 + 异体审视兜底**（检视核对未触碰历史文档）。唯一开口：**元数据订正**（frontmatter 字段修正、id 对齐、格式订正，不含内容/设计修改）——在仓库根目录新建 `.doc-fix` 文件（内容写清订正理由，≥10 字符）并 staged 进同一个 commit，且变更行须全部落在 frontmatter 块内（本仓 lint 机械校验，正文修改即使配 .doc-fix 也会被拒；其他仓同样以审视核对兜底）；声明文件随 commit 历史与 PR commits 可见（squash 合并下不进 main 净 diff），提交后删除（忘删 fail-closed 不构成绕过）。
    - **bugfix 类 Verification 硬规则**：bugfix PR 的 Verification 节「失败用例证据（bugfix）」子块必须附失败用例证据——修复前失败输出 + 修复后通过输出（失败测试/最小复现脚本，来自 troubleshooting 步骤 5a 固化），复现步骤写进该子块；两者均不可行时附豁免记录（理由一句话，为何测试与脚本都不适用）。非修复类直接省略该子块，不写「不适用」占位。无失败证据链且未豁免的 bugfix 不算修完。

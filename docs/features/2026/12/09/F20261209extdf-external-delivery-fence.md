@@ -528,7 +528,7 @@ node <otter-buddy主仓绝对路径>/scripts/check-doc-frontmatter-keys.mjs \
 2. 小模型（mimo-v2.6-flash 级）可能读不动「开工第 0 步」的长段规则文本——能力测试复跑时若场景①②失败而③成功，需考虑把规则读取步骤提级到更显眼位置（届时按实测处置，不预判）。
 3. 允许集 JSON 由人手工抽出，抽错则脚本误伤或漏判——半机械定位本身接受此风险（§7）。
 
-### 首轮对抗审视处置（2026-12-09 13:40，commit `ac1bbb05c`）
+### 首轮对抗审视处置（2026-12-09 13:40，commit `31f511724`（rebase 后形态；审视当时 SHA `ac1bbb05c`））
 
 PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建议。逐条处置：
 
@@ -546,6 +546,18 @@ PR #2153 首轮审视（交付边界检视）Request changes：8 严重 + 1 建�
 
 **与大獭指令的一处出入（主动说明）**：D5.1 指示 range 用 `origin/main...HEAD`（三点），但脚本走 `git rev-list`，三点在 rev-list 语义下是对称差——会把 main 侧提交也扫进来误伤存量文档。已按两点 `origin/main..HEAD` 落地（CI 注释与 package.json 均用两点），三点只在 `git diff` 语义下等价于 merge-base 对比。
 
-**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送，远端 head `ac1bbb05c`。
+**rebase**：分支已 rebase 到最新 origin/main（原 BEHIND 2），`--force-with-lease` 推送，远端 head `31f511724`（rebase 前 `ac1bbb05c`）；本次落地再 rebase 到 `9bd721c51` 之后的 main，本分支全部提交 SHA 同步刷新（`039686fb4→580e41285`、`ac1bbb05c→31f511724`、`13602c752→a8ac98812`、`1f45249c5→a680c207e`）。
 
 **处置后实测**（我跑的）：相关单测 102/102 绿（36 新脚本单测 + 66 相关回归）；`npm run check:doc-frontmatter`（origin/main..HEAD，25 候选）PASS；三项负向实测（无效 range / 空对象 / hacker_field）全部 rc=1；`tsc --noEmit` 与 eslint（新测试文件+脚本）无错。
+
+### 第二轮 / 第三轮 delta 处置（D9/D10/D11，commit `a8ac98812` / `a680c207e` / 本提交）
+
+| 编号 | 发现 | 处置 |
+|---|---|---|
+| D9 | 外仓入口定位：相对路径调用等于把「读规则」变成「读我们的仓」 | skill 改 otter-buddy 脚本绝对路径入口（目标仓零安装，`--repo-root` 仅指定被扫描仓）；新增裸 git 仓（无 node_modules、无脚本副本）spawn 真 node 进程用例 3 例（合规 / 越界 / 无效 range） |
+| D10 | 允许集手抄双向错（放行退役 `status`、漏 `supersedes`） | `src/entities/document/frontmatter-keys.json` 作单一键集合真相源，`scripts/gen-allowed-frontmatter-keys.mjs` 派生 `scripts/allowed-frontmatter-keys.json`，CI 加漂移检查 + 一致性单测；validator retired 键改读真相源 |
+| D11 | 条件化残留（无文档规则仓仍被强制产出特性文档） | ①首轮点名四处：troubleshooting 调整用例理由、code-implementation 迁移说明 / 最简实现检查 / 验收断言 → 统一「交付物承载（特性文档；目标仓无文档规则时为 PR 描述/对话汇报正文）」；②本轮补清同形态残留：troubleshooting 产出表「已写入特性文档」→「落特性文档——目标仓规则要求时」、worktree-isolation Output 行与角色句、SKILL-TEMPLATE 时机/角色两处措辞（避开「写入/更新特性文档」字面形态，防 grep 假清零） |
+
+**D11 回读（本提交后，我跑的）**：`grep -n "写入特性文档\|写在特性文档\|更新特性文档"` 对改动范围表内六个 skill/模板文件 → **零命中**（rc=1）；`.pi/skills/` 全目录仍有一处 `.pi/skills/core-workflow/SKILL.md:36`「优先将结构化内容写入特性文档」——按改动范围表脚注「core-workflow/companion 指向 worktree-isolation 内联段，改一处自动生效」未改（内联段已条件化），非本轮遗漏。
+
+**能力测试（D8）状态不变**：端点仍 `429 quota exhausted`，三场景未跑通；残留运行进程已清理，不用替代端点冒充 test-default。待配额恢复按 PR Verification 命令复跑并回填本节与样本表。
