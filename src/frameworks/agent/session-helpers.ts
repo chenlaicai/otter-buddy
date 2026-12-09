@@ -86,7 +86,7 @@ export function getOtterToolNamesForType(
     "query_signals", // 信号台账查询（halt 是编排动作，仅 big 型）
     "halt_otter", "unhalt_otter", "resolve_signal", // 编排/裁决仅 big 型；unhalt 解除同属编排
     "merge_pr", // PR 合入授权闸仅 big 型（fallback 列表；manifest 模式下 big="*" 自动包含，small 按组不含）
-    "find_pr_artifacts", "get_rhi_score_history", // F20261203bizqr 跨对话业务查询（fallback 仅 big；manifest 模式 big="*" 自动含、small 组未列入）
+    "find_pr_artifacts", "get_rhi_score_history", // 跨对话业务查询（fallback 仅 big；manifest 模式 big="*" 自动含、small 组未列入）
   ];
 
   // 尝试从 manifest 加载

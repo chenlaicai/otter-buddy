@@ -40,7 +40,7 @@ export const FACT_CONTENT_TOO_LONG_MESSAGE =
  * 存在（散点事实/外部链接/临时文件），维持可选。 */
 export const GROUP_ID_REQUIRED_TYPES = new Set(["pr", "worktree", "branch"]);
 
-/** find_pr_artifacts 匹配上限与关联上限（F20261203bizqr）——超出显式截断，不静默吞。 */
+/** find_pr_artifacts 匹配上限与关联上限——超出显式截断，不静默吞。 */
 export const PR_ARTIFACT_MATCH_LIMIT = 20;
 export const PR_ARTIFACT_RELATED_LIMIT = 20;
 
@@ -215,7 +215,7 @@ export class ManageKeyInfo {
   }
 
   /**
-   * 按完整 GitHub PR 链接精确查登记（F20261203bizqr find_pr_artifacts 的业务读）。
+   * 按完整 GitHub PR 链接精确查登记（find_pr_artifacts 的业务读）。
    *
    * 口径：
    * - 入参与存量登记同一身份定义（parseGitHubPrUrl）；非法输入 DomainError(validation)，不触发仓储读；

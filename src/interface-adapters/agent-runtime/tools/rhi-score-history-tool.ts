@@ -1,5 +1,5 @@
 /**
- * get_rhi_score_history（F20261203bizqr）：UTC 日期范围的每日健康分历史查询。
+ * get_rhi_score_history：UTC 日期范围的每日健康分历史查询。
  *
  * 业务读在 usecases/health/rhi-score-history（与 /api/health/score 同口径），
  * 本工具只做参数转接与错误分流：窗口非法 → isError（validation）；

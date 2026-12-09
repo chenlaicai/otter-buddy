@@ -1,5 +1,5 @@
 /**
- * #2114 delta4 发现 10：RHI 夹具隐藏写入路径——离线实证与隔离验证（无模型请求）。
+ * RHI 夹具隐藏写入路径——离线实证与隔离验证（无模型请求）。
  *
  * 已证代码链（静态）：tests/capability/helpers/boot.ts 只传 startScheduler:false，
  * 未传 startRhiWorker；src/app.ts:514 `options.startRhiWorker ?? true` 默认起巡检；
@@ -68,7 +68,7 @@ async function buildIsolated(startRhiWorker: boolean): Promise<{ built: BuiltApp
 }
 
 /**
- * 等待边界对称（delta5 残余④）：两侧同一上限 POLL_MS、同一轮询协议。
+ * 等待边界对称：两侧同一上限 POLL_MS、同一轮询协议。
  * ON 侧的完成信号=「今日行出现」提前返回；OFF 侧用同一窗口证实「整窗零行」——
  * 同一触发源（postListenInit 返回即首轮 tick 已触发）+ 同一时钟，不用猜测睡时。
  */
@@ -128,7 +128,7 @@ function fakeRepo(rows: Array<{ snapshot_date: string; metric_key: string; metri
 const hi = (date: string, key: string, value: number) => ({ snapshot_date: date, metric_key: key, metric_value: value });
 
 describe("readRhiScoreHistory 按日语义与反例（离线）", () => {
-  // 与 capability 夹具同构：前天全维（D2 真零 0、overall 66.8），大前天只有 overall 55.5，
+  // 与 capability 夹具同构：前天全维（目标维度真零 0、overall 66.8），大前天只有 overall 55.5，
   // 昨天/今天无采样
   const baseRows = [
     hi(utcDate(2), "D1", 76.1), hi(utcDate(2), "D2", 0), hi(utcDate(2), "D3", 83.9),

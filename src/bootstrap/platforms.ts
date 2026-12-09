@@ -175,7 +175,7 @@ export async function createAgentGateway(options: {
     // RHI 健康信号仓库注入——triage_signal/list_rhi_signals 注册条件
     // （signals 表，与獭间 signal_events 语义池分离）
     rhiSignalRepo: repos.rhiSignal,
-    // 健康快照仓库注入——get_rhi_score_history 注册条件（F20261203bizqr）
+    // 健康快照仓库注入——get_rhi_score_history 注册条件
     healthSnapshotRepo: repos.healthSnapshot,
     // halt 首次注入时把 signal_events 从 pending 迁到 resolved
     // （resolvedBy=系统，resolution=指令已到达目标獭——halt 无待裁决事项，落账即闭环）。

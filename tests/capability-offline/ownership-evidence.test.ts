@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ownershipEvidenceOk } from "../capability/helpers/ownership-evidence";
 import { healthAnswerEvidenceOk } from "../capability/helpers/health-answer-evidence";
 
-// 离线反例/等价表述固化：不发任何模型请求（#2114 方案 A，delta4 发现 8 + delta5 残余）。
+// 离线反例/等价表述固化：不发任何模型请求。
 // 放在 capability-offline/ 是因为主 vitest 配置排除 tests/capability/**——
 // 本用例是纯函数测试，须进主套件常跑；被测纯函数留在 capability/helpers 供真 LLM 用例引用。
 const ORIGIN = {

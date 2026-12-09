@@ -98,7 +98,7 @@ export function createArchiveArtifactForReconciliationTool(ctx: ToolContext): Ag
 }
 
 /**
- * find_pr_artifacts（F20261203bizqr）：按完整 GitHub PR 链接精确查中枢登记。
+ * find_pr_artifacts：按完整 GitHub PR 链接精确查中枢登记。
  * 只读；仅 big 型可见（session-helpers / tool-manifest 白名单控制，本工具不判角色——
  * 执行不信任参数中的角色或对话）。业务读全部在 ManageKeyInfo.findPrArtifacts。
  */

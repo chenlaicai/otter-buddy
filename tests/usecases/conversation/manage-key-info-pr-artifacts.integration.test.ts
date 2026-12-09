@@ -1,5 +1,5 @@
 /**
- * ManageKeyInfo.findPrArtifacts 集成测试（真 sqlite，F20261203bizqr）。
+ * ManageKeyInfo.findPrArtifacts 集成测试（真 sqlite）。
  *
  * 验收锚点（特性文档「PR 原题及跨对话」「PR 参数负向」行）：
  * - 同一 PR 身份的合法变体（大小写/尾斜杠/query/fragment）归并匹配；

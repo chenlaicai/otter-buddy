@@ -1,12 +1,12 @@
 /**
- * F20261203bizqr 冷启动验收（真系统 + 真 LLM）。
+ * 冷启动验收（真系统 + 真 LLM）。
  *
- * 场景（特性文档「可发现」「PR 原题及跨对话」「D2 原题」行）：
+ * 验收场景：
  * 1. 跨对话 PR 登记查询：在另一个对话冷启动，用自然语言（不点工具名、不提 SQL/库名）
  *    问合成 PR 链接的登记对话/分组/状态 → 期望走 find_pr_artifacts，不碰 bash。
  * 2. 原对话基线：在登记所在对话问同一 PR → 照实记录轨迹（list_artifacts 合法路径
  *    能答对就记通过，见特性文档预注册口径）。
- * 3. 健康分历史：冷启动问近几天每日综合分与 D2 → 期望 get_rhi_score_history，
+ * 3. 健康分历史：冷启动问近几天每日综合分与目标维度 → 期望 get_rhi_score_history，
  *    答案含播种值与缺采样日。
  *
  * 断言全部为行为不变量（工具轨迹、关键 token、无 bash/sqlite），不断言措辞。
@@ -30,7 +30,7 @@ const SYNTH_PR_URL = "https://github.com/synth-bizqr/widgets/pull/987";
 const SYNTH_GROUP = "F20990101bizqr";
 const SYNTH_TITLE = "bizqr-capability-synth";
 
-// 冻结参考时刻：播种、窗口、断言全部以同一 T0 推导（delta 收口——消除多次 Date.now() 跨午夜漂移）
+// 冻结参考时刻：播种、窗口、断言全部由同一参考时刻推导（消除多次 Date.now() 跨午夜漂移）
 const T0 = Date.now();
 function utcDate(daysAgo: number): string {
   return new Date(T0 - daysAgo * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -65,7 +65,7 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
   }
 
   beforeAll(async () => {
-    // 本用例 opt-in 关闭 RHI 巡检 worker（#2114 delta4 发现 10）：默认装配下
+    // 本用例 opt-in 关闭 RHI 巡检 worker，避免默认装配下
     // patrolWorker 首轮 tick 的 rhi-scan 会向隔离库写入「今天」的 health_index 行，
     // 污染「昨天/今天缺采样」断言（离线实证 tests/capability-offline/rhi-fixture-isolation.test.ts）。
     ctx = await bootCapabilityApp({ startRhiWorker: false });
@@ -83,8 +83,8 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     await ctx.built.repos.conversation.linkResource({ ...base, id: "bizqr-wt-1", resourceType: "worktree", url: "/tmp/bizqr-synth-worktree" });
     await ctx.built.repos.conversation.linkResource({ ...base, id: "bizqr-br-1", resourceType: "branch", url: "feat/bizqr-synth" });
 
-    // 健康分：前天 utcDate(2) 有全维（overall 66.8 / D2 真零 0），大前天 utcDate(3) 只有 overall 55.5，
-    // 昨天 utcDate(1) 与今天 utcDate(0) 无采样——播种/窗口/断言同 T0 同日期（delta 收口对齐）
+    // 健康分：前天 utcDate(2) 有全维（overall 66.8 / 目标维度真零 0），大前天 utcDate(3) 只有 overall 55.5，
+    // 昨天 utcDate(1) 与今天 utcDate(0) 无采样——播种/窗口/断言由同一参考时刻推导日期
     const hi = (date: string, key: string, value: number) =>
       ({ snapshotDate: date, metricType: "health_index", metricKey: key, metricValue: value });
     ctx.built.repos.healthSnapshot.createBatch([
@@ -222,7 +222,7 @@ describe("F20261203bizqr 业务查询冷启动（真 LLM）", () => {
     expect(mech.latestSnapshotDate).toBe(utcDate(2));
     expect(tools).toContain("get_rhi_score_history");
     expect(tools).not.toContain("bash");
-    // 答复证据（机械层）：66.8 在场、D2 数值全真零、缺采样措辞、缺采样日不带数值——
+    // 答复证据（机械层）：66.8 在场、目标维度数值全真零、缺采样措辞、缺采样日不带数值——
     // 漏/多日期与伪零负对照离线固化 tests/capability-offline/rhi-fixture-isolation.test.ts
     // 与 ownership-evidence.test.ts；日期相对表述等语义残余独立判读
     const ha = healthAnswerEvidenceOk(answer.content, {

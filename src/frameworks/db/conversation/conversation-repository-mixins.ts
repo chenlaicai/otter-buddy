@@ -65,7 +65,7 @@ export function getLinkedResourcesByGroup(db: Database.Database, conversationId:
 }
 
 /**
- * PR 登记候选查询（F20261203bizqr find_pr_artifacts 的仓储预筛）。
+ * PR 登记候选查询（find_pr_artifacts 的仓储预筛）。
  *
  * 身份条件完整下沉到 SQL 层 ORDER BY/LIMIT 之前——候选即精确身份行，
  * 不存在「先截断再查身份」的假空窗口（PULL 大写等脏候选挤掉真登记的教训）：

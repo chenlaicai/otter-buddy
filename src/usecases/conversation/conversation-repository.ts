@@ -68,7 +68,7 @@ export interface ConversationRepository {
   getLinkedResourceById(id: string): Promise<LinkedResource | null>;
   getLinkedResourcesByGroup(conversationId: string, groupId: string): Promise<LinkedResource[]>;
   /**
-   * PR 登记候选预筛（F20261203bizqr）：DB 侧按规范链接 + 后缀边界过滤（kind='normal' 白名单），
+   * PR 登记候选预筛：DB 侧按规范链接 + 后缀边界过滤（kind='normal' 白名单），
    * 有序限量返回；精确身份核验在 usecase 层（ManageKeyInfo.findPrArtifacts）。
    */
   findPrRegistrationCandidates(canonicalUrl: string, limit: number): Promise<LinkedResource[]>;

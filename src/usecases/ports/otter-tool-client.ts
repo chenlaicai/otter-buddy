@@ -191,7 +191,7 @@ export interface OtterToolClient {
     updateStatus(id: string, conversationId: string, status: ArtifactStatus, supersededBy?: string): Promise<void>;
     archiveForReconciliation(params: { artifactId: string; operatorOtterId: string; evidence: string }): Promise<LinkedResource>;
     /**
-     * 按完整 GitHub PR 链接精确查登记（F20261203bizqr find_pr_artifacts）。
+     * 按完整 GitHub PR 链接精确查登记（find_pr_artifacts）。
      * 返回白名单投影（无正文/metadata/绝对路径）；非法 URL 抛 DomainError(validation)。
      */
     findPrArtifacts(params: { prUrl: string }): Promise<PrArtifactLookupResult>;

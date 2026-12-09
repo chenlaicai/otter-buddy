@@ -1,5 +1,5 @@
 /**
- * GitHub PR 链接身份解析（F20261203bizqr）。
+ * GitHub PR 链接身份解析。
  *
  * 身份唯一定义：https://github.com/<owner>/<repo>/pull/<正整数>
  * - host/owner/repo 忽略大小写（规范形式 owner/repo 小写）

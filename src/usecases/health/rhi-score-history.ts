@@ -1,10 +1,10 @@
 /**
- * RHI 健康分历史业务读（F20261203bizqr）。
+ * RHI 健康分历史业务读。
  *
  * 与 /api/health/score 共用同一业务读口径：health_index 行按 (snapshot_date, id) 升序取，
  * 同日同指标最近写入为准；latestSnapshotDate = 窗口内最近一个有已知健康分
- * （overall/D1…D5）的日子（最近实际采样日，不是窗口末日/今天；未知指标键不算采样）。
- * 只投影 overall/D1…D5，不透传原始 metadata。
+ * （综合分与五个维度）的日子（最近实际采样日，不是窗口末日/今天；未知指标键不算采样）。
+ * 只投影综合分与五个维度，不透传原始 metadata。
  */
 
 import { DomainError } from "@entities/errors";
@@ -83,7 +83,7 @@ export function resolveRhiHistoryWindow(
 }
 
 /**
- * 读窗口内每日健康分：只返回已知 overall/D1…D5 的日期与分数；
+ * 读窗口内每日健康分：只返回已知综合分与五个维度的日期与分数；
  * 真实 0 保留，未采日期进 missingDates，未采维度进 missingDimensions。
  */
 export function readRhiScoreHistory(
@@ -119,7 +119,7 @@ export function readRhiScoreHistory(
 
   return {
     window: { startDate: window.startDate, endDate: window.endDate, days: allDates.length },
-    // 最近实际采样日只认有已知健康分（overall/D1…D5）的日子——未知指标键（实验性行）
+    // 最近实际采样日只认有已知健康分（综合分与五个维度）的日子——未知指标键（实验性行）
     // 不算采样。正常生产数据全为已知键，与面板 /api/health/score 的「最后一行日期」口径一致；
     // 存在未知键时面板旧口径会把未知键所在日记为最近采样（旧 HTTP 契约不在本方案范围，差异已记录）
     latestSnapshotDate: entries.length > 0 ? entries[entries.length - 1]!.date : null,

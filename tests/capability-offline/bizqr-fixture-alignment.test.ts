@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 /**
- * #2114 delta 收口·业务预检（零模型静态对照）：
- * capability 健康用例的播种/窗口/断言日期必须同源同 T0——消除「播种 utcDate(4) 却从
+ * 业务预检（零模型静态对照）：
+ * capability 健康用例的播种/窗口/断言日期必须由同一参考时刻推导——消除「播种 utcDate(4) 却从
  * utcDate(3) 读并对 utcDate(3) 非空断言」错位与多次 Date.now() 跨午夜漂移。
  * 这是元测试：直接扫描用例源码，错位即红，不等真跑暴露。
  */

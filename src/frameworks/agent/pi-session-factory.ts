@@ -1808,7 +1808,7 @@ export class PiSessionFactory implements AgentGateway {
     // deferred 工具不声明给模型，由 tool_search 按需激活。readOnly（合成路径）
     // 不启用 tool_search——工具已白名单过滤，搜索能力只会扩大合成面。
     const toolExposure = readOnly || external ? undefined : loadToolExposureFromManifest(process.cwd(), this.logger);
-    // rebase 合并（#2112 otterType + F20261203bizqr healthSnapshotRepo 两路新参并存）
+    // rebase 合并（otterType + healthSnapshotRepo 两路新参并存）
     const { tools: customTools, toolContext } = buildCustomTools({ otterId, conversationId, otterType, partnerUserId: options?.partnerUserId, allowedNames: otterToolNames, register, otterToolClient: this.otterToolClient!, modelPool: this.cfg.modelPool, otterConfigProvider: this.cfg.otterConfigProvider, createTools: this.cfg.createTools, healingRepo: this.cfg.healingRepo, signalRepo: this.cfg.signalRepo, rhiSignalRepo: this.cfg.rhiSignalRepo, healthSnapshotRepo: this.cfg.healthSnapshotRepo, matterRepo: this.cfg.matterRepo, workLedgerBinder: this.cfg.workLedgerBinder, isOtterRunning: (id: string) => this.isRunning(id), logger: this.logger, ...(external ? { externalRestricted: true } : {}), ...(toolExposure ? { toolExposure } : {}) });
     const codingTools = getCodingToolsForOtterType(otterType, options?.externalProfile);
     // readOnly 模式只保留 read 工具，排除 write/edit/bash

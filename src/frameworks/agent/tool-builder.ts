@@ -130,7 +130,7 @@ export interface BuildCustomToolsParams {
   matterRepo?: MatterRepository;
   /** RHI 信号工具（triage_signal/list_rhi_signals）的仓库 */
   rhiSignalRepo?: SignalRepository;
-  /** 健康分历史工具（get_rhi_score_history）的仓库（F20261203bizqr） */
+  /** 健康分历史工具（get_rhi_score_history）的仓库 */
   healthSnapshotRepo?: HealthSnapshotRepository;
   /** 工作账本 binder（track_work 工具） */
   workLedgerBinder?: WorkLedgerBinder;

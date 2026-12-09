@@ -283,7 +283,7 @@ export function toolCallNamesForExchange(messages: MessageDto[], afterSeq: numbe
 }
 
 /**
- * 交换级工具调用明细（名称+入参），证据日志用——断言前落盘关键调用信息（#2114 方案 A）。
+ * 交换级工具调用明细（名称+入参），证据日志用——断言前落盘关键调用信息。
  */
 export function toolCallDetailsForExchange(
   messages: MessageDto[],

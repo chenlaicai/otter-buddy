@@ -1,8 +1,8 @@
 /**
- * 面板对照一致性（F20261203bizqr）：get_rhi_score_history 的业务读与
+ * 面板对照一致性：get_rhi_score_history 的业务读与
  * /api/health/score 同范围同数据时，最近采样日与最后日数值必须一致。
  *
- * 验收锚点（特性文档「D2 原题」行）：「同范围和面板数值一致」。
+ * 验收锚点：同范围和面板数值一致。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
@@ -40,7 +40,7 @@ describe("RHI 历史业务读 vs 面板 score 端点（同范围一致性）", (
     const sampleDate = dayAgo(3); // 采样日 = 3 天前
     const hi = (date: string, key: string, value: number) =>
       ({ snapshotDate: date, metricType: "health_index", metricKey: key, metricValue: value });
-    // 采样日：全维；同日覆盖走生产写路径 replaceForDate（删旧插新，唯一行）；D2 真零
+    // 采样日：全维；同日覆盖走生产写路径 replaceForDate（删旧插新，唯一行）；目标维度真零
     repo.replaceForDate(sampleDate, [hi(sampleDate, "D1", 10), hi(sampleDate, "D2", 55)], "health_index");
     repo.replaceForDate(sampleDate, [
       hi(sampleDate, "D1", 88), hi(sampleDate, "D2", 0), hi(sampleDate, "D3", 83.9),
@@ -67,7 +67,7 @@ describe("RHI 历史业务读 vs 面板 score 端点（同范围一致性）", (
     for (const dim of panel.dimensions) {
       expect(last.dimensions.find((d) => d.dimension === dim.dimension)?.score).toBeCloseTo(dim.score, 5);
     }
-    // 同日覆盖口径一致：D1 = 88（后写赢），D2 真零保留
+    // 同日覆盖口径一致：首维为 88（后写赢），目标维度真零保留
     expect(last.dimensions.find((d) => d.dimension === "D1")!.score).toBe(88);
     expect(last.dimensions.find((d) => d.dimension === "D2")!.score).toBe(0);
   });

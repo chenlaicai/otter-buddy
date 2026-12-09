@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 
 /**
- * #2114 方案 A 处置 12：GOLDEN_RESULTS_PATH 隔离落点动态证明（无模型）。
+ * GOLDEN_RESULTS_PATH 隔离落点动态证明（无模型）。
  * 用现成环境变量注入到 runner 导入前，实际调用 runner 的 appendResult——
  * 证明记录落在两个隔离绝对路径（模拟 base/head 各自结果文件），且主仓
  * data/metrics/golden-results.jsonl 未被写入。不只 mock resolveResultsPath。

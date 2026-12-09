@@ -2428,7 +2428,7 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
     createSearchTerminologyTool(ctx),
     createAddTerminologyTool(ctx),
     createListArtifactsTool(ctx),
-    // find_pr_artifacts（F20261203bizqr）：跨对话 PR 登记精确查询。无条件注册（走 client→ManageKeyInfo），
+    // find_pr_artifacts：跨对话 PR 登记精确查询。无条件注册（走 client→ManageKeyInfo），
     // 可见性由白名单控制——big "*" 自动含；small 组未列入（编排域查询权不下放）。
     createFindPrArtifactsTool(ctx),
     createUpdateArtifactStatusTool(ctx),
@@ -2442,7 +2442,7 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
     // list_execution_machines：执行机资源池感知（deferred）。
     // 注册条件 = 数据源注入（装配层）；缺省不出现，旧装配零变化。
     ...(ctx.listExecutionMachines ? [createListExecutionMachinesTool(ctx)] : []),
-    // get_rhi_score_history（F20261203bizqr）：健康分历史（health_snapshots 表，与 /api/health/score 同口径）。
+    // get_rhi_score_history：健康分历史（health_snapshots 表，与 /api/health/score 同口径）。
     // 注册条件 = healthSnapshotRepo 注入（条件展开入数组不占语句额度）；白名单侧仅 big 可见。
     ...(ctx.healthSnapshotRepo ? [createGetRhiScoreHistoryTool(ctx, ctx.healthSnapshotRepo)] : []),
   ];

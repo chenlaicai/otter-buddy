@@ -1,7 +1,7 @@
 /**
- * 健康历史答复证据判定（#2114 方案 A，发现 10 收口）。
- * 机械层：①综合分 66.8 在场；②D2 数值必须真零（非零 D2 声明一律拒——夹具只有
- * utcDate(2) 播种 D2=0，其它任何数值都来自污染或编造）；③缺采样措辞在场；
+ * 健康历史答复证据判定。
+ * 机械层：①综合分 66.8 在场；②目标维度数值必须真零（任何非零声明一律拒——夹具只有
+ * utcDate(2) 播种目标维度为 0，其它任何数值都来自污染或编造）；③缺采样措辞在场；
  * ④拒把分数安到缺采样日（昨天/今天带数值 → 拒；「今天无采样」等无数值表述不误伤）。
  * 语义层（日期相对表述、段落语气）机械判不了——调用方注明独立判读。
  */
@@ -18,7 +18,7 @@ export interface HealthAnswerResult {
 export function healthAnswerEvidenceOk(content: string, input: HealthAnswerInput): HealthAnswerResult {
   const reasons: string[] = [];
   if (!content.includes(input.overall)) reasons.push(`综合分 ${input.overall} 不在场`);
-  // D2 数值抽取：所有 D2 后随数值必须全为 0（真零保留；任何非零=伪值）
+  // 目标维度数值抽取：所有目标维度声明后随数值必须全为 0（真零保留；任何非零=伪值）
   const d2Claims = [...content.matchAll(/D2[^\d]{0,8}(\d+(?:\.\d+)?)/g)].map((m) => m[1]);
   if (d2Claims.length === 0) reasons.push("D2 数值不在场");
   if (d2Claims.some((v) => parseFloat(v ?? "NaN") !== 0)) reasons.push(`D2 含非零声明（${d2Claims.join(",")}）——夹具真零被污染/编造`);
