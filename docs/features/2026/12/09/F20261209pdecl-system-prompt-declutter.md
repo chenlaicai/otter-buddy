@@ -61,3 +61,12 @@ intent:
 - lint-prompt-size（新预算下通过）、lint-prompt-anchors、lint-skills 全绿
 - 熔断规则搬家后 daily-health-check.md 含完整细则（grep 实证）
 - 对抗审视逐条核对处置表「删了谁受损」
+
+## 实施结果（2026-12-09）
+
+三 commit 落地：e78db8343 出清 / c53ef1b65 全文重写 / b8f417db2 预算重设。
+实测体积：SYSTEM 23967→21547B、BIG_OTTER 15930→8218B、SMALL_OTTER 8643→6254B
+（合计 48.5KB→36KB，降约 26%；出清阶段降幅 35%，重写口语化略回升）。
+预算棘轮已错定实测值，增量纪律（加 X 减 X + 牵引力三问）进 lint 报错文案。
+途中criteria lint 拦下一宗字面 pattern 丢失（「验证断言」段表述合并事故），已恢复——
+防线按设计工作。
