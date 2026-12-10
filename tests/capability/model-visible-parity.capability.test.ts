@@ -65,13 +65,20 @@ describe("A3: 模型可见内容重建比对（录音网关确定性场景）", 
     });
     expect(sent.status).toBe(200);
     const events = await readSSEEvents(sent);
-    const detailed = events.filter(e => e.event === "invoke.end" && e.data.invokeEndEntryId);
-    expect(detailed).toHaveLength(1);
-    expect(detailed[0]!.data.status).toBe("completed");
-    expect(events.filter(e => e.event === "entry.yield" || e.event === "entry.retry")).toEqual([]);
+    // 2160 后收尾信号从 invoke.end（带 invokeEndEntryId）迁到 entry.yield：
+    // yield 统一走 createYieldEntry，invoke_end entry 仍落库，但 invoke.end 事件不再携带 invokeEndEntryId。
+    const yieldEvents = events.filter(e => e.event === "entry.yield");
+    expect(yieldEvents).toHaveLength(1);
+    expect(yieldEvents[0]!.data.invokeEndEntryId).toBeTruthy();
+    // 无接棒：交给搭档（yieldTargets 仅 user，无其他獭）；旧 protocol 下这里用「无 entry.yield」表达，现已变为非空。
+    expect(yieldEvents[0]!.data.yieldTargets).toEqual(["user"]);
+    expect(events.filter(e => e.event === "entry.retry")).toEqual([]);
+    // invoke.end 仍发射终态（completed），只是不再带 invokeEndEntryId。
+    const invokeEnd = events.filter(e => e.event === "invoke.end" && e.data.status === "completed");
+    expect(invokeEnd).toHaveLength(1);
     const history = await (await ctx.built.app.request(`/api/conversations/${convId}/entries?limit=20`)).json() as { entries: unknown[] };
     expect(history.entries).toContainEqual(expect.objectContaining({
-      id: detailed[0]!.data.invokeEndEntryId, entryType: "invoke_end", createdAt: detailed[0]!.data.endedAt,
+      id: yieldEvents[0]!.data.invokeEndEntryId, entryType: "invoke_end",
     }));
     const listed = await (await ctx.built.app.request("/api/conversations")).json() as { items: unknown[] };
     expect(listed.items).toContainEqual(expect.objectContaining({ id: convId, activityStatus: "idle" }));
