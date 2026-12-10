@@ -197,7 +197,7 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
         calls.push({ otterId: params.otterId, yieldEntryId: params.yieldEntryId });
         if (params.otterId === "owner-otter") await ownerGate; // 大獭一直在忙（wait 等人/读报告）
         if (params.otterId === "otter-worker") {
-          // 回执密集场景：大獭忙碌期间连续 3 次 yield 回它（检视獭多轮报告 + 终审盲读各交一次）
+          // 回执密集场景：大獭忙碌期间连续 3 次 yield 回它（例如检视獭多轮报告）
           for (let i = 0; i < 3; i++) published.push(m.commits.publish(params, `m-work-${i}`, ["owner-otter"]));
           releaseOwner();
         }

@@ -19,6 +19,7 @@ import {
   touchedDotPaths,
   parseNameStatus,
   compileScopes,
+  checkEntry,
   run,
 } from "../../scripts/check-doc-frontmatter-keys.mjs";
 
@@ -222,6 +223,22 @@ describe("允许集派生一致性（D10）", () => {
       fs.readFileSync(path.resolve(__dirname, "../../scripts/allowed-frontmatter-keys.json"), "utf8"),
     );
     expect(committed).toEqual(deriveAllowedConfig(truth));
+  });
+
+  it("只允许登记的大獭身份文件使用 name 和 description，其他提示路径仍拒绝", () => {
+    const scopes = compileScopes(JSON.parse(fs.readFileSync(
+      path.resolve(__dirname, "../../scripts/allowed-frontmatter-keys.json"), "utf8",
+    )));
+    const identity = "prompts/identity/BIG_OTTER.md";
+    const before = "---\nname: big-otter-identity\ndescription: 大獭\n---\n旧正文\n";
+    const after = before.replace("旧正文", "新正文");
+    const check = (file: string, text: string) => checkEntry(
+      { status: "M", path: file }, scopes, (ref) => ref === "old" ? before : text, "old", "new",
+    ).map(({ reason }) => reason);
+    expect(check(identity, after)).toEqual([]);
+    expect(check(identity, after.replace("description: 大獭", "description: 大獭\nstatus: active")))
+      .toEqual(["keys-out-of-allowed"]);
+    expect(check("prompts/identity/other.md", after)).toEqual(["path-no-match"]);
   });
 
   it("回归守卫：退役 status 不在允许集，书面支持的 supersedes 在", () => {
