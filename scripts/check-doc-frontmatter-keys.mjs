@@ -328,9 +328,16 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
   }
 
   for (const sha of shas) {
-    const ns = tryGit(exec, cwd, ["show", sha, "--name-status", "--format=", "-M", "--", "*.md"]);
+    // merge commit 的 git show --name-status 输出 combined-diff 双字母状态（RA/MM），
+    // parseNameStatus 按标准格式解析会崩（path-no-match: undefined）且 MM 被静默丢弃——
+    // merge commit 改用 vs 第一父的 diff-tree（标准单字母状态），候选=冲突解决+合入改动。
+    const parentsLine = tryGit(exec, cwd, ["rev-list", "--parents", "-n", "1", sha]);
+    const isMerge = parentsLine !== null && parentsLine.trim().split(/\s+/).length > 2;
+    const ns = isMerge
+      ? tryGit(exec, cwd, ["diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-status", "-r", "-M", sha, "--", "*.md"])
+      : tryGit(exec, cwd, ["show", sha, "--name-status", "--format=", "-M", "--", "*.md"]);
     if (ns === null) {
-      violations.push({ where: sha, reason: "git-failed", detail: `git show ${sha} 失败` });
+      violations.push({ where: sha, reason: "git-failed", detail: `git show/diff-tree ${sha} 失败` });
       continue;
     }
     for (const entry of parseNameStatus(ns)) {
