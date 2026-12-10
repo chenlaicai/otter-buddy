@@ -6,7 +6,7 @@ import type { LocalOtter, LocalConversation, LocalMessage, LocalLinkedResource, 
 
 import { mapOtterDTO, mapConversationDTO, mapEntryDTO, mapLinkedResourceDTO, mapSessionDTO, mapParticipantDTO } from '../../lib/mappers'
 import { isInFlight, upsertMessage, insertBySeq, upsertTerminalMessage, insertCenteredByTs, mergeMessages, settleInvokeToTerminal, rollbackOptimisticAbort } from '../../lib/message-stream'
-import { applyInvokeStart, applyInvokeEnd, applyInvokeTick, mergeInvokesFromServer, type InvokeStates } from '../../lib/invoke-tracker'
+import { applyInvokeStart, applyInvokeEnd, applyInvokeTick, mergeInvokesFromServer, conversationInvokes, updateInvokeViews, type InvokeStates, type InvokeViews } from '../../lib/invoke-tracker'
 import { MessageBatcher } from '../../lib/batch-update'
 import { nowTs } from '../../lib/utils'
 import { showToast } from '../../components/Toast'
@@ -48,8 +48,10 @@ export default function ConversationPage() {
   const activeIdRef = useRef<string | null>(null)
   useEffect(() => { activeIdRef.current = activeId }, [activeId])
   const [allMessages, setAllMessages] = useState<Record<string, LocalMessage[]>>({})
-  /** 獭 invoke 实时状态（右侧栏面板数据源；invoke.start/end 事件驱动） */
-  const [invokeStates, setInvokeStates] = useState<InvokeStates>({})
+  const [invokeViews, setInvokeViews] = useState<InvokeViews>({ byOtter: {}, byConversation: {} })
+  const invokeStates = invokeViews.byOtter
+  const activeInvokes = conversationInvokes(invokeViews, activeId)
+  const runningInvokes = useMemo(() => Object.values(activeInvokes).filter(invoke => invoke.status === 'running'), [activeInvokes])
   const [allOtters, setAllOtters] = useState<Record<string, LocalOtter[]>>({})
   const [sessions, setSessions] = useState<Record<string, LocalOtterSession[]>>({})
   const [allLinkedRes, setAllLinkedRes] = useState<Record<string, LocalLinkedResource[]>>({})
@@ -215,7 +217,7 @@ export default function ConversationPage() {
   const syncInvokeStatesFromServer = useCallback(async (convId: string) => {
     try {
       const resp = await api.listInvokes(convId, { limit: 50 })
-      setInvokeStates(prev => mergeInvokesFromServer(prev, resp.invokes))
+      setInvokeViews(prev => updateInvokeViews(prev, convId, states => mergeInvokesFromServer(states, resp.invokes)))
     } catch (err) {
       console.error('[invokeStates] 拉取对账失败:', err)
     }
@@ -307,7 +309,7 @@ export default function ConversationPage() {
        *  是右栏卡「运行中」直到手动刷新的根因（listInvokes 200 但 UI 不修）。 */
       try {
         const invokesResp = await invokesPromise
-        setInvokeStates(prev => mergeInvokesFromServer(prev, invokesResp.invokes))
+        setInvokeViews(prev => updateInvokeViews(prev, convId, states => mergeInvokesFromServer(states, invokesResp.invokes)))
       } catch {
         // 重试链降级——双次延迟重试（600ms/2500ms）降为单次 600ms；
         // 2500ms 二次重试退役（60s 周期对账 + focus/导航读点已是更强兑底，短链无增量价值）。
@@ -552,8 +554,8 @@ export default function ConversationPage() {
     if (!activeId) return
 
     // invoke 生命周期跟踪（invokeStates 独立 reducer，不进消息列表）
-    const syncInvokeState = (updater: (prev: InvokeStates) => InvokeStates) => {
-      setInvokeStates(prev => updater(prev))
+    const syncInvokeState = (updater: (prev: InvokeStates) => InvokeStates, scope?: 'right-panel') => {
+      setInvokeViews(prev => updateInvokeViews(prev, activeId, updater, scope))
     }
 
     // 彻底切换：事件分发器——单通道（entry.* / invoke.*；message.* 已退役）
@@ -724,7 +726,7 @@ export default function ConversationPage() {
           conversationId: d.conversationId ?? activeId ?? '',
           ctxWindowUsed: d.ctxWindowUsed, ctxMax: d.ctxMax,
           ...(d.toolCallCount != null && { toolCallCount: d.toolCallCount }),
-        }))
+        }), 'right-panel')
       },
       'invoke.end': (data) => {
         const d = data as { invokeId: string; otterId?: string; status: 'completed' | 'failed' | 'aborted'; endedAt?: string; invokeEndEntryId?: string; endBody?: string; otterName?: string; otterType?: string; otterColor?: string | null }
@@ -1658,7 +1660,7 @@ export default function ConversationPage() {
         >
           <LeftPanel conversations={conversations} activeId={activeId || ''} onSelect={handleSelectConv} onNewConversation={handleNewConv} onContextMenu={handleContextMenu} otters={Object.values(allOtters).flat()} />
         </div>
-        <ChatView conversation={activeConv} messages={activeMessages} state={pageState} onSend={handleSend} onStopStream={stopStream} onRetryMessage={handleRetryMessage} onRetry={() => { setPageState('normal'); showToast('正在重试...', 'info') }} onGoToSettings={() => navigate('/settings')} onArchive={handleArchive} otters={activeOtters} conversationId={activeId || ''} pinRef={pinRef} newMessagesCount={newMessagesCount} onJumpToBottom={handleJumpToBottom} onPinnedToBottom={handlePinnedToBottom} onLoadMore={loadMoreBefore} loadingMore={loadingMore} hasMoreBefore={hasMoreBefore} loadMoreError={loadMoreError} unreadSeparatorSeq={unreadSeparatorSeq} highlightMessageId={highlightMessageId} cardPreview={cardPreview} onConfirmCard={confirmCardPreview} onRejectCard={rejectCardPreview} userName={userName} linkedResources={activeLinkedRes} showProcessDetail={showProcessDetail} onToggleProcessDetail={() => setShowProcessDetail(v => !v)} />
+        <ChatView conversation={activeConv} messages={activeMessages} state={pageState} onSend={handleSend} onStopStream={stopStream} onRetryMessage={handleRetryMessage} onRetry={() => { setPageState('normal'); showToast('正在重试...', 'info') }} onGoToSettings={() => navigate('/settings')} onArchive={handleArchive} otters={activeOtters} runningInvokes={runningInvokes} conversationId={activeId || ''} pinRef={pinRef} newMessagesCount={newMessagesCount} onJumpToBottom={handleJumpToBottom} onPinnedToBottom={handlePinnedToBottom} onLoadMore={loadMoreBefore} loadingMore={loadingMore} hasMoreBefore={hasMoreBefore} loadMoreError={loadMoreError} unreadSeparatorSeq={unreadSeparatorSeq} highlightMessageId={highlightMessageId} cardPreview={cardPreview} onConfirmCard={confirmCardPreview} onRejectCard={rejectCardPreview} userName={userName} linkedResources={activeLinkedRes} showProcessDetail={showProcessDetail} onToggleProcessDetail={() => setShowProcessDetail(v => !v)} />
         {/* 右栏：≥lg 常驻；<lg 抽屉化。md~lg 区间聊天区 = 全宽 - 左栏(224px)，不再被右栏挤 <500px */}
         <div
           id="right-panel-drawer"

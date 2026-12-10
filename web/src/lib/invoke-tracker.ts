@@ -56,6 +56,35 @@ export interface InvokeTickPayload {
 
 export type InvokeStates = Record<string, OtterInvokeState>
 
+/** 同一批生命周期输入，更新两种读取口径：右栏沿用全局「该獭最近一次行动」，
+ * 聊天区只读订阅或快照所属的对话。共享 reducer，不另开订阅或对账。 */
+export interface InvokeViews {
+  byOtter: InvokeStates
+  byConversation: Record<string, InvokeStates>
+}
+
+const emptyInvokeStates: InvokeStates = {}
+
+export function conversationInvokes(views: InvokeViews, conversationId: string | null): InvokeStates {
+  return (conversationId && views.byConversation[conversationId]) || emptyInvokeStates
+}
+
+export function updateInvokeViews(
+  views: InvokeViews,
+  conversationId: string,
+  update: (states: InvokeStates) => InvokeStates,
+  scope: 'both' | 'right-panel' = 'both',
+): InvokeViews {
+  const byOtter = update(views.byOtter)
+  const current = conversationInvokes(views, conversationId)
+  const scoped = scope === 'both' ? update(current) : current
+  if (byOtter === views.byOtter && scoped === current) return views
+  return {
+    byOtter,
+    byConversation: scoped === current ? views.byConversation : { ...views.byConversation, [conversationId]: scoped },
+  }
+}
+
 /** 服务端 invoke 记录（listInvokes 响应元素）的最小形状——
  *  与 api-contract InvokeDTO 结构兼容（此处独立声明避免 web→api-contract 深层 import）。 */
 export interface ServerInvokeRecord {
