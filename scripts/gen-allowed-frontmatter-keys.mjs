@@ -19,17 +19,27 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TRUTH = path.join(ROOT, "src/entities/document/frontmatter-keys.json");
 const TARGET = path.join(ROOT, "scripts/allowed-frontmatter-keys.json");
 
-/** 派生允许集（纯函数，测试直接 import）。skills 作用域不在文档 validator 射程，手工维护段集中在此。 */
+/** 派生允许集（纯函数，测试直接 import）。skills 和身份提示不在文档 validator 射程，手工维护段集中在此。 */
 export function deriveAllowedConfig(truth) {
   return [
     { glob: "docs/features/**", allowed: truth.feature },
     { glob: "docs/research/**", allowed: truth.research },
     { glob: ".pi/skills/**", allowed: ["name", "description", "co_loads", "category"] },
-    // prompt 树（非文档 validator 射程，随文件实际 frontmatter 手工维护）：
+    { glob: "prompts/identity/BIG_OTTER.md", allowed: ["name", "description"] },
+    // prompt 树补齐（非文档 validator 射程，随文件实际 frontmatter 逐文件登记，
+    // 未登记路径保持 fail-closed——与 BIG_OTTER.md 单文件登记同型）：
     // SYSTEM.md 无 frontmatter——空 allowed = 路径面放行、任何新增键 fail-closed。
     { glob: ".pi/SYSTEM.md", allowed: [] },
-    { glob: "prompts/identity/**", allowed: ["name", "description"] },
-    { glob: "prompts/scheduled/**", allowed: ["task_name", "budget_bytes", "dynamic", "intent"] },
+    { glob: "prompts/identity/SMALL_OTTER.md", allowed: ["name", "description"] },
+    { glob: "prompts/scheduled/daily-ai-radar.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/daily-health-check.md", allowed: ["task_name", "budget_bytes"] },
+    { glob: "prompts/scheduled/monthly-prune-review.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/regression-verify.md", allowed: ["task_name", "dynamic"] },
+    { glob: "prompts/scheduled/self-healing-analysis.md", allowed: ["task_name", "dynamic"] },
+    { glob: "prompts/scheduled/worktree-converge.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/每日-issue-处理.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/未闭环扫描.md", allowed: ["task_name", "intent"] },
+    { glob: "prompts/scheduled/依赖升级自动化.md", allowed: ["task_name"] },
   ];
 }
 

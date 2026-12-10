@@ -49,23 +49,79 @@
     ]
   },
   {
-    "glob": ".pi/SYSTEM.md",
-    "allowed": []
-  },
-  {
-    "glob": "prompts/identity/**",
+    "glob": "prompts/identity/BIG_OTTER.md",
     "allowed": [
       "name",
       "description"
     ]
   },
   {
-    "glob": "prompts/scheduled/**",
+    "glob": ".pi/SYSTEM.md",
+    "allowed": []
+  },
+  {
+    "glob": "prompts/identity/SMALL_OTTER.md",
+    "allowed": [
+      "name",
+      "description"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/daily-ai-radar.md",
+    "allowed": [
+      "task_name"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/daily-health-check.md",
     "allowed": [
       "task_name",
-      "budget_bytes",
-      "dynamic",
+      "budget_bytes"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/monthly-prune-review.md",
+    "allowed": [
+      "task_name"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/regression-verify.md",
+    "allowed": [
+      "task_name",
+      "dynamic"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/self-healing-analysis.md",
+    "allowed": [
+      "task_name",
+      "dynamic"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/worktree-converge.md",
+    "allowed": [
+      "task_name"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/每日-issue-处理.md",
+    "allowed": [
+      "task_name"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/未闭环扫描.md",
+    "allowed": [
+      "task_name",
       "intent"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/依赖升级自动化.md",
+    "allowed": [
+      "task_name"
     ]
   }
 ]
