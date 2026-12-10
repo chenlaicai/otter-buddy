@@ -123,8 +123,9 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
       systemEntryRepo: { createSystemEntry: async (input) => { systemBodies.push(`${input.conversationId}|${input.body}`); return {}; } },
       queryOtter: { getById: async () => null } as unknown as QueryOtter,
     });
-    await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
-    expect(systemBodies).toEqual(["conv-1|目标海獭「otter-1」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
+    // fixture 用真实 UUID（本案发现场那只獭）：slice(0,8) 必须真实截断，否则用例无判别力
+    await expect(engine.executeChain(chain(invokeFn, ["45511db0-0194-41c7-8566-718fec57ef71"]))).resolves.toEqual({ otterReply: undefined });
+    expect(systemBodies).toEqual(["conv-1|目标海獭「45511db0」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
   });
 
   it("混合 idle+running：仅已提交的 idle 交棒派发，delegated 不查询 invoke", async () => {
