@@ -1,5 +1,5 @@
 ---
-id: F20261209cqdia
+id: F20261210cqdia
 doc_type: feature
 change_type: fix
 capability_test: "n/a: 纯代码路径（rate-limit-error 识别正则），非 prompt/skill 软代码，无 LLM 行为 golden 场景可跑；验证载体 = rate-limit-error.test.ts 新增 2 用例（修复前红/修复后绿）+ 既有 18 用例零回归 + tsc 0 error"
@@ -16,7 +16,7 @@ intent:
       - "既有 18 用例零回归（kimi 403 / GLM 1113 / OpenAI insufficient_quota / 瞬时限流负向 / 非限流 null）"
       - "npx tsc --noEmit 0 error"
 created_in_conversation: 3e928c99-db1c-4683-94d0-8fe831bf6303
-created_at: 2026-12-09
+created_at: 2026-12-10
 tags: [rate-limit, quota, first-dumb, codex, error-classification]
 modules:
   - src/usecases/conversation/agent-turn-orchestrator/rate-limit-error.ts
