@@ -487,6 +487,39 @@ describe("AgentInvoker（F20260913ctlv 彻底切换：invoke 状态机）", () =
     expect(sendEntry.store.tokenUsageUpdates[0]?.input).toBe(10);
   });
 
+  it("yield 去终结化：交棒后尾随发言自然收尾——completed + 未终结 speak 仍判成功，不落 no_yield 重试", async () => {
+    const events: { event: string; data: Record<string, unknown> }[] = [];
+    const sendEntry = mockSendEntry();
+    const sdk = mockAgentInvoke({
+      invokeImpl: async () => {
+        // 模拟本 run 内模型行为：speak → yield（置 invoke completed）→ 尾随 speak 后停手。
+        // 尾随 speak 之后没有 invoke_end（hasUnterminatedSpeak 为真）——旧判据会误判 no_yield。
+        const invoke = [...sendEntry.store.invokes.values()][0]!;
+        const handoffSpeak = await sendEntry.createSpeakEntry({ conversationId: "conv-1", invokeId: invoke.id, otterId: "otter-1", body: "结论先交给搭档。" });
+        await sendEntry.createYieldEntry({ conversationId: "conv-1", invokeId: invoke.id, otterId: "otter-1", speakEntryId: handoffSpeak.entry.id, yieldTargets: ["user-1"] });
+        await sendEntry.createSpeakEntry({ conversationId: "conv-1", invokeId: invoke.id, otterId: "otter-1", body: "补充一句收尾，然后停手。" });
+        return { text: "" };
+      },
+    });
+    const invoker = makeInvoker(sdk, sendEntry);
+
+    await invoker.invokeConversation({
+      otterId: "otter-1",
+      conversationId: "conv-1",
+      userMessageContent: "Hi",
+      senderId: "user-1",
+      onSSEEvent: (e) => events.push(e),
+    });
+
+    const invoke = [...sendEntry.store.invokes.values()][0]!;
+    expect(invoke.status).toBe("completed");
+    // 至少一次 yield = 成功：无 entry.retry（无 no_yield 重试），invoke.end completed + turn.complete
+    expect(events.filter(e => e.event === "entry.retry")).toHaveLength(0);
+    const end = events.find(e => e.event === "invoke.end");
+    expect(end?.data.status).toBe("completed");
+    expect(events.map(e => e.event)).toContain("turn.complete");
+  });
+
   it("api_error：终态 failed（invoke.end failed + invoke_end entry）", async () => {
     const events: { event: string; data: Record<string, unknown> }[] = [];
     const sendEntry = mockSendEntry();

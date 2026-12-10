@@ -157,7 +157,7 @@ export interface HealingEventInput {
 /** TurnCallbacks - orchestrator 回调 adapter 的接口（全部 invoke 化） */
 export interface TurnCallbacks {
   /** 查询 invoke 状态（成功检测判据：status 离开 running = 已 yield） */
-  getInvokeById(invokeId: string): Promise<{ status: string; toolCallCount: number; talkingStonePassedTo?: string[] | null; hasUnterminatedSpeak?: boolean } | null>;
+  getInvokeById(invokeId: string): Promise<{ status: string; toolCallCount: number; talkingStonePassedTo?: string[] | null } | null>;
   /** 更新 invoke 状态（终态化） */
   updateInvokeStatus(invokeId: string, status: 'completed' | 'failed' | 'aborted'): Promise<void>;
   /** 更新 invoke token 用量（成功路径终态快照） */

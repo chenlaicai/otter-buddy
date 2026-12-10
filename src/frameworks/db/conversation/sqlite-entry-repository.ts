@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, hasUnterminatedSpeak, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type { Entry, EntryMetadata, EntryStatus } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -152,10 +152,6 @@ export class SqliteEntryRepository implements EntryRepository {
       },
       insert: entry => this.insertWithSequence(entry),
     });
-  }
-
-  async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
-    return hasUnterminatedSpeak(this.db, invokeId);
   }
 
   hasOpenCompletedContinuation(invokeId: string): boolean {

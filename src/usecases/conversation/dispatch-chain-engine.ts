@@ -18,7 +18,6 @@ import type { AgentMetricsPort } from "@usecases/ports/agent-metrics-port";
 import type { PartnerResolver } from "@usecases/im/partner-resolver";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 import { randomUUID } from "node:crypto";
-import { DelegationInFlightError } from "@entities/errors";
 // L2 安全词扫描
 import { scanStopWords } from "@usecases/signal/stop-word-scanner";
 import type { SenderType } from "@entities/conversation/entry";
@@ -104,6 +103,8 @@ interface ChainHop {
   yieldMode?: "interrupt";
   /** interrupt 时派工方填的打断理由（steer 注入文本用） */
   yieldReason?: string;
+  /** 本 hop 的派发方（上游 yield 者）——排队注入文本「谁派的/交还谁」用 */
+  fromOtterId?: string;
   committedYield?: boolean;
   yieldVerificationFailed?: boolean;
   returningFailure?: boolean;
@@ -360,6 +361,7 @@ export class DispatchChainEngine {
       assignmentRole: entry.metadata?.assignmentRole === "reviewer" ? "reviewer" : undefined,
       yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" as const : undefined,
       yieldReason: typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined,
+      fromOtterId: hop.otterId,
       steerText: otterId === hop.otterId ? guard.steerText : undefined,
     }));
   }
@@ -386,7 +388,6 @@ export class DispatchChainEngine {
   private async settleHop(input: ChainInput, hop: ChainHop, result: PromiseSettledResult<InvokeFnResult>): Promise<HopSettlement> {
     if (result.status === "rejected") {
       this.logRejectedTarget(result, hop.otterId, input.conversationId);
-      if (result.reason instanceof DelegationInFlightError) await this.notifyDelegationRejection(hop.otterId, input.conversationId);
       if (input.failOnInvokeError) {
         return { wiringError: result.reason instanceof Error ? result.reason : new Error(String(result.reason)) };
       }
@@ -437,7 +438,7 @@ export class DispatchChainEngine {
 
   private async invokeHop(input: ChainInput, hop: ChainHop, reminder: string | null, onYieldCommitted: PublishCommittedYield): Promise<InvokeFnResult> {
     const { conversationId, senderId, userMessageContent, externalProfile, images, triggerMessageId, requiredExecutionMachineIds } = input;
-    const { otterId, assignmentRole, yieldEntryId, roomAssignmentKey, steerText, yieldMode, yieldReason } = hop;
+    const { otterId, assignmentRole, yieldEntryId, roomAssignmentKey, steerText, yieldMode, yieldReason, fromOtterId } = hop;
     const roster = await this.buildRoster(conversationId, senderId);
     const excludeIds = new Set(hop.depth === 1 ? input.excludeMessageIds : undefined);
     if (triggerMessageId) excludeIds.add(triggerMessageId);
@@ -446,7 +447,7 @@ export class DispatchChainEngine {
     if (steerText) fullMessage = `${steerText}\n\n${fullMessage}`;
     if (reminder) fullMessage += `\n\n${reminder}`;
     // Restricted input must never be delegated into the ordinary session pool.
-    const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason });
+    const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId });
     if (delegatedHop) return delegatedHop;
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
     return input.invokeFn({
@@ -455,33 +456,38 @@ export class DispatchChainEngine {
     });
   }
 
-  /** 忙碌目标投递：interrupt 走 steer 标急打断，缺省转 SDK 队列；仅真实送达才返回 delegated 进程内结果。 */
-  private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, options?: { requiredExecutionMachineIds?: string[]; yieldMode?: "interrupt"; yieldReason?: string }): Promise<InvokeFnResult | null> {
-    const { requiredExecutionMachineIds, yieldMode, yieldReason } = options ?? {};
+  /** 忙碌目标投递：interrupt 走 steer 标急打断，缺省转 SDK 队列（可挂多条）；仅真实送达才返回 delegated 进程内结果。 */
+  private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, options?: { requiredExecutionMachineIds?: string[]; yieldMode?: "interrupt"; yieldReason?: string; dispatcherId?: string }): Promise<InvokeFnResult | null> {
+    const { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId } = options ?? {};
     if (!this.deps.isRunning?.(otterId, conversationId)) return null;
     if (yieldMode === "interrupt" && await this.tryInterruptSteer(conversationId, otterId, fullMessage, yieldReason)) {
       return { messageId: '', delegated: true };
     }
-    return this.tryQueueFollowUp(conversationId, otterId, fullMessage, requiredExecutionMachineIds);
+    return this.tryQueueFollowUp(conversationId, otterId, fullMessage, requiredExecutionMachineIds, dispatcherId);
   }
 
-  /** 缺省路径：忙碌目标转 SDK 队列；仅真实 queued 才返回 delegated 进程内结果。单飞行拒绝快速失败（不重投）。 */
-  private async tryQueueFollowUp(conversationId: string, otterId: string, fullMessage: string, requiredExecutionMachineIds?: string[]): Promise<InvokeFnResult | null> {
+  /** 缺省路径：忙碌目标转 SDK 队列（多点——同獭可挂多条，FIFO 消化）；仅真实 queued 才返回 delegated 进程内结果。 */
+  private async tryQueueFollowUp(conversationId: string, otterId: string, fullMessage: string, requiredExecutionMachineIds?: string[], dispatcherId?: string): Promise<InvokeFnResult | null> {
     if (!this.deps.followUp) return null;
     let delegated = false;
     try {
-      delegated = await this.deps.followUp(otterId, `## 链式派工\n${fullMessage}`, { delegated: true, conversationId, ...(requiredExecutionMachineIds && { requiredExecutionMachineIds }) });
+      delegated = await this.deps.followUp(otterId, await this.buildQueueText(fullMessage, dispatcherId), { delegated: true, conversationId, ...(requiredExecutionMachineIds && { requiredExecutionMachineIds }) });
     } catch (err) {
-      // 单飞行拒绝要快速失败，不能降级 invoke 再次制造并发委托。
-      // 「快速失败」指被拒目标不重投（下方 throw
-      // 保留，该目标的 promise 以 rejected 结算）；「显式拒绝而非静默丢」由
-      // notifyDelegationRejections 的 rejected 通道 + 人话系统通知承担，不再整批炸链。
-      if (err instanceof DelegationInFlightError) throw err;
       this.deps.logger.warn('发言链 followUp 异常，降级直接 invoke', { conversationId, otterId, error: err instanceof Error ? err.message : String(err) });
     }
     this.deps.logger.info(delegated ? '发言链 hop 已投递（delegated）' : '发言链 followUp 未命中，降级直接 invoke', { conversationId, otterId, delegated });
     // 不建 invoke、不写持久化终态；factory 单点记录 holder healing。
     return delegated ? { messageId: '', delegated: true } : null;
+  }
+
+  /** 排队注入文本三要素：谁派的、什么事（fullMessage 携带）、消化完交还谁——多队列下放后接收獭靠它逐条交还。 */
+  private async buildQueueText(fullMessage: string, dispatcherId?: string): Promise<string> {
+    const dispatcher = dispatcherId ? await this.deps.queryOtter.getById(dispatcherId).catch(() => null) : null;
+    const name = dispatcher?.name;
+    const attribution = name
+      ? `本条由「${name}」排队派发。消化完后：speak 结果，并 yield 交还「${name}」。`
+      : `本条为链上排队派工。消化完后：speak 结果，并 yield 交还派工方。`;
+    return `## 链式派工（排队消化）\n${attribution}\n\n${fullMessage}`;
   }
 
   /** interrupt 标急打断：steer 注入带打断理由；未命中/异常返回 false 由调用方落回排队。 */
@@ -500,20 +506,6 @@ export class DispatchChainEngine {
     }
   }
 
-  private async notifyDelegationRejection(otterId: string, conversationId: string): Promise<void> {
-    // 通知写给搭档看：解析獭名（回退短 ID），不裸抛 UUID。
-    const otter = await this.deps.queryOtter.getById(otterId).catch(() => null);
-    const label = otter?.name ?? otterId.slice(0, 8);
-    try {
-      await this.deps.systemEntryRepo?.createSystemEntry({
-        conversationId,
-        body: `目标海獭「${label}」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。`,
-      });
-    } catch (error) {
-      this.deps.logger.warn('单飞行拒绝的系统通知写入失败（不阻断链路）', { conversationId, otterId, error: String(error) });
-    }
-  }
-
   /** rejected 结果日志（自 processHopResults 拆出控复杂度） */
   private logRejectedTarget(
     r: PromiseRejectedResult,
@@ -521,12 +513,6 @@ export class DispatchChainEngine {
     conversationId?: string,
   ): void {
     const reason = r.reason instanceof Error ? r.reason.message : String(r.reason);
-    // 单飞行拒绝是背压显式拒绝而非调用失败——
-    // 日志口径分开（warn 不计入 error 流），与 metrics 独立归类（delegation_rejected）一致。
-    if (r.reason instanceof DelegationInFlightError) {
-      this.deps.logger.warn('发言链目标被单飞行拒绝（显式拒绝，不重投）', { conversationId, otterId, reason });
-      return;
-    }
     this.deps.logger.error('发言链目标调用失败', r.reason instanceof Error ? r.reason : new Error(reason), {
       conversationId,
       otterId,

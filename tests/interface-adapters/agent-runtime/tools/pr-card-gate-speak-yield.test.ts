@@ -241,7 +241,7 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
     await speak.execute("c1", { body: "PR #1954 已合入 main（4ffcb5ab），收尾完毕" });
     const res = await yieldTool.execute("c2", { to: ["user"], reason: "#1954 已交付，转下一个" });
 
-    expect(res.terminate).toBe(true);
+    expect(res.terminate).toBeUndefined();
     expect(yieldCalls).toHaveLength(1);
   });
 

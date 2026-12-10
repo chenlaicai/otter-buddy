@@ -30,6 +30,8 @@ describe("#1837 durable invoke 直出文本纠错后 speak→yield", () => {
       ], { stopReason: "toolUse" }),
       fauxAssistantMessage(fauxToolCall("speak", { body: "正式发言" }, { id: "speak-after-error" }), { stopReason: "toolUse" }),
       fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "yield-after-speak" }), { stopReason: "toolUse" }),
+      // yield 去终结化：交棒成功不再终止生成——补一条收尾响应让模型自然停手（否则 faux 队列耗尽报 model_error）
+      fauxAssistantMessage([fauxText("交棒完成，本回合停手")]),
     ]);
 
     const entries: Array<{ type: "speak" | "yield"; id: string; body?: string }> = [];

@@ -222,6 +222,7 @@ export function buildOtterToolClient(
               tokenUsageCacheWrite: result.invoke.tokenUsageCacheWrite,
               metadata: result.invoke.metadata,
             },
+            roomHandover: result.roomHandover,
           };
         },
         getEntries: async (convId, opts) => {

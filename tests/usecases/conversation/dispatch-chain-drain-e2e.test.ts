@@ -91,7 +91,7 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
         markDrainStarted();
         await drain;
         const input = followUpQueue.shift();
-        if (!input?.startsWith("## 链式派工\n")) throw new Error("B 未收到已排队的委托");
+        if (!input?.startsWith("## 链式派工（排队消化）\n")) throw new Error("B 未收到已排队的委托");
         await turn("B 消化委托，交给 C", "C");
         Object.defineProperty(session, "isStreaming", { value: false, configurable: true });
       } else if (id === "a") await turn("A 交给 B", "B");
@@ -132,7 +132,10 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
       });
       await chainT;
       expect(followUpQueue).toHaveLength(1);
-      expect(followUpQueue[0]).toContain("## 链式派工\n");
+      expect(followUpQueue[0]).toContain("## 链式派工（排队消化）\n");
+      // 排队注入文本带归因三要素：谁派的 / 消化完交还谁（什么事由 fullMessage 携带）
+      expect(followUpQueue[0]).toContain("本条由「A」排队派发");
+      expect(followUpQueue[0]).toContain("yield 交还「A」");
       expect(factory.isRunning("b")).toBe(true);
       expect(await repos.invoke.getInvokes("conv", { otterId: "b" })).toHaveLength(1);
     } finally {

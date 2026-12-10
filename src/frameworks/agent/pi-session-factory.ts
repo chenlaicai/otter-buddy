@@ -140,7 +140,7 @@ import type { SignalRepository } from "@usecases/health/signal-repository";
 import type { HealthSnapshotRepository } from "@usecases/health/health-snapshot-repository";
 import type { SettingsRepository } from "@usecases/settings/settings-repository";
 import { getCodingToolsForOtterType, getOtterToolNamesForType, SimpleLockManager, getSessionManagerClass, buildMessageWithContext } from "./session-helpers";
-import { DelegationInFlightError, isSessionLockConflictError, SessionLockConflictError } from "@entities/errors";
+import { isSessionLockConflictError, SessionLockConflictError } from "@entities/errors";
 import { randomUUID } from "node:crypto";
 // （EazoTack 工具瘦身 v1）：manifest toolExposure 段读取
 import { loadToolManifest, type ToolManifest } from "../config/tool-manifest-loader";
@@ -1967,13 +1967,10 @@ export class PiSessionFactory implements AgentGateway {
     const pooled = this.poolMeta.get(poolKey);
     if (!pooled || !pooled.session.isStreaming) return false;
     if (!this.canDelegateInput(pooled.toolContext, options.delegatedOptions)) return false;
-    if (pooled.delegatedFollowUpInFlight) {
-      await this.recordLockDegradation(otterId, options.delegatedOptions, 'delegation-in-flight', false, '目标海獭已有排队任务在消化，拒绝第二个链委托。');
-      throw new DelegationInFlightError();
-    }
-    const delegationId = randomUUID();
-    pooled.delegatedFollowUpInFlight = delegationId;
-    pooled.delegatedOwnerEpoch = pooled.epoch;
+    // 队列多点：同獭可挂多条排队委托（不再限 1）——SDK 原生队列 FIFO 消化，路由完整性由「逐条消化、逐条 yield 交还」承担。
+    // in-flight 标记语义降为「本 session 有排队委托」：清理闸仍由原 prompt settle（= 队列 drain 完成）统一触发。
+    pooled.delegatedFollowUpInFlight = pooled.delegatedFollowUpInFlight ?? randomUUID();
+    pooled.delegatedOwnerEpoch = pooled.delegatedOwnerEpoch ?? pooled.epoch;
     try {
       const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT);
       if (disposition !== "queued") {
@@ -1983,7 +1980,7 @@ export class PiSessionFactory implements AgentGateway {
       await this.recordDelegatedFollowUp(otterId, pooled, options);
       return true;
     } catch (err) {
-      if (this.poolMeta.get(poolKey) === pooled && pooled.delegatedFollowUpInFlight === delegationId) {
+      if (this.poolMeta.get(poolKey) === pooled && pooled.delegatedFollowUpInFlight) {
         this.clearDelegation(poolKey, pooled.delegatedOwnerEpoch);
       }
       this.logger.warn('delegated followUp failed', { otterId, error: err instanceof Error ? err.message : String(err) });
