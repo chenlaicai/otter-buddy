@@ -1,0 +1,46 @@
+#!/usr/bin/env node
+/**
+ * gen-allowed-frontmatter-keys —— 从单一真相源派生本仓字段面允许集（手抄两份必然漂移）。
+ *
+ * 真相源：src/entities/document/frontmatter-keys.json（validator 同源消费 retired 键）。
+ * 产物：scripts/allowed-frontmatter-keys.json（check-doc-frontmatter-keys 与 CI 闸的输入）。
+ * 手抄分布曾被证明双向错（放行退役 status、漏书面支持的 supersedes）——禁止手改产物，
+ * 改键集合请改真相源 JSON 后重跑本脚本。
+ *
+ * 用法：
+ *   node scripts/gen-allowed-frontmatter-keys.mjs          # 重写产物
+ *   node scripts/gen-allowed-frontmatter-keys.mjs --check  # 只校验漂移（CI 一致性闸），漂移 exit 1
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const TRUTH = path.join(ROOT, "src/entities/document/frontmatter-keys.json");
+const TARGET = path.join(ROOT, "scripts/allowed-frontmatter-keys.json");
+
+/** 派生允许集（纯函数，测试直接 import）。skills 作用域不在文档 validator 射程，手工维护段集中在此。 */
+export function deriveAllowedConfig(truth) {
+  return [
+    { glob: "docs/features/**", allowed: truth.feature },
+    { glob: "docs/research/**", allowed: truth.research },
+    { glob: ".pi/skills/**", allowed: ["name", "description", "co_loads", "category"] },
+  ];
+}
+
+const isMain = process.argv[1] && import.meta.url === `file://${path.resolve(process.argv[1])}`;
+if (isMain) {
+  const truth = JSON.parse(fs.readFileSync(TRUTH, "utf8"));
+  const next = JSON.stringify(deriveAllowedConfig(truth), null, 2) + "\n";
+  if (process.argv.includes("--check")) {
+    const current = fs.existsSync(TARGET) ? fs.readFileSync(TARGET, "utf8") : "";
+    if (current !== next) {
+      console.error(`[FAIL] ${path.relative(ROOT, TARGET)} 与真相源 ${path.relative(ROOT, TRUTH)} 漂移——运行 node scripts/gen-allowed-frontmatter-keys.mjs 重新派生`);
+      process.exit(1);
+    }
+    console.log("[PASS] allowed-frontmatter-keys.json 与真相源一致");
+    process.exit(0);
+  }
+  fs.writeFileSync(TARGET, next);
+  console.log(`[OK] 已派生 ${path.relative(ROOT, TARGET)}（${TRUTH.includes("frontmatter-keys.json") ? "truth: src/entities/document/frontmatter-keys.json" : ""}）`);
+}

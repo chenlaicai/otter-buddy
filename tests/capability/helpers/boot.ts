@@ -18,7 +18,9 @@ import { ModelPool } from "../../../src/frameworks/llm/model-pool";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import { createTestLogger } from "../../helpers/logger";
 import { withIdentity } from "../../helpers/with-identity";
+import { inlineNodeMachine } from "../../helpers/execution-machine";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 export interface CapabilityContext {
   built: BuiltApp;
@@ -54,6 +56,12 @@ export interface BootOptions {
    * 写入「今天」的 health_index 行（已由离线测试实证），污染按日缺采样断言。
    */
   startRhiWorker?: boolean;
+  /**
+   * 注入内联本机执行机（devices/online_sessions 行 + Registry 注册）。
+   * 默认关闭：共享 bootCapabilityApp 的其余用例必须保留「机器池为空」的真实
+   * fail-closed 状态；需要獭真调文件工具的用例显式 opt-in。
+   */
+  localExecutionMachine?: boolean;
 }
 
 function repoRoot(): string {
@@ -178,6 +186,22 @@ async function buildFauxModels(config: AppConfig): Promise<{ model: Model<Api>; 
   return { model: firstModel!, modelPool: new ModelPool(alias, entries) };
 }
 
+/** 能力测试的本机内联执行机：统一注册制下无内置 local 机，harness 显式注入一台。
+ *  devices + online_sessions 行让机器池投影可见（gate 读池），Registry 注册真
+ *  NodeExecutionEnv 机器（SDK coding 工具 env 面）。没有它，獭的 bash/read/write/edit
+ *  全部 fail-closed「机器池为空」——能力测试根本到不了交付行为。 */
+function seedLocalExecutionMachine(built: BuiltApp): void {
+  const id = "cap-local";
+  const now = new Date().toISOString();
+  built.db.prepare(
+    "INSERT INTO devices (id, name, pair_token, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+  ).run(id, id, `cap-${randomUUID()}`, now, now);
+  built.db.prepare(
+    "INSERT INTO online_sessions (id, device_id, status, connected_at, last_seen_at) VALUES (?, ?, 'online', ?, ?)",
+  ).run(randomUUID(), id, now, now);
+  built.executionMachines.register(inlineNodeMachine(id));
+}
+
 export async function bootCapabilityApp(options: BootOptions = {}): Promise<CapabilityContext> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "otter-capability-"));
   const config = resolveTestConfig(tmpDir);
@@ -239,6 +263,8 @@ export async function bootCapabilityApp(options: BootOptions = {}): Promise<Capa
       startScheduler: false,
       startRhiWorker: options.startRhiWorker ?? true,
     });
+    /** 显式 opt-in：需要驱动真獭调文件工具的用例才注入；其余用例保留空池 fail-closed 真实状态。 */
+    if (llm.available && options.localExecutionMachine) seedLocalExecutionMachine(built);
     // Why: the real entrypoint runs deferred workers after listen; capability must use the same delivery path.
     await built.postListenInit();
     if (!options.recordingGatewayUrl) {
