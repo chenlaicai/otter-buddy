@@ -59,6 +59,25 @@ describe("matchRateLimitError", () => {
     expect(m!.exhausted).toBe(true);
   });
 
+  it("Codex「usage limit has been reached」判配额耗尽——2026-12-09 Codex 渠道实证文本", () => {
+    // 实证：2026-12-09 15:16 检视獭（codex）首哑，invoke_end 条目 880：Codex error: The usage limit has been reached
+    const msg = 'Durable turn unanswered: model_error ("Codex error: The usage limit has been reached")';
+    const m = matchRateLimitError(msg);
+    expect(m).not.toBeNull();
+    expect(m!.exhausted).toBe(true);
+  });
+
+  it("Codex「The usage limit has been reached」裸文本（宾语在前语序）判配额耗尽", () => {
+    const m = matchRateLimitError("Codex error: The usage limit has been reached");
+    expect(m).not.toBeNull();
+    expect(m!.exhausted).toBe(true);
+  });
+
+  it("URL 连字符形态「usage-limit-reached」不误判配额耗尽（收窄后）", () => {
+    const m = matchRateLimitError("Visit https://x.com/usage-limit-reached for details");
+    expect(m).toBeNull();
+  });
+
   it("智谱 1113 余额不足（余额包耗尽）判配额耗尽——2026-12-02 GLM 渠道实证文本", () => {
     // 实证：2026-12-02 04:39 隔离獭首哑，entries 原文（此前被判瞬时限流 → 首哑信号未触发）
     const msg =
