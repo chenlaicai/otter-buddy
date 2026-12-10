@@ -81,7 +81,9 @@ Indexed strings（task kind / submission request ID / document kind & key）从 
 
 ### 3. pi-coding-agent 1.8.0：`getShellConfig()` Windows 传输改环境变量
 
-Breaking：Windows Git Bash 的 shell 命令改由 `SHELL_COMMAND_ENV_VAR` 传递，扩了 `getShellConfig()` 并把它塞进 args 的扩展会失败。本仓 `grep getShellConfig` 在 src / packages / scripts / tests 零引用（本仓 shell 走 pi-durable `NodeExecutionEnv`），无作用点。
+Breaking：Windows Git Bash 的 shell 命令改由 `SHELL_COMMAND_ENV_VAR` 传递（bash argv 里只剩 runner，命令文本进环境变量）。**引用级 grep 不足以判定作用面**：本仓 `grep getShellConfig` 零引用成立，但 `scripts/spike-win32-sdk.mjs` 的树杀探针正是通过 `NodeExecutionEnv.exec` 在 Windows 上跑，并依赖「命令文本出现在 shell 命令行」来清点进程——传输改环境变量后这条取证失效。CI 实证（2026-12-10）：`windows-connector` 首跑红、复跑仍红，`probe-tree-kill` 报 `marker 未检出（before=0）`，其余 exec/identity/ppid 探针全过。
+
+根因反过来在探针自身：孙进程脚本用 `process.argv[1]`（脚本路径）与 marker 比较，每次 `exit(2)`，树从来没真正长出来；1.7.0 上的 PASS 靠 shell 自身命令行含命令文本（含 marker）计数假绿。修复：marker 改比 `argv[2]`，清点改取 pid 并要求存在 `pid !== shellPid` 的孙进程，收尾 `rmSync` 容错 EBUSY（失败路径不再 crash 盖掉结论）。生产面复查：`src/` 无 `CommandLine` / `Win32_Process` 依赖，`onSpawn` 消费方 `src/connector/shell-action-executor.ts:155` 只取 pid，与传输方式无关——「生产无作用点」的结论不变，但依据从「grep 零引用」改为行为面复查。
 
 其余 breaking（`SessionManager.open` 默认目录语义、`openrouter-images` 重命名为 `openrouter-chat-images`）同样在仓内零引用。
 
@@ -134,7 +136,7 @@ Breaking：Windows Git Bash 的 shell 命令改由 `SHELL_COMMAND_ENV_VAR` 传�
 
 - **风险①（家族 minor）**：chord 1.8.0 链接协议升到 v4，旧版本 peer 在 hello 会被拒——hub 与 connector 需同批升级；已配对设备使用旧 connector 二进制时需重新配对/更新 device 包（本仓 `npm run build` 产出新 connector tarball/zip）。
 - **风险②（会话库迁移）**：schema v3 迁移不可逆（数据重写）。已在三个生产会话库副本上验证行数与完整性；仍建议合入后先重启一个低风险实例观察。
-- **风险③（pi-coding-agent 行为面）**：Windows Git Bash 命令传输、OpenRouter 图片 API 命名有 breaking，本仓零引用；MCP 新增 2026-07-28 协议版本（本仓未显式配置 `protocol`，走既有 initialize 路径）。
+- **风险③（pi-coding-agent 行为面）**：OpenRouter 图片 API 命名 breaking 仓内零引用；Windows Git Bash 命令传输的 breaking **命中了 CI 探针**（`scripts/spike-win32-sdk.mjs` 靠 shell argv 取证），已按 pid 级断言修复；生产侧无命令行取证依赖；MCP 新增 2026-07-28 协议版本（本仓未显式配置 `protocol`，走既有 initialize 路径）。
 - **回滚**：revert 合入后的 squash commit，恢复 `package.json` / `package-lock.json` / `packages/connector/package.json` / patches 并 `npm ci`。注意：已迁移到 v3 的会话库不能随代码回滚而降版——旧版代码打开 v3 库需评估（上游只在 1.8.0 写 v3），回滚前应先备份 `data/durable-sessions/`。
 
 ## Links
