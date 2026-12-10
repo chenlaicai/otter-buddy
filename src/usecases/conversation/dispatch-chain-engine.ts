@@ -467,10 +467,13 @@ export class DispatchChainEngine {
   }
 
   private async notifyDelegationRejection(otterId: string, conversationId: string): Promise<void> {
+    // 通知写给搭档看：解析獭名（回退短 ID），不裸抛 UUID。
+    const otter = await this.deps.queryOtter.getById(otterId).catch(() => null);
+    const label = otter?.name ?? otterId.slice(0, 8);
     try {
       await this.deps.systemEntryRepo?.createSystemEntry({
         conversationId,
-        body: `目标海獭（${otterId}）已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。`,
+        body: `目标海獭「${label}」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。`,
       });
     } catch (error) {
       this.deps.logger.warn('单飞行拒绝的系统通知写入失败（不阻断链路）', { conversationId, otterId, error: String(error) });
