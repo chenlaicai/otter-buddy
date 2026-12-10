@@ -100,6 +100,10 @@ interface ChainHop {
   roomAssignmentKey?: string;
   assignmentRole?: "reviewer";
   steerText?: string;
+  /** 投递方式（F20261210ymode）：interrupt=目标忙碌时走 steer 标急打断而非排队 */
+  yieldMode?: "interrupt";
+  /** interrupt 时派工方填的打断理由（steer 注入文本用） */
+  yieldReason?: string;
   committedYield?: boolean;
   yieldVerificationFailed?: boolean;
   returningFailure?: boolean;
@@ -186,6 +190,8 @@ export class DispatchChainEngine {
        *  factory 与 session 保持架构边界；旧测试/装配缺省时维持直接 invoke。 */
       isRunning?: (otterId: string, conversationId?: string) => boolean;
       followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string; requiredExecutionMachineIds?: string[] }) => Promise<boolean>;
+      /** 标急打断注入（F20261210ymode）：mode=interrupt 的链式派工走 steer 而非排队；缺省时降级 followUp 排队。 */
+      steerSession?: (otterId: string, text: string) => Promise<boolean>;
       /** 系统条目写入（单飞行拒绝的人话通知）。
        *  可选——未注入时通知降级为纯日志，拒绝仍由 rejected 结果通道承载。 */
       systemEntryRepo?: { createSystemEntry(input: { conversationId: string; body: string; yieldTargets?: string[]; senderName?: string }): Promise<unknown> };
@@ -352,6 +358,8 @@ export class DispatchChainEngine {
     return targets.filter(id => !guard.aborted || id !== hop.otterId).map(otterId => ({
       otterId, depth: hop.depth + 1, yieldEntryId: entryId,
       assignmentRole: entry.metadata?.assignmentRole === "reviewer" ? "reviewer" : undefined,
+      yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" as const : undefined,
+      yieldReason: typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined,
       steerText: otterId === hop.otterId ? guard.steerText : undefined,
     }));
   }
@@ -429,7 +437,7 @@ export class DispatchChainEngine {
 
   private async invokeHop(input: ChainInput, hop: ChainHop, reminder: string | null, onYieldCommitted: PublishCommittedYield): Promise<InvokeFnResult> {
     const { conversationId, senderId, userMessageContent, externalProfile, images, triggerMessageId, requiredExecutionMachineIds } = input;
-    const { otterId, assignmentRole, yieldEntryId, roomAssignmentKey, steerText } = hop;
+    const { otterId, assignmentRole, yieldEntryId, roomAssignmentKey, steerText, yieldMode, yieldReason } = hop;
     const roster = await this.buildRoster(conversationId, senderId);
     const excludeIds = new Set(hop.depth === 1 ? input.excludeMessageIds : undefined);
     if (triggerMessageId) excludeIds.add(triggerMessageId);
@@ -438,7 +446,7 @@ export class DispatchChainEngine {
     if (steerText) fullMessage = `${steerText}\n\n${fullMessage}`;
     if (reminder) fullMessage += `\n\n${reminder}`;
     // Restricted input must never be delegated into the ordinary session pool.
-    const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, requiredExecutionMachineIds);
+    const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason });
     if (delegatedHop) return delegatedHop;
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
     return input.invokeFn({
@@ -447,9 +455,19 @@ export class DispatchChainEngine {
     });
   }
 
-  /** 忙碌目标转 SDK 队列；仅真实 queued 才返回 delegated 进程内结果。 */
-  private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, requiredExecutionMachineIds?: string[]): Promise<InvokeFnResult | null> {
-    if (!this.deps.isRunning?.(otterId, conversationId) || !this.deps.followUp) return null;
+  /** 忙碌目标投递：interrupt 走 steer 标急打断（F20261210ymode），缺省转 SDK 队列；仅真实送达才返回 delegated 进程内结果。 */
+  private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, options?: { requiredExecutionMachineIds?: string[]; yieldMode?: "interrupt"; yieldReason?: string }): Promise<InvokeFnResult | null> {
+    const { requiredExecutionMachineIds, yieldMode, yieldReason } = options ?? {};
+    if (!this.deps.isRunning?.(otterId, conversationId)) return null;
+    if (yieldMode === "interrupt" && await this.tryInterruptSteer(conversationId, otterId, fullMessage, yieldReason)) {
+      return { messageId: '', delegated: true };
+    }
+    return this.tryQueueFollowUp(conversationId, otterId, fullMessage, requiredExecutionMachineIds);
+  }
+
+  /** 缺省路径：忙碌目标转 SDK 队列；仅真实 queued 才返回 delegated 进程内结果。单飞行拒绝快速失败（不重投）。 */
+  private async tryQueueFollowUp(conversationId: string, otterId: string, fullMessage: string, requiredExecutionMachineIds?: string[]): Promise<InvokeFnResult | null> {
+    if (!this.deps.followUp) return null;
     let delegated = false;
     try {
       delegated = await this.deps.followUp(otterId, `## 链式派工\n${fullMessage}`, { delegated: true, conversationId, ...(requiredExecutionMachineIds && { requiredExecutionMachineIds }) });
@@ -464,6 +482,20 @@ export class DispatchChainEngine {
     this.deps.logger.info(delegated ? '发言链 hop 已投递（delegated）' : '发言链 followUp 未命中，降级直接 invoke', { conversationId, otterId, delegated });
     // 不建 invoke、不写持久化终态；factory 单点记录 holder healing。
     return delegated ? { messageId: '', delegated: true } : null;
+  }
+
+  /** interrupt 标急打断（F20261210ymode）：steer 注入带打断理由；未命中/异常返回 false 由调用方落回排队。 */
+  private async tryInterruptSteer(conversationId: string, otterId: string, fullMessage: string, yieldReason?: string): Promise<boolean> {
+    if (!this.deps.steerSession) return false;
+    try {
+      // 打断注入文本必须带理由——接收獭判断如何处置的唯一依据（yield mode=interrupt 机械校验保证非空）
+      const steered = await this.deps.steerSession(otterId, `## 链式派工（标急打断）\n打断理由：${yieldReason}\n\n${fullMessage}`);
+      if (steered) this.deps.logger.info('发言链 hop 已投递（interrupt/steer）', { conversationId, otterId });
+      return steered;
+    } catch (err) {
+      this.deps.logger.warn('发言链 steer 异常，落回排队投递', { conversationId, otterId, error: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
   }
 
   private async notifyDelegationRejection(otterId: string, conversationId: string): Promise<void> {

@@ -16,6 +16,7 @@ function invokeRow(id: string, otterId = "otter-1", tsp: string[] = []): Invoke 
 function makeEngine(overrides?: {
   isRunning?: (otterId: string) => boolean;
   followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string }) => Promise<boolean>;
+  steerSession?: (otterId: string, text: string) => Promise<boolean>;
   systemEntryRepo?: { createSystemEntry: (input: { conversationId: string; body: string }) => Promise<unknown> };
   queryOtter?: QueryOtter;
 }) {
@@ -126,6 +127,40 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     // fixture 用真实 UUID（本案发现场那只獭）：slice(0,8) 必须真实截断，否则用例无判别力
     await expect(engine.executeChain(chain(invokeFn, ["45511db0-0194-41c7-8566-718fec57ef71"]))).resolves.toEqual({ otterReply: undefined });
     expect(systemBodies).toEqual(["conv-1|目标海獭「45511db0」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
+  });
+
+  it("interrupt 派工（F20261210ymode）：目标忙碌走 steer 标急打断（不排队），注入文本带打断理由", async () => {
+    const steered: string[] = [];
+    const followUpCalls: string[] = [];
+    const { engine, commits } = makeEngine({
+      isRunning: id => id === "otter-2",
+      followUp: async id => { followUpCalls.push(id); return true; },
+      steerSession: async (_id, text) => { steered.push(text); return true; },
+    });
+    const invokeFn: InvokeFn = async params => {
+      if (params.otterId === "otter-1") commits.publish(params, "inv-1", ["otter-2"], undefined, { yieldMode: "interrupt", yieldReason: "线上事故止血" });
+      return { messageId: "m1" };
+    };
+    await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
+    expect(steered).toHaveLength(1);
+    expect(steered[0]).toContain("## 链式派工（标急打断）");
+    expect(steered[0]).toContain("打断理由：线上事故止血");
+    expect(followUpCalls).toEqual([]);
+  });
+
+  it("interrupt 派工：steer 未命中（恰好转空闲）→ 落回排队投递，不丢任务", async () => {
+    const followUpCalls: string[] = [];
+    const { engine, commits } = makeEngine({
+      isRunning: id => id === "otter-2",
+      followUp: async id => { followUpCalls.push(id); return true; },
+      steerSession: async () => false,
+    });
+    const invokeFn: InvokeFn = async params => {
+      if (params.otterId === "otter-1") commits.publish(params, "inv-1", ["otter-2"], undefined, { yieldMode: "interrupt", yieldReason: "止血" });
+      return { messageId: "m1" };
+    };
+    await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
+    expect(followUpCalls).toEqual(["otter-2"]);
   });
 
   it("混合 idle+running：仅已提交的 idle 交棒派发，delegated 不查询 invoke", async () => {

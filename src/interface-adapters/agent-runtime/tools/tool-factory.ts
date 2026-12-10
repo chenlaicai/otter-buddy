@@ -249,6 +249,18 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
   return m && m[1] ? m[1] : null;
 }
 
+/** mode 参数校验（F20261210ymode）：interrupt 标急打断强制带理由——理由是接收獭判断如何处置的唯一依据。 */
+function validateYieldMode(params: Record<string, unknown>): string | null {
+  const { mode, reason } = params;
+  if (mode !== undefined && mode !== "queue" && mode !== "interrupt") {
+    return "[错误] mode 仅支持 queue（默认，排队消化）或 interrupt（标急打断）。";
+  }
+  if (mode === "interrupt" && (typeof reason !== "string" || !reason.trim())) {
+    return "[错误] mode=interrupt（标急打断）必须填 reason 说明打断理由——打断会插进对方正在做的事，理由是接收獭判断如何处置的唯一依据。";
+  }
+  return null;
+}
+
 /** （改造）：yield 成功后记账派工——行动权首次/再次交给目标獭。
  *  markDispatched 只刷 created 状态行：首次派工时间戳不被后续多轮交棒刷新。 */
 export function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
@@ -257,6 +269,8 @@ export function validateYieldParams(params: Record<string, unknown>, restricted:
     // to 缺失/畸形同属截断症状面（首键不是 to 时整个 to 丢失），同样附引导+实收回显
     return errorResponse(`[错误] to 必须是参与者名称数组。${buildYieldTransmissionLossHint(Object.keys(params))}`);
   }
+  const modeError = validateYieldMode(params);
+  if (modeError) return errorResponse(modeError);
   if (params.outcome !== undefined) {
     return errorResponse("[错误] yield 只指定收件人：outcome 参数已移除，交回搭档用 {to: ['user']}；要搭档动手时用 expects_partner_decision 打 L2 标。");
   }
@@ -551,6 +565,10 @@ const FULL_YIELD_PARAMETERS = {
       type: "string",
       description: "给 user 接棒时建议填写：交给搭档的是什么。也要在 speak 正文说清，reason 不会作为用户气泡展示。",
     },
+    mode: {
+      type: "string", enum: ["queue", "interrupt"],
+      description: "目标獭忙碌时的投递方式：queue（默认）= 排进对方任务队列，跑完当前任务自动消化；interrupt = 标急打断，立即插话（必须同时填 reason 说明打断理由——理由是接收獭判断如何处置的唯一依据，慎用）。目标空闲时两者等价（直接开工）。",
+    },
     assignmentRole: {
       type: "string", enum: ["reviewer"],
       description: "本次派工角色；派给独立检视者时传 reviewer。角色随本次 yield 传递，完成交回后系统自动累计检视轮次，无需额外上报。",
@@ -617,6 +635,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
           conversationId, invokeId, otterId, speakEntryId, yieldTargets: resolvedIds,
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
+          yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
+          yieldReason: params.mode === "interrupt" ? (params.reason as string) : undefined,
         }, signal, isHostAborted);
       } catch (err) {
         return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);

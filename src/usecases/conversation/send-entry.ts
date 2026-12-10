@@ -78,6 +78,8 @@ export interface CreateYieldEntryInput {
   speakEntryId: string;
   yieldTargets: string[];
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
+  yieldMode?: "interrupt"; // 投递方式：interrupt=标急打断（缺省 queue 排队），随 entry metadata 传给链引擎
+  yieldReason?: string; // interrupt 时的打断理由（链引擎 steer 注入文本用）
 }
 
 /** 创建 invoke_end 条目输入 */
@@ -401,7 +403,11 @@ export class SendEntry {
       yieldTargets: input.yieldTargets,
       status: "completed",
       source: null,
-      metadata: input.assignmentRole ? { assignmentRole: input.assignmentRole } : null,
+      metadata: input.assignmentRole || input.yieldMode ? {
+        ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
+        ...(input.yieldMode && { yieldMode: input.yieldMode }),
+        ...(input.yieldReason && { yieldReason: input.yieldReason }),
+      } : null,
       senderName: otter.name,
       contextTokens: null,
       contextTokensMax: null,

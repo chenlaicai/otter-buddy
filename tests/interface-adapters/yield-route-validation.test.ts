@@ -48,6 +48,34 @@ describe("validateFullYieldRoute 传输丢失引导（F20261209erbom 保留部�
   });
 });
 
+describe("yield mode 参数校验（F20261210ymode：interrupt 标急打断）", () => {
+  it("mode=interrupt 缺 reason → 拒绝（理由是接收獭处置的唯一依据）", () => {
+    const resp = validateYieldParams({ to: ["某獭"], mode: "interrupt" }, false);
+    expect(resp?.isError).toBe(true);
+    const text = (resp?.content[0] as { text: string }).text;
+    expect(text).toContain("mode=interrupt");
+    expect(text).toContain("reason");
+  });
+
+  it("mode=interrupt + reason 空白 → 同样拒绝", () => {
+    const resp = validateYieldParams({ to: ["某獭"], mode: "interrupt", reason: "   " }, false);
+    expect(resp?.isError).toBe(true);
+  });
+
+  it("mode 非法值 → 拒绝并提示两档枚举", () => {
+    const resp = validateYieldParams({ to: ["某獭"], mode: "urgent" }, false);
+    const text = (resp?.content[0] as { text: string }).text;
+    expect(text).toContain("queue");
+    expect(text).toContain("interrupt");
+  });
+
+  it("mode=interrupt + reason → 通过；mode=queue / 缺省 → 通过", () => {
+    expect(validateYieldParams({ to: ["某獭"], mode: "interrupt", reason: "线上事故止血" }, false)).toBeNull();
+    expect(validateYieldParams({ to: ["某獭"], mode: "queue" }, false)).toBeNull();
+    expect(validateYieldParams({ to: ["某獭"] }, false)).toBeNull();
+  });
+});
+
 describe("validateYieldParams——单一 to 参数语义 + 截断引导", () => {
   it("to 非数组/缺失（首键被截时 to 整键丢失）→ 附传输丢失引导与实收回显", () => {
     const resp = validateYieldParams({ reason: "x" }, false);
