@@ -1459,7 +1459,57 @@ async function buildMergeFailureResponse(prNumber: number, err: unknown, repo?: 
   }
 }
 
-/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 审计 → merge。 */
+/** 定稿编号日期顺延判定（纯函数，时钟可注入测试）。
+ *  返回 null = 放行（标题无 F 类特性编号，或编号日期 = 合入当日）；否则返回拒绝信息。
+ *  根因：跨日 PR 编号停创建日、合入后 main 历史永久带错日期，两次靠搭档人眼兜底——
+ *  定稿改名规程只活在检视/终审/文档三处人执行面，合入执行点无机械闸。
+ *  语义：编号日期必须严格等于合入当日（Asia/Shanghai）——同日/已顺延放行，跨日未顺延拒绝。 */
+export function checkFeatureIdDateOnMerge(title: string, now: Date = new Date()): { idDate: string; todayStr: string } | null {
+  // 与日期校验脚本同一正则——只认标题首段的 F 类特性编号（如 [F + 8 位日期 + 后缀]）。
+  const match = title.match(/^\[F([0-9]{8})/);
+  if (!match) return null; // 无 F 编号（chore/dependabot/R 类）→ 跳过硬校验
+  const idDate = match[1];
+  const { year, month, day } = datePartsInZone(now, "Asia/Shanghai");
+  const todayStr = `${year}${String(month).padStart(2, "0")}${String(day).padStart(2, "0")}`;
+  return idDate === todayStr ? null : { idDate, todayStr };
+}
+
+/** 指定时区的年/月/日（Intl.DateTimeFormat.formatToParts，与日期校验脚本同型）。
+ *  Why: 不用 toLocaleString 字符串解析（roundtrip 有理论漂移）；不写死 UTC。 */
+function datePartsInZone(date: Date, timeZone: string): { year: number; month: number; day: number } {
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
+  let year = 0, month = 0, day = 0;
+  for (const { type, value } of parts) {
+    if (type === "year") year = Number(value);
+    else if (type === "month") month = Number(value);
+    else if (type === "day") day = Number(value);
+  }
+  return { year, month, day };
+}
+
+/** 定稿编号日期顺延闸——merge_pr 合入执行前比对 PR 标题特性编号日期 vs 合入当日（Asia/Shanghai）。
+ *  跨日未顺延 → 拒绝并给出改名指引；同日/已顺延/无编号 → 放行。fail-closed（查询标题失败即拒）。 */
+async function checkPrIdDateGate(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
+  let title: string;
+  try {
+    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "title"], { timeout: 30_000 });
+    title = (JSON.parse(stdout) as { title?: string }).title ?? "";
+  } catch (err) {
+    return { terminal: errorResponse(`[错误] 定稿编号日期闸查询 PR #${prNumber} 标题失败（fail-closed，已拒绝合入）：${err instanceof Error ? err.message : String(err)}。请稍后重试。`) };
+  }
+  const gate = checkFeatureIdDateOnMerge(title, new Date());
+  if (!gate) return {};
+  const y = gate.todayStr.slice(0, 4), m = gate.todayStr.slice(4, 6), d = gate.todayStr.slice(6, 8);
+  return {
+    terminal: errorResponse(
+      `[错误] 定稿编号日期闸拒绝合入（fail-closed）：PR #${prNumber} 标题特性编号日期 ${gate.idDate} 与合入当日 ${gate.todayStr}（Asia/Shanghai）不一致——跨日 PR 需在 squash 合入前把编号顺延到合入当天（定稿改名规程）。\n` +
+      `改名指引（三处一致）：① PR 标题 [F${gate.idDate}xxx] → [F${gate.todayStr}xxx]；② 特性文档路径与 frontmatter id/created_at 顺延至 docs/features/${y}/${m}/${d}/F${gate.todayStr}xxx-*.md（git mv + 改 frontmatter）；③ 改名产生的提交需重新过检视闭环（head 变更后旧回执失效）。完成后重试合入。\n` +
+      `本闸仅机械校验 PR 标题特性编号日期；文档/commit/分支名三处一致由检视维度与定稿规程保证。`,
+    ),
+  };
+}
+
+/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 定稿日期闸 → 审计 → merge。 */
 async function performMerge(
   ctx: ToolContext,
   logger: Logger | undefined,
@@ -1475,6 +1525,9 @@ async function performMerge(
   // 检视闭环闸（授权通过后、合入执行前）——当前 head 必须被独立检视回执覆盖。
   const closureCheck = await checkReviewClosureOnPr(prNumber, repo);
   if (closureCheck.terminal) return closureCheck.terminal;
+  // 定稿编号日期顺延闸（合入执行前）——跨日 PR 标题特性编号日期须已顺延到合入当天。
+  const dateGate = await checkPrIdDateGate(prNumber, repo);
+  if (dateGate.terminal) return dateGate.terminal;
   // 审计先落（执行失败也留有授权依据记录），再执行合入。
   // 工具内部 exec 通道——不过 bash 守卫，与 halt_otter 等管理工具同型。
   await writeMergeAudit(ctx, logger, { prNumber, strategy, partnerApproval, approvalAnchor, repo });
