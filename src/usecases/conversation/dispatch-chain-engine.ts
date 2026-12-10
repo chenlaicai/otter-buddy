@@ -489,7 +489,9 @@ export class DispatchChainEngine {
     if (!this.deps.steerSession) return false;
     try {
       // 打断注入文本必须带理由——接收獭判断如何处置的唯一依据（yield mode=interrupt 机械校验保证非空）
-      const steered = await this.deps.steerSession(otterId, `## 链式派工（标急打断）\n打断理由：${yieldReason}\n\n${fullMessage}`);
+      // 理由消毒（检视发现）：折叠换行 + 截断，防 reason 含 \n\n 逃逸元信息区混入正文，构成高权威隐蔽注入信道
+      const safeReason = String(yieldReason).replace(/\s*\n+\s*/g, " / ").slice(0, 200);
+      const steered = await this.deps.steerSession(otterId, `## 链式派工（标急打断）\n打断理由：${safeReason}\n\n${fullMessage}`);
       if (steered) this.deps.logger.info('发言链 hop 已投递（interrupt/steer）', { conversationId, otterId });
       return steered;
     } catch (err) {

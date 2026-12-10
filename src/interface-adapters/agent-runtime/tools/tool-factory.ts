@@ -251,12 +251,15 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
 
 /** mode 参数校验：interrupt 标急打断强制带理由——理由是接收獭判断如何处置的唯一依据。 */
 function validateYieldMode(params: Record<string, unknown>): string | null {
-  const { mode, reason } = params;
+  const { mode, reason, to } = params;
   if (mode !== undefined && mode !== "queue" && mode !== "interrupt") {
     return "[错误] mode 仅支持 queue（默认，排队消化）或 interrupt（标急打断）。";
   }
   if (mode === "interrupt" && (typeof reason !== "string" || !reason.trim())) {
     return "[错误] mode=interrupt（标急打断）必须填 reason 说明打断理由——打断会插进对方正在做的事，理由是接收獭判断如何处置的唯一依据。";
+  }
+  if (mode === "interrupt" && Array.isArray(to) && to.length > 0 && (to as unknown[]).every(t => t === "user")) {
+    return "[错误] mode=interrupt 只对獭间交棒有意义（搭档的消息路径由搭档自己选择打断/排队）；纯 user 交棒请去掉 mode。";
   }
   return null;
 }
@@ -563,7 +566,7 @@ const FULL_YIELD_PARAMETERS = {
     },
     reason: {
       type: "string",
-      description: "给 user 接棒时建议填写：交给搭档的是什么。也要在 speak 正文说清，reason 不会作为用户气泡展示。",
+      description: "给 user 接棒时建议填写：交给搭档的是什么（不会作为用户气泡展示，需在 speak 正文说清）。mode=interrupt 时必填：作为打断理由注入接收獭上下文。",
     },
     mode: {
       type: "string", enum: ["queue", "interrupt"],

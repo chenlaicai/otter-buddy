@@ -69,6 +69,13 @@ describe("yield mode 参数校验（F20261210ymode：interrupt 标急打断）",
     expect(text).toContain("interrupt");
   });
 
+  it("mode=interrupt + 纯 user 交棒 → 拒绝（对搭档无打断语义）；混合目标 → 通过", () => {
+    const pure = validateYieldParams({ to: ["user"], mode: "interrupt", reason: "急事" }, false);
+    expect(pure?.isError).toBe(true);
+    expect((pure?.content[0] as { text: string }).text).toContain("纯 user 交棒");
+    expect(validateYieldParams({ to: ["user", "某獭"], mode: "interrupt", reason: "急事" }, false)).toBeNull();
+  });
+
   it("mode=interrupt + reason → 通过；mode=queue / 缺省 → 通过", () => {
     expect(validateYieldParams({ to: ["某獭"], mode: "interrupt", reason: "线上事故止血" }, false)).toBeNull();
     expect(validateYieldParams({ to: ["某獭"], mode: "queue" }, false)).toBeNull();
