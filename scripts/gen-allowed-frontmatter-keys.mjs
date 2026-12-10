@@ -26,6 +26,20 @@ export function deriveAllowedConfig(truth) {
     { glob: "docs/research/**", allowed: truth.research },
     { glob: ".pi/skills/**", allowed: ["name", "description", "co_loads", "category"] },
     { glob: "prompts/identity/BIG_OTTER.md", allowed: ["name", "description"] },
+    // prompt 树补齐（非文档 validator 射程，随文件实际 frontmatter 逐文件登记，
+    // 未登记路径保持 fail-closed——与 BIG_OTTER.md 单文件登记同型）：
+    // SYSTEM.md 无 frontmatter——空 allowed = 路径面放行、任何新增键 fail-closed。
+    { glob: ".pi/SYSTEM.md", allowed: [] },
+    { glob: "prompts/identity/SMALL_OTTER.md", allowed: ["name", "description"] },
+    { glob: "prompts/scheduled/daily-ai-radar.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/daily-health-check.md", allowed: ["task_name", "budget_bytes"] },
+    { glob: "prompts/scheduled/monthly-prune-review.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/regression-verify.md", allowed: ["task_name", "dynamic"] },
+    { glob: "prompts/scheduled/self-healing-analysis.md", allowed: ["task_name", "dynamic"] },
+    { glob: "prompts/scheduled/worktree-converge.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/每日-issue-处理.md", allowed: ["task_name"] },
+    { glob: "prompts/scheduled/未闭环扫描.md", allowed: ["task_name", "intent"] },
+    { glob: "prompts/scheduled/依赖升级自动化.md", allowed: ["task_name"] },
   ];
 }
 

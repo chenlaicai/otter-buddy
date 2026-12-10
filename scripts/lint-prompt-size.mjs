@@ -40,12 +40,11 @@ const WARN_BYTES = 8000;
 
 /** 核心常驻 prompt 的只降预算；提升预算必须单独评审，不能随正文顺带膨胀。 */
 const CORE_PROMPTS = [
-  { path: ".pi/SYSTEM.md", budgetBytes: 24089, requiresSignalParam: true },
-  // 执行机动作级选择（machine 必选）的身份注入：BIG +207 / SMALL +201（2026-11-25，
-  // BIG 已删黑话表低频词条 ToolContext/otterCard.submit/卡片高度、SMALL 已压记忆先行段，
-  // 剩余增量走本预算提升——避免压缩防注入安全语义（来源核验）换取空间）。
-  { path: "prompts/identity/BIG_OTTER.md", budgetBytes: 16291, requiresSignalParam: false },
-  { path: "prompts/identity/SMALL_OTTER.md", budgetBytes: 8643, requiresSignalParam: true },
+  // 预算 = 出清后实测值（只降棘轮）；上调须等量出清，见下方报错文案的增量纪律。
+  // 本组值含对抗审视修正：出清误删的行为规则（大獭 halt 打标义务、待办兜底退派）恢复后的实测值。
+  { path: ".pi/SYSTEM.md", budgetBytes: 21971, requiresSignalParam: true },
+  { path: "prompts/identity/BIG_OTTER.md", budgetBytes: 8597, requiresSignalParam: false },
+  { path: "prompts/identity/SMALL_OTTER.md", budgetBytes: 6254, requiresSignalParam: true },
 ];
 
 const args = process.argv.slice(2);
@@ -125,7 +124,7 @@ for (const prompt of CORE_PROMPTS) {
   const bytes = Buffer.byteLength(content, "utf8");
   if (bytes > prompt.budgetBytes) {
     violations += 1;
-    console.error(`✗ ${prompt.path}: ${bytes}B 超 ratchet ${prompt.budgetBytes}B——核心常驻 prompt 只准降，不准随改动顺带增长`);
+    console.error(`✗ ${prompt.path}: ${bytes}B 超 ratchet ${prompt.budgetBytes}B——核心常驻 prompt 只准降。新增内容先过牵引力三问：①每轮都需要吗？②删掉会真实改变行为吗？③是行为指令还是元信息/决策史？——元信息与决策史归特性文档和 git 历史，场景型 know-how 归工具描述或对应 skill；确需增长加 X 减 X 等量出清，预算上调必须单独评审`);
   }
   if (prompt.requiresSignalParam && !(content.includes("speak") && content.includes("`signal` 结构化参数"))) {
     violations += 1;

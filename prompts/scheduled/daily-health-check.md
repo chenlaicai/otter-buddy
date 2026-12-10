@@ -40,12 +40,12 @@ budget_bytes: 11000
 
 `git worktree list --porcelain` + `git branch --format='%(refname:short)'` 全量扫（保护分支除外；勿用 glob 漏形态），逐分支 `gh pr list --head <b> --state all --json number,state --limit 1` 关联 PR，按 post-merge-cleanup 矩阵：已终结+干净→自动清理+产物 archived（硬验证）；dirty 一律不自动删→待裁决；OPEN→跳过；无 PR→两证核验；detached→待裁决注 sha。报告：`worktree 收敛: 自动清 N ｜ OPEN M ｜ 待裁决 K ｜ 登记缺失 L`（逐项列 K）。对账：active 产物 url 不在盘→archived；登记缺失计 L。
 
-## 观测器信噪比自监控（误报率比检出率更决定告警生死）
+## 观测器信噪比自监控
 1. **昨日统计**（日报末尾固定段）：healing resolve X / dismiss Y（dismiss 率 = Y/(X+Y)）；RHI 不处置率 L/(M+K+L)（取昨日闭环自检行）；产搭档物件数；人工 dismiss 按时间差 <30 天分离
 2. **趋势**：与近 7 日均值比突增 → 标「信号源可能劣化」
 3. **降级触发线**：任一信号源/healing 类型连续两周 dismiss/不处置率 >50% → 日报建议降级/关停/调阈值（含数据锚点）；未达线一行数字
 
-## 锚点真实性抽查（证据锚点规则的外部强制）
+## 锚点真实性抽查
 1. **抽样**：昨日含 file:line 锚点的断言抽 5-10 条（含大/小獭；不足 5 全量；跨对话 search_memory（message + created_after）或 sqlite3；**禁 search_messages** 空集假阳性）
 2. **异体核对（硬规则）**：抽查獭与被抽查獭**必须不同模型**（otter_sessions.model_alias 对照）；同模型样本改派异体，无条件异体时降级标「同模型抽查，置信降级」
 3. **核对/处置**：每条 read 对应文件行核对（存在/行号有效/内容实质相符）；产出 N/通过 M/失败 K（失败附断言原文+实际内容）+ 模型对照行；任一不通过开 P1 issue（标题含「编造锚点」）；同獭 7 日 ≥2 次升 P0
@@ -88,8 +88,8 @@ guard_intercept 样本 = 修复-回归循环原料：
 `query_signals(status=pending)` 逐项：objection/blocked 超 24h 未裁决 → 提 issue；同小獭单日 ≥3 dismissed 列发起者，连续两日提 issue；抽 2-3 条已裁决核 resolution 有理由且锚点成立，不成立提 issue；query_signals(type=halt) 核「谁停了谁」，无理由 halt 提 issue。无异常写「signal 对账：无异常」。
 
 ## issue 产出规范
-issue 必含案发现场（证据真实、含锚点）与影响。方案须标「已排查结论」（附证据链）或「排查方向（假设）」（标置信度）；写不出标「暂不修复」。**标签/标题/聚合**：type+priority+daily-review 各一；标题 `[模块] 一句话摘要`；同根因合一条。不完整率 >5% 日报标红
-**验证断言/关闭标准必填**：每个 issue body 含「验证断言」段（问题还在判据；可证伪含数据源/检查方式/到期+30天，regression-verify 到期回查）；每个 issue body 含「关闭标准」段（可验证，搭档拍板）——断言写不出=问题不清重写；关闭标准写不出=不该存在（并入/转文档）；纯决策/容器型断言段首行标 `暂不验证：<原因>` 回查跳过，全路径适用。
+issue 必含案发现场（证据真实、含锚点）与影响。**立案两问（Issue = 承诺不是收纳箱）**：①能写出可验证完成条件？②有人修有排期位？——答不出其一就不立案（P0 现场与搭档亲报除外）。方案须标「已排查结论」（附证据链）或「排查方向（假设）」（标置信度）；写不出标「暂不修复」。**标签/标题/聚合**：type+priority+daily-review 各一；标题 `[模块] 一句话摘要`；同根因合一条。不完整率 >5% 日报标红
+**验证断言/关闭标准必填**：每个 issue body 含「验证断言」段（问题还在判据；可证伪含数据源/检查方式/到期+30天，regression-verify 到期回查）；每个 issue body 含「关闭标准」段（可验证，搭档拍板）断言写不出=问题不清重写；关闭标准写不出=不该存在（并入/转文档）；纯决策/容器型断言段首行标 `暂不验证：<原因>` 回查跳过，全路径适用。
 **候选池**：观察/评估类发现不立案，进日报末尾「候选池」段（细则见 9:30 任务）。
 ## 止损线检查（P0-c）
 每日查评测止损线（`cd <主仓> && node scripts/lint-intent.mjs`）：①新增 intent 率 <80%；②golden-results 从未执行；③≥5 PR 场景 passed 全 true。触发 → 开 issue（owner=大獭）

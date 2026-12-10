@@ -209,6 +209,30 @@ describe("CLI 绝对路径调 mock 目标仓（D9）", () => {
     expect(spawn(dir, "HEAD~0..HEAD").out).toContain("vacuous pass");
     expect(spawn(dir, "no-such..HEAD").rc).toBe(1);
   });
+
+  it("mock 目标仓：merge commit 冲突解决不崩（无 undefined）且 MM 文件被检查", () => {
+    const dir = initRepo();
+    const file = "prompts/identity/SMALL_OTTER.md";
+    writeDoc(dir, file, "---\nname: s\ndescription: base\n---\n");
+    commitAll(dir, "add identity file");
+    const base = git(dir, ["rev-parse", "HEAD"]).trim();
+    const mainBranch = git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
+    // 分支与主线同改一个文件造冲突；merge 解决时引入退役键（验证 MM 不被静默丢弃）
+    git(dir, ["checkout", "-qb", "feature"]);
+    writeDoc(dir, file, "---\nname: s\ndescription: feature\n---\n");
+    commitAll(dir, "feature edit");
+    git(dir, ["checkout", "-q", mainBranch]);
+    writeDoc(dir, file, "---\nname: s\ndescription: mainline\n---\n");
+    commitAll(dir, "mainline edit");
+    try { git(dir, ["merge", "--no-ff", "feature"]); } catch { /* 冲突预期内 */ }
+    writeDoc(dir, file, "---\nname: s\ndescription: resolved\nstatus: draft\n---\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-qm", "merge feature (conflict resolved)"]);
+    const r = spawn(dir, `${base}..HEAD`);
+    expect(r.out).not.toContain("undefined");
+    expect(r.rc).toBe(1);
+    expect(r.out).toContain("status");
+  });
 });
 
 // ---------- 允许集与真相源一致 ----------
