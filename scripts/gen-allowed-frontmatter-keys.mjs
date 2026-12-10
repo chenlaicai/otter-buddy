@@ -19,12 +19,13 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TRUTH = path.join(ROOT, "src/entities/document/frontmatter-keys.json");
 const TARGET = path.join(ROOT, "scripts/allowed-frontmatter-keys.json");
 
-/** 派生允许集（纯函数，测试直接 import）。skills 作用域不在文档 validator 射程，手工维护段集中在此。 */
+/** 派生允许集（纯函数，测试直接 import）。skills 和身份提示不在文档 validator 射程，手工维护段集中在此。 */
 export function deriveAllowedConfig(truth) {
   return [
     { glob: "docs/features/**", allowed: truth.feature },
     { glob: "docs/research/**", allowed: truth.research },
     { glob: ".pi/skills/**", allowed: ["name", "description", "co_loads", "category"] },
+    { glob: "prompts/identity/BIG_OTTER.md", allowed: ["name", "description"] },
   ];
 }
 

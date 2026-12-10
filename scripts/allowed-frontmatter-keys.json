@@ -47,5 +47,12 @@
       "co_loads",
       "category"
     ]
+  },
+  {
+    "glob": "prompts/identity/BIG_OTTER.md",
+    "allowed": [
+      "name",
+      "description"
+    ]
   }
 ]
