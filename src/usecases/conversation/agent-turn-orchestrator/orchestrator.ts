@@ -324,7 +324,7 @@ export class AgentTurnOrchestrator {
    * 预算已耗尽——otter 层再叠加重试只会续期静默窗（教训：重试无限续期 = 看门狗失明）。
    */
   private async handleApiError(
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
     ctx: RouteContext,
   ): Promise<TurnResult> {
     let match: ReturnType<typeof matchRateLimitError> = null;
@@ -416,7 +416,7 @@ export class AgentTurnOrchestrator {
   private async detectFirstDumb(
     ctx: RouteContext,
     match: NonNullable<ReturnType<typeof matchRateLimitError>>,
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
   ): Promise<FirstDumbInfo | undefined> {
     const count = await ctx.callbacks.getInvokeCount(ctx.input.conversationId, ctx.input.otterId);
     if (count !== 1) return undefined;
@@ -443,7 +443,7 @@ export class AgentTurnOrchestrator {
   private async recordRateLimitHealingEvent(
     ctx: RouteContext,
     match: NonNullable<ReturnType<typeof matchRateLimitError>>,
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
   ): Promise<void> {
     const modelAlias = this.resolveModelAlias(ctx);
     try {
@@ -497,7 +497,7 @@ export class AgentTurnOrchestrator {
   private async recordContextOverflowHealingEvent(
     ctx: RouteContext,
     match: NonNullable<ReturnType<typeof matchContextOverflowError>>,
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
   ): Promise<void> {
     const modelAlias = this.resolveModelAlias(ctx);
     try {

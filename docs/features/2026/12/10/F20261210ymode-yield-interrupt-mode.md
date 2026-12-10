@@ -70,6 +70,20 @@ yield 工具 schema 与校验、yield entry metadata、链引擎忙碌投递分�
 - **self-yield 梯度护栏**：计数语义不变（按 yield entry 逐条计连续自续，3 次 steer / 5 次 abort）。去终结化后 self-yield 不再承载「续跑」职能（想继续直接继续即可），每次 self-yield = 一次自派工事件，逐条计数反而更贴护栏本意（防无限自续循环）。
 - **UI settle**：流式气泡/「停止生成」状态只由 run 末的 invoke.end SSE 收敛（web invoke-tracker 只信 invoke.start/invoke.end）；每次 yield 的 entry.yield/invoke_end 条目仅是时间线路由标记，不影响 settle——无需前端改动。
 
+### 机制预算四问（P2：机制识别命中——既有机制的语义反转 + 成功判据放宽）
+
+1. **解决什么问题**：yield 终结语义把「路由」与「回合结束」耦合——模型想连派两件任务必须拆两个回合（等被调度回来），多余往返且违背「yield 像 speak 一样可用」的搭档拍板语义。
+2. **为什么是改语义而非新机制**：路由能力（to/mode）已在，缺的只是「路由后不终结」；成功判据从「逐轮终结」放宽为「每 run 至少一次」是判据对齐，不引入新概念。
+3. **失败后果**：模型交棒后跑飞（不停手）——由 OutputGuard/熔断既有防线兜底；零 yield 收尾——no_yield 提醒/重试护栏保留；续轮错误被吞——由「带错 attempt 不抢成功」显式防住（e2e failure-before-close 锁定）。
+4. **退役条件**：若「至少一次」护栏实证漏交还成灾（排队委托消化后不回交），加回「队列轮次未交还」检测（需 session 侧暴露消化轮次边界）；届时日报/台账数据说话。
+
+### 机制预算四问（P3：机制识别命中——撤闸 = 删除既有约束机制）
+
+1. **解决什么问题**：单飞行闸下第二次链委托被静默丢弃（背压拒绝进 healing 但调用方视角消息消失）——搭档明确「绝对不能队列=1」。
+2. **为什么是撤闸而非扩容**：SDK 原生 followUp 队列本就支持多点 FIFO，单飞行闸是历史保守假设；撤闸 + 归因文本是最小形态，不引入调度器。
+3. **失败后果**：目标獭队列积压——消化顺序 FIFO 无优先级（搭档拍板用 pi 自带）；清理闸失效导致标记残留——清理仍由原 prompt settle 统一触发（invoke-lock-degradation 锁定）。
+4. **退役条件**：若多队列实证导致目标獭上下文被排队注入挤占（注入体积失控），再加窗口上限/合批机制；届时注入面 metrics 说话。
+
 ### 已知放宽（意识决策）
 
 排队委托的「每消化完一条 yield 交还」是提示词级纪律（注入文本三要素），机械护栏只管「每 run 至少一次」——消化第 2 条忘 yield 不再有机械兜底（旧判据顺带覆盖此场景）。权衡：搭档明确的语义就是「至少一次」；派工方可从未读/待办看到结果但未收到交还时可追问。若实证漏交还成灾，再加「队列轮次未交还」检测（需 session 侧暴露消化轮次边界，本期不做）。
@@ -100,7 +114,7 @@ yield 工具 schema 与校验、yield entry metadata、链引擎忙碌投递分�
 
 - `tests/interface-adapters/yield-route-validation.test.ts` 13/13（新增 4）；`tests/usecases/conversation/dispatch-chain-delegation.test.ts` 11/11（新增 2）
 - 回归：tests/usecases/conversation/ + tests/interface-adapters/agent-runtime/tools/ 全量 1060/1060 通过；`tsc --noEmit` 通过
-- Golden gate：子集（golden 场景集 + talking-stone-routing + big-otter-dispatch）真机执行记录见 PR Verification 节
+- Golden gate：真机执行欠奉（LLM 端点配额阻塞，P1 时同一豁免）——豁免声明与后续触发条件以 PR body「证据分层声明」为准（配额恢复后补跑 golden 场景集 + talking-stone-routing + big-otter-dispatch 子集）；本行不指向任何「已跑记录」。
 - 已过最简实现检查：复用 entry metadata 通道与既有 steerSession，无新依赖、无新概念
 
 ## 改动范围
