@@ -13,7 +13,7 @@
  */
 
 import { DomainError } from '@entities/errors';
-import type { Matter, MatterClosureKind, MatterLevel, MatterState } from '@entities/matter/matter';
+import type { Matter, MatterCarrierKind, MatterClosureKind, MatterLevel, MatterState } from '@entities/matter/matter';
 import type { MatterRepository } from './matter-repository';
 
 /** 登记输入 */
@@ -33,6 +33,14 @@ export interface RegisterMatterInput {
   waitingFor?: string | null;
   /** 决策请求挂点（L2 = 简报卡三层结构 JSON） */
   payload?: string | null;
+  /** 载体声明：OPEN 初始态必填（三选一：scheduled_task/issue/partner_board）；
+   * WAITING_PARTNER 初始态未传时自动 stamp 'partner_board'（载体=搭档看板） */
+  carrierKind?: MatterCarrierKind | null;
+  /** 载体引用：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 必须为 null */
+  carrierRef?: string | null;
+  /** 登记来源：'partner-manual' 仅搭档手动登记回执（板上「+」）——partner_board 载体的合法前提；
+   * 獭主动登记（不传）时 partner_board 被拒（强制真载体——标记存在可区分，偷懒通道收窄） */
+  origin?: string | null;
 }
 
 /** matter 人可读短锚（M-xxx + UUID 拼接——跨 session 稳定引用，比消息 ID 轻、比 F 文档 ID 短） */
@@ -40,7 +48,66 @@ export function matterShortAnchor(id: string): string {
   return `M-${id.slice(0, 8)}`;
 }
 
-/** 登记准入校验（拆出控 execute 复杂度）：title 必填 + initialState 白名单 */
+/** 登记载体字段归一化（拆出控 execute 复杂度）：WAITING_PARTNER 未传自动 stamp partner_board，OPEN 必传（闸已校验） */
+function resolveRegisterCarrier(input: RegisterMatterInput): { carrierKind: Matter['carrierKind']; carrierRef: string | null } {
+  const carrierKind = input.carrierKind ?? (input.initialState === 'WAITING_PARTNER' ? 'partner_board' : null);
+  return { carrierKind, carrierRef: input.carrierRef?.trim() || null };
+}
+
+/** carrierRef 形态校验（机械部分：形态合法即可，真实性不可库内校验——半机械+异体审，板上透出戳破） */
+function isValidCarrierRef(kind: MatterCarrierKind, ref: string): boolean {
+  if (kind === 'scheduled_task') {
+    // 全 UUID 或 8 位短锚（定时任务 ID 即 UUID 形态）
+    return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ref) || /^[0-9a-f]{8}$/i.test(ref);
+  }
+  if (kind === 'issue') {
+    return /^#?\d{1,7}$/.test(ref);
+  }
+  return false; // partner_board 不允许带 ref
+}
+
+/**
+ * 载体校验（登记/迁移补救共用——机械闸）。规则：
+ * - carrierKind ∈ {scheduled_task, issue}：carrierRef 必填且形态合法
+ * - carrierKind = 'partner_board'：carrierRef 必须为空（搭档看板无引用）
+ * - requireCarrier=true（OPEN 初始登记）：carrierKind 必填——拒绝文案列三选一（登记即无载体=永久挂板病灶）
+ */
+export function assertCarrier(
+  carrierKind: MatterCarrierKind | null | undefined,
+  carrierRef: string | null | undefined,
+  requireCarrier: boolean,
+): void {
+  if (!carrierKind) {
+    if (requireCarrier) {
+      throw new DomainError(
+        'matter 登记失败：OPEN 态必须声明载体，三选一——'
+        + '①定时任务（carrier_kind=scheduled_task, carrier_ref=任务ID）；'
+        + '②issue（carrier_kind=issue, carrier_ref=#号）；'
+        + '③不值得做→别登记（或登记后 transition 到 ABANDONED 写明理由）。'
+        + '搭档手动登记（板上「+」）由回执自带 partner_board 载体，不在此闸内',
+        'validation',
+      );
+    }
+    return;
+  }
+  if (carrierKind === 'partner_board') {
+    if (carrierRef) {
+      throw new DomainError('载体校验失败：partner_board（搭档看板）无引用对象，carrier_ref 必须为空', 'validation');
+    }
+    return;
+  }
+  if (!carrierRef?.trim()) {
+    throw new DomainError(`载体校验失败：carrier_kind=${carrierKind} 必须携 carrier_ref（${carrierKind === 'scheduled_task' ? '任务 ID' : 'issue #号'}）`, 'validation');
+  }
+  if (!isValidCarrierRef(carrierKind, carrierRef.trim())) {
+    throw new DomainError(
+      `载体校验失败：carrier_ref「${carrierRef}」形态非法——scheduled_task=任务 UUID 或 8 位短锚，issue=#号（如 #2157）`,
+      'validation',
+    );
+  }
+}
+
+/** 登记准入校验（拆出控 execute 复杂度）：title 必填 + initialState 白名单 + 载体闸 */
 function assertRegisterInput(input: RegisterMatterInput): void {
   if (!input.title?.trim()) {
     throw new DomainError('matter 登记失败：title 必填（一句话事情名）', 'validation');
@@ -48,6 +115,19 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   if (input.initialState !== 'WAITING_PARTNER' && input.initialState !== 'OPEN') {
     throw new DomainError(
       `matter 登记失败：initialState 只能是 WAITING_PARTNER（准入路径 1）或 OPEN（路径 2/3），收到 ${input.initialState}`,
+      'validation',
+    );
+  }
+  // 载体闸：OPEN 初始态必填显式载体（病灶在入口——登记时就无载体，sweep 提醒挡不住）；
+  // WAITING_PARTNER 不强制（未传时 execute 自动 stamp partner_board，载体=搭档看板固有承载）
+  assertCarrier(input.carrierKind, input.carrierRef, input.initialState === 'OPEN');
+  // partner_board 归属收窄：仅搭档手动登记回执（origin=partner-manual）可落——獭主动登记填
+  // partner_board = 把触发责任推给搭档注意力的偷懒通道，强制 scheduled_task/issue（半机械+异体审：
+  // origin 标记可被獭伪造，板上透出搭档可戳破——收窄至「有意识伪造才可达」）
+  if (input.initialState === 'OPEN' && input.carrierKind === 'partner_board' && input.origin !== 'partner-manual') {
+    throw new DomainError(
+      '载体校验失败：partner_board（搭档看板）仅限搭档手动登记回执（origin=partner-manual）——'
+      + '獭主动登记须用真载体：scheduled_task（携任务 ID）或 issue（携 #号）',
       'validation',
     );
   }
@@ -68,6 +148,7 @@ export class RegisterMatter {
       ownerOtterId: input.ownerOtterId ?? null,
       level: input.level ?? null,
       closureKind: input.closureKind ?? null,
+      ...resolveRegisterCarrier(input),
       state: input.initialState,
       waitingOn: input.waitingOn ?? (input.initialState === 'WAITING_PARTNER' ? 'partner' : null),
       waitingFor: input.waitingFor ?? null,

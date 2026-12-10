@@ -23,9 +23,10 @@
  */
 
 import { DomainError } from '@entities/errors';
-import type { Matter, MatterClosureKind, MatterState } from '@entities/matter/matter';
+import type { Matter, MatterCarrierKind, MatterClosureKind, MatterState } from '@entities/matter/matter';
 import { findMatterTransition, type MatterTransition } from '@entities/matter/matter-transitions';
 import type { MatterRepository } from './matter-repository';
+import { assertCarrier } from './register-matter';
 
 export interface TransitionMatterInput {
   /** matter ID（短锚 M-xxx 由工具层解析成完整 ID 后传入） */
@@ -37,6 +38,10 @@ export interface TransitionMatterInput {
   onBehalfOf?: string;
   /** 补标闭环口径（迁移时可标，写入留痕）：'fact' | 'decision'；未传不改动存量值 */
   closureKind?: MatterClosureKind | null;
+  /** 载体补救（可选——祖父无载体件的唯一写通道）：传 carrier_kind 时 partner_board 自动清 ref，
+   * scheduled_task/issue 必须携 carrier_ref；未传两字段不动存量值 */
+  carrierKind?: MatterCarrierKind | null;
+  carrierRef?: string | null;
   resolution?: string | null;
   waitingOn?: string | null;
   waitingFor?: string | null;
@@ -162,19 +167,76 @@ function normalizedActor(actor: string): string {
   return actor === 'partner' ? 'partner' : `otter:${actor}`;
 }
 
+/**
+ * 迁移 patch 构造（execute 只做编排；resolvedBy 单写记实际执行獭，无二次留痕写入）
+ * carrierRef patch 联动规则（补救通道语义）：
+ * - carrierKind 未传 → 兜底存量（两字段不动）
+ * - carrierKind='partner_board' → ref 联动清空（搭档看板无引用）
+ * - carrierKind=scheduled_task/issue → ref 取传入值（assertCarrier 已校验必填+形态）
+ */
+function resolveCarrierRefPatch(matter: Matter, input: TransitionMatterInput): string | null {
+  if (input.carrierKind === undefined) return matter.carrierRef;
+  if (input.carrierKind === 'partner_board' || input.carrierKind === null) return null;
+  return input.carrierRef?.trim() || null;
+}
+
+/**
+ * 同态载体补救写白名单（守卫旁路收窄——对检视发现「同态 patch 写边界未限定」的处置）：
+ * 同态补救只接受 carrier 两列；payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf
+ * 显式传入一律拒绝。closureKind 是宣告权分流输入（assertCloseAuthority 读「补标优先于存量」），
+ * 同态预写 fact + 真迁 CLOSED 的两步绕过由此堵死——改这些字段请走真迁移路径过三重守卫。
+ */
+function assertCarrierOnlyPatchInput(input: TransitionMatterInput): void {
+  const forbidden = ['payload', 'resolution', 'closureKind', 'waitingOn', 'waitingFor', 'onBehalfOf'] as const;
+  for (const key of forbidden) {
+    if (input[key] !== undefined) {
+      throw new DomainError(
+        `载体补救失败：同态补救只接受 carrier_kind/carrier_ref 两列——${key} 不允许随同态补救写入（请走真迁移路径）`,
+        'validation',
+      );
+    }
+  }
+}
+
+/** 同态补救专用窄 patch：只写 carrier 两列 + resolvedBy（审计谁补的）+ updatedAt，其余字段全部兜底存量 */
+function buildCarrierOnlyPatch(
+  matter: Matter, input: TransitionMatterInput, now: string,
+): Parameters<MatterRepository['transition']>[2] {
+  return {
+    state: matter.state,
+    waitingOn: matter.waitingOn,
+    waitingFor: matter.waitingFor,
+    payload: matter.payload,
+    resolution: matter.resolution,
+    closureKind: matter.closureKind,
+    carrierKind: input.carrierKind!,
+    carrierRef: resolveCarrierRefPatch(matter, input),
+    resolvedBy: normalizedActor(input.actor),
+    updatedAt: now,
+  };
+}
+
 /** 迁移 patch 构造（execute 只做编排；resolvedBy 单写记实际执行獭，无二次留痕写入） */
 function buildTransitionPatch(
   matter: Matter, input: TransitionMatterInput, now: string,
 ): Parameters<MatterRepository['transition']>[2] {
   const isTerminal = input.to === 'CLOSED' || input.to === 'SUPERSEDED' || input.to === 'ABANDONED';
+  // 同态补救（OPEN→OPEN 等携 carrier patch）：waitingOn 兜底存量——不触发认领/打回默认逻辑改写等待方
+  const sameStatePatch = input.to === matter.state;
+  const waitingOn = sameStatePatch
+    ? (input.waitingOn !== undefined ? input.waitingOn : matter.waitingOn)
+    : defaultWaitingOnForTransition(matter, input.to, input.actor, input.waitingOn);
   return {
     state: input.to,
-    waitingOn: defaultWaitingOnForTransition(matter, input.to, input.actor, input.waitingOn),
+    waitingOn,
     waitingFor: input.waitingFor ?? matter.waitingFor,
     payload: input.payload ?? matter.payload,
     resolution: input.resolution ?? matter.resolution,
     // 补标留痕（closure_kind 列持久化）；未传不动存量值
     closureKind: input.closureKind !== undefined ? input.closureKind : matter.closureKind,
+    // 载体补救：传入按校验落最终值；未传兜底存量（repo 直写，含显式清空——partner_board 清 ref）
+    carrierKind: input.carrierKind !== undefined ? input.carrierKind : matter.carrierKind,
+    carrierRef: resolveCarrierRefPatch(matter, input),
     // resolvedBy 统一记实际执行獭（审计谁动了表）——被代理者身份经 resolution「代搭档执行：<原话>」留痕
     resolvedBy: normalizedActor(input.actor),
     updatedAt: now,
@@ -191,9 +253,36 @@ export class TransitionMatter {
       throw new DomainError(`matter ${input.matterId} 不存在`, 'not_found');
     }
 
-    // 幂等短路：已是目标态直接返回（同目标重复迁移/并发重试不产生副作用）
+    // 载体补救校验（传了才校验——requireCarrier=false；ref 单传不搭配 kind 报错防误）
+    if (input.carrierKind !== undefined) {
+      assertCarrier(input.carrierKind, input.carrierRef, false);
+    } else if (input.carrierRef !== undefined) {
+      throw new DomainError('载体补救失败：carrier_ref 必须搭配 carrier_kind 一起传', 'validation');
+    }
+
+    // 幂等短路：已是目标态直接返回（同目标重复迁移/并发重试不产生副作用）。
+    // 例外：同态 + carrier patch 是补救写（祖父件补载体），不是状态迁移——
+    // 矩阵无自迁移条目，本分支跳过矩阵/触发者守卫直接走写路径（宣告权守卫不涉，to 非 CLOSED）。
+    // 写边界收窄：carrierKind 显式 null 拒（清空载体不是补救）；白名单外字段拒（堵两步绕宣告权）；
+    // patch 只写 carrier 两列（buildCarrierOnlyPatch），其余字段兜底存量。
     if (matter.state === input.to) {
-      return matter;
+      if (input.carrierKind === undefined) {
+        return matter;
+      }
+      if (input.carrierKind === null) {
+        throw new DomainError(
+          '载体补救失败：carrier_kind 只接受 scheduled_task/issue/partner_board——清空载体不是补救（处置请走 ABANDONED）',
+          'validation',
+        );
+      }
+      assertCarrierOnlyPatchInput(input);
+      const patched = await this.repo.transition(
+        matter.id, matter.state, buildCarrierOnlyPatch(matter, input, new Date().toISOString()),
+      );
+      if (!patched) {
+        return this.resolveConcurrentOutcome(matter, input.to, false);
+      }
+      return patched;
     }
 
     // ---- 守卫 1+2+3：矩阵 + 触发者 + 宣告权 ----

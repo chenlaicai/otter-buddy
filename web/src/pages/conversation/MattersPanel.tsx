@@ -51,6 +51,14 @@ function fmtWaited(createdAt: string, now: number): string {
   return `已等 ${days} 天`
 }
 
+/** 载体来源行格式化——「这件事靠谁/什么触发」一眼可见（scheduled_task:任务ID / issue:#号 / 搭档看板） */
+function formatCarrierLabel(kind: string, ref: string | null): string {
+  if (kind === 'partner_board') return '搭档看板'
+  if (kind === 'scheduled_task') return `定时任务${ref ? ` ${ref.slice(0, 8)}` : ''}`
+  if (kind === 'issue') return `issue ${ref ?? ''}`
+  return kind
+}
+
 /** 条目排序：WAITING_PARTNER 置顶（热）→ DONE_PENDING_CONFIRM → WAITING_OTTER / OPEN（辅级） */
 const STATE_ORDER: Record<string, number> = {
   WAITING_PARTNER: 0,
@@ -159,6 +167,14 @@ function MatterItem({
           {matter.waitingFor ? `在等：${matter.waitingFor}` : ''}
           {matter.waitingFor && matter.ownerOtterId ? ' · ' : ''}
           {matter.ownerOtterId ? `owner ${matter.ownerOtterId.slice(0, 8)}` : ''}
+        </div>
+      )}
+      {/* 载体来源行——「这件事靠谁/什么触发」一眼可见（深潜成本落点）。
+          显示规则：carrier=登记来源（来源语义），「当前等谁」由 waiting_on/badge 呈现——
+          WAITING_PARTNER 态 badge 已表达「等搭档裁决」，此行只是来源小字，不产生「旧载体误导」。 */}
+      {matter.carrierKind && (
+        <div className="text-[9px] text-stone-400 mt-1 truncate" data-testid="matter-carrier">
+          载体：{formatCarrierLabel(matter.carrierKind, matter.carrierRef)}
         </div>
       )}
       {/* 板上简报呈现——WAITING_PARTNER 条目展开 payload 简报

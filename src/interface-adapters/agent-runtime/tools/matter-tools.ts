@@ -18,7 +18,7 @@ import { ListMatters } from "@usecases/matter/list-matters";
 import { TransitionMatter, type TransitionMatterInput } from "@usecases/matter/transition-matter";
 import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
 import { MatterSweep, type MatterSweepStall, type MatterSweepStalledRow } from "@usecases/matter/matter-sweep";
-import type { MatterState } from "@entities/matter/matter";
+import type { MatterCarrierKind, MatterState } from "@entities/matter/matter";
 
 const VALID_STATES: readonly string[] = [
   'OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM',
@@ -65,6 +65,7 @@ export function createListMattersTool(ctx: ToolContext, matterRepo: MatterReposi
     const lines = matters.map(m =>
       `[${matterShortAnchor(m.id)}] ${m.title}\n` +
       `  状态: ${m.state}${m.level ? ` · ${m.level}` : ''}${m.closureKind ? ` · ${m.closureKind}` : ''}${m.ownerOtterId ? ` · owner=${m.ownerOtterId.slice(0, 8)}` : ''}\n` +
+      (m.carrierKind ? `  载体: ${formatCarrier(m.carrierKind, m.carrierRef)}\n` : '') +
       (m.waitingOn ? `  等待: ${m.waitingOn}${m.waitingFor ? `（${m.waitingFor}）` : ''}\n` : '') +
       (m.resolution ? `  结果: ${m.resolution.length > 100 ? m.resolution.slice(0, 100) + '…' : m.resolution}` : ''),
     );
@@ -94,6 +95,24 @@ function validateClosureKindParam(params: Record<string, unknown>): string | nul
   return null;
 }
 
+/** transition 的载体参数校验（拆出控 validateTransitionParams 复杂度）：ref 单传不搭配 kind 报错防误 */
+function validateCarrierParams(params: Record<string, unknown>): string | null {
+  const carrierKind = (params.carrier_kind as string | undefined)?.trim();
+  const carrierRef = (params.carrier_ref as string | undefined)?.trim();
+  if (carrierRef && !carrierKind) {
+    return "[错误] carrier_ref 必须搭配 carrier_kind 一起传——载体补救是「种类+引用」成对声明。";
+  }
+  return null;
+}
+
+/** transition 的载体 patch 解析（拆出控 buildTransitionInput 复杂度）：kind 传入才生效（usecase 校验形态） */
+function parseCarrierPatch(params: Record<string, unknown>): { carrierKind?: MatterCarrierKind; carrierRef?: string | null } {
+  if (params.carrier_kind === undefined) return {};
+  const carrierKind = (params.carrier_kind as string).trim() as MatterCarrierKind;
+  const carrierRef = params.carrier_ref !== undefined ? ((params.carrier_ref as string).trim() || null) : undefined;
+  return { carrierKind, carrierRef };
+}
+
 /** transition_matter 参数校验（拆出控 exec 复杂度） */
 function validateTransitionParams(params: Record<string, unknown>): string | null {
   const to = params.to as string | undefined;
@@ -102,6 +121,8 @@ function validateTransitionParams(params: Record<string, unknown>): string | nul
   }
   const kindError = validateClosureKindParam(params);
   if (kindError) return kindError;
+  const carrierError = validateCarrierParams(params);
+  if (carrierError) return carrierError;
   const resolution = (params.resolution as string | undefined)?.trim();
   if (to === 'SUPERSEDED' && !resolution) {
     return "[错误] 迁移到 SUPERSEDED 必须填 resolution（被哪件新 matter 取代——写新 matter 的短锚或标题）。";
@@ -145,6 +166,7 @@ function buildTransitionInput(ctx: ToolContext, params: Record<string, unknown>,
   if (params.on_behalf_of !== undefined) {
     input.onBehalfOf = (params.on_behalf_of as string).trim() || undefined;
   }
+  Object.assign(input, parseCarrierPatch(params));
   return input;
 }
 
@@ -191,6 +213,8 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
         to: { type: "string", enum: [...VALID_STATES], description: "目标状态" },
         resolution: { type: "string", description: "裁决/闭环结果（闭环类迁移必填；代搭档执行写明「代搭档执行：<原话>」；fact 型直关必带机器证据：#PR号或 commit sha）" },
         closure_kind: { type: "string", enum: ["fact", "decision"], description: "补标闭环口径（可选）：fact=机器可验证事实（PR MERGED/issue CLOSED——owner 可携机器证据直关 L2）；decision=判断型（保留搭档确认闸）；不传=不改存量值（存量未标注视同 decision）" },
+        carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体补救（可选——给无载体祖父件补登记载体）：传时 partner_board 自动清空 ref，scheduled_task/issue 必须携 carrier_ref；不传=不改存量载体" },
+        carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         waiting_on: { type: "string", description: "迁移后的等待方（otter:<id> / partner / none）" },
         waiting_for: { type: "string", description: "在等什么动作（一句话）" },
         payload: { type: "string", description: "决策请求挂点（L2 简报三层结构 JSON——呈拍板时附）" },
@@ -208,6 +232,36 @@ function parseRegisterClosureKind(params: Record<string, unknown>): 'fact' | 'de
   return kind === 'fact' || kind === 'decision' ? kind : null;
 }
 
+/** 载体行格式化（list_matters/sweep 共用——「这件事靠谁/什么触发」一眼可见） */
+function formatCarrier(kind: MatterCarrierKind, ref: string | null): string {
+  if (kind === 'partner_board') return 'partner_board（搭档看板）';
+  return `${kind}${ref ? `:${ref}` : ''}`;
+}
+
+/** register 的载体参数解析（拆出控 buildRegisterParams 复杂度）：非法枚举值当未传——让 usecase 闸统一报「三选一」 */
+function parseRegisterCarrier(params: Record<string, unknown>): { carrierKind: MatterCarrierKind | undefined; carrierRef: string | null; origin: string | null } {
+  const kind = (params.carrier_kind as string | undefined)?.trim();
+  const carrierKind = kind === 'scheduled_task' || kind === 'issue' || kind === 'partner_board' ? kind : undefined;
+  return {
+    carrierKind,
+    carrierRef: (params.carrier_ref as string | undefined)?.trim() || null,
+    origin: (params.origin as string | undefined)?.trim() || null,
+  };
+}
+
+/** 无载体 OPEN 节输出（拆出控 sweep exec 语句数——语义强于停滞「提醒」：点名要求当场三选一处置） */
+function formatCarrierlessSection(carrierless: MatterSweepStall[]): string[] {
+  if (carrierless.length === 0) {
+    return ["无载体 OPEN 待处置：无"];
+  }
+  const lines = [`无载体 OPEN 待处置（${carrierless.length} 件——登记时没写载体的祖父债，要求当场三选一处置）：`];
+  for (const m of carrierless) {
+    lines.push(formatStallLine(m));
+  }
+  lines.push("处置口径：①补定时任务载体（transition_matter 携 carrier_kind=scheduled_task+carrier_ref=任务ID）；②转正式 issue（补 carrier_kind=issue+carrier_ref=#号）；③不值得做→transition 到 ABANDONED 写明理由。跨对话 matter 你不可代处置——点名让 owner/搭档当场处置。");
+  return lines;
+}
+
 /** register_matter 参数解析（拆出控 exec 复杂度） */
 function buildRegisterParams(ctx: ToolContext, params: Record<string, unknown>) {
   return {
@@ -217,6 +271,7 @@ function buildRegisterParams(ctx: ToolContext, params: Record<string, unknown>) 
     level: (params.level as 'L1' | 'L2' | undefined) ?? null,
     closureKind: parseRegisterClosureKind(params),
     waitingFor: (params.waiting_for as string | undefined)?.trim() || null,
+    ...parseRegisterCarrier(params),
   };
 }
 
@@ -251,7 +306,7 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
         waitingOn: null,
       });
       return textResponse(
-        `[matter] 已登记 ${matterShortAnchor(created.id)}「${created.title}」（状态 OPEN，owner=${(created.ownerOtterId ?? '').slice(0, 8) || '未指派'}）`,
+        `[matter] 已登记 ${matterShortAnchor(created.id)}「${created.title}」（状态 OPEN，owner=${(created.ownerOtterId ?? '').slice(0, 8) || '未指派'}，载体=${formatCarrier(created.carrierKind!, created.carrierRef)}）`,
       );
     } catch (err) {
       return errorResponse(`[错误] ${err instanceof Error ? err.message : String(err)}`);
@@ -259,7 +314,7 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
   };
   return {
     name: "register_matter",
-    description: "登记本对话一件待办（matters 表——准入路径 2：搭档手动登记）. When: 搭档在待办板点「+」合成 html-matter-action register 回执、獭被唤醒后照做登记（initialState=OPEN）；或獭在对话里识别搭档说「回头再说/记下这件事」主动登记. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③登记后若要知道后续谁接，看板上 owner；④closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）",
+    description: "登记本对话一件待办（matters 表——准入路径 2：搭档手动登记）. When: 搭档在待办板点「+」合成 html-matter-action register 回执、獭被唤醒后照做登记（initialState=OPEN）；或獭在对话里识别搭档说「回头再说/记下这件事」主动登记. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——仅限搭档回执路径；獭主动登记强制 scheduled_task/issue，填 partner_board 被拒）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）",
     parameters: {
       type: "object",
       properties: {
@@ -268,8 +323,11 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
         level: { type: "string", enum: ["L1", "L2"], description: "决策分级（缺省不标；L0 不产生 matter——准入白名单产生不了）" },
         closure_kind: { type: "string", enum: ["fact", "decision"], description: "闭环口径（可选）：fact=事实型（交付物机器可验证——PR MERGED/issue CLOSED，L2 闭环 owner 可携证据直关）/decision=判断型（保留搭档确认闸）；缺省不标（视同 decision）" },
         waiting_for: { type: "string", description: "在等什么动作（一句话，可选）" },
+        carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体（必填，三选一）：scheduled_task=定时任务承载（携 carrier_ref=任务 UUID/短锚）；issue=正式 issue 承载（携 carrier_ref=issue 编号）；partner_board=搭档看板承载（仅限搭档手动登记回执——须携 origin=partner-manual，无 ref）" },
+        carrier_ref: { type: "string", description: "载体引用：scheduled_task=任务 UUID 或 8 位短锚；issue=井号加 issue 编号；partner_board 不填" },
+        origin: { type: "string", description: "登记来源（可选）：'partner-manual'=搭档手动登记回执（板上「+」）——partner_board 载体的合法前提；獭主动登记不传" },
       },
-      required: ["title"],
+      required: ["title", "carrier_kind"],
     },
     execute: exec,
   };
@@ -295,10 +353,19 @@ export function createMatterSweepTool(ctx: ToolContext, matterRepo: MatterReposi
     const result = await sweep.execute(now, (params.yield_lookback_days as number) ?? 7);
 
     const lines: string[] = [];
+    lines.push(...formatCarrierlessSection(result.carrierlessOpen));
+    if (result.truncated.carrierlessOpen) {
+      lines.push("（已达 200 件上限——清单截断，尚有未显示的无载体件；请优先处置最早登记者）");
+    }
+
+    lines.push("");
     if (result.stalled.length > 0) {
       lines.push(`停滞 matter（${result.stalled.length} 件）：`);
       for (const m of result.stalled) {
         lines.push(formatStallLine(m));
+      }
+      if (result.truncated.stalled) {
+        lines.push("（已达 200 件上限——清单截断，尚有未显示的停滞件）");
       }
     } else {
       lines.push("停滞 matter：无");
@@ -319,7 +386,7 @@ export function createMatterSweepTool(ctx: ToolContext, matterRepo: MatterReposi
   };
   return {
     name: "matter_sweep",
-    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」. Output: 停滞 matter 列表（短锚+标题+状态+等待方+等待时长）+ 候选漏登记 yield 列表（近 7 天超阈未登记 matter 的 yield 条目）. GOTCHA: ①停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；②提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；③跨对话查询权仅大獭型持有（small 型白名单不含本工具）；④yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
+    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」（跨对话 transition 物理不可达）. Output: 无载体 OPEN 待处置清单（登记时没写载体的祖父债——要求当场三选一处置）+ 停滞 matter 列表 + 候选漏登记 yield 列表. GOTCHA: ①无载体节语义强于停滞节——那是登记闸的漏网债，点名要求 owner/搭档当场补载体/转 issue/放弃，不是「有空看看」；②停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；③提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；④跨对话查询权仅大獭型持有（small 型白名单不含本工具）；⑤yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
     parameters: {
       type: "object",
       properties: {
