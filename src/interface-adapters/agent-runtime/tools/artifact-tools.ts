@@ -21,7 +21,7 @@ export function createListArtifactsTool(ctx: ToolContext): AgentTool {
       properties: {
         status: { type: "string", enum: ["active", "superseded", "archived"], description: "按状态过滤（不传则排除 archived）" },
         resourceType: { type: "string", description: "按资源类型过滤（fact/pr/worktree/branch/file/url/game）" },
-        groupId: { type: "string", description: "按特性分组 ID 过滤" },
+        groupId: { type: "string", description: "按分组键过滤（目标仓特性编号或工作键，如 track_work 的 workId / wk: 前缀键）" },
       },
     },
     execute: async (_id: string, params: Record<string, unknown>) => {

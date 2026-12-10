@@ -2,6 +2,7 @@ import {
   isKnownChangeType,
   isKnownExplorationType,
 } from "./known-values";
+import frontmatterKeys from "./frontmatter-keys.json" with { type: "json" };
 import { FID_DATE_SEGMENT, FID_SUFFIX_SEGMENT, FID_READ_SUFFIX_SEGMENT, LEGACY_FID_IDS } from "./fid-format";
 
 export interface ValidationResult {
@@ -27,7 +28,7 @@ export function validateFeatureFrontmatter(
 
   validateFeatureId(fm.id, errors, options.strictNewId === true);
   validateSummary(fm.summary, errors);
-  validateStatusRetired(fm.status, "feature", errors);
+  validateStatusRetired(fm, "feature", errors);
   validateChangeType(fm.change_type, warnings);
   validateTitleReadability(fm.title, warnings);
   validateSupersedesPrefix(fm.supersedes, "F", errors);
@@ -54,7 +55,7 @@ export function validateResearchFrontmatter(
 
   validateResearchId(fm.id, errors, options.strictNewId === true);
   validateSummary(fm.summary, errors);
-  validateStatusRetired(fm.status, "research", errors);
+  validateStatusRetired(fm, "research", errors);
   validateExplorationType(fm.exploration_type, warnings);
   validateSupersedesPrefix(fm.supersedes, "R", errors);
   if (filePath) {
@@ -106,14 +107,19 @@ function validateSummary(summary: unknown, errors: string[]): void {
   }
 }
 
-/** status 字段已退役：文档合入即不可变，生命周期状态无法演进；
- *  归档（archived）是 sync 在磁盘文档消失时写入 DB 的系统行为，作者不可声明。
- *  frontmatter 出现 status 字段（无论值）→ error 阻断，机械拦住，不依赖执行者读 skill。 */
-function validateStatusRetired(status: unknown, kind: "feature" | "research", errors: string[]): void {
-  if (status !== undefined) {
-    errors.push(
-      `${kind} 文档的 status 字段已退役：文档状态由系统管理（archived 由 sync 自动标记），请删除 frontmatter 中的 status 行（#2050）`
-    );
+/** 退役字段集合（从 frontmatter-keys.json 的 retired 派生化，防手抄漂移）。 */
+const RETIRED_FRONTMATTER_KEYS: readonly string[] = frontmatterKeys.retired;
+
+/** 退役字段检查：frontmatter 出现 retired 键（无论值）→ error 阻断，机械拦住，不依赖执行者读 skill。
+ *  status 已退役：文档合入即不可变，生命周期状态无法演进；
+ *  归档（archived）是 sync 在磁盘文档消失时写入 DB 的系统行为，作者不可声明。 */
+function validateStatusRetired(fm: Record<string, unknown>, kind: "feature" | "research", errors: string[]): void {
+  for (const key of RETIRED_FRONTMATTER_KEYS) {
+    if (fm[key] !== undefined) {
+      errors.push(
+        `${kind} 文档的 ${key} 字段已退役：文档状态由系统管理（archived 由 sync 自动标记），请删除 frontmatter 中的 ${key} 行（#2050）`
+      );
+    }
   }
 }
 

@@ -82,7 +82,7 @@ export function factPrUrlHint(params: { content?: unknown; url?: unknown }): str
   const text = `${params.content ?? ""} ${params.url ?? ""}`;
   const m = text.match(GITHUB_PR_URL_RE);
   return m ? (
-    "[提醒] 检测到 fact 内容含 GitHub PR 链接——PR 呈递登记应用 resourceType=pr（须带 groupId=特性文档编号），" +
+    "[提醒] 检测到 fact 内容含 GitHub PR 链接——PR 呈递登记应用 resourceType=pr（须带 groupId=分组键：目标仓特性编号或工作键），" +
     "fact 摘要卡不构成呈递登记且不触发 unfurl；本条 fact 已创建，如它是 PR 呈递请补 pr 类型登记并以裸链独占段 speak 呈递。"
   ) : null;
 }
@@ -183,7 +183,7 @@ function buildRemindText(
   if (missingRegistration.length > 0) {
     sections.push(
       `[第三步缺席] PR 独占段（${missingRegistration.map(label).join("、")}）在产物台账无对应 pr 登记——` +
-      `请补 create_linked_resource（resourceType=pr，须带 groupId=特性文档编号）。`,
+      `请补 create_linked_resource（resourceType=pr，须带 groupId=分组键：目标仓特性编号或工作键）。`,
     );
   }
   if (presentedWithoutBareUrl.length > 0) {

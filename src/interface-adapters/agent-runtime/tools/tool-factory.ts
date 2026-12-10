@@ -1772,7 +1772,7 @@ function prRemindGuardNoteOnLink(ctx: ToolContext, resourceType: string, params:
 function createLinkedResourceTool(ctx: ToolContext): AgentTool {
   return {
     name: "create_linked_resource",
-    description: "创建链接资源（统一产物模型）. When: 记录关键决策/事实/PR/worktree/分支/file/url/游戏牌局等产物. Not for: 普通对话回复 → 直接 speak. Output: 资源 ID + 状态 + group. GOTCHA: fact 类型 ≤ 500 字符；长内容（方案、设计文档）必须先用 write 写文件再创 file 资源指向路径；pr/worktree/branch 类型必须带 groupId=特性文档编号（否则报错）；game 类型 url 必须为 /mahjong/<房间号> 相对路径（绝对 URL/外部站点永拒）. BOUNDARY: conversationId 和 linkedBy 由系统注入. TIP: 资源只走状态流转不删除——记录类动作完成后不再链式触发后续.",
+    description: "创建链接资源（统一产物模型）. When: 记录关键决策/事实/PR/worktree/分支/file/url/游戏牌局等产物. Not for: 普通对话回复 → 直接 speak. Output: 资源 ID + 状态 + group. GOTCHA: fact 类型 ≤ 500 字符；长内容（方案、设计文档）必须先用 write 写文件再创 file 资源指向路径；pr/worktree/branch 类型必须带 groupId=分组键（否则报错）：跟随目标仓编号体系——目标仓定义了特性编号原样用它，无编号体系时用工作键（track_work 的 workId 或 wk: 前缀键）；game 类型 url 必须为 /mahjong/<房间号> 相对路径（绝对 URL/外部站点永拒）. BOUNDARY: conversationId 和 linkedBy 由系统注入. TIP: 资源只走状态流转不删除——记录类动作完成后不再链式触发后续.",
     parameters: {
       type: "object",
       properties: {
@@ -1781,7 +1781,7 @@ function createLinkedResourceTool(ctx: ToolContext): AgentTool {
         content: { type: "string", description: "事实文本内容（fact 必填，≤500 字符的简短摘要）" },
         title: { type: "string", description: "资源标题" },
         category: { type: "string", description: "分类标签（fact 类型可选）" },
-        groupId: { type: "string", description: "特性分组 ID（特性文档编号，F 开头格式）。pr/worktree/branch 类型必填" },
+        groupId: { type: "string", description: "分组键：跟随目标仓编号体系——目标仓定义了特性编号（如 F 开头格式）原样用它；无编号体系时用工作键（track_work 的 workId 或 wk: 前缀工作键）。pr/worktree/branch 类型必填" },
       },
       required: ["resourceType"],
     },
@@ -1811,7 +1811,7 @@ function createLinkedResourceTool(ctx: ToolContext): AgentTool {
       if (GROUP_ID_REQUIRED_TYPES.has(resourceType)) {
         const groupId = params.groupId as string | undefined;
         if (!groupId || groupId.trim().length === 0) {
-          return errorResponse(`[错误] ${GROUP_ID_REQUIRED_MESSAGE_PREFIX}。漏传会让 list_artifacts 按组检索落空（已有两次事故案例）。请先用 list_artifacts 或 search_memory 查找当前对话对应的特性文档编号。`);
+          return errorResponse(`[错误] ${GROUP_ID_REQUIRED_MESSAGE_PREFIX}。漏传会让 list_artifacts 按组检索落空（已有两次事故案例）。请先用 list_artifacts 或 search_memory 查找当前工作对应的分组键（目标仓特性编号或工作键）。`);
         }
       }
       const resource = await ctx.client.resource.link({

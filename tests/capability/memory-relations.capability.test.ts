@@ -194,7 +194,6 @@ id: F20260813sync
 title: sync-test-doc
 summary: |
   即时入库验证文档。测试 sync 不等重启。
-status: draft
 change_type: feature
 created_in_conversation: ${conv.id}
 ---

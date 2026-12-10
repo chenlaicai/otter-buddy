@@ -17,6 +17,7 @@ function makeEngine(overrides?: {
   isRunning?: (otterId: string) => boolean;
   followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string }) => Promise<boolean>;
   systemEntryRepo?: { createSystemEntry: (input: { conversationId: string; body: string }) => Promise<unknown> };
+  queryOtter?: QueryOtter;
 }) {
   const commits = committedYieldFixture();
   const logger = createCapturingLogger();
@@ -24,7 +25,7 @@ function makeEngine(overrides?: {
     getById: async () => ({ id: "conv-1", title: "并发语义" }),
     getActiveParticipants: async () => [{ otterId: "otter-1" }, { otterId: "otter-2" }],
   } as unknown as ConversationRepository;
-  const queryOtter = { getById: async (id: string) => ({ id, name: id, type: "small", status: "active" }) } as unknown as QueryOtter;
+  const queryOtter = overrides?.queryOtter ?? { getById: async (id: string) => ({ id, name: `小獭-${id}`, type: "small", status: "active" }) } as unknown as QueryOtter;
   const entryRepo = { getUnreadEntries: async () => [], getEntries: async () => [], getMaxSeq: async () => 0, getEntryById: commits.entry } as unknown as EntryRepository;
   const invokeRepo = { getInvokeById: vi.fn(commits.owner) } as unknown as InvokeRepository;
   return { commits, engine: new DispatchChainEngine({ conversationRepo, queryOtter, logger, entryRepo, invokeRepo, ...overrides }), logger, invokeRepo };
@@ -99,7 +100,7 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
     expect(invokeRepo.getInvokeById).not.toHaveBeenCalled(); // 被拒目标无产出可判
     expect(logger.captured.warns.some((w) => w.includes("单飞行拒绝"))).toBe(true); // rejected 通道日志（拒绝≠失败，warn 口径）
-    expect(systemBodies).toEqual(["conv-1|目标海獭（otter-1）已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
+    expect(systemBodies).toEqual(["conv-1|目标海獭「小獭-otter-1」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
   });
 
   it("单飞行拒绝：通知写入失败不阻断（未注入 systemEntryRepo 降级纯日志）", async () => {
@@ -111,6 +112,20 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     });
     // 通知失败不影响链收敛——拒绝由 rejected 通道承载
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
+  });
+
+  it("单飞行拒绝：獭名解析失败时通知回退短 ID（不裸抛全 UUID）", async () => {
+    const invokeFn: InvokeFn = async () => { throw new Error("拒绝后不得重投"); };
+    const systemBodies: string[] = [];
+    const { engine } = makeEngine({
+      isRunning: () => true,
+      followUp: async () => { throw new DelegationInFlightError(); },
+      systemEntryRepo: { createSystemEntry: async (input) => { systemBodies.push(`${input.conversationId}|${input.body}`); return {}; } },
+      queryOtter: { getById: async () => null } as unknown as QueryOtter,
+    });
+    // fixture 用真实 UUID（本案发现场那只獭）：slice(0,8) 必须真实截断，否则用例无判别力
+    await expect(engine.executeChain(chain(invokeFn, ["45511db0-0194-41c7-8566-718fec57ef71"]))).resolves.toEqual({ otterReply: undefined });
+    expect(systemBodies).toEqual(["conv-1|目标海獭「45511db0」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
   });
 
   it("混合 idle+running：仅已提交的 idle 交棒派发，delegated 不查询 invoke", async () => {
@@ -156,7 +171,7 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     await expect(engine.executeChain(chain(invokeFn, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
     // 被拒目标：显式拒绝（rejected 日志）+ 人话通知，无 invoke
     expect(logger.captured.warns.some((w) => w.includes("单飞行拒绝"))).toBe(true);
-    expect(systemBodies).toEqual(["conv-1|目标海獭（otter-2）已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
+    expect(systemBodies).toEqual(["conv-1|目标海獭「小獭-otter-2」已有排队任务在消化，本次链式派工未投递（单委托防丢轮约束）；待当前任务结束后可重新派发。"]);
     // 兄弟目标：结果未被丢弃——产出判定与路由照常执行，链续跑到 otter-next
     // （真实 invoke 序列：hop1 仅 otter-1（otter-2 被拒不 invoke），hop2 otter-next）
     expect(invokedTargets).toEqual(["otter-1", "otter-next"]);

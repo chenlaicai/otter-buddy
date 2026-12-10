@@ -70,6 +70,19 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # 交付产物字段面机械闸：本分支触及的 .md 的 frontmatter
+      # 点路径必须落在仓规允许集内（scripts/allowed-frontmatter-keys.json——
+      # 由 src/entities/document/frontmatter-keys.json 派生，先查漂移再跑闸）。
+      # range 用两点：rev-list 语义下三点是对称差，会扫到 main 侧提交。
+      # 依赖 js-yaml——必须在 npm ci 之后。
+      - name: Check allowed-set derivation in sync
+        run: node scripts/gen-allowed-frontmatter-keys.mjs --check
+
+      - name: Check doc frontmatter keys against allowed set
+        run: |
+          git fetch origin main 2>/dev/null || true
+          node scripts/check-doc-frontmatter-keys.mjs --allowed-file scripts/allowed-frontmatter-keys.json --git-range origin/main..HEAD
+
       # game-dev-harness 测试（tests/game/）跑真 Playwright 截图/diff——CI 需预装 chromium
       - name: Install Playwright chromium (for game-harness tests)
         run: npx playwright install --with-deps chromium
@@ -122,16 +135,6 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: node scripts/check-pr-evidence.mjs --base origin/main
 
-      # 检视闭环机械闸（前闸）——PR 当前 head 必须被独立检视通过回执覆盖，
-      # 否则本 check 红，呈拍板前即暴露“检视通过后 head 又前移”的断环（不等到 merge_pr 后闸才爆炸）。
-      # 本 step 落在 check job 内（check 是本仓分支保护 required_status_checks 上下文，strict: true），
-      # 断环即红且物理阻塞合入；后闸在 merge_pr 工具内 fail-closed（合入点拦截）——前后闸双保险。
-      - name: Run review-closure gate (check-pr-review-closure)
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/check-pr-review-closure.mjs --pr-number ${{ github.event.pull_request.number }}
-
       # 注释编号禁绝闸：非特性文档注释不许出现特性/轮次/issue 编号（PR 新增行硬拦截，违规则红）
       - name: Run annotation-anchor gate (check-pr-anchor-discipline)
         if: github.event_name == 'pull_request'
@@ -173,6 +176,15 @@ jobs:
       # 可选扩展使用各自的 node:test 契约；通用发现机制不绑定任何厂商扩展。
       - name: Run extension tests
         run: npm run test:extensions
+
+      # 检视闭环机械闸——放在 check job 最后：测试证据是本闸的输入，闸红不应把
+      # Run tests / web tests / extension tests 挡成 skipped（因果不能倒置）。
+      # 断环即红且物理阻塞合入；merge_pr 工具内另有后闸 fail-closed 兜底。
+      - name: Run review-closure gate (check-pr-review-closure)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/check-pr-review-closure.mjs --pr-number ${{ github.event.pull_request.number }}
 
   # （guard-v4）：守卫真机验证 job——10-29 全部事故
   # 的共同根源=守卫改动从未在真机验证（CI 全 Linux、本机沙箱不可嵌套）。守卫的进程

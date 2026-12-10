@@ -74,7 +74,7 @@ export interface PrArtifactLookupResult {
   relatedTruncated: boolean;
 }
 
-export const GROUP_ID_REQUIRED_MESSAGE_PREFIX = "pr/worktree/branch 类型资源必须提供 groupId（特性文档编号，如 F20260829xxxx）";
+export const GROUP_ID_REQUIRED_MESSAGE_PREFIX = "pr/worktree/branch 类型资源必须提供 groupId（分组键：跟随目标仓编号体系——目标仓定义了特性编号原样用它，如 F20260829xxxx；无编号体系时用工作键，如 track_work 的 workId 或 wk: 前缀键）";
 
 export function validateGroupIdRequired(resourceType: string, groupId: string | undefined | null): DomainError | null {
   if (!GROUP_ID_REQUIRED_TYPES.has(resourceType)) return null;

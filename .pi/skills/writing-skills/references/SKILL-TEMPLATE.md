@@ -144,12 +144,14 @@ frontmatter 必填字段：`name / description / co_loads / category`。
 
 ### 特性文档
 
+特性文档是否进入交付物、字段面怎么写，由目标仓书面规则决定（判据与落地仓锚定见 worktree-isolation 步骤 3「开工第 0 步」）：目标仓规则要求时才写，字段逐条按该仓规则；目标仓无文档规则时不新增。以下约定是 otter-buddy 仓规则下的形态（该仓规则恰好要求 F 文档与这些字段）——新 skill 不得把它复制成跨仓默认。
+
 特性文档（`docs/features/` 下的 markdown 文件）是特性开发的全流程载体，贯穿探索、分析、设计、实现、审视等各阶段。
 
 - **位置**：特性文档在 worktree 中（`<worktree>/docs/features/<yyyy>/<mm>/<dd>/F<date><id>-<title>.md`），随代码一起提交到 PR
 - **协调**：首次写入时用 `create_linked_resource(type: "file", groupId: "<特性ID>")` 注册（groupId 可选），所有参与者通过 `list_artifacts` 发现并追加
-- **时机**：当有需要记录的内容时就记录——各 skill 中的「写入特性文档」步骤是建议性的（"当有内容需要记录时"），不是强制检查点
-- **角色**：任何参与者（大獭/小獭）都可以创建和更新特性文档，无角色约束
+- **时机**：当有需要记录的内容时就记录——各 skill 中的文档记录步骤是建议性的（"当有内容需要记录时"），不是强制检查点
+- **角色**：任何参与者（大獭/小獭）都可以创建与维护特性文档（按目标仓规则），无角色约束
 - **格式**：参考 worktree 中的 `docs/features/` 下已有文档的 frontmatter 格式。核心字段：`id`、`title`（人类可读描述，不用英文 slug——slug 放文件名）、`summary`、`change_type` + `capability_test`（change_type 为 feature/prompt 时声明，指向 `tests/capability/` 用例或 `n/a: 理由`）+ `created_in_conversation`。可选：`doc_type`、`causal_links`、`tags`、`modules`、`created_at`（使用率低，按需选用）。**新文档不再写 `status` 字段**（特性链才是系统来时路，单篇文档的手工状态字段必然腐烂；存量文档的 status 保持原地不动、无人消费）
 - **入库与关系**：写完/改完文档后调 `sync_docs` 立即入库（否则要等系统重启才可被 search_memory 检索）；并用 `link_memory` 声明关系——典型是"当前讨论 produced 本文档"（from=当前对话中的关键消息 entry，to=文档 summary entry），让"这文档怎么来的"可被 get_related 拼出链。`created_in_conversation` 填当前对话 ID（身份注入中有）。
 - **历史文档不可变**（铁律，搭档多次口头强调后落规）：已合入的特性/研究文档是交付时点的快照，记录变化过程而非最终状态。后续特性更新（续接、修正、演进）一律**追加新文档**，frontmatter `from`/`supersedes` 关联前文；发现历史文档错误 → 在新文档中记录更正，不回改。例外仅限结构性迁移（如 frontmatter backfill 类结构性迁移），需 `BYPASS_HISTORICAL_DOC_LINT=1` 并在特性文档记录理由。机械拦截：otter-buddy 单仓 pre-commit 的 `scripts/lint-historical-docs.mjs`（.githooks 域）；其他仓缺该 hook，铁律以异体审视兜底。

@@ -36,6 +36,7 @@
     "lint:skills": "node scripts/lint-skills.mjs",
     "lint:tool-manifest": "node scripts/lint-tool-manifest.mjs",
     "lint:intent": "node scripts/lint-intent.mjs",
+    "check:doc-frontmatter": "node scripts/check-doc-frontmatter-keys.mjs --allowed-file scripts/allowed-frontmatter-keys.json --git-range origin/main..HEAD",
     "lint:date-bombs": "node scripts/lint-date-bombs.mjs",
     "lint:prompt-anchors": "node scripts/lint-prompt-anchors.mjs",
     "lint:criteria": "node scripts/check-criteria.mjs",

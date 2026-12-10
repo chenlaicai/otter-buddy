@@ -1,0 +1,6 @@
+{
+  "comment": "文档 frontmatter 键集合单一真相源（F20261209extdf D10）。feature/research = 书面支持的键（validator 校验语义见 frontmatter-validator.ts，消费方见 sync-documents.ts）；retired = 已退役键（frontmatter 出现即 error）。改键只改这里，validator 与 scripts/allowed-frontmatter-keys.json（gen 脚本派生）跟随。注意：顶层 verify_by 是非法位置（#1158），不入列；status 已退役（#2050），入 retired。",
+  "feature": ["id", "title", "summary", "doc_type", "change_type", "tags", "modules", "capability_test", "created_at", "created_in_conversation", "from", "intent", "causal_links", "supersedes"],
+  "research": ["id", "title", "summary", "doc_type", "change_type", "tags", "modules", "capability_test", "created_at", "created_in_conversation", "from", "intent", "causal_links", "supersedes", "exploration_type", "conclusion"],
+  "retired": ["status"]
+}
