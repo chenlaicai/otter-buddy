@@ -249,7 +249,7 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
   return m && m[1] ? m[1] : null;
 }
 
-/** mode 参数校验（F20261210ymode）：interrupt 标急打断强制带理由——理由是接收獭判断如何处置的唯一依据。 */
+/** mode 参数校验：interrupt 标急打断强制带理由——理由是接收獭判断如何处置的唯一依据。 */
 function validateYieldMode(params: Record<string, unknown>): string | null {
   const { mode, reason } = params;
   if (mode !== undefined && mode !== "queue" && mode !== "interrupt") {

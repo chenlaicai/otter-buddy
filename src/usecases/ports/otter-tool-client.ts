@@ -77,7 +77,7 @@ export interface OtterToolClient {
         speakEntryId: string;
         yieldTargets: string[];
         assignmentRole?: "reviewer";
-        /** 投递方式（F20261210ymode）：interrupt=标急打断（随 entry metadata 传给链引擎）；缺省 queue 排队 */
+        /** 投递方式：interrupt=标急打断（随 entry metadata 传给链引擎）；缺省 queue 排队 */
         yieldMode?: "interrupt";
         /** interrupt 时的打断理由（链引擎 steer 注入文本用） */
         yieldReason?: string;

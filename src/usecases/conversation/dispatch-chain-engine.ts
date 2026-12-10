@@ -100,7 +100,7 @@ interface ChainHop {
   roomAssignmentKey?: string;
   assignmentRole?: "reviewer";
   steerText?: string;
-  /** 投递方式（F20261210ymode）：interrupt=目标忙碌时走 steer 标急打断而非排队 */
+  /** 投递方式：interrupt=目标忙碌时走 steer 标急打断而非排队 */
   yieldMode?: "interrupt";
   /** interrupt 时派工方填的打断理由（steer 注入文本用） */
   yieldReason?: string;
@@ -190,7 +190,7 @@ export class DispatchChainEngine {
        *  factory 与 session 保持架构边界；旧测试/装配缺省时维持直接 invoke。 */
       isRunning?: (otterId: string, conversationId?: string) => boolean;
       followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string; requiredExecutionMachineIds?: string[] }) => Promise<boolean>;
-      /** 标急打断注入（F20261210ymode）：mode=interrupt 的链式派工走 steer 而非排队；缺省时降级 followUp 排队。 */
+      /** 标急打断注入：mode=interrupt 的链式派工走 steer 而非排队；缺省时降级 followUp 排队。 */
       steerSession?: (otterId: string, text: string) => Promise<boolean>;
       /** 系统条目写入（单飞行拒绝的人话通知）。
        *  可选——未注入时通知降级为纯日志，拒绝仍由 rejected 结果通道承载。 */
@@ -455,7 +455,7 @@ export class DispatchChainEngine {
     });
   }
 
-  /** 忙碌目标投递：interrupt 走 steer 标急打断（F20261210ymode），缺省转 SDK 队列；仅真实送达才返回 delegated 进程内结果。 */
+  /** 忙碌目标投递：interrupt 走 steer 标急打断，缺省转 SDK 队列；仅真实送达才返回 delegated 进程内结果。 */
   private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, options?: { requiredExecutionMachineIds?: string[]; yieldMode?: "interrupt"; yieldReason?: string }): Promise<InvokeFnResult | null> {
     const { requiredExecutionMachineIds, yieldMode, yieldReason } = options ?? {};
     if (!this.deps.isRunning?.(otterId, conversationId)) return null;
@@ -484,7 +484,7 @@ export class DispatchChainEngine {
     return delegated ? { messageId: '', delegated: true } : null;
   }
 
-  /** interrupt 标急打断（F20261210ymode）：steer 注入带打断理由；未命中/异常返回 false 由调用方落回排队。 */
+  /** interrupt 标急打断：steer 注入带打断理由；未命中/异常返回 false 由调用方落回排队。 */
   private async tryInterruptSteer(conversationId: string, otterId: string, fullMessage: string, yieldReason?: string): Promise<boolean> {
     if (!this.deps.steerSession) return false;
     try {
