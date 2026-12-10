@@ -116,6 +116,7 @@ Breaking：Windows Git Bash 的 shell 命令改由 `SHELL_COMMAND_ENV_VAR` 传�
   - `004b595b-…`：tasks 1244 / documents 5 / entries 1252 迁移前后不变，integrity ok
   - `005523b7-…`：tasks 1161 / documents 5 / entries 1208 迁移前后不变，integrity ok
 - **真启动冒烟**：`cd <worktree> && bash scripts/alpha.sh start` → 监听 `http://localhost:3116`；日志出现 `connector device online`（`protocolVersion: 2`）；全日志 `grep -iE "SqliteError|uncaught|fatal"` 零命中；随后 `alpha.sh stop` 干净退出。
+- **CI `windows-connector` 探针**（2026-12-10）：升级后首跑 `probe-tree-kill` 红（`before=0`），根因是探针自身 argv 下标错误 + 旧计数法在 1.7.0 上的假绿（详见第 3 节）；修复后复跑 PASS——`before=[9200] descendants=[9200] shellPid=1840`，cleanup 后 `→0`、shell gone，`SPIKE-RESULT: ALL PASS`（run 48439376825 / job 148786642356）。
 
 ## 验收标准
 
