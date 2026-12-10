@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import {Archive, ShieldAlert, Activity, GripHorizontal, Cpu} from 'lucide-react'
 import type { LocalConversation as Conversation, LocalOtter as Otter, LocalMessage as Message, LocalLinkedResource as LinkedResource } from '../../lib/mappers'
+import type { OtterInvokeState } from '../../lib/invoke-tracker'
 import type { CardPreview } from './hooks/useCardBridge'
 import { MessageList } from './MessageList'
 import { ExecutionMachineModal } from './ExecutionMachineModal'
@@ -18,6 +19,7 @@ interface ChatViewProps {
   onGoToSettings: () => void
   onArchive: () => void
   otters: Otter[]
+  runningInvokes?: ReadonlyArray<Pick<OtterInvokeState, 'otterId' | 'otterName'>>
   // 滚动 props 透传
   conversationId: string
   pinRef: RefObject<boolean>
@@ -201,6 +203,10 @@ export function ChatView(props: ChatViewProps) {
     }
   }
 
+  const runningNames = props.runningInvokes?.map(invoke =>
+    props.otters.find(otter => otter.id === invoke.otterId)?.name || invoke.otterName || '海獭'
+  ).join('、')
+
   return (
     // relative 显式锚定输入覆盖层（absolute bottom-0）的 containing block。
     // 背景：dev 下 .glass 的标准 backdrop-filter（建 CB）锚 main 内盒；build 压缩丢弃标准
@@ -258,6 +264,9 @@ export function ChatView(props: ChatViewProps) {
             </button>
           </div>
         )}
+      </div>
+      <div role="status" className={runningNames ? 'flex shrink-0 border-b border-white/40 px-3 py-1.5 text-xs text-stone-600' : 'sr-only'}>
+        {runningNames && <><span className="truncate" title={runningNames}>{runningNames}</span><span className="shrink-0">正在处理</span></>}
       </div>
 
       {/* Message List */}

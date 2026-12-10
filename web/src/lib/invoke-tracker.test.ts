@@ -8,6 +8,8 @@ import {
   fmtTokens,
   invokeBoundaryEntry,
   mergeInvokesFromServer,
+  conversationInvokes,
+  updateInvokeViews,
   type InvokeStates,
   type ServerInvokeRecord,
 } from './invoke-tracker'
@@ -21,6 +23,25 @@ const startPayload = (overrides: Partial<Parameters<typeof applyInvokeStart>[1]>
   conversationId: 'c1',
   startedAt: '2026-09-10T06:00:00Z',
   ...overrides,
+})
+
+describe('更新对话行动与右栏读数', () => {
+  it('旧对话的对账和终态不会覆盖同一只獭在另一对话的行动', () => {
+    const a = startPayload()
+    const b = startPayload({ conversationId: 'c2', invokeId: 'inv-2', startedAt: '2026-09-10T07:00:00Z' })
+    let views = updateInvokeViews({ byOtter: {}, byConversation: {} }, 'c1', states => applyInvokeStart(states, a))
+    views = updateInvokeViews(views, 'c2', states => applyInvokeStart(states, b))
+    views = updateInvokeViews(views, 'c1', states => applyInvokeEnd(states, {
+      invokeId: a.invokeId, otterId: a.otterId, status: 'completed', endedAt: '2026-09-10T07:01:00Z',
+    }))
+    views = updateInvokeViews(views, 'c1', states => mergeInvokesFromServer(states, [{
+      id: a.invokeId, otterId: a.otterId, status: 'running', startedAt: a.startedAt, endedAt: null,
+      toolCallCount: 0, tokenUsageInput: null, tokenUsageOutput: null, ctxWindowUsed: null,
+    }]))
+    expect(isStreaming(conversationInvokes(views, 'c1'), a.otterId)).toBe(false)
+    expect(isStreaming(conversationInvokes(views, 'c2'), b.otterId)).toBe(true)
+    expect(views.byOtter[b.otterId]).toMatchObject({ invokeId: b.invokeId, status: 'running' })
+  })
 })
 
 describe('applyInvokeStart', () => {
