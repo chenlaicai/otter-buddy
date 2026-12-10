@@ -845,7 +845,7 @@ describe('F20261126mrprs delta：检视发现处置（URL 边界收紧 + 审计 
   });
 });
 
-describe('F20261209fiddr 定稿编号日期顺延闸（merge_pr 合入点机械校验）', () => {
+describe('F20261210fiddr 定稿编号日期顺延闸（merge_pr 合入点机械校验）', () => {
   beforeEach(() => {
     execFileMock.mockReset();
   });

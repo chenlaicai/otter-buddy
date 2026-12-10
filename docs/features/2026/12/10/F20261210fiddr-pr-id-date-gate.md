@@ -1,5 +1,5 @@
 ---
-id: F20261209fiddr
+id: F20261210fiddr
 title: merge_pr 合入点加定稿编号日期顺延闸：跨日未改名机械拒绝合入
 summary: 跨日 PR 特性编号停在创建日、合入后 main 历史永久带错日期（11-03 与 12-09 两次靠搭档人眼兜底）。在 merge_pr 合入执行点新增机械闸：比对 PR 标题首段特性编号日期 vs 合入当日（Asia/Shanghai），跨日未顺延即拒绝并给改名指引；同日/已顺延/无编号放行。不碰 validate-commit-date.mjs 的双基准设计。
 doc_type: feature
@@ -7,7 +7,7 @@ change_type: fix
 tags: [guard, merge-pr, fid-date, finalize-rename, date-gate]
 modules: [src/interface-adapters/agent-runtime/tools/tool-factory.ts, tests/interface-adapters/agent-runtime/tools/merge-pr-tool.test.ts]
 capability_test: "n/a: 运行时工具闸（merge_pr 执行路径），非 system prompt/skill 触发语义；行为断言见单元测试"
-created_at: 2026-12-09
+created_at: 2026-12-10
 created_in_conversation: 3e928c99-db1c-4683-94d0-8fe831bf6303
 from: [F20260914prdb, F20261103prdbg]
 intent:
