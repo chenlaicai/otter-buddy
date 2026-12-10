@@ -50,7 +50,7 @@ it("dispatches a real room chain through independent otter sessions and one room
     fauxAssistantMessage(fauxToolCall("speak", { body: "请小獭核验这项生产派工" }, { id: "big-speak-1" }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("yield", { to: ["小獭"] }, { id: "big-yield-1" }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("speak", { body: "收到核验结果，本轮收尾" }, { id: "big-speak-2" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(fauxToolCall("yield", { to: ["user"], outcome: "close" }, { id: "big-yield-2" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-yield-2" }), { stopReason: "toolUse" }),
   ]);
   smallProvider.setResponses([
     fauxAssistantMessage(fauxToolCall("speak", { body: "核验完成，回交大獭" }, { id: "small-speak-1" }), { stopReason: "toolUse" }),
@@ -178,7 +178,7 @@ it("dispatches a real room chain through independent otter sessions and one room
     ]);
     bigProvider.setResponses([
       fauxAssistantMessage(fauxToolCall("speak", { body: "原任务已恢复并收尾" }, { id: "big-recovery-speak" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("yield", { to: ["user"], outcome: "close" }, { id: "big-recovery-yield" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-recovery-yield" }), { stopReason: "toolUse" }),
     ]);
     factory = new PiSessionFactory({
       executionMachines: createTestExecutionMachineRegistry(), db, sessionDir: join(dir, "sessions"),

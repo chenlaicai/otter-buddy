@@ -13,15 +13,17 @@ import type { ToolContext } from '@usecases/ports/agent-tools';
 
 vi.setConfig({ testTimeout: 20_000 });
 
-const close = { to: ['user'], outcome: 'close' };
+const handoff = { to: ['user'] };
 const approvalCard = [
   '```html-card title="PR 9001 决策"',
   '<button onclick="grant()">授权</button>',
   "<script>function grant() { otterCard.submit({ summary: '9001合入' }); }</script>",
   '```',
 ].join('\n');
+const approvalCardWithResidual = approvalCard.replace('<button', '<div>无残留</div>\n<button');
 
-describe('yield：仅在需要人类动作时交给用户', () => {
+// eslint-disable-next-line max-lines-per-function -- 一个 describe 覆盖交回/派工/L2/闸/竞态全链路
+describe('yield：只指定收件人，等待态由待办承载', () => {
   let db: Database.Database;
   let repos: ReturnType<typeof initRepositories>;
   let sendEntry: SendEntry;
@@ -74,45 +76,47 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     return sendEntry.sendUserEntry({ conversationId: 'conv', senderId: 'user', body });
   }
 
-  it('普通答疑正常完成、无路由，下一条真实消息可入账', async () => {
+  it('交回搭档：写 yield 与 invoke_end，不标记需要动作，下一条真实消息可入账', async () => {
     await reply('这是什么格式？');
     const round = await turn();
     await round.speak('这是普通文本，不需要操作。');
     expect(await status()).toBe('processing');
-    // 收尾也要写明对象：空目标或指向小獭的 close 都被拒
-    expect((await round.end({ to: [], outcome: 'close' })).content[0].text).toContain("close 用 {to: ['user']");
-    expect((await round.end({ to: ['小獭'], outcome: 'close' })).content[0].text).toContain("close 用 {to: ['user']");
-    expect(await round.end(close)).toMatchObject({ terminate: true });
+    // 只保留 to：outcome 已移除，空目标没有收件人
+    expect((await round.end({ to: ['user'], outcome: 'close' })).content[0].text).toContain('outcome 参数已移除');
+    expect((await round.end({ to: [] })).content[0].text).toContain('獭间交棒须给实际收件人');
+    expect(await round.end(handoff)).toMatchObject({ terminate: true });
     const entries = await sendEntry.getEntries('conv');
     const end = entries.find(e => e.entryType === 'invoke_end');
     expect(end).toMatchObject({ invokeId: round.invokeId, yieldTargets: null });
-    expect(entries.filter(e => e.entryType === 'yield')).toEqual([]);
-    // 收尾也必须写明对象：invoke_end 记 closedWith=user，但不标记需要动作
-    expect(end!.metadata).toMatchObject({ closedWith: ['user'] });
-    expect((end!.metadata as Record<string, unknown> | null)?.userActionRequired).toBeUndefined();
+    expect(entries.filter(e => e.entryType === 'yield').map(e => e.yieldTargets)).toEqual([['user']]);
+    // 交回搭档不再写入「要不要人动手」的任何标记
+    expect(end!.metadata).toBeNull();
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'completed' });
     expect(dispatched).toEqual([]);
-    expect(events).toEqual([expect.objectContaining({ event: 'invoke.end', data: expect.objectContaining({ invokeEndEntryId: end!.id, endedAt: end!.createdAt, status: 'completed' }) })]);
+    expect(events).toEqual([expect.objectContaining({ event: 'entry.yield', data: expect.objectContaining({ entryId: entries.filter(e => e.entryType === 'yield')[0]!.id, yieldTargets: ['user'] }) })]);
     expect(await status()).toBe('idle');
     await reply();
     expect((await sendEntry.getEntries('conv', { entryType: 'user' })).map(e => e.body)).toContain('那另一项呢？');
     expect(await status()).toBe('idle');
   });
-  it('普通用户请求要求明确动作，真实回复解除对话级等待', async () => {
+
+  it('交回搭档不要求 reason；要人动手靠待办而非参数语义', async () => {
     const round = await turn();
     await round.speak('请确认要导出哪一个日期。');
-    expect((await round.end({ to: ['user'], reason: '请给出日期' })).terminate).not.toBe(true);
-    expect((await round.end({ to: ['user'], outcome: 'request_user', reason: '  ' })).terminate).not.toBe(true);
-    expect((await round.end({ to: ['user'], outcome: 'request_user', reason: '请给出日期' })).terminate).toBe(true);
-    expect((await sendEntry.getEntries('conv', { entryType: 'yield' }))[0]).toMatchObject({ metadata: { userActionRequired: true }, yieldTargets: ['user'] });
+    expect((await round.end(handoff)).terminate).toBe(true);
+    // 未登记待办 → 列表回到 idle，这是「等待中只由待办驱动」的显式代价
+    expect(await status()).toBe('idle');
+    const second = await turn();
+    await second.speak('请确认要导出哪一个日期。');
+    expect((await second.end({ to: ['user'], expects_partner_decision: true, reason: '请给出日期' })).terminate).toBe(true);
     expect(await status()).toBe('awaiting_user');
     await reply('回复：今天。');
-    expect(await status()).toBe('idle');
+    expect(await status()).toBe('awaiting_user'); // 普通回复不解除 L2，需事项迁移
   });
 
   it('L2 与无关回复/答疑独立，旧卡不必重发，由事项迁移解除', async () => {
     const first = await turn();
-    await first.speak('PR #9001 可以合入。\n' + approvalCard.replace('```html-card title="PR 9001 决策"', '```html-card title="PR 9001 决策"\n<div>无残留</div>'));
+    await first.speak('PR #9001 可以合入。\n' + approvalCardWithResidual);
     expect((await first.end({ to: ['user'], expects_partner_decision: true, reason: '决定是否授权合入' })).terminate).toBe(true);
     const [matter] = await repos.matter.findByConversation('conv');
     expect(matter).toMatchObject({ state: 'WAITING_PARTNER' });
@@ -123,7 +127,7 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const answer = await turn();
     expect(await status()).toBe('processing');
     await answer.speak('PR #9001 改的是导出格式；其它列不变。');
-    expect((await answer.end(close)).terminate).toBe(true);
+    expect((await answer.end(handoff)).terminate).toBe(true);
     expect(await status()).toBe('awaiting_user');
     expect(await repos.matter.findByConversation('conv')).toHaveLength(1);
 
@@ -134,28 +138,28 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     expect(await status()).toBe('idle');
   });
 
-  it('新呈递：同回合缺卡、缺残留、卡齐都不能 close；明确请求仍可达', async () => {
+  it('新呈递：缺卡被拒、缺残留被拒、卡齐但未打 L2 标被拒', async () => {
     const round = await turn();
     await round.speak('PR #9001 检视完成。');
     await round.speak('可以合入了。');
-    expect((await round.end(close)).content[0].text).toContain('缺少带授权按钮');
+    expect((await round.end(handoff)).content[0].text).toContain('缺少带授权按钮');
     await round.speak(approvalCard);
-    expect((await round.end(close)).content[0].text).toContain('没有交代');
-    await round.speak(approvalCard.replace('<button', '<div>无残留</div>\n<button'));
-    expect((await round.end(close)).content[0].text).toContain('不能仅收尾');
+    expect((await round.end(handoff)).content[0].text).toContain('没有交代');
+    await round.speak(approvalCardWithResidual);
+    expect((await round.end(handoff)).content[0].text).toContain('必须打 L2 标');
     expect(events).toEqual([]);
     expect(await status()).toBe('processing');
-    expect((await round.end({ to: ['user'], outcome: 'request_user', reason: '请按卡授权合入。' })).terminate).toBe(true);
+    expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '请按卡授权合入。' })).terminate).toBe(true);
     expect(await status()).toBe('awaiting_user');
   });
 
-  it('close 仍检查当前回合 PR URL 与产物登记', async () => {
+  it('交回搭档仍检查当前回合 PR URL 与产物登记', async () => {
     const round = await turn();
     await round.speak('提交供核对：\n\nhttps://github.com/example/project/pull/9001');
-    expect((await round.end(close)).content[0].text).toContain('产物台账无对应 pr 登记');
+    expect((await round.end(handoff)).content[0].text).toContain('产物台账无对应 pr 登记');
     expect(await status()).toBe('processing');
     round.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9001' }] as never;
-    expect((await round.end(close)).terminate).toBe(true);
+    expect((await round.end(handoff)).terminate).toBe(true);
   });
 
   it('接纳复用同一 invoke 时，新的发言可收尾，已提交的真实链路仍只派一次', async () => {
@@ -171,47 +175,47 @@ describe('yield：仅在需要人类动作时交给用户', () => {
       const oldSpeak = round.ctx.lastSpeakMessageId;
       expect((await round.end({ to: ['小獭'], assignmentRole: 'reviewer' })).terminate).toBe(true);
       round.ctx.lastSpeakMessageId = oldSpeak;
-      expect((await round.end(close)).isError).toBe(true);
+      expect((await round.end(handoff)).isError).toBe(true);
       await round.speak('续轮答疑已结束。');
-      const results = await Promise.all([round.end(close), round.end(close)]);
+      const results = await Promise.all([round.end(handoff), round.end(handoff)]);
       expect(results.filter(r => r.terminate)).toHaveLength(1);
       expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ talkingStonePassedTo: ['small'] });
       return { messageId: round.invokeId };
     } });
     expect(hops).toEqual(['big', 'small']);
     expect(dispatched).toEqual(['small']);
-    expect((await sendEntry.getEntries('conv', { entryType: 'yield' })).map(e => e.yieldTargets)).toEqual([['small']]);
-    expect(events.map(e => (e as { event: string }).event)).toEqual(['entry.yield', 'invoke.end']);
+    expect((await sendEntry.getEntries('conv', { entryType: 'yield' })).map(e => e.yieldTargets)).toEqual([['user'], ['small']]);
+    expect(events.map(e => (e as { event: string }).event)).toEqual(['entry.yield', 'entry.yield']);
     expect(await status()).toBe('idle');
   });
 
-  it('SDK 已取消但 SQLite 尚未落中断时，close 不抢写成功终态', async () => {
+  it('SDK 已取消但 SQLite 尚未落中断时，交回不抢写成功终态', async () => {
     const round = await turn();
     await round.speak('刚完成一段答复。');
-    expect((await round.end(close, AbortSignal.abort())).isError).toBe(true);
+    expect((await round.end(handoff, AbortSignal.abort())).isError).toBe(true);
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running' });
     expect(await sendEntry.getEntries('conv', { entryType: 'invoke_end' })).toEqual([]);
     expect(events).toEqual([]);
   });
 
-  it.each(['failed', 'aborted'] as const)('已提交 close 后迟到的 %s 不新写也不改终态', async (status) => {
+  it.each(['failed', 'aborted'] as const)('已提交交回后迟到的 %s 不新写也不改终态', async (status) => {
     const round = await turn();
     await round.speak('答复已经交付。');
-    expect((await round.end(close)).terminate).toBe(true);
+    expect((await round.end(handoff)).terminate).toBe(true);
     const before = await sendEntry.getEntries('conv', { entryType: 'invoke_end' });
     expect(await sendEntry.createInvokeEndEntry({ conversationId: 'conv', invokeId: round.invokeId, otterId: 'big', status }, ['small'])).toBeNull();
     const after = await sendEntry.getEntries('conv', { entryType: 'invoke_end' });
     expect(after.map(e => e.id)).toEqual(before.map(e => e.id));
-    expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'completed', talkingStonePassedTo: null });
+    expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'completed', talkingStonePassedTo: ['user'] });
   });
 
-  it.each(['failed', 'aborted'] as const)('旧 %s 终态不被 close 覆写', async (status) => {
+  it.each(['failed', 'aborted'] as const)('旧 %s 终态不被交回覆写', async (status) => {
     const round = await turn();
     await round.speak('这一轮未正常结束。');
     await sendEntry.createInvokeEndEntry({ conversationId: 'conv', invokeId: round.invokeId, otterId: 'big', status });
     // 即使后到的发言本身尚无后继终结条目，状态仍不可改成成功。
     await round.speak('迟到的输出。');
-    expect((await round.end(close)).isError).toBe(true);
+    expect((await round.end(handoff)).isError).toBe(true);
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status });
     expect(await sendEntry.getEntries('conv', { entryType: 'invoke_end' })).toHaveLength(1);
     expect(events).toEqual([]);
@@ -221,42 +225,55 @@ describe('yield：仅在需要人类动作时交给用户', () => {
     const old = await turn();
     await old.speak('早先那轮的发言。');
     const round = await turn();
-    expect((await round.end(close)).isError).toBe(true);
+    expect((await round.end(handoff)).isError).toBe(true);
     round.ctx.lastSpeakMessageId = old.ctx.lastSpeakMessageId;
-    expect((await round.end(close)).isError).toBe(true);
+    expect((await round.end(handoff)).isError).toBe(true);
     await round.speak('当前轮次已发言。');
     db.exec(`CREATE TEMP TRIGGER reject_end BEFORE INSERT ON entries WHEN NEW.entry_type = 'invoke_end'
       BEGIN SELECT RAISE(ABORT, '故意拒绝终态条目'); END;`);
-    expect((await round.end(close)).content[0].text).toContain('故意拒绝终态条目');
+    expect((await round.end(handoff)).content[0].text).toContain('故意拒绝终态条目');
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running', endedAt: null });
     expect(await sendEntry.getEntries('conv', { entryType: 'invoke_end' })).toEqual([]);
     expect(events).toEqual([]);
   });
 
+  it('受限档呈递 PR：跳过「必须打 L2 标」（档位没有该参数，防死锁），卡与残留仍必须齐', async () => {
+    const external = await turn('big', { externalProfile: 'restricted' }, true);
+    external.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9002' }] as never;
+    await external.speak('PR #9002 检视完成，可以合入了。\n' + approvalCardWithResidual);
+    expect((await external.end(handoff)).terminate).toBe(true);
+    // 受限档不暴露 expects_partner_decision，因此也不会登记待办——列表状态由未读层负责
+    expect(await repos.matter.findByConversation('conv')).toHaveLength(0);
+  });
+
   it('小獭、已分配检视者仍须回传；受限档不暴露、不接受新协议', async () => {
     const small = await turn('small');
     const big = await turn();
-    expect(big.yieldParameters.properties?.outcome).toMatchObject({ enum: ['close', 'request_user'] });
-    expect(small.yieldParameters.properties?.outcome).toMatchObject({ enum: ['request_user'] });
+    expect(big.yieldParameters.properties).not.toHaveProperty('outcome');
+    expect(big.yieldParameters.properties).toHaveProperty('expects_partner_decision');
+    expect(small.yieldParameters.properties).not.toHaveProperty('outcome');
     expect(small.yieldParameters.properties?.to).toMatchObject({ minItems: 1 });
-    expect(small.description).not.toContain('close');
+    expect(small.description).not.toContain('outcome');
     await big.speak('普通问题已答。');
-    expect((await big.end(close)).terminate).toBe(true);
+    expect((await big.end(handoff)).terminate).toBe(true);
     const reviewer = await turn('big', { assignmentRole: 'reviewer' });
-    for (const round of [small, reviewer]) {
-      await round.speak('检视或子任务结果。');
-      expect((await round.end(close)).isError).toBe(true);
-    }
-    expect((await small.end({ to: ['大獭'] })).terminate).toBe(true);
-    expect((await reviewer.end({ to: ['大獭'] })).terminate).toBe(true); // 自续仍是真路由
+    // 小獭专用 outcome 白名单消失后，交回搭档就是普通交回
+    await small.speak('子任务结果。');
+    expect((await small.end(handoff)).terminate).toBe(true);
+    await reviewer.speak('检视或子任务结果。');
+    expect((await reviewer.end(handoff)).terminate).toBe(true);
+    const selfRoute = await turn('small');
+    await selfRoute.speak('需要继续派给自己。');
+    expect((await selfRoute.end({ to: ['小獭'] })).terminate).toBe(true); // 自续仍是真路由
 
     const external = await turn('big', { externalProfile: 'restricted' }, true);
     const night = await turn('night-reviewer');
     for (const round of [external, night]) {
       expect(round.yieldParameters.properties).not.toHaveProperty('outcome');
+      expect(round.yieldParameters.properties).not.toHaveProperty('expects_partner_decision');
       await round.speak('受限档输出。');
-      expect((await round.end(close)).isError).toBe(true);
-      expect((await round.end({ to: ['user'], outcome: 'request_user', reason: '补充条件' })).isError).toBe(true);
+      expect((await round.end({ to: ['user'], expects_partner_decision: true })).content[0].text).toContain('不在本对话边界内');
+      expect((await round.end({ to: ['user'], assignmentRole: 'reviewer' })).content[0].text).toContain('不在本对话边界内');
       expect((await round.end({ to: ['user'] })).terminate).toBe(true);
     }
     expect(await status()).toBe('idle');

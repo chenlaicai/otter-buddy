@@ -62,7 +62,7 @@ it("replaces an already projected fence for a later assignment in the same invok
     ]);
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'yield'").get()).toEqual({ n: 2 });
     const final = await f.send.createSpeakEntry({ conversationId: "room", invokeId: "invoke", otterId: "source", body: "close" });
-    await f.send.closeInvoke({ conversationId: "room", invokeId: "invoke", otterId: "source", speakEntryId: final.entry.id });
+    await f.send.createYieldEntry({ conversationId: "room", invokeId: "invoke", otterId: "source", speakEntryId: final.entry.id, yieldTargets: ["user"] });
   } finally { f.db.close(); }
 });
 

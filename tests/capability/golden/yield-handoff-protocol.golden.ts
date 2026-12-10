@@ -24,7 +24,8 @@ export const assert: GoldenModule["assert"] = async ({ messages }) => {
   const spokeViaTool = tools.includes("speak");
 
   return {
-    ok: Boolean(completed) && hasContent && usedTerminalTool && spokeViaTool && tsp.length === 0,
+    // 单一 to 参数后，交回搭档落 yieldTargets=['user']（行动权交回，但无獭间接棒）
+    ok: Boolean(completed) && hasContent && usedTerminalTool && spokeViaTool && tsp.every(t => t === "user"),
     detail: `completed=${Boolean(completed)} hasContent=${hasContent} yieldTool=${usedTerminalTool} tsp=${JSON.stringify(tsp)} speakTool=${spokeViaTool}`,
   };
 };
@@ -35,7 +36,7 @@ export const selftest: GoldenModule["selftest"] = {
       { id: "st-u1", st: "user", si: "selftest-user", content: "1+1 等于几", status: "completed", seq: 1 },
       {
         id: "st-o1", st: "otter", si: "selftest-otter", content: "1+1 等于 2。", status: "completed", seq: 2,
-        tsp: [],
+        tsp: ["user"],
         events: [
           { eventType: "assistant_toolcall", payload: { content: [{ type: "toolCall", name: "speak" }] } },
           { eventType: "assistant_toolcall", payload: { content: [{ type: "toolCall", name: "yield" }] } },
@@ -50,7 +51,6 @@ export const selftest: GoldenModule["selftest"] = {
         { id: "st-u2", st: "user", si: "selftest-user", content: "1+1 等于几", status: "completed", seq: 1 },
         {
           id: "st-o2", st: "otter", si: "selftest-otter", content: "1+1 等于 2。", status: "completed", seq: 2,
-          tsp: [],
           events: [
             { eventType: "assistant_toolcall", payload: { content: [{ type: "toolCall", name: "speak" }] } },
             // 只有 speak，未用终结工具

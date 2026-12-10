@@ -41,8 +41,9 @@ const WARN_BYTES = 8000;
 /** 核心常驻 prompt 的只降预算；提升预算必须单独评审，不能随正文顺带膨胀。 */
 const CORE_PROMPTS = [
   // 预算 = 出清后实测值（只降棘轮）；上调须等量出清，见下方报错文案的增量纪律。
-  { path: ".pi/SYSTEM.md", budgetBytes: 21547, requiresSignalParam: true },
-  { path: "prompts/identity/BIG_OTTER.md", budgetBytes: 8218, requiresSignalParam: false },
+  // 本组值含对抗审视修正：出清误删的行为规则（大獭 halt 打标义务、待办兜底退派）恢复后的实测值。
+  { path: ".pi/SYSTEM.md", budgetBytes: 21971, requiresSignalParam: true },
+  { path: "prompts/identity/BIG_OTTER.md", budgetBytes: 8597, requiresSignalParam: false },
   { path: "prompts/identity/SMALL_OTTER.md", budgetBytes: 6254, requiresSignalParam: true },
 ];
 

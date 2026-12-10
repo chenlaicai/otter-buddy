@@ -73,7 +73,7 @@ async function speak(ctx: ToolContext, body: string) {
 }
 
 async function yieldTo(ctx: ToolContext) {
-  return findTool(ctx, 'yield').execute('call-yield', { to: ['user'], outcome: 'request_user', reason: '请确认是否接受当前交付' });
+  return findTool(ctx, 'yield').execute('call-yield', { to: ['user'], expects_partner_decision: true, reason: '请确认是否接受当前交付' });
 }
 
 describe('纯函数：extractPrUrls 强弱信号分层', () => {
