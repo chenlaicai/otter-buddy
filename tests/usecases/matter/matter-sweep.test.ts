@@ -31,6 +31,9 @@ function seedMatter(
     waitingFor: string | null;
     /** 去重键：matter 登记时 origin_message_id = yield entry id（准入路径 1 锁定） */
     originMessageId: string | null;
+    /** 载体声明——null = 无载体祖父债（carrierlessOpen 口径点名对象） */
+    carrierKind: string | null;
+    carrierRef: string | null;
     createdAt: string;
     updatedAt: string;
   }>,
@@ -40,8 +43,9 @@ function seedMatter(
     INSERT INTO matters (
       id, conversation_id, title, origin_message_id, owner_otter_id,
       level, state, waiting_on, waiting_for, payload, resolution, resolved_by,
+      carrier_kind, carrier_ref,
       created_at, updated_at, closed_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, NULL)
   `).run(
     overrides.id ?? crypto.randomUUID(),
     overrides.conversationId ?? 'conv-1',
@@ -52,6 +56,8 @@ function seedMatter(
     overrides.state ?? 'OPEN',
     overrides.waitingOn ?? null,
     overrides.waitingFor ?? null,
+    overrides.carrierKind ?? null,
+    overrides.carrierRef ?? null,
     overrides.createdAt ?? isoDaysAgo(2),
     overrides.updatedAt ?? isoDaysAgo(2),
   );
@@ -259,5 +265,74 @@ describe('MatterSweep（F20261008mlp3 P3——未闭环扫描升格）', () => {
     expect(result.stalled).toHaveLength(1);
     expect(result.unregisteredYields).toHaveLength(1);
     expect(result.scannedAt).toBe(NOW.toISOString());
+  });
+
+  it('无载体 OPEN：OPEN + NULL carrier + >24h 命中', async () => {
+    seedMatter(repo, { id: 'm-cl-1', title: '无载体祖父件', state: 'OPEN', updatedAt: isoDaysAgo(2) });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.carrierlessOpen.map(m => m.id)).toContain('m-cl-1');
+    expect(result.carrierlessOpen[0].stalledHours).toBe(48);
+  });
+
+  it('无载体 OPEN：OPEN + 有载体不命中（scheduled_task / issue / partner_board 均豁免）', async () => {
+    seedMatter(repo, { id: 'm-cl-2', title: '任务载体件', state: 'OPEN', carrierKind: 'scheduled_task', carrierRef: 'a15eb464', updatedAt: isoDaysAgo(2) });
+    seedMatter(repo, { id: 'm-cl-3', title: 'issue 载体件', state: 'OPEN', carrierKind: 'issue', carrierRef: '#2157', updatedAt: isoDaysAgo(2) });
+    seedMatter(repo, { id: 'm-cl-4', title: '搭档看板件', state: 'OPEN', carrierKind: 'partner_board', carrierRef: null, updatedAt: isoDaysAgo(2) });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.carrierlessOpen).toHaveLength(0);
+  });
+
+  it('无载体 OPEN：OPEN + NULL carrier + <24h 不命中（与停滞同 24h 基准）', async () => {
+    seedMatter(repo, {
+      id: 'm-cl-5', title: '刚登记的无载体件', state: 'OPEN',
+      updatedAt: new Date(NOW.getTime() - 2 * 3_600_000).toISOString(), // 2h 前
+    });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.carrierlessOpen).toHaveLength(0);
+  });
+
+  it('无载体 OPEN：只扫 OPEN——WAITING_PARTNER + NULL carrier（存量老数据）不命中', async () => {
+    seedMatter(repo, {
+      id: 'm-cl-6', title: '老 WAITING_PARTNER 件', state: 'WAITING_PARTNER',
+      waitingOn: 'partner', updatedAt: isoDaysAgo(3),
+    });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.carrierlessOpen).toHaveLength(0);
+    // 存量口径：stalled 仍按原规则命中（不受 carrier 扩展影响）
+    expect(result.stalled.map(m => m.id)).toContain('m-cl-6');
+  });
+
+});
+
+/** 截断探测（独立 describe 控行数——201 件 seed 验证 LIMIT limit+1 溢出标记，不静默漏件） */
+describe('MatterSweep 截断探测', () => {
+  let repo: SqliteMatterRepository;
+
+  beforeEach(() => {
+    const db = new Database(':memory:');
+    initSchema(db);
+    repo = new SqliteMatterRepository(db);
+  });
+
+  it('截断探测：201 件无载体 OPEN 截到 200 并置 truncated 标记（不静默漏件）', async () => {
+    for (let i = 0; i < 201; i++) {
+      seedMatter(repo, { id: `m-tr-${i}`, title: `无载体批量件 ${i}`, state: 'OPEN', updatedAt: isoDaysAgo(2) });
+    }
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.carrierlessOpen).toHaveLength(200);
+    expect(result.truncated.carrierlessOpen).toBe(true);
+  });
+
+  it('未超限：truncated 标记为假', async () => {
+    seedMatter(repo, { id: 'm-tr-small', title: '单件无载体', state: 'OPEN', updatedAt: isoDaysAgo(2) });
+    const sweep = new MatterSweep(repo);
+    const result = await sweep.execute(NOW);
+    expect(result.truncated.carrierlessOpen).toBe(false);
+    expect(result.truncated.stalled).toBe(false);
   });
 });

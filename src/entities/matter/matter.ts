@@ -24,6 +24,19 @@ export type MatterLevel = 'L1' | 'L2';
 export type MatterClosureKind = 'fact' | 'decision';
 
 /**
+ * 载体（carrier）：matter 的「靠什么触发」声明。
+ * - 'scheduled_task'：定时任务承载（carrierRef=任务 UUID/短锚）——观察窗/到日回看类
+ * - 'issue'：正式 issue 承载（carrierRef=#号）——有后续工作类，闭环由 issue 生命周期承载
+ * - 'partner_board'：搭档看板承载（carrierRef=null）——WAITING_PARTNER 初始登记自动 stamp；
+ *   搭档手动登记（板上「+」）也落此载体（搭档注意力承载，stalled 口径仍盯）
+ * - null：存量行未声明——无载体祖父债务，sweep carrierlessOpen 口径每日点名直至处置
+ *
+ * 写入规则：只在两处写——①登记时；②transition 可选 patch 显式补救。
+ * 所有状态迁移不自动改写 carrier（carrier=登记来源/触发机制，waiting_on=当前等谁——两字段正交）。
+ */
+export type MatterCarrierKind = 'scheduled_task' | 'issue' | 'partner_board';
+
+/**
  * 状态机当前态（五存续态 + 两终态出口）。
  * 合法迁移矩阵见 matter-transitions.ts——未列入矩阵的迁移一律非法，
  * usecase 单入口（transition-matter.ts）拒绝。
@@ -66,6 +79,10 @@ export interface Matter {
   level: MatterLevel | null;
   /** 闭环口径：fact=机器可验证事实可 owner 直关；decision/null=保留 partner 确认闸 */
   closureKind: MatterClosureKind | null;
+  /** 载体声明：登记时写入（OPEN 必填显式；WAITING_PARTNER/搭档手动登记 stamp partner_board） */
+  carrierKind: MatterCarrierKind | null;
+  /** 载体引用：scheduled_task=任务 UUID/短锚；issue=#号；partner_board=null */
+  carrierRef: string | null;
   state: MatterState;
   waitingOn: MatterWaitingOn | null;
   /** 在等什么动作（一句话） */

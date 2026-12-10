@@ -34,6 +34,8 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     ownerOtterId: OWNER,
     level: 'L2',
     closureKind: null,
+    carrierKind: null,
+    carrierRef: null,
     state: 'DONE_PENDING_CONFIRM',
     waitingOn: 'partner',
     waitingFor: '闭环确认',
@@ -219,7 +221,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('closure_kind 非终态迁移也持久化补标（不迁移到 CLOSED 只标 kind）', async () => {
     const m = await register.execute({
       conversationId: 'conv-1', title: '验收客观化', initialState: 'OPEN',
-      ownerOtterId: OWNER, level: 'L2',
+      ownerOtterId: OWNER, level: 'L2', carrierKind: 'issue', carrierRef: '#2157',
     });
     await transition.execute({ matterId: m.id, to: 'WAITING_OTTER', actor: OWNER });
     const updated = await transition.execute({
@@ -233,7 +235,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('register 登记 fact → repo roundtrip 持久化', async () => {
     const created = await register.execute({
       conversationId: 'conv-1', title: 'PR 合入关单', initialState: 'OPEN',
-      ownerOtterId: OWNER, level: 'L2', closureKind: 'fact',
+      ownerOtterId: OWNER, level: 'L2', closureKind: 'fact', carrierKind: 'issue', carrierRef: '#2157',
     });
     expect(created.closureKind).toBe('fact');
     const found = await repo.findById(created.id);
@@ -243,12 +245,12 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('register 登记 decision / 缺省 null → 视同判断型', async () => {
     const d = await register.execute({
       conversationId: 'conv-1', title: '方案验收', initialState: 'OPEN',
-      ownerOtterId: OWNER, level: 'L2', closureKind: 'decision',
+      ownerOtterId: OWNER, level: 'L2', closureKind: 'decision', carrierKind: 'issue', carrierRef: '#2157',
     });
     expect(d.closureKind).toBe('decision');
     const n = await register.execute({
       conversationId: 'conv-1', title: '未标注口径', initialState: 'OPEN',
-      ownerOtterId: OWNER, level: 'L2',
+      ownerOtterId: OWNER, level: 'L2', carrierKind: 'issue', carrierRef: '#2157',
     });
     expect(n.closureKind).toBeNull();
   });

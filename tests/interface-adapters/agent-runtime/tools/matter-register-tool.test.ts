@@ -38,9 +38,9 @@ describe('register_matter 工具（F20261006mlp2 严重1——「+」登记入�
     repo = new SqliteMatterRepository(db);
   });
 
-  it('登记成功：title → matters 表新增 OPEN 行，owner 缺省=登记獭（认领）', async () => {
+  it('登记成功：title + 载体 → matters 表新增 OPEN 行，owner 缺省=登记獭（认领）', async () => {
     const tool = createRegisterMatterTool(makeCtx(repo), repo);
-    const res = await tool.execute('call-1', { title: '回头再看的重构项' });
+    const res = await tool.execute('call-1', { title: '回头再看的重构项', carrier_kind: 'issue', carrier_ref: '#2157' });
     expect(res.isError).toBeFalsy();
 
     const rows = await repo.findByConversation('conv-reg', undefined, 10);
@@ -49,6 +49,46 @@ describe('register_matter 工具（F20261006mlp2 严重1——「+」登记入�
     expect(rows[0].state).toBe('OPEN'); // 准入路径 2：搭档手动登记 initialState=OPEN
     expect(rows[0].ownerOtterId).toBe(OTTER); // 登记獭认领
     expect(rows[0].waitingOn).toBeNull(); // OPEN 不挂等待方
+    expect(rows[0].carrierKind).toBe('issue');
+    expect(rows[0].carrierRef).toBe('#2157');
+  });
+
+  it('载体闸：缺 carrier_kind 报错（文案列三选一），无行落库', async () => {
+    const tool = createRegisterMatterTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-1b', { title: '无载体登记' });
+    expect(res.isError).toBeTruthy();
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('定时任务');
+    expect(text).toContain('issue');
+    expect(text).toContain('ABANDONED');
+    expect(await repo.findByConversation('conv-reg', undefined, 10)).toHaveLength(0);
+  });
+
+  it('搭档手动登记场景：carrier_kind=partner_board + origin=partner-manual 登记成功，回执含载体', async () => {
+    const tool = createRegisterMatterTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-1c', { title: '搭档记的一件事', carrier_kind: 'partner_board', origin: 'partner-manual' });
+    expect(res.isError).toBeFalsy();
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('partner_board（搭档看板）');
+    const rows = await repo.findByConversation('conv-reg', undefined, 10);
+    expect(rows[0].carrierKind).toBe('partner_board');
+    expect(rows[0].carrierRef).toBeNull();
+  });
+
+  it('獭主动登记 partner_board 无 origin 被拒：强制真载体', async () => {
+    const tool = createRegisterMatterTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-1e', { title: '獭偷懒登记', carrier_kind: 'partner_board' });
+    expect(res.isError).toBeTruthy();
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('仅限搭档手动登记回执');
+    expect(await repo.findByConversation('conv-reg', undefined, 10)).toHaveLength(0);
+  });
+
+  it('载体形态非法报错：scheduled_task 配非 hex ref', async () => {
+    const tool = createRegisterMatterTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-1d', { title: '坏载体', carrier_kind: 'scheduled_task', carrier_ref: 'not-a-task' });
+    expect(res.isError).toBeTruthy();
+    expect(await repo.findByConversation('conv-reg', undefined, 10)).toHaveLength(0);
   });
 
   it('title 必填：空/缺省报错（validation 守卫）', async () => {
@@ -62,7 +102,7 @@ describe('register_matter 工具（F20261006mlp2 严重1——「+」登记入�
 
   it('owner_otter_id 显式指定时覆盖缺省认领', async () => {
     const tool = createRegisterMatterTool(makeCtx(repo), repo);
-    await tool.execute('call-4', { title: '指定 owner 事项', owner_otter_id: 'otter-other-9' });
+    await tool.execute('call-4', { title: '指定 owner 事项', owner_otter_id: 'otter-other-9', carrier_kind: 'issue', carrier_ref: '#1' });
     const rows = await repo.findByConversation('conv-reg', undefined, 10);
     expect(rows[0].ownerOtterId).toBe('otter-other-9');
   });

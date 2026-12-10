@@ -1044,6 +1044,19 @@ function createMattersTable(db: Database.Database): void {
   } catch {
     // 列已存在，忽略
   }
+
+  // 存量库迁移——carrier_kind/carrier_ref 列（载体声明，同 closure_kind 幂等模式）。
+  // 存量 NULL = 无载体祖父债务（sweep carrierlessOpen 口径每日点名直至处置）。
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN carrier_kind TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN carrier_ref TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
 }
 
 

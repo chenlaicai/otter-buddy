@@ -31,6 +31,8 @@ function matter(partial: Partial<MatterDTO> & { id: string }): MatterDTO {
     ownerOtterId: null,
     level: 'L2',
     closureKind: null,
+    carrierKind: null,
+    carrierRef: null,
     state: 'OPEN',
     waitingOn: null,
     waitingFor: null,
@@ -171,6 +173,23 @@ describe('MattersPanel P2 板上裁决（F20261006mlp2 回执代执行通道 B�
     const [body] = onRoute.mock.calls[0]
     expect(body).toContain('initial_state="OPEN"')
     expect(body).toContain('html-matter-action')
+    // 搭档手动登记的事由搭档注意力承载——回执自带 partner_board 载体（獭调 register_matter 照传）
+    expect(body).toContain('"carrier_kind":"partner_board"')
+  })
+
+  it('载体行显示——「这件事靠谁/什么触发」一眼可见（深潜成本落点）', async () => {
+    const m1 = matter({ id: 'aaaa7777-0000-4000-8000-000000000001', title: '任务载体件', state: 'OPEN', carrierKind: 'scheduled_task', carrierRef: 'a15eb464-a3c9' })
+    const m2 = matter({ id: 'bbbb8888-0000-4000-8000-000000000002', title: 'issue 载体件', state: 'OPEN', carrierKind: 'issue', carrierRef: '#2157' })
+    const m3 = matter({ id: 'cccc9999-0000-4000-8000-000000000003', title: '无载体祖父件', state: 'OPEN' })
+    mockFetchAll([m1, m2, m3], [m1, m2, m3])
+    const onRoute = vi.fn()
+    renderPanel(onRoute)
+    await flush()
+    const carriers = Array.from(container.querySelectorAll('[data-testid="matter-carrier"]')).map(el => el.textContent)
+    expect(carriers).toContain('载体：定时任务 a15eb464')
+    expect(carriers).toContain('载体：issue #2157')
+    // 无载体件不渲染载体行（板上透出「无载体」即点名——sweep 每日盯）
+    expect(carriers).toHaveLength(2)
   })
 
   it('近期闭环区渲染 CLOSED 条目 + 翻案按钮（includeClosed 数据源）', async () => {
