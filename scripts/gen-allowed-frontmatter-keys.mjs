@@ -25,6 +25,11 @@ export function deriveAllowedConfig(truth) {
     { glob: "docs/features/**", allowed: truth.feature },
     { glob: "docs/research/**", allowed: truth.research },
     { glob: ".pi/skills/**", allowed: ["name", "description", "co_loads", "category"] },
+    // prompt 树（非文档 validator 射程，随文件实际 frontmatter 手工维护）：
+    // SYSTEM.md 无 frontmatter——空 allowed = 路径面放行、任何新增键 fail-closed。
+    { glob: ".pi/SYSTEM.md", allowed: [] },
+    { glob: "prompts/identity/**", allowed: ["name", "description"] },
+    { glob: "prompts/scheduled/**", allowed: ["task_name", "budget_bytes", "dynamic", "intent"] },
   ];
 }
 

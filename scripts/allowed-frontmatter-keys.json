@@ -47,5 +47,25 @@
       "co_loads",
       "category"
     ]
+  },
+  {
+    "glob": ".pi/SYSTEM.md",
+    "allowed": []
+  },
+  {
+    "glob": "prompts/identity/**",
+    "allowed": [
+      "name",
+      "description"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/**",
+    "allowed": [
+      "task_name",
+      "budget_bytes",
+      "dynamic",
+      "intent"
+    ]
   }
 ]
