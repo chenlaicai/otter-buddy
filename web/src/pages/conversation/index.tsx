@@ -103,10 +103,10 @@ export default function ConversationPage() {
   useEffect(() => {
     allMessagesRef.current = allMessages
   }, [allMessages])
-  /** invokeStates / otters 镜像 ref——SSE handler 闭包读最新值
+  /** invokeViews / otters 镜像 ref——SSE handler 闭包读最新值
    *  （handler 在 activeId effect 内创建，若直接读 state 会闭包性过期） */
-  const invokeStatesRef = useRef<InvokeStates>({})
-  useEffect(() => { invokeStatesRef.current = invokeStates }, [invokeStates])
+  const invokeViewsRef = useRef(invokeViews)
+  useEffect(() => { invokeViewsRef.current = invokeViews }, [invokeViews])
   const ottersRef = useRef<Record<string, LocalOtter[]>>({})
   useEffect(() => { ottersRef.current = allOtters }, [allOtters])
   useEffect(() => () => {
@@ -908,23 +908,20 @@ export default function ConversationPage() {
 
     connect()
 
-    /** running 存在期间的周期静默对账（60s）。
-     *  兑底「页面一直开着不动」的长尾：tab 休眠/后台节流导致 onprogress 停滞但看门狗
-     *  未触发（或事件丢失且无任何读点时机）时，右栏错误最多存活一个周期。
-     *  门条件：invokeStates 全局存在 running（键为 otterId，无会话维度、无清空点——
-     *  切走会话的陈旧 running 条目也会触发对当前会话的一次拉取；merge 幂等，无正确性
-     *  损害，仅为极低频的冗余请求）；activeIdRef 守卫防 effect 换会话后旧 interval 触发
-     * 陈旧会话的拉取。机制四问见 */
+    /** 周期静默对账（60s）：SSE 仍活着但漏收终态时，补校聊天区和右栏。
+     * 聊天区看当前对话的行动；右栏仍看跨对话最近行动，保留原来的读门。
+     * activeIdRef 防 effect 换会话后由旧 interval 发起拉取。 */
     const PERIODIC_AUDIT_INTERVAL_MS = 60_000
     const auditTimer = setInterval(() => {
       if (disposed) return
       if (activeIdRef.current !== activeId) return
-      // 空态也拉——初始拉取全败（含 600ms 重试）且用户不动时，
-      // 状态为空、右栏裸奔；「有 running 才拉」的门在此场景不可达（无事件可种 running）。
-      // 空态判定为全量拉（频率 60s 一次单请求，成本可忽略）；非空且无 running 才零开销。
-      const hasRunning = Object.values(invokeStatesRef.current).some(s => s.status === 'running')
-      const isEmpty = Object.keys(invokeStatesRef.current).length === 0
-      if (hasRunning || isEmpty) void syncInvokeStatesFromServer(activeId)
+      const views = invokeViewsRef.current
+      // 全局缓存为空时也拉，保留初始请求和重试全失败后的兜底。
+      const globalInvokes = Object.values(views.byOtter)
+      const needsAudit = globalInvokes.length === 0
+        || globalInvokes.some(invoke => invoke.status === 'running')
+        || Object.values(conversationInvokes(views, activeId)).some(invoke => invoke.status === 'running')
+      if (needsAudit) void syncInvokeStatesFromServer(activeId)
       /** （检视处置严重 1+3）：消息对账也进周期审计——本案形态（连接健在、
        *  事件在渲染链路真丢）下 needsSyncAfterReconnect 永不触发，重连补偿链兜不住；
        *  周期审计在后台 tab 被 timer 节流但回前台即恢复，最迟一个周期内补齐消息列表。

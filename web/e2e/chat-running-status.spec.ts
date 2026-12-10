@@ -13,7 +13,8 @@ const beta = running('invoke-beta', 'beta', '2026-12-10T12:00:01Z')
 
 declare global {
   interface Window {
-    invokeStreams: Record<string, (event: string, data: object) => void>
+    invokeStreams: Record<string, (event: string | null, data?: object) => void>
+    invokeSubscriptions: Record<string, number>
   }
 }
 
@@ -23,6 +24,7 @@ async function installFixture(page: Page, snapshots: Record<string, InvokeDTO[]>
   await page.addInitScript(() => {
     const streams: Window['invokeStreams'] = {}
     window.invokeStreams = streams
+    window.invokeSubscriptions = {}
     const nativeOpen = XMLHttpRequest.prototype.open
     XMLHttpRequest.prototype.open = function (method, url, ...rest: unknown[]) {
       if (!String(url).endsWith('/subscribe')) {
@@ -31,8 +33,10 @@ async function installFixture(page: Page, snapshots: Record<string, InvokeDTO[]>
       let body = ''
       Object.defineProperty(this, 'responseText', { get: () => body })
       this.send = () => {
-        streams[String(url).split('/').at(-2)!] = (event: string, data: object) => {
-          body += `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+        const id = String(url).split('/').at(-2)!
+        window.invokeSubscriptions[id] = (window.invokeSubscriptions[id] ?? 0) + 1
+        streams[id] = (event, data) => {
+          body += event ? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n` : ': keep-alive\n\n'
           this.onprogress?.(new ProgressEvent('progress'))
         }
       }
@@ -109,4 +113,39 @@ test('refresh restores the chat running status from the conversation snapshot wi
   await page.goto('/conversation/alpha')
   await expect(page.getByRole('heading', { name: 'Fixture alpha' })).toBeVisible()
   await expect(page.locator('main').getByRole('status').filter({ hasText: '正在处理' })).toHaveText('甲房海獭正在处理')
+})
+
+
+test('periodic audit clears a missed terminal event even when the shared otter is idle in the global view', async ({ page }) => {
+  const snapshots = { alpha: [alpha], beta: [beta] }
+  await page.clock.install()
+  await installFixture(page, snapshots)
+  await page.goto('/conversation/alpha')
+  const status = page.locator('main').getByRole('status').filter({ hasText: '正在处理' })
+  await expect(status).toHaveText('甲房海獭正在处理')
+  await select(page, 'Fixture beta')
+  await expect(status).toHaveText('乙房海獭正在处理')
+  const endedAt = '2026-12-10T12:00:02Z'
+  await emit(page, 'beta', 'invoke.end', { invokeId: beta.id, otterId, status: 'completed', endedAt })
+  await expect(status).toHaveCount(0)
+
+  const isAlphaInvokes = (url: string) => new URL(url).pathname === '/api/conversations/alpha/invokes'
+  await Promise.all([
+    page.waitForResponse(response => isAlphaInvokes(response.url())),
+    select(page, 'Fixture alpha'),
+  ])
+  await expect(status).toHaveText('甲房海獭正在处理')
+  await expect.poll(() => page.evaluate(() => window.invokeSubscriptions.alpha)).toBe(2)
+  // Alpha finishes on the server, but its invoke.end frame never arrives.
+  snapshots.alpha = [{ ...alpha, status: 'completed', endedAt }]
+  let requests = 0
+  page.on('request', request => { if (isAlphaInvokes(request.url())) requests++ })
+  for (let i = 0; i < 4; i++) {
+    // Keep the connection alive so reconnect cannot do the audit for us.
+    await page.evaluate(() => window.invokeStreams.alpha(null))
+    await page.clock.runFor(15_000)
+  }
+  await expect.poll(() => requests).toBe(1)
+  await expect(status).toHaveCount(0)
+  expect(await page.evaluate(() => window.invokeSubscriptions.alpha)).toBe(2)
 })
