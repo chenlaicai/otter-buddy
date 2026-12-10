@@ -81,7 +81,7 @@ issue #2167（P1，chen 2026-12-10 立案）。PR 2162（prompt-declutter）合�
    - 收尾信号断言对象从 `invoke.end && invokeEndEntryId` 改为 `entry.yield` 事件：断言有且仅 1 条 `entry.yield`，且其 `invokeEndEntryId` 非空。
    - 「无接棒」表达从「无 `entry.yield` 事件」改为「`entry.yield` 的 `yieldTargets` 恰为 `["user"]`（无其他獭）」+ 仍断言无 `entry.retry`。
    - `invoke.end` 终态仍存在：断言有且仅 1 条 `invoke.end` 且 `status === "completed"`（只是不再断言它带 `invokeEndEntryId`）。
-   - history 对齐断言：invoke_end entry 的 id 改用 `entry.yield` 事件的 `invokeEndEntryId`；`createdAt === endedAt` 对齐改为 `entryType === "invoke_end"` 存在性断言（invoke.end 事件现无 entry 级时间锚点，与旧协议不同）。
+   - history 对齐断言：invoke_end entry 的 id 改用 `entry.yield` 事件的 `invokeEndEntryId`；`createdAt === endedAt` 时序对齐被丢弃——真因是 `endedAt` 语义解耦：旧协议 `closeYieldTurn` 里 `endedAt: end.createdAt`（指向 invoke_end entry 的创建时刻），新协议 `emitInvokeEnd` 里 `endedAt: new Date().toISOString()`（emit 时刻），不再等于 entry 的 `createdAt`，时序对齐失去可对齐的 entry 时刻锚点，故降级为「id 对齐 + `entryType === "invoke_end"` 存在性」断言（此项弱化见 PR body 测试改动声明）。
 2. `tests/capability/memory-relations.capability.test.ts`（AT-13 夹具）：删除 frontmatter 里的 `status: draft` 行。
 
 ## 验证

@@ -65,7 +65,7 @@ describe("A3: 模型可见内容重建比对（录音网关确定性场景）", 
     });
     expect(sent.status).toBe(200);
     const events = await readSSEEvents(sent);
-    // 2160 后收尾信号从 invoke.end（带 invokeEndEntryId）迁到 entry.yield：
+    // yield 收敛后收尾信号从 invoke.end（带 invokeEndEntryId）迁到 entry.yield：
     // yield 统一走 createYieldEntry，invoke_end entry 仍落库，但 invoke.end 事件不再携带 invokeEndEntryId。
     const yieldEvents = events.filter(e => e.event === "entry.yield");
     expect(yieldEvents).toHaveLength(1);
