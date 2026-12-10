@@ -1,5 +1,5 @@
 ---
-id: F20261209mtcar
+id: F20261210mtcar
 title: matter 登记载体闸：三选一声明 + sweep 无载体点名——终结「无承载待办永久挂板」
 summary: register_matter 登记新增载体声明（carrier_kind/carrier_ref）：OPEN 初始态强制三选一（定时任务/issue/搭档看板），WAITING_PARTNER 自动 stamp partner_board；transition_matter 加可选 carrier patch 作为祖父无载体件唯一补救通道；matter_sweep 对 carrierless OPEN >24h 从「提醒」升级为「点名要求当场三选一处置」；板上「+」登记回执自带 partner_board 载体（搭档注意力承载，体验不降级）。
 doc_type: feature
@@ -7,7 +7,7 @@ change_type: feature
 tags: [matter-loop, carrier, sweep, guard, board]
 modules: [src/entities/matter/, src/usecases/matter/, src/frameworks/db/matter/, src/frameworks/db/schema.ts, src/interface-adapters/agent-runtime/tools/matter-tools.ts, src/interface-adapters/http/dto/matter-dto.ts, web/src/pages/conversation/MattersPanel.tsx, web/src/pages/conversation/hooks/useMatters.ts, web/src/api/client.ts, prompts/scheduled/未闭环扫描.md]
 capability_test: "n/a: 行为断言由 vitest 用例承载（验收断言节逐条对应 tests/usecases/matter/register-carrier.test.ts、carrier-patch.test.ts、matter-sweep.test.ts 与工具层测试），证据链节列可复验命令"
-created_at: 2026-12-09
+created_at: 2026-12-10
 created_in_conversation: 3e928c99-db1c-4683-94d0-8fe831bf6303
 intent:
   problem: "两件 OPEN matter（M-90f68314「观察一周 Steer 是否还被 sleep 卡」无定时任务承载、M-34111794「后续项包」五连后续无人无机制承载）被搭档当场点破「永久挂板残留污点」。根因：登记只记「有事」不记「靠什么触发」，matter_sweep 只提醒停滞不识别「登记时就无载体」。生产库核实（2026-12-09）：10 件 OPEN 全部 waiting_on=NULL（最老 2026-10-10 两件、2026-11-03 观察窗类一件），病灶只在 OPEN 态；WAITING_PARTNER 44 / WAITING_OTTER 5 均有固有载体不受影响。现场两例已由立案方当日处置完毕（SUPERSEDED by 定时任务 a15eb464 / ABANDONED 含显式理由），issue 完成条件②已达成。"
