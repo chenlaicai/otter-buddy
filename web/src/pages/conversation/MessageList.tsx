@@ -1049,8 +1049,8 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
           <OtterAvatar otterId={m.si} name={name} type={resolvedType} color={m.scolor != null ? m.scolor : otterInfo?.color} />
         </div>
       )}
-      <div className={`flex flex-col ${isUser ? 'items-end' : ''}`} style={{ maxWidth: '72%' }}>
-        <div className="flex items-center gap-1.5 mb-1 px-1">
+      <div className={`flex min-w-0 flex-col ${isUser ? 'items-end' : ''}`} style={{ maxWidth: '72%' }}>
+        <div className="flex items-center gap-1.5 mb-1 px-1 max-sm:flex-wrap">
           <span className={`text-xs font-semibold ${nameColor}`}>{name}</span>
           {m.src === 'feishu' && (
             <span className="text-[9px] px-1 py-0.5 rounded bg-blue-50 text-blue-600 font-medium">
@@ -1072,7 +1072,7 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
           )}
         </div>
         <div
-          className={`msg-content rounded-3xl px-4 py-2.5 text-sm leading-relaxed text-stone-700 ${
+          className={`msg-content max-w-full rounded-3xl px-4 py-2.5 text-sm leading-relaxed text-stone-700 ${
             isUser ? 'bubble-user' : 'bubble-otter'
           } ${!isUser && inFlight ? 'bubble-live' : ''} ${highlighted ? 'highlight-message' : ''}`}
           style={sideBar}

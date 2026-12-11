@@ -22,7 +22,7 @@ import { test, expect } from '@playwright/test'
  *  模块请求 pathname 不以 /api/ 开头，天然不命中。
  *  DTO 形状对齐 api-contract：ConversationListItemDTO / EntryDTO / ParticipantDTO /
  *  KeyInfoDTO / UnreadStateDTO / InvokeListResponseDTO / SettingsDTO */
-async function mockApi(page: import('@playwright/test').Page, opts?: { cardBody?: string }) {
+async function mockApi(page: import('@playwright/test').Page, opts?: { cardBody?: string; assistantEnabled?: boolean; secondConversation?: boolean }) {
   await page.route(url => {
     try { return new URL(url).pathname.startsWith('/api/') } catch { return false }
   }, async route => {
@@ -45,9 +45,10 @@ async function mockApi(page: import('@playwright/test').Page, opts?: { cardBody?
         lastMessageTs: null,
         activityStatus: 'idle',
       }
-      json = url.match(/\/api\/conversations\/[^/?]+$/)
-        ? conv // getConversation 单体
-        : { items: [conv], total: 1 }
+      const second = { ...conv, id: 'conv-mobile-second', title: '手机第二个对话' }
+      const items = opts?.secondConversation ? [conv, second] : [conv]
+      const id = url.match(/\/api\/conversations\/([^/?]+)$/)?.[1]
+      json = id ? items.find(item => item.id === id) ?? conv : { items, total: items.length }
     } else if (url.includes('/entries')) {
       // listEntries → EntriesResponseDTO（EntryDTO[]——api-contract/api/entry.ts）
       const entries = Array.from({ length: 30 }, (_, i) => ({
@@ -81,7 +82,7 @@ async function mockApi(page: import('@playwright/test').Page, opts?: { cardBody?
     } else if (url.includes('/invokes')) {
       json = { invokes: [], hasMore: false }
     } else if (url.includes('/settings')) {
-      json = { models: [], defaultModelAlias: '', userName: 'chen', port: 3000, dbPath: '', embeddingModelPath: '', embeddingDim: 0, assistantWebEnabled: false }
+      json = { models: [], defaultModelAlias: '', userName: 'chen', port: 3000, dbPath: '', embeddingModelPath: '', embeddingDim: 0, assistantWebEnabled: opts?.assistantEnabled ?? false }
     } else if (url.includes('/otters/') && url.includes('/sessions')) {
       // getSessionHistory → OtterSessionDTO[]（裸数组，index.tsx 直接 dtos.map）
       json = []
@@ -689,5 +690,91 @@ test.describe('F20261111csvfx 卡片按钮无效 payload 反馈（真实浏览�
     await expect(page.getByText('以下内容由水獭卡片生成')).toBeHidden()
     expect(posts.some(p => p.includes('html-card-reply')), '确认后回执 body 应含 html-card-reply 围栏').toBe(true)
     await page.screenshot({ path: 'test-results/csvf-3-legal-payload-preview.png' })
+  })
+})
+
+test.describe('手机浏览器核心对话', () => {
+  for (const width of [320, 390]) {
+    test(`触屏 ${width}px：登录、切对话、读消息、发送`, async ({ browser, baseURL }, testInfo) => {
+      const page = await browser.newPage({ baseURL, viewport: { width, height: 844 }, isMobile: true, hasTouch: true })
+      try {
+        await mockApi(page, { assistantEnabled: true, secondConversation: true })
+        await page.route('**/api/auth/session', route => route.fulfill({ status: 401, json: { error: '未登录' } }))
+        await page.route('**/api/auth/login', route => route.fulfill({ json: { ok: true, identity: { userId: 'user', role: 'owner' } } }))
+        await page.route('**/api/conversations/conv-inbs-probe/messages', route => route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' }))
+        await page.goto('/conversation')
+        const password = page.getByTestId('owner-password')
+        await expect(password).toBeInViewport({ ratio: 1 })
+        await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+        await password.fill('mock-password')
+        await page.getByTestId('login-submit').tap()
+
+        const nav = page.getByRole('navigation', { name: '主导航' })
+        await expect(nav.getByRole('link', { name: '设置' })).toBeInViewport({ ratio: 1 })
+        await page.getByRole('complementary').getByText('inbs 视觉自查', { exact: true }).tap()
+        await expect(page).toHaveURL(/\/conversation\/conv-inbs-probe$/)
+        const drawer = page.getByRole('button', { name: '展开对话列表面板' })
+        await drawer.tap()
+        const left = page.locator('#left-panel-drawer')
+        await left.getByText('手机第二个对话', { exact: true }).tap()
+        await expect(page).toHaveURL(/\/conversation\/conv-mobile-second$/)
+        await expect(left).toBeHidden()
+        await drawer.tap()
+        await left.getByText('inbs 视觉自查', { exact: true }).tap()
+        await expect(page).toHaveURL(/\/conversation\/conv-inbs-probe$/)
+        await expect(left).toBeHidden()
+        const lastMessage = page.locator('[data-message-id="msg-30"]')
+        await expect(lastMessage).toBeInViewport()
+        const bubble = lastMessage.locator('.msg-content')
+        await expect.poll(() => bubble.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0)
+        const participants = page.getByRole('button', { name: '展开参与者面板' })
+        await participants.tap()
+        await expect(page.locator('#right-panel-drawer aside')).toBeInViewport({ ratio: 1 })
+        await page.getByRole('button', { name: '收起参与者面板' }).tap()
+
+        const input = page.locator('textarea')
+        await input.tap()
+        await page.keyboard.insertText('手机发送测试')
+        await expect(input).toHaveValue('手机发送测试')
+        // 模拟键盘缩小 VisualViewport 而不改变 LayoutViewport；不把它当作真机键盘测试。
+        await page.evaluate(() => {
+          const viewport = window.visualViewport!
+          Object.defineProperty(viewport, 'height', { configurable: true, value: 460 })
+          viewport.dispatchEvent(new Event('resize'))
+        })
+        const send = page.getByRole('button', { name: '发送消息' })
+        await expect.poll(async () => {
+          const box = await send.boundingBox()
+          return box ? box.y + box.height : Infinity
+        }).toBeLessThanOrEqual(460)
+        console.log(`手机 ${width}px：发送按钮 ${JSON.stringify(await send.boundingBox())}，模拟可视高度 460px`)
+        await page.screenshot({ path: testInfo.outputPath('mobile-keyboard.png') })
+        const posted = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/conv-inbs-probe/messages'))
+        await send.tap()
+        expect((await posted).postDataJSON()).toMatchObject({ body: '手机发送测试', mode: 'steer' })
+        await expect(input).toHaveValue('')
+        // 关闭键盘后，恢复原来的应用高度。
+        await page.evaluate(() => {
+          const viewport = window.visualViewport!
+          Reflect.deleteProperty(viewport, 'height')
+          viewport.dispatchEvent(new Event('resize'))
+        })
+        await expect.poll(async () => (await send.boundingBox())?.y ?? 0).toBeGreaterThan(600)
+        await page.screenshot({ path: testInfo.outputPath('mobile-chat.png') })
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  test('1280px：桌面保持三栏', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1280, height: 844 })
+    await openConversation(page)
+    const left = await page.locator('#left-panel-drawer aside').boundingBox()
+    const main = await page.getByRole('main').boundingBox()
+    const right = await page.locator('#right-panel-drawer aside').boundingBox()
+    expect(left && main && right && left.x + left.width < main.x && main.x + main.width < right.x).toBe(true)
+    console.log(`桌面 1280px：三栏 ${JSON.stringify({ left, main, right })}`)
+    await page.screenshot({ path: testInfo.outputPath('desktop-chat.png') })
   })
 })

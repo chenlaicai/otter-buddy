@@ -41,7 +41,7 @@ export function TopBar() {
 
   return (
     <header className="relative z-20 mx-3 mt-3 flex h-12 flex-shrink-0 items-center justify-center">
-      <div className="absolute left-2 top-1/2 flex -translate-y-1/2 items-center gap-2" data-testid="system-brand">
+      <div className="absolute left-2 top-1/2 hidden -translate-y-1/2 items-center gap-2 lg:flex" data-testid="system-brand">
         <img
           src="/otter-icon.png"
           alt="Otter Buddy"
@@ -54,7 +54,7 @@ export function TopBar() {
         aria-label="主导航"
         data-testid="primary-nav"
         data-glass-host=""
-        className="glass-nav max-w-[calc(100vw-11rem)] rounded-full"
+        className="glass-nav w-full rounded-full sm:w-auto lg:max-w-[calc(100vw-11rem)]"
       >
         <GlassLens value={activeRoute} disabled={reducedTransparency} />
         <div className="glass-nav-content flex items-center gap-0.5 overflow-x-auto p-1">
@@ -66,17 +66,18 @@ export function TopBar() {
                 key={route.path}
                 to={route.nav ?? route.path}
                 data-glass-option=""
-                className={`glass-nav-item flex shrink-0 items-center rounded-full px-4 py-1.5 text-xs font-medium ${
+                className={`glass-nav-item flex min-w-0 flex-1 items-center justify-center rounded-full min-h-9 lg:min-h-0 lg:flex-none lg:px-4 lg:py-1.5 max-lg:sm:px-3 text-xs font-medium ${
                   active ? 'nav-pill-active text-stone-800 font-semibold' : 'text-stone-700 hover:text-stone-900'
                 }`}
+                aria-label={route.label ?? undefined}
                 data-active={active}
                 data-route={route.path}
                 aria-current={active ? 'page' : undefined}
               >
                 {active && <span aria-hidden="true" data-glass-highlight="" className="glass-nav-highlight" />}
                 <span className="glass-nav-item-content flex items-center gap-1.5">
-                  <Icon className="w-3.5 h-3.5" />
-                  {route.label}
+                  <Icon className="h-5 w-5 sm:h-3.5 sm:w-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">{route.label}</span>
                 </span>
               </Link>
             )

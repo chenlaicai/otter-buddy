@@ -47,7 +47,8 @@ export function saveOtterPosition(pos: OtterPosition) {
 export function defaultOtterPosition(): OtterPosition {
   return {
     x: window.innerWidth - OTTER_SIZE - 24,
-    y: window.innerHeight - OTTER_SIZE - 24,
+    // 窄屏右下是主对话发送区，浮动獭默认放在消息区边缘。
+    y: window.innerWidth < 768 ? Math.round(window.innerHeight * 0.3) : window.innerHeight - OTTER_SIZE - 24,
   }
 }
 

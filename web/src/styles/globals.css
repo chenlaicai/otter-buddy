@@ -184,8 +184,19 @@ body {
   -moz-osx-font-smoothing: grayscale;
   letter-spacing: -0.006em;
   overflow: hidden;
-  min-width: 1024px;
   isolation: isolate;
+}
+
+.app-viewport {
+  height: 100vh;
+  height: 100dvh;
+}
+
+@media (width < 1024px) and (pointer: coarse) {
+  .app-viewport {
+    height: var(--app-visual-height, 100vh);
+    height: var(--app-visual-height, 100dvh);
+  }
 }
 
 /* 图片画布独立于 .bg-spring，减少透明效果时只退化玻璃，不删用户图片。
@@ -332,6 +343,11 @@ body {
   box-shadow: var(--panel-shadow), var(--edge-hi);
 }
 
+/* 窄屏输入区覆盖滚动消息，使用近实色底避免草稿和消息文字叠在一起。 */
+@media (width < 640px) {
+  .glass-input { background: var(--overlay-bg); }
+}
+
 .glass-input:focus-within {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
@@ -347,7 +363,7 @@ body {
   box-shadow: var(--overlay-shadow), var(--edge-hi);
 }
 
-/* 窄屏常驻抽屉开关钮（<lg fixed 常驻面）——实色无采样。
+/* 窄屏常驻抽屉开关钮——实色无采样。
    v2.3 曾用 .glass-overlay（blur(40px) 持续采样流式中栏，违反 常驻层无采样）；
    观感用 --overlay-bg 同款渐变（96%/93% 实色感），仅去 blur */
 .drawer-fab {
@@ -412,6 +428,7 @@ body.modal-open .scrim { backdrop-filter: none; -webkit-backdrop-filter: none; }
 @keyframes spinFast { to{transform:rotate(360deg)} }
 
 /* Markdown */
+.msg-content { overflow-wrap: anywhere; }
 .msg-content p { margin: 6px 0; }
 .msg-content p:first-child { margin-top: 0; }
 .msg-content p:last-child { margin-bottom: 0; }

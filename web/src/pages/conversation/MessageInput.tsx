@@ -225,7 +225,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
         )}
 
         <div className="flex flex-col" style={{ height: inputHeight }}>
-        <div className="flex-1 min-h-0 flex items-end gap-2 glass-input rounded-3xl px-4 py-2.5 transition">
+        <div className="flex-1 min-h-0 flex items-end gap-2 glass-input rounded-3xl px-2 py-2.5 transition sm:px-4">
           {/* 多模态：附件选择入口。图片数已达上限仍允许选（可选中文档），后端注入前还会硬校验 */}
           <button
             onClick={() => fileInputRef.current?.click()}
@@ -261,7 +261,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
             }}
             disabled={disabled}
             placeholder={placeholder}
-            className="flex-1 bg-transparent text-sm text-stone-700 placeholder-stone-400 resize-none outline-none h-full leading-relaxed disabled:opacity-50 overflow-y-auto"
+            className="min-w-0 flex-1 bg-transparent text-base sm:text-sm text-stone-700 placeholder-stone-400 resize-none outline-none h-full leading-relaxed disabled:opacity-50 overflow-y-auto"
           />
           <MagicWordHelp />
           {/* 双发送模式——主=steer（打断插话，默认）/ 副=followUp（排队等这轮
@@ -280,12 +280,13 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
             disabled={!canSend}
             className="w-9 h-9 rounded-2xl text-white flex items-center justify-center shadow-glow transition flex-shrink-0 disabled:opacity-50"
             style={{ background: OTTER_GRADIENT }}
+            aria-label="发送消息"
             title="发送（steer 插话）：目标獭正在行动时立即打断当前生成，注入你的消息"
           >
             <ArrowUp className="w-4 h-4" />
           </button>
         </div>
-        <p className="text-[10px] text-stone-400 text-center mt-1.5">
+        <p className="hidden text-[10px] text-stone-400 text-center mt-1.5 sm:block">
           Enter 发送（steer 插话） · 排队按钮 = followUp · Shift+Enter 换行 · @ 提及小獭{stagedImageCount > 0 ? ` · 已选图片 ${stagedImageCount}/${MAX_IMAGES_PER_SEND}` : ''}
         </p>
         </div>
