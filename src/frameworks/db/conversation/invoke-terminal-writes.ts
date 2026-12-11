@@ -15,10 +15,6 @@ const HAS_UNTERMINATED_SPEAK = `EXISTS (
     )
 )`;
 
-export function hasUnterminatedSpeak(db: Database.Database, invokeId: string): boolean {
-  return !!db.prepare(`SELECT 1 FROM invokes i WHERE i.id = ? AND ${HAS_UNTERMINATED_SPEAK}`).get(invokeId);
-}
-
 /** 仅有历史终态和之后真实未结束的发言时，才算可中断的 completed 续轮。 */
 export function hasOpenCompletedContinuation(db: Database.Database, invokeId: string): boolean {
   return !!db.prepare(`SELECT 1 FROM invokes i WHERE i.id = ? AND i.status = 'completed'

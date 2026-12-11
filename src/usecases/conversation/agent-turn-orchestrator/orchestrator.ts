@@ -110,8 +110,10 @@ export class AgentTurnOrchestrator {
       if (result.tokenUsageDelta === undefined) tokenUsageComplete = false;
       tokenUsageDelta = addTokenUsage(tokenUsageDelta, result.tokenUsageDelta);
       cumulativeToolCallCount += toolCallCount;
-      // invoke 成功检测——yield 工具置 invoke completed（离开 running 即成功）
-      const completedResult = await this.tryCompleteInvoke(
+      // invoke 成功检测——yield 工具置 invoke completed（离开 running 即成功）。
+      // 带错尝试不得抢成功：续轮复用同一 invoke 时，首轮 yield 已置 completed，
+      // 本轮报错须走 classifyExit 终态化，不能被旧终态吞掉。
+      const completedResult = err ? undefined : await this.tryCompleteInvoke(
         currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
       );
       if (completedResult) return completedResult;
@@ -189,7 +191,11 @@ export class AgentTurnOrchestrator {
   /**
    * invoke 成功检测（取代 tryCompleteSpeaking 的 messages speaking 判据）。
    *
-   * 判据：yield 终结（有目标交棒或仅收尾）持久化 invoke.status=completed。
+   * 判据：本 run 至少一次 yield——yield 提交即持久化 invoke.status=completed
+   *（invoke 每 run 新建、起始 running，completed ⟺ 本 run 已交棒）。
+   * yield 去终结化后回合由模型停手收尾：末次交棒后的尾随发言不再要求
+   * 再补交棒（旧 hasUnterminatedSpeak 判据会把正确收尾误判成 no_yield 重试）；
+   * 整 run 零 yield 才落 no_yield 提醒/重试。
    * user abort 时不抢先完成（让 abort 路径收尾）。
    */
    
@@ -201,8 +207,7 @@ export class AgentTurnOrchestrator {
     tokenUsageDelta: TurnResult["tokenUsageDelta"],
   ): Promise<TurnResult | undefined> {
     const invoke = await ctx.callbacks.getInvokeById(input.invokeId);
-    // 已结束的旧交棒不代表随后接纳的新发言已经终结。
-    if (invoke?.status !== "completed" || invoke.hasUnterminatedSpeak) return undefined;
+    if (invoke?.status !== "completed") return undefined;
     if (driver.isUserAborted(input.invokeId)) return undefined;
 
     try {
@@ -278,11 +283,6 @@ export class AgentTurnOrchestrator {
         // api_error 终态限流识别——配额黑盒修复点。
         // 识别失败/写入失败不阻断 failTerminal（主路径），告警尽力而为。
         return this.handleApiError(reason, ctx);
-      case 'delegation_rejected':
-        // 背压拒绝——处置与 api_error 同路
-        // （failTerminal + invoke_end 人话文案；文案不含限流/超窗关键词，模式识别
-        // 自然不命中，无需额外分支），分类差异仅体现在 metrics outcome 标签。
-        return this.handleApiError(reason, ctx);
       case 'queued':
         return this.handleQueued(ctx);
       case 'no_yield':
@@ -324,7 +324,7 @@ export class AgentTurnOrchestrator {
    * 预算已耗尽——otter 层再叠加重试只会续期静默窗（教训：重试无限续期 = 看门狗失明）。
    */
   private async handleApiError(
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
     ctx: RouteContext,
   ): Promise<TurnResult> {
     let match: ReturnType<typeof matchRateLimitError> = null;
@@ -416,7 +416,7 @@ export class AgentTurnOrchestrator {
   private async detectFirstDumb(
     ctx: RouteContext,
     match: NonNullable<ReturnType<typeof matchRateLimitError>>,
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
   ): Promise<FirstDumbInfo | undefined> {
     const count = await ctx.callbacks.getInvokeCount(ctx.input.conversationId, ctx.input.otterId);
     if (count !== 1) return undefined;
@@ -443,7 +443,7 @@ export class AgentTurnOrchestrator {
   private async recordRateLimitHealingEvent(
     ctx: RouteContext,
     match: NonNullable<ReturnType<typeof matchRateLimitError>>,
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
   ): Promise<void> {
     const modelAlias = this.resolveModelAlias(ctx);
     try {
@@ -497,7 +497,7 @@ export class AgentTurnOrchestrator {
   private async recordContextOverflowHealingEvent(
     ctx: RouteContext,
     match: NonNullable<ReturnType<typeof matchContextOverflowError>>,
-    reason: ExitReason & { kind: 'api_error' | 'delegation_rejected' },
+    reason: ExitReason & { kind: 'api_error' },
   ): Promise<void> {
     const modelAlias = this.resolveModelAlias(ctx);
     try {

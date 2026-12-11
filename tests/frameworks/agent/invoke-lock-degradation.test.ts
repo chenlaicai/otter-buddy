@@ -121,7 +121,7 @@ describe("F20261027cnsv D2/D3 reliable delegated followUp", () => {
     expect(h.healing.some((e) => e.description === "锁被占用但池内 session 不可注入，消息未送达。")).toBe(true);
   });
 
-  it("真实 invoke 的 prompt/drain 未 settle 时拒绝第二委托，settle 后清理", async () => {
+  it("真实 invoke 的 prompt/drain 未 settle 时第二委托照样入队（队列多点），settle 后清理", async () => {
     let releasePrompt!: () => void;
     const promptDrain = new Promise<void>((resolve) => { releasePrompt = resolve; });
     h.internals._invokeInternal = async () => {
@@ -132,14 +132,15 @@ describe("F20261027cnsv D2/D3 reliable delegated followUp", () => {
     const holder = h.factory.invoke("otter-1", "holder", { conversationId: "conv-1", currentInvokeId: "holder-invoke" });
     await vi.waitFor(() => expect(h.internals.lockManager.locks.get("session:otter-1")?.held).toBe(true));
     await expect(h.factory.followUp("otter-1", "one", { delegated: true })).resolves.toBe(true);
-    await expect(h.factory.followUp("otter-1", "two", { delegated: true })).rejects.toThrow("目标海獭已有排队任务在消化");
-    expect(h.healing.filter((event) => event.description === "目标海獭已有排队任务在消化，拒绝第二个链委托。")).toHaveLength(1);
+    // 队列多点：单飞行闸已退役，同獭可挂多条排队委托（FIFO 消化），不再拒绝第二条。
+    await expect(h.factory.followUp("otter-1", "two", { delegated: true })).resolves.toBe(true);
+    expect(h.healing.filter((event) => event.description === "目标海獭已有排队任务在消化，拒绝第二个链委托。")).toHaveLength(0);
 
     // 不能靠 queue_update/agent_end 提前清；只有原 invoke 的完整 prompt settle 才清。
     releasePrompt();
     await holder;
-    await expect(h.factory.followUp("otter-1", "two", { delegated: true })).resolves.toBe(true);
-    expect(h.healing.filter((event) => event.description === "链式派工已注入持有者队列；持有者异常早退时消息随 session 生命周期处理。")).toHaveLength(2);
+    await expect(h.factory.followUp("otter-1", "three", { delegated: true })).resolves.toBe(true);
+    expect(h.healing.filter((event) => event.description === "链式派工已注入持有者队列；持有者异常早退时消息随 session 生命周期处理。")).toHaveLength(3);
   });
 
   it("生产 probe：holder completed + SDK drain 活跃，超龄锁也不接管", async () => {

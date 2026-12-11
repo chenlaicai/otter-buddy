@@ -72,7 +72,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
       to: ['user'], reason: '方案 A 还是 B，请拍板', expects_partner_decision: true,
     });
 
-    expect(result.terminate).toBe(true);
+    expect(result.terminate).toBeUndefined();
     expect(result.content[0].text).toContain('已登记 M-');
 
     const matters = await repo.findByConversation('conv-1', { openOnly: true });
@@ -95,7 +95,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     const { ctx, yieldEntryId } = makeCtx(repo);
     const result = await runYield(ctx, { to: ['user'], expects_partner_decision: true });
 
-    expect(result.terminate).toBe(true);
+    expect(result.terminate).toBeUndefined();
     expect(result.content[0].text).toContain('已登记 M-');
     expect(result.content[0].text).not.toContain('登记失败');
 
@@ -113,7 +113,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     const { ctx } = makeCtx(repo);
     const result = await runYield(ctx, { to: ['user'], reason: '请提供缺失日期' });
 
-    expect(result.terminate).toBe(true);
+    expect(result.terminate).toBeUndefined();
     expect(result.content[0].text).not.toContain('已登记 M-');
     expect(await repo.findByConversation('conv-1')).toHaveLength(0);
   });
@@ -134,7 +134,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
       to: ['user'], reason: '拍板项', expects_partner_decision: true,
     });
 
-    expect(result.terminate).toBe(true);
+    expect(result.terminate).toBeUndefined();
     // 不抛错、无登记注记（静默跳过）
     expect(result.content[0].text).not.toContain('已登记 M-');
   });

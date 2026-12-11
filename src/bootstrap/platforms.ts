@@ -223,6 +223,8 @@ export function createDispatchChainEngine(repos: Repositories, uc: UseCases, app
       });
       return options.agentGateway!.followUp(otterId, text);
     } : undefined,
+    // 标急打断：mode=interrupt 的链式派工走 steer
+    steerSession: options?.agentGateway ? (otterId, text) => options.agentGateway!.steerSession(otterId, text) : undefined,
     // 单飞行拒绝的人话系统通知（send-entry 用例闭包）
     systemEntryRepo: uc.sendEntry,
     // 搭档身份静态判定。未配置时 PartnerResolver 降级（动态推断）

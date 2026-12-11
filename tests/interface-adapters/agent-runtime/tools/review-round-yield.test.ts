@@ -63,7 +63,7 @@ describe("F20261110ryrev：yield 自动采集检视轮次", () => {
       to: input.to.map(id => id === "big" ? "大獭" : "检视獭"),
       ...(input.assignmentRole ? { assignmentRole: input.assignmentRole } : {}),
     }));
-    if (!result.terminate) throw new Error(JSON.stringify(result));
+    if (result.isError) throw new Error(JSON.stringify(result));
     return result;
   }
 
@@ -134,7 +134,7 @@ describe("F20261110ryrev：yield 自动采集检视轮次", () => {
     await runYield({ otterId: "big", invokeId: unboundBig.id, to: ["reviewer"], traceId: "trace-unbound", assignmentRole: "reviewer" });
     const unbound = await invoke("reviewer", "reviewer", "trace-unbound");
     const result = await runYield({ otterId: "reviewer", invokeId: unbound.id, to: ["big"], traceId: "trace-unbound" });
-    expect(result.terminate).toBe(true);
+    expect(result.terminate).toBeUndefined();
     expect((await ledgerRepo.getWorkById(workId))!.reviewRounds).toHaveLength(1);
   });
 });

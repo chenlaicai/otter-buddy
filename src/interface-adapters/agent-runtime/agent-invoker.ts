@@ -753,8 +753,7 @@ export class AgentInvoker implements AgentTurnPort {
       getInvokeById: async (invokeId: string) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
         if (!invoke) return null;
-        const hasUnterminatedSpeak = invoke.status === 'completed' && await sendEntry.hasUnterminatedSpeak(invokeId);
-        return { status: invoke.status, toolCallCount: invoke.toolCallCount, talkingStonePassedTo: invoke.talkingStonePassedTo, hasUnterminatedSpeak };
+        return { status: invoke.status, toolCallCount: invoke.toolCallCount, talkingStonePassedTo: invoke.talkingStonePassedTo };
       },
 
       updateInvokeStatus: async (invokeId: string, status: 'completed' | 'failed' | 'aborted') => {

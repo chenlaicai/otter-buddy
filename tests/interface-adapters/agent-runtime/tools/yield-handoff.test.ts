@@ -84,7 +84,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     // 只保留 to：outcome 已移除，空目标没有收件人
     expect((await round.end({ to: ['user'], outcome: 'close' })).content[0].text).toContain('outcome 参数已移除');
     expect((await round.end({ to: [] })).content[0].text).toContain('獭间交棒须给实际收件人');
-    expect(await round.end(handoff)).toMatchObject({ terminate: true });
+    expect((await round.end(handoff)).terminate).toBeUndefined();
     const entries = await sendEntry.getEntries('conv');
     const end = entries.find(e => e.entryType === 'invoke_end');
     expect(end).toMatchObject({ invokeId: round.invokeId, yieldTargets: null });
@@ -103,12 +103,12 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
   it('交回搭档不要求 reason；要人动手靠待办而非参数语义', async () => {
     const round = await turn();
     await round.speak('请确认要导出哪一个日期。');
-    expect((await round.end(handoff)).terminate).toBe(true);
+    expect((await round.end(handoff)).terminate).toBeUndefined();
     // 未登记待办 → 列表回到 idle，这是「等待中只由待办驱动」的显式代价
     expect(await status()).toBe('idle');
     const second = await turn();
     await second.speak('请确认要导出哪一个日期。');
-    expect((await second.end({ to: ['user'], expects_partner_decision: true, reason: '请给出日期' })).terminate).toBe(true);
+    expect((await second.end({ to: ['user'], expects_partner_decision: true, reason: '请给出日期' })).terminate).toBeUndefined();
     expect(await status()).toBe('awaiting_user');
     await reply('回复：今天。');
     expect(await status()).toBe('awaiting_user'); // 普通回复不解除 L2，需事项迁移
@@ -117,7 +117,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
   it('L2 与无关回复/答疑独立，旧卡不必重发，由事项迁移解除', async () => {
     const first = await turn();
     await first.speak('PR #9001 可以合入。\n' + approvalCardWithResidual);
-    expect((await first.end({ to: ['user'], expects_partner_decision: true, reason: '决定是否授权合入' })).terminate).toBe(true);
+    expect((await first.end({ to: ['user'], expects_partner_decision: true, reason: '决定是否授权合入' })).terminate).toBeUndefined();
     const [matter] = await repos.matter.findByConversation('conv');
     expect(matter).toMatchObject({ state: 'WAITING_PARTNER' });
     expect(await status()).toBe('awaiting_user');
@@ -127,7 +127,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     const answer = await turn();
     expect(await status()).toBe('processing');
     await answer.speak('PR #9001 改的是导出格式；其它列不变。');
-    expect((await answer.end(handoff)).terminate).toBe(true);
+    expect((await answer.end(handoff)).terminate).toBeUndefined();
     expect(await status()).toBe('awaiting_user');
     expect(await repos.matter.findByConversation('conv')).toHaveLength(1);
 
@@ -149,7 +149,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect((await round.end(handoff)).content[0].text).toContain('必须打 L2 标');
     expect(events).toEqual([]);
     expect(await status()).toBe('processing');
-    expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '请按卡授权合入。' })).terminate).toBe(true);
+    expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '请按卡授权合入。' })).terminate).toBeUndefined();
     expect(await status()).toBe('awaiting_user');
   });
 
@@ -159,7 +159,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect((await round.end(handoff)).content[0].text).toContain('产物台账无对应 pr 登记');
     expect(await status()).toBe('processing');
     round.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9001' }] as never;
-    expect((await round.end(handoff)).terminate).toBe(true);
+    expect((await round.end(handoff)).terminate).toBeUndefined();
   });
 
   it('接纳复用同一 invoke 时，新的发言可收尾，已提交的真实链路仍只派一次', async () => {
@@ -173,7 +173,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
       round.ctx.onYieldCommitted = entryId => onYieldCommitted(entryId, round.invokeId);
       await round.speak('当前步骤已处理。');
       const oldSpeak = round.ctx.lastSpeakMessageId;
-      expect((await round.end({ to: ['小獭'], assignmentRole: 'reviewer' })).terminate).toBe(true);
+      expect((await round.end({ to: ['小獭'], assignmentRole: 'reviewer' })).terminate).toBeUndefined();
       round.ctx.lastSpeakMessageId = oldSpeak;
       expect((await round.end(handoff)).isError).toBe(true);
       await round.speak('续轮答疑已结束。');
@@ -201,7 +201,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
   it.each(['failed', 'aborted'] as const)('已提交交回后迟到的 %s 不新写也不改终态', async (status) => {
     const round = await turn();
     await round.speak('答复已经交付。');
-    expect((await round.end(handoff)).terminate).toBe(true);
+    expect((await round.end(handoff)).terminate).toBeUndefined();
     const before = await sendEntry.getEntries('conv', { entryType: 'invoke_end' });
     expect(await sendEntry.createInvokeEndEntry({ conversationId: 'conv', invokeId: round.invokeId, otterId: 'big', status }, ['small'])).toBeNull();
     const after = await sendEntry.getEntries('conv', { entryType: 'invoke_end' });
@@ -241,7 +241,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     const external = await turn('big', { externalProfile: 'restricted' }, true);
     external.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9002' }] as never;
     await external.speak('PR #9002 检视完成，可以合入了。\n' + approvalCardWithResidual);
-    expect((await external.end(handoff)).terminate).toBe(true);
+    expect((await external.end(handoff)).terminate).toBeUndefined();
     // 受限档不暴露 expects_partner_decision，因此也不会登记待办——列表状态由未读层负责
     expect(await repos.matter.findByConversation('conv')).toHaveLength(0);
   });
@@ -255,16 +255,16 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(small.yieldParameters.properties?.to).toMatchObject({ minItems: 1 });
     expect(small.description).not.toContain('outcome');
     await big.speak('普通问题已答。');
-    expect((await big.end(handoff)).terminate).toBe(true);
+    expect((await big.end(handoff)).terminate).toBeUndefined();
     const reviewer = await turn('big', { assignmentRole: 'reviewer' });
     // 小獭专用 outcome 白名单消失后，交回搭档就是普通交回
     await small.speak('子任务结果。');
-    expect((await small.end(handoff)).terminate).toBe(true);
+    expect((await small.end(handoff)).terminate).toBeUndefined();
     await reviewer.speak('检视或子任务结果。');
-    expect((await reviewer.end(handoff)).terminate).toBe(true);
+    expect((await reviewer.end(handoff)).terminate).toBeUndefined();
     const selfRoute = await turn('small');
     await selfRoute.speak('需要继续派给自己。');
-    expect((await selfRoute.end({ to: ['小獭'] })).terminate).toBe(true); // 自续仍是真路由
+    expect((await selfRoute.end({ to: ['小獭'] })).terminate).toBeUndefined(); // 自续仍是真路由
 
     const external = await turn('big', { externalProfile: 'restricted' }, true);
     const night = await turn('night-reviewer');
@@ -274,7 +274,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
       await round.speak('受限档输出。');
       expect((await round.end({ to: ['user'], expects_partner_decision: true })).content[0].text).toContain('不在本对话边界内');
       expect((await round.end({ to: ['user'], assignmentRole: 'reviewer' })).content[0].text).toContain('不在本对话边界内');
-      expect((await round.end({ to: ['user'] })).terminate).toBe(true);
+      expect((await round.end({ to: ['user'] })).terminate).toBeUndefined();
     }
     expect(await status()).toBe('idle');
   });

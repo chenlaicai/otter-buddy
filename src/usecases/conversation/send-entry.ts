@@ -78,6 +78,8 @@ export interface CreateYieldEntryInput {
   speakEntryId: string;
   yieldTargets: string[];
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
+  yieldMode?: "interrupt"; // 投递方式：interrupt=标急打断（缺省 queue 排队），随 entry metadata 传给链引擎
+  yieldReason?: string; // interrupt 时的打断理由（链引擎 steer 注入文本用）
 }
 
 /** 创建 invoke_end 条目输入 */
@@ -115,6 +117,8 @@ export interface YieldEntryResult {
   yieldEntry: Entry;
   invokeEndEntry: Entry;
   invoke: Invoke;
+  /** 房间执行权已随本次交棒移交——yield 须保持终结语义（让出发言权的獭不得继续生成） */
+  roomHandover: boolean;
 }
 
 function makeInvokeEndEntry(input: CreateInvokeEndEntryInput, otterName: string, now: string): Entry {
@@ -401,7 +405,11 @@ export class SendEntry {
       yieldTargets: input.yieldTargets,
       status: "completed",
       source: null,
-      metadata: input.assignmentRole ? { assignmentRole: input.assignmentRole } : null,
+      metadata: input.assignmentRole || input.yieldMode ? {
+        ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
+        ...(input.yieldMode && { yieldMode: input.yieldMode }),
+        ...(input.yieldReason && { yieldReason: input.yieldReason }),
+      } : null,
       senderName: otter.name,
       contextTokens: null,
       contextTokensMax: null,
@@ -411,10 +419,13 @@ export class SendEntry {
 
     const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
     const hasRoomTargets = input.yieldTargets.some(target => target !== 'user');
-    const committed = isRoomInvoke(invoke) && hasRoomTargets
+    // 房间 invoke 的任意交棒（含交回 user）都保持终结语义：执行权随交棒让出，
+    // 让出方不得继续生成（仅房间目标走 reserve/project 事务，交回 user 走普通终态提交）。
+    const roomHandover = isRoomInvoke(invoke);
+    const committed = roomHandover && hasRoomTargets
       ? await this.commitRoomYield({ ...input, endEntry, yieldEntry }, signal, isHostAborted)
       : await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
-    return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke };
+    return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke, roomHandover };
   }
 
   private async commitRoomYield(input: SuccessfulInvokeEnd & { yieldEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
@@ -437,10 +448,6 @@ export class SendEntry {
     const committed = await this.entryRepo.completeInvokeAtomic(input);
     if (!committed) throw new DomainError("当前回合不能终结：发言不属于本轮、已更新/结束/中断，或角色不允许。", "validation");
     return committed;
-  }
-
-  async hasUnterminatedSpeak(invokeId: string): Promise<boolean> {
-    return this.entryRepo.hasUnterminatedSpeak(invokeId);
   }
 
   hasOpenCompletedContinuation(invokeId: string): boolean {

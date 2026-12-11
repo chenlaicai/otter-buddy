@@ -10,12 +10,12 @@ export function committedYieldFixture() {
   return {
     entry: async (id: string) => entries.get(id) ?? null,
     owner: async (id: string) => owners.get(id) ?? null,
-    publish(params: InvokeFnParams, invokeId: string, targets: string[], assignmentRole?: "reviewer") {
+    publish(params: InvokeFnParams, invokeId: string, targets: string[], assignmentRole?: "reviewer", extraMetadata?: Record<string, unknown>) {
       const { conversationId, otterId } = params;
       const id = `yield-fixture-${entries.size + 1}`;
       entries.set(id, {
         id, conversationId, invokeId, entryType: "yield", status: "completed", senderId: null,
-        yieldTargets: targets, metadata: assignmentRole ? { assignmentRole } : null,
+        yieldTargets: targets, metadata: assignmentRole || extraMetadata ? { ...(assignmentRole && { assignmentRole }), ...extraMetadata } : null,
       });
       owners.set(invokeId, { id: invokeId, conversationId, otterId, status: "completed", talkingStonePassedTo: null, endedAt: null });
       params.onYieldCommitted(id, invokeId);

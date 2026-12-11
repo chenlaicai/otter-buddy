@@ -249,6 +249,21 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
   return m && m[1] ? m[1] : null;
 }
 
+/** mode 参数校验：interrupt 标急打断强制带理由——理由是接收獭判断如何处置的唯一依据。 */
+function validateYieldMode(params: Record<string, unknown>): string | null {
+  const { mode, reason, to } = params;
+  if (mode !== undefined && mode !== "queue" && mode !== "interrupt") {
+    return "[错误] mode 仅支持 queue（默认，排队消化）或 interrupt（标急打断）。";
+  }
+  if (mode === "interrupt" && (typeof reason !== "string" || !reason.trim())) {
+    return "[错误] mode=interrupt（标急打断）必须填 reason 说明打断理由——打断会插进对方正在做的事，理由是接收獭判断如何处置的唯一依据。";
+  }
+  if (mode === "interrupt" && Array.isArray(to) && to.length > 0 && (to as unknown[]).every(t => t === "user")) {
+    return "[错误] mode=interrupt 只对獭间交棒有意义（搭档的消息路径由搭档自己选择打断/排队）；纯 user 交棒请去掉 mode。";
+  }
+  return null;
+}
+
 /** （改造）：yield 成功后记账派工——行动权首次/再次交给目标獭。
  *  markDispatched 只刷 created 状态行：首次派工时间戳不被后续多轮交棒刷新。 */
 export function validateYieldParams(params: Record<string, unknown>, restricted: boolean): ToolResponse | null {
@@ -257,6 +272,8 @@ export function validateYieldParams(params: Record<string, unknown>, restricted:
     // to 缺失/畸形同属截断症状面（首键不是 to 时整个 to 丢失），同样附引导+实收回显
     return errorResponse(`[错误] to 必须是参与者名称数组。${buildYieldTransmissionLossHint(Object.keys(params))}`);
   }
+  const modeError = validateYieldMode(params);
+  if (modeError) return errorResponse(modeError);
   if (params.outcome !== undefined) {
     return errorResponse("[错误] yield 只指定收件人：outcome 参数已移除，交回搭档用 {to: ['user']}；要搭档动手时用 expects_partner_decision 打 L2 标。");
   }
@@ -549,7 +566,11 @@ const FULL_YIELD_PARAMETERS = {
     },
     reason: {
       type: "string",
-      description: "给 user 接棒时建议填写：交给搭档的是什么。也要在 speak 正文说清，reason 不会作为用户气泡展示。",
+      description: "给 user 接棒时建议填写：交给搭档的是什么（不会作为用户气泡展示，需在 speak 正文说清）。mode=interrupt 时必填：作为打断理由注入接收獭上下文。",
+    },
+    mode: {
+      type: "string", enum: ["queue", "interrupt"],
+      description: "目标獭忙碌时的投递方式：queue（默认）= 排进对方任务队列，跑完当前任务自动消化；interrupt = 标急打断，立即插话（必须同时填 reason 说明打断理由——理由是接收獭判断如何处置的唯一依据，慎用）。目标空闲时两者等价（直接开工）。",
     },
     assignmentRole: {
       type: "string", enum: ["reviewer"],
@@ -581,10 +602,10 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
   return {
     name: "yield",
     description: legacyUserReturn
-      ? "交棒工具——先 speak 再单独 yield；本受限档只能交回 to: ['user']。"
+      ? "路由工具——先 speak 再 yield；本受限档只能交回 to: ['user']。可多次使用，本回合结束前至少一次；yield 不终结回合，全部做完自然停手（不再调用工具）才结束。"
       : routedOnly
-        ? "交棒工具——先 speak 再单独 yield，只做一件事：结束本轮，并指定交给谁。子任务交回召唤者；检视结果交给流程下一位。授权范围内还有可执行步骤就继续。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true 打 L2 标（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人。"
-        : "回合终结工具——先 speak 再单独 yield。yield 只做一件事：结束本轮，并指定交给谁。交给搭档用 to: ['user']；派工/回传交具体獭。授权范围内还有可执行、可验证或要落到指定位置的步骤，就接着做，不要提前交棒；确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。呈 PR 拍板时当前 head 必须有独立检视通过回执，且必须打 L2 标，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。",
+        ? "路由工具——先 speak 再 yield，可多次使用，本回合结束前至少一次。只做一件事：指定交给谁。子任务交回召唤者；检视结果交给流程下一位。yield 不终结回合——交棒后还有可执行步骤就继续做，全部做完自然停手（不再调用工具）才结束。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true 打 L2 标（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人。"
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。它不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。呈 PR 拍板时当前 head 必须有独立检视通过回执，且必须打 L2 标，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。消化排队派工时：每消化完一条，speak 结果并 yield 交还该条的派工方。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -617,6 +638,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
           conversationId, invokeId, otterId, speakEntryId, yieldTargets: resolvedIds,
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
+          yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
+          yieldReason: params.mode === "interrupt" ? (params.reason as string) : undefined,
         }, signal, isHostAborted);
       } catch (err) {
         return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);
@@ -624,7 +647,11 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, {
         invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger,
       });
-      return { ...textResponse(`[系统控制信号] 交棒成功，回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
+      // 房间交棒 = 执行权移交：让出发言权的獭不得继续生成（保持终结语义）；普通交棒不终结回合。
+      if (yieldResult.roomHandover) {
+        return { ...textResponse(`[系统控制信号] 交棒成功，房间执行权已移交，本回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
+      }
+      return { ...textResponse(`[系统控制信号] 交棒成功，已路由（回合未终结——还有其他事就继续做；全部做完后不再调用任何工具，自然停手即结束本回合）。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`) };
     },
   };
 }
