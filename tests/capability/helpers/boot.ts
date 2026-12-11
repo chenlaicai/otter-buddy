@@ -19,6 +19,7 @@ import type { Model, Api } from "@earendil-works/pi-ai";
 import { createTestLogger } from "../../helpers/logger";
 import { withIdentity } from "../../helpers/with-identity";
 import { inlineNodeMachine } from "../../helpers/execution-machine";
+import { createCapabilityToolEnv } from "./tool-execution-env";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
@@ -190,7 +191,7 @@ async function buildFauxModels(config: AppConfig): Promise<{ model: Model<Api>; 
  *  devices + online_sessions 行让机器池投影可见（gate 读池），Registry 注册真
  *  NodeExecutionEnv 机器（SDK coding 工具 env 面）。没有它，獭的 bash/read/write/edit
  *  全部 fail-closed「机器池为空」——能力测试根本到不了交付行为。 */
-function seedLocalExecutionMachine(built: BuiltApp): void {
+function seedLocalExecutionMachine(built: BuiltApp, sandbox: string): void {
   const id = "cap-local";
   const now = new Date().toISOString();
   built.db.prepare(
@@ -199,7 +200,10 @@ function seedLocalExecutionMachine(built: BuiltApp): void {
   built.db.prepare(
     "INSERT INTO online_sessions (id, device_id, status, connected_at, last_seen_at) VALUES (?, ?, 'online', ?, ?)",
   ).run(randomUUID(), id, now, now);
-  built.executionMachines.register(inlineNodeMachine(id));
+  built.executionMachines.register({
+    ...inlineNodeMachine(id),
+    createExecutionEnvironment: (cwd) => createCapabilityToolEnv(cwd, sandbox),
+  });
 }
 
 export async function bootCapabilityApp(options: BootOptions = {}): Promise<CapabilityContext> {
@@ -264,7 +268,7 @@ export async function bootCapabilityApp(options: BootOptions = {}): Promise<Capa
       startRhiWorker: options.startRhiWorker ?? true,
     });
     /** 显式 opt-in：需要驱动真獭调文件工具的用例才注入；其余用例保留空池 fail-closed 真实状态。 */
-    if (llm.available && options.localExecutionMachine) seedLocalExecutionMachine(built);
+    if (llm.available && options.localExecutionMachine) seedLocalExecutionMachine(built, sandbox);
     // Why: the real entrypoint runs deferred workers after listen; capability must use the same delivery path.
     await built.postListenInit();
     if (!options.recordingGatewayUrl) {
