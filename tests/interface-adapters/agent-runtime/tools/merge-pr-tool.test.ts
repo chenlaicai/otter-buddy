@@ -756,6 +756,7 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     );
     expect(closureCall, '闭环闸脚本应被调用').toBeDefined();
     expect((closureCall![1] as string[])).toContain('--repo');
+    expect((closureCall![1] as string[])).not.toContain('--presentation');
     expect(JSON.stringify(result)).toContain('已合入');
   });
 

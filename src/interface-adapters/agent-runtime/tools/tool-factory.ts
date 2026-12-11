@@ -44,6 +44,7 @@ import { stripHtmlCardFences } from "@entities/conversation/message-body-project
 import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
+import { parseGitHubPrUrl } from "@usecases/conversation/github-pr-identity";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
 import {
   checkSpeakGate, checkYieldGate, hasDecisionRequestWide, hasPrReference, isPrPresentationRequest,
@@ -421,59 +422,76 @@ async function emitYieldEvent(
   });
 }
 
-type PresentedPrTarget = { prNumber: number; repo?: string };
+type PresentedPrTargets = Map<number, string | undefined>;
 
-function collectExplicitPrTargets(text: string, targets: Map<string, PresentedPrTarget>): void {
-  if (!hasPrReference(text)) return;
-  for (const match of text.matchAll(/https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g)) {
-    const repo = `${match[1]}/${match[2]}`;
-    const prNumber = Number(match[3]);
-    targets.set(`${repo}#${prNumber}`, { prNumber, repo });
+function bindPresentedPr(targets: PresentedPrTargets, prNumber: number, repo?: string): void {
+  if (!Number.isSafeInteger(prNumber) || prNumber < 1) throw new Error("PR 编号不明确，请提供完整 GitHub PR 链接。");
+  const existing = targets.get(prNumber);
+  if (existing && repo && existing !== repo) {
+    throw new Error(`PR #${prNumber} 目标仓不明确（${existing}、${repo}），请单独用完整链接指明本次呈递对象。`);
   }
-  for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) {
-    const prNumber = Number(match[1]);
-    targets.set(`#${prNumber}`, { prNumber });
-  }
+  targets.set(prNumber, existing ?? repo);
 }
 
-function collectBarePrTargets(text: string, targets: Map<string, PresentedPrTarget>): void {
-  if (!hasPrReference(text)) return;
-  for (const match of text.matchAll(/#(\d{3,})/g)) {
-    const prNumber = Number(match[1]);
-    targets.set(`#${prNumber}`, { prNumber });
+function collectExplicitPrTargets(text: string, targets: PresentedPrTargets): void {
+  for (const match of text.matchAll(/https?:\/\/github\.com[^\s<>()[\]{}"',，。；]+/gi)) {
+    if (!/\/pull\//i.test(match[0])) continue;
+    // 只剥正文句末标点，完整 URL 仍必须通过严格的身份解析。
+    const identity = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ""));
+    if (!identity) throw new Error("无法解析 GitHub PR 链接，请提供完整 https://github.com/owner/repo/pull/编号 链接。");
+    bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
   }
+  for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) bindPresentedPr(targets, Number(match[1]));
 }
 
 /** 只有「交给搭档 + PR 引用 + 请求决策」才查闭环；獭间回传、普通答疑与已合入通报不受影响。 */
-function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): PresentedPrTarget[] {
-  if (!(params.to as string[]).includes("user")) return [];
+async function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): Promise<PresentedPrTargets> {
+  const targets: PresentedPrTargets = new Map();
+  if (!(params.to as string[]).includes("user")) return targets;
   const texts = [...(ctx.speakBodiesThisTurn ?? []), String(params.reason ?? "")];
-  if (!hasDecisionRequestWide(texts.join("\n"))) return [];
-  const targets = new Map<string, PresentedPrTarget>();
-  // 第一级：整轮只要有显式 PR 链接或「PR + 编号」，就只核这些交付对象；
-  // 其余井号编号无论在同一还是后续文本段，都按 issue/参考处理，避免跨段误伤。
+  if (!hasDecisionRequestWide(texts.join("\n"))) return targets;
+  // 呈递对象优先从完整链接 / PR 加编号确定；只在两者均无时读纯编号，免把 issue 引用也送审。
   for (const text of texts) collectExplicitPrTargets(text, targets);
-  if (targets.size > 0) return [...targets.values()];
+  if (targets.size === 0) {
+    for (const text of texts.filter(hasPrReference)) {
+      for (const match of text.matchAll(/#(\d{3,})/g)) bindPresentedPr(targets, Number(match[1]));
+    }
+  }
+  await bindRegisteredPrTargets(ctx, targets);
+  return targets; // 零登记的裸号保留默认本仓行为。
+}
 
-  // 第二级：整轮没有显式 PR 锚点时，才兼容纯编号简写；未复核仍会被拒。
-  for (const text of texts) collectBarePrTargets(text, targets);
-  return [...targets.values()];
+/** 只为未指定仓的编号查登记，完整链接不受历史同号登记干扰。 */
+async function bindRegisteredPrTargets(ctx: ToolContext, targets: PresentedPrTargets): Promise<void> {
+  const unqualified = new Set([...targets].filter(([, repo]) => !repo).map(([number]) => number));
+  if (unqualified.size === 0) return;
+  const registered = await ctx.client.resource.list(ctx.conversationId, { resourceType: "pr" });
+  for (const { url } of registered) {
+    const identity = url ? parseGitHubPrUrl(url) : null;
+    if (identity && unqualified.has(identity.prNumber)) {
+      bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
+    }
+  }
 }
 
 /** 交棒闭环机械校验：有决策卡只证明「呈递形态齐」，不证明当前 head 已被独立复核。 */
 async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
-  const targets = presentedPrTargets(ctx, params);
-  if (targets.length === 0) return null;
+  let targets: PresentedPrTargets;
+  try {
+    targets = await presentedPrTargets(ctx, params);
+  } catch (err) {
+    return `[错误] 不能确定呈递的 PR（fail-closed）：${err instanceof Error ? err.message : String(err)}`;
+  }
   const checker = ctx.reviewClosureChecker ?? (async (prNumber: number, repo?: string) => {
-    const result = await checkReviewClosureOnPr(prNumber, repo, "呈递");
+    const result = await checkPresentationClosureOnPr(prNumber, repo);
     return result.terminal?.content[0]?.text ?? null;
   });
-  for (const target of targets) {
+  for (const [prNumber, repo] of targets) {
     try {
-      const error = await checker(target.prNumber, target.repo);
+      const error = await checker(prNumber, repo);
       if (error) return error;
     } catch (err) {
-      return `[错误] PR #${target.prNumber} 的独立检视闭环查询失败，按 fail-closed 拒绝呈递：${err instanceof Error ? err.message : String(err)}`;
+      return `[错误] PR #${prNumber}${repo ? `（${repo}）` : ""} 的独立检视闭环查询失败，按 fail-closed 拒绝呈递：${err instanceof Error ? err.message : String(err)}`;
     }
   }
   return null;
@@ -1413,7 +1431,7 @@ function checkApprovalGates(
  *  dist/interface-adapters（实际是 dist/src/interface-adapters，深一层），
  *  拼出不存在的 dist/scripts 路径，首次真实合入即崩且被 fail-closed
  *  包装成「无有效检视回执」误导排障方向。 */
-async function checkReviewClosureOnPr(prNumber: number, repo?: string, action: "合入" | "呈递" = "合入"): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
+async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
   try {
     const scriptPath = resolve(getRepoRoot(), "scripts", "check-pr-review-closure.mjs");
     await execFileAsync(
@@ -1431,7 +1449,7 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string, action: "
     const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
     return {
       terminal: errorResponse(
-        `[错误] 检视闭环闸拒绝${action}（fail-closed），子进程退出码 ${exitCode}。\n` +
+        `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
         `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
         `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
         `补 delta 复核（检视者覆盖当前 head 的通过回执）或搭档显式豁免后重试；` +
@@ -1439,6 +1457,40 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string, action: "
       ),
     };
   }
+}
+
+async function checkPresentationClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
+  try {
+    const repoRoot = getRepoRoot();
+    const scriptPath = resolve(repoRoot, "scripts", "check-pr-review-closure.mjs");
+    // 呈递兼容的本仓简写锚在服务安装仓，而不是任意的进程 cwd。
+    const cwd = !repo ? repoRoot : undefined;
+    await execFileAsync(
+      "node",
+      [scriptPath, "--presentation", "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
+      { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 },
+    );
+    return {}; // exit 0 = 闭环放行
+  } catch (err) {
+    return { terminal: presentationClosureFailure(err, prNumber, repo) };
+  }
+}
+
+function presentationClosureFailure(err: unknown, prNumber: number, repo: string | undefined) {
+  const e = err as { code?: number | string; stdout?: string; stderr?: string };
+  // 文件证据查询失败可以伴随真实断环；保留断环原因与回执格式，而非用辅助警告覆盖。
+  const closureOutput = e.code === 1 && e.stdout?.startsWith("❌ 检视断环") ? e.stdout : undefined;
+  const output = String(closureOutput || e.stderr || e.stdout || "").trim();
+  const brief = output.split("\n").slice(0, 6).join("\n");
+  // 退出码 1 也可能是进程出错，保留原始输出供实际排障。
+  const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
+  return errorResponse(
+    `[错误] 检视闭环闸拒绝呈递（fail-closed），子进程退出码 ${exitCode}。\n` +
+    `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
+    `若上方输出为检视缺口描述：PR #${prNumber}${repo ? `（${repo}）` : ""} 当前 head 未持有有效独立检视通过回执，` +
+    `请让独立检视者覆盖当前 head 复核并提交回执后重试；` +
+    `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
+  );
 }
 
 type MergeFailedCheck = { name: string; url?: string; conclusion: string };
