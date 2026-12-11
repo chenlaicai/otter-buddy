@@ -2,6 +2,7 @@ import type { ToolContext } from "@usecases/ports/agent-tools";
 import type { ActionRunner, ActionRunOptions } from "@usecases/ports/execution-machine";
 import { gateExecutionMachine } from "@usecases/execution/execution-machine-gate";
 
+const PROBE_TIMEOUT_MS = 30_000;
 const OUTPUT_LIMIT_CHARS = 2048;
 const OUTPUT_LIMIT_BYTES = 1024 * 1024;
 
@@ -71,12 +72,16 @@ function probeOutput(controller: AbortController) {
 }
 
 /** A process exit is probe data; loss of the remote result is not an exit code and must not retry blindly. */
-export async function probeUntil(target: WaitProbeTarget, timeoutMs: number, signal?: AbortSignal) {
+export async function probeUntil(target: WaitProbeTarget, remainingWaitMs: number, signal?: AbortSignal) {
+  const timeoutMs = Math.min(PROBE_TIMEOUT_MS, remainingWaitMs);
   const controller = new AbortController();
   const abortSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   const { out, append } = probeOutput(controller);
   const deadline = setTimeout(() => {
-    controller.abort(new Error("检查超时，已请求停止探针；未确认结果，不继续轮询。"));
+    const limit = remainingWaitMs <= PROBE_TIMEOUT_MS
+      ? "条件等待总预算耗尽"
+      : `已达到单次探测上限（${PROBE_TIMEOUT_MS / 1000} 秒）`;
+    controller.abort(new Error(`${limit}，已请求停止探针；未确认结果，不继续轮询。`));
   }, timeoutMs);
   try {
     const result = await awaitAbortable(
