@@ -1,16 +1,17 @@
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import type Database from "better-sqlite3";
 import { createServer, type Server } from "node:http";
 import { WebSocket } from "ws";
 import type { Duplex } from "node:stream";
 import type { IncomingMessage } from "node:http";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
-import { ConnectorWsGateway } from "@frameworks/execution/connector-ws-gateway";
+import { ConnectorWsGateway, type ConnectorSessionDownReason } from "@frameworks/execution/connector-ws-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import type { ExecutionMachine } from "@usecases/ports/execution-machine";
-import { CONNECTOR_PROTOCOL_VERSION, CONNECTOR_WS_SUBPROTOCOL, type ConnectorFrame } from "@entities/execution/connector-protocol";
+import { CONNECTOR_HEARTBEAT_TIMEOUT_MS, CONNECTOR_PROTOCOL_VERSION, CONNECTOR_WS_SUBPROTOCOL, type ConnectorFrame } from "@entities/execution/connector-protocol";
 import { createTestDb } from "../../helpers/db";
-import { createTestLogger } from "../../helpers/logger";
+import { createCapturingLogger, createTestLogger } from "../../helpers/logger";
 import type { Device } from "@entities/execution/device";
 
 /** WSS 网关协议状态机端到端（真 http server + ws 客户端）。
@@ -256,6 +257,89 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     expect((await repo.getOnlineSession(ack2.sid!))?.status).toBe("online");
     ws2.close();
     await waitClosed(ws2);
+  });
+});
+
+describe("ConnectorWsGateway 会话收尾", () => {
+  it("同一会话被心跳判死后，WS error/close 不重复收尾，重连仍在线", async () => {
+    vi.useFakeTimers();
+    const db = createTestDb();
+    const repo = new SqliteConnectorRegistryRepository(db);
+    const machines = new ExecutionMachineRegistry();
+    const logger = createCapturingLogger();
+    const offline: Array<[string, ConnectorSessionDownReason]> = [];
+    const down: Array<[string, string, ConnectorSessionDownReason]> = [];
+    const device = deviceFixture();
+    const gateway = new ConnectorWsGateway(repo, machines, logger, {
+      makeMachineProjection: fakeProjection,
+      onDeviceOffline: (id, reason) => { offline.push([id, reason]); },
+    });
+    gateway.onSessionDown((sid, id, reason) => { down.push([sid, id, reason]); });
+    const closeOnlineSession = repo.closeOnlineSession.bind(repo);
+    let releaseOldClose: () => void = () => {};
+    const oldCloseGate = new Promise<void>(resolve => { releaseOldClose = resolve; });
+    const persist = vi.spyOn(repo, "closeOnlineSession");
+
+    // 注入传输事件，不调用私有 shutdown；用同步的 error/close 模拟主动关连接后的回调链。
+    async function connect() {
+      const frames: ConnectorFrame[] = [];
+      const socket = Object.assign(new EventEmitter(), {
+        OPEN: WebSocket.OPEN,
+        readyState: Number(WebSocket.OPEN),
+        send: (raw: string) => { frames.push(JSON.parse(raw) as ConnectorFrame); },
+        close(this: EventEmitter & { readyState: number }) {
+          this.readyState = WebSocket.CLOSED;
+          this.emit("error", new Error("synthetic transport error during close"));
+          this.emit("close");
+        },
+      });
+      gateway["onConnection"](socket as unknown as WebSocket, { __connectorDevice: device } as unknown as IncomingMessage);
+      socket.emit("message", JSON.stringify({ v: 1, type: "hello", seq: 1, data: { supportedVersions: [1] } }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(frames[0]?.type).toBe("hello.ack");
+      return { socket, frames, sid: frames[0]!.sid! };
+    }
+
+    try {
+      await repo.createDevice(device);
+      const old = await connect();
+      persist.mockImplementation(async (sid, reason, at) => {
+        await closeOnlineSession(sid, reason, at);
+        if (sid === old.sid) await oldCloseGate;
+      });
+      await vi.advanceTimersByTimeAsync(CONNECTOR_HEARTBEAT_TIMEOUT_MS + CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3);
+      expect(logger.captured.warns).toContain("connector heartbeat timeout");
+      expect((await repo.getOnlineSession(old.sid))?.disconnectReason).toBe("heartbeat-timeout");
+      expect(old.socket.readyState).toBe(WebSocket.OPEN); // 收尾仍被持久化返回阻塞
+
+      const fresh = await connect();
+      expect(fresh.sid).not.toBe(old.sid);
+      const freshProjection = machines.resolve(device.id);
+      releaseOldClose();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect.soft(persist.mock.calls.map(([sid, reason]) => [sid, reason])).toEqual([[old.sid, "heartbeat-timeout"]]);
+      expect.soft(down).toEqual([[old.sid, device.id, "heartbeat-timeout"]]);
+      expect.soft(offline).toEqual([[device.id, "heartbeat-timeout"]]);
+      expect.soft(logger.captured.infos.filter(message => message === "connector device offline")).toHaveLength(1);
+      expect.soft(old.socket.readyState).toBe(WebSocket.CLOSED);
+      expect.soft(gateway.listLiveSessions().map(({ sessionId }) => sessionId)).toEqual([fresh.sid]);
+      expect.soft((await repo.getOnlineSession(fresh.sid))?.status).toBe("online");
+      expect.soft(machines.list().map(machine => machine.id)).toEqual([device.id]);
+      if (machines.list().length) expect(machines.resolve(device.id)).toBe(freshProjection);
+      fresh.socket.emit("message", JSON.stringify({ v: 1, type: "heartbeat", seq: 2, sid: fresh.sid, data: {} }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fresh.frames.at(-1)).toMatchObject({ type: "heartbeat.ack", sid: fresh.sid });
+      expect(gateway.sendToDevice(device.id, { v: 1, type: "error", seq: 3, sid: fresh.sid, data: { code: "protocol", message: "test" } })).toBe(true);
+      expect(fresh.frames.at(-1)).toMatchObject({ seq: 3, sid: fresh.sid });
+    } finally {
+      releaseOldClose();
+      gateway.dispose();
+      await vi.advanceTimersByTimeAsync(0);
+      persist.mockRestore();
+      vi.useRealTimers();
+      db.close();
+    }
   });
 });
 
