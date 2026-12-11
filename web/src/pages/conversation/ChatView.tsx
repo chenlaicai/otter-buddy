@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {Archive, ShieldAlert, Activity, GripHorizontal, Cpu} from 'lucide-react'
 import type { LocalConversation as Conversation, LocalOtter as Otter, LocalMessage as Message, LocalLinkedResource as LinkedResource } from '../../lib/mappers'
 import type { OtterInvokeState } from '../../lib/invoke-tracker'
@@ -9,6 +9,7 @@ import { MessageInput } from './MessageInput'
 import { useAttachmentStaging, type StagedAttachment } from './hooks/useAttachmentStaging'
 
 interface ChatViewProps {
+  panelControls?: ReactNode
   conversation: Conversation | null
   messages: Message[]
   state: 'normal' | 'empty' | 'loading' | 'error' | 'no-llm'
@@ -231,39 +232,43 @@ export function ChatView(props: ChatViewProps) {
             </span>
           )}
         </div>
-        {c && (
-          <div className="flex shrink-0 gap-1.5">
-            {/* 过程明细开关——内存态，刷新回默认关闭 */}
-            {props.onToggleProcessDetail && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {props.panelControls}
+          {c && (
+            <>
+              {/* 过程明细开关——内存态，刷新回默认关闭 */}
+              {props.onToggleProcessDetail && (
+                <button
+                  onClick={props.onToggleProcessDetail}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-lg transition flex items-center gap-1 ${
+                    props.showProcessDetail
+                      ? 'bg-otter-400/20 text-otter-600'
+                      : 'glass-card text-stone-600 hover:bg-white/50'
+                  }`}
+                  title="显示工具调用过程明细（刷新后恢复默认关闭）"
+                >
+                  <Activity className="w-3 h-3" />
+                  <span className="hidden sm:inline">{props.showProcessDetail ? '过程明细 · 开' : '过程明细'}</span>
+                </button>
+              )}
               <button
-                onClick={props.onToggleProcessDetail}
-                className={`px-2.5 py-1 text-xs font-medium rounded-lg transition flex items-center gap-1 ${
-                  props.showProcessDetail
-                    ? 'bg-otter-400/20 text-otter-600'
-                    : 'glass-card text-stone-600 hover:bg-white/50'
-                }`}
-                title="显示工具调用过程明细（刷新后恢复默认关闭）"
+                onClick={() => setShowMachineModal(true)}
+                className="px-2.5 py-1 text-xs font-medium rounded-lg glass-card text-stone-600 hover:bg-white/50 transition flex items-center gap-1"
+                title="动作状态（查看本对话在全部执行机上的动作）"
               >
-                <Activity className="w-3 h-3" />
-                {props.showProcessDetail ? '过程明细 · 开' : '过程明细'}
+                <Cpu className="w-3 h-3" />
               </button>
-            )}
-            <button
-              onClick={() => setShowMachineModal(true)}
-              className="px-2.5 py-1 text-xs font-medium rounded-lg glass-card text-stone-600 hover:bg-white/50 transition flex items-center gap-1"
-              title="动作状态（查看本对话在全部执行机上的动作）"
-            >
-              <Cpu className="w-3 h-3" />
-            </button>
-            <button
-              onClick={props.onArchive}
-              disabled={c.status === 'archived'}
-              className="px-2.5 py-1 text-xs font-medium rounded-lg glass-card text-stone-600 hover:bg-white/50 transition flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Archive className="w-3 h-3" /> 归档
-            </button>
-          </div>
-        )}
+              <button
+                aria-label="归档"
+                onClick={props.onArchive}
+                disabled={c.status === 'archived'}
+                className="px-2.5 py-1 text-xs font-medium rounded-lg glass-card text-stone-600 hover:bg-white/50 transition flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Archive className="w-3 h-3" /> <span className="hidden sm:inline">归档</span>
+              </button>
+            </>
+          )}
+        </div>
       </div>
       <div role="status" className={runningNames ? 'flex shrink-0 border-b border-white/40 px-3 py-1.5 text-xs text-stone-600' : 'sr-only'}>
         {runningNames && <><span className="truncate" title={runningNames}>{runningNames}</span><span className="shrink-0">正在处理</span></>}

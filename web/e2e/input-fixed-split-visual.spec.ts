@@ -734,7 +734,8 @@ test.describe('手机浏览器核心对话', () => {
 
         const input = page.locator('textarea')
         await input.tap()
-        await input.fill('手机发送测试')
+        await page.keyboard.insertText('手机发送测试')
+        await expect(input).toHaveValue('手机发送测试')
         // 模拟键盘缩小 VisualViewport 而不改变 LayoutViewport；不把它当作真机键盘测试。
         await page.evaluate(() => {
           const viewport = window.visualViewport!
