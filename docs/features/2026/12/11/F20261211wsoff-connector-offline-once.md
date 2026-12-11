@@ -23,7 +23,7 @@ intent:
 
 - **既有生命周期内修（`narrow-fix`）**：把现有 `connections.delete(sid)` 的结果用作进入收尾的唯一凭据，在通知和 `await` 前领取。覆盖心跳、主动下线、error、close 及网关销毁；不为每个事件分别去重，也不在告警消费者侧吞掉重复事件。机制识别七项均不命中：没有新增配置/枚举、生命周期、任务、信号、存储、持久决策或跨模块调用。
 - 持久化完成后重新用 `deviceIndex` 比对 sid，仅当前会话拥有注销设备投影的权限。等待期间路由仍通过 `connections` 判活，不能向已开始下线的旧会话投递。保留对旧 sid 的一次持久化和通知，不因设备重连就跳过整个旧会话收尾。
-- 后到回调不得覆盖首个原因。close/error 若先到，继续沿用既有 `heartbeat-timeout` 分类。精分 `socket-closed` / `socket-error` 涉及 `src/entities/execution/online-session.ts:11` 和 SQLite `src/frameworks/db/schema.ts:1423` 的白名单，还须保证 `src/frameworks/execution/remote-execution-machine.ts:93–103` 的非优雅下线仍裁决 `unknown`，建议另行设计而不在本单加枚举。旧会话的首次通知若晚于新会话已分发动作，现有消费者按设备遍历等待者（同一锚点），不在本单修改消费者；本单验证的是旧会话已开始收尾、新会话随后上线、旧回调晚到的路径。
+- 网关日志与通知使用首次进入收尾的触发原因，后到回调不再发通知。库记录保留首次使会话行转为 offline 的原因，两者不必相同：重连先由 `openOnlineSession` 将旧会话标成 `device-offline`（`sqlite-connector-registry-repository.ts:136–145`）时，随后旧 socket 的首次收尾仍可通知 `heartbeat-timeout`，但不会改写库行。close/error 若先进入收尾，继续沿用既有 `heartbeat-timeout` 分类。精分 `socket-closed` / `socket-error` 涉及 `src/entities/execution/online-session.ts:11` 和 SQLite `src/frameworks/db/schema.ts:1423` 的白名单，还须保证 `src/frameworks/execution/remote-execution-machine.ts:93–103` 的非优雅下线仍裁决 `unknown`，建议另行设计而不在本单加枚举。旧会话的首次通知若晚于新会话已分发动作，现有消费者按设备遍历等待者（同一锚点），不在本单修改消费者；本单验证的是旧会话已开始收尾、新会话随后上线、旧回调晚到的路径。
 - 不改心跳策略、实际掉线频率、告警规则、设备侧升级（#2166）或线上告警台账。不改变数据库 schema 和 WebSocket 协议。回滚方式为 revert 本修复提交或对应 squash 提交。
 
 ## Acceptance Test
@@ -33,7 +33,7 @@ intent:
 | 心跳判死后 error/close | fake timer 触发扫描；主动关连接时合成 WS error + close | 同一 sid 的关闭持久化、会话下线通知、设备离线回调、offline 日志各一次，原因 `heartbeat-timeout`；通过 |
 | 收尾等待期间重连 | 阻塞旧会话的关闭返回，完成同设备新 hello，放行旧关闭 | 新 sid 在线、投影保留，heartbeat.ack 与下行动作通道仍工作；通过 |
 | 既有正常及掉线路径 | 运行网关、connector 执行/文件/shell、SQLite 会话及执行机注册表测试 | 六文件 50 测试通过；涵盖主动下线仍为 `device-offline`、未发 offline 的 socket 断线仍按 `heartbeat-timeout` 处理 |
-| 线上验收 | 合入后连续观察两天，同 sid 的 offline/high 是否重复 | 尚未开始，不能用合成回调测试代替 |
+| 线上验收 | 合入后连续观察两天，按网关 `connector device offline` 日志的 `sessionId` 分组，核对同一 sid 是否重复。中枢本机 high 事件仅能按 `deviceId`、`reason` 与时间窗口辅助对照（`src/app.ts:873–893`）；告警无 sid，不作每会话 high 次数断言 | 尚未开始；若窗口无掉线，只记录无样本，不能视为复验通过 |
 
 ## 验证
 
