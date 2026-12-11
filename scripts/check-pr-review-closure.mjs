@@ -28,7 +28,8 @@
  *
  * 退出码：0 闭环（含 docs-only 豁免）/ 1 断环 / 2 拒判（数据不足或查询失败——fail-closed 同态）。
  * 用法：
- *   node scripts/check-pr-review-closure.mjs --pr-number <n> [--repo <owner/name> | --base <ref>]    调 gh 拉数据（本地默认 base origin/main）
+ *   node scripts/check-pr-review-closure.mjs --pr-number <n> [--repo <owner/name>] [--base <ref>]
+ *   node scripts/check-pr-review-closure.mjs --presentation --pr-number <n> [--repo <owner/name>]
  *   node scripts/check-pr-review-closure.mjs --json-file <path>                读本地 JSON（CI/测试注入，跳过 docs-only）
  * 环境变量：GH_TOKEN（CI 拉 gh 用，本地已登录可省略）。
  */
@@ -160,10 +161,10 @@ export function checkReviewClosure(pr) {
 /** 从 gh CLI 拉 PR 数据（headRefOid / baseRefName / reviews）。查询失败抛错——调用方 fail-closed。
  *  --repo：目标仓库（owner/name）——跨仓 PR 合入时 tool-factory 传入，gh 显式按仓解析 PR 号；
  *  缺省 = gh 进程 cwd 所属仓（本仓 CI/本地调用零变化）。 */
-export function fetchPrReviewData(prNumber, repo) {
+export function fetchPrReviewData(prNumber, repo, compareTarget = false) {
   const stdout = execFileSync(
     "gh",
-    ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", repo ? "number,url,headRefOid,baseRefOid,changedFiles,author,reviews" : "headRefOid,baseRefName,author,reviews"],
+    ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", compareTarget ? "number,url,headRefOid,baseRefOid,changedFiles,author,reviews" : "headRefOid,baseRefName,author,reviews"],
     { encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 },
   );
   return JSON.parse(stdout);
@@ -215,32 +216,34 @@ function validateExplicitTarget(repo, prNumber, pr) {
 export function main(argv = process.argv.slice(2)) {
   const prNumberIdx = argv.indexOf("--pr-number");
   const jsonFileIdx = argv.indexOf("--json-file");
+  const presentation = argv.includes("--presentation");
   let pr;
   try {
     if (prNumberIdx >= 0) {
       const prNumber = argv[prNumberIdx + 1];
-      if (!/^[1-9]\d*$/.test(prNumber) || !Number.isSafeInteger(Number(prNumber))) {
-        console.error("[check-pr-review-closure] --pr-number 需要有效的正整数");
+      if (!prNumber || (presentation && (!/^[1-9]\d*$/.test(prNumber) || !Number.isSafeInteger(Number(prNumber))))) {
+        console.error(`[check-pr-review-closure] --pr-number ${presentation ? "需要有效的正整数" : "缺参数"}`);
         process.exitCode = 2;
         return;
       }
       const repoIdx = argv.indexOf("--repo");
       const repo = repoIdx >= 0 ? argv[repoIdx + 1] : undefined;
       const baseIdx = argv.indexOf("--base");
-      if (repoIdx >= 0 && (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some(part => part === "." || part === ".."))) {
-        console.error("[check-pr-review-closure] --repo 需要明确的 owner/name");
+      if (repoIdx >= 0 && (!repo || (presentation && (!/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some(part => part === "." || part === ".."))))) {
+        console.error(`[check-pr-review-closure] --repo ${presentation ? "需要明确的 owner/name" : "缺参数"}`);
         process.exitCode = 2;
         return;
       }
-      if (repo && baseIdx >= 0) throw new Error("--repo 的文件查询固定按 PR base/head，不支持同时指定本地 --base");
-      pr = fetchPrReviewData(prNumber, repo);
-      if (repo) validateExplicitTarget(repo, prNumber, pr);
-      // docs-only 豁免：显式仓不得退到当前目录的 git diff。
+      if (presentation && repo && baseIdx >= 0) throw new Error("--repo 的文件查询固定按 PR base/head，不支持同时指定本地 --base");
+      const targetRepo = presentation ? repo : undefined;
+      pr = fetchPrReviewData(prNumber, repo, !!targetRepo);
+      if (targetRepo) validateExplicitTarget(targetRepo, prNumber, pr);
+      // 仅呈递的显式仓使用目标仓证据；合入与 CI 保持原有本地 diff。
       const baseRef = baseIdx >= 0 ? argv[baseIdx + 1] : "origin/main";
       const headRefOid = pr?.headRefOid;
       if (headRefOid && baseRef) {
         try {
-          const paths = repo ? fetchTargetChangedPaths(repo, pr) : fetchChangedPaths(baseRef, headRefOid);
+          const paths = targetRepo ? fetchTargetChangedPaths(targetRepo, pr) : fetchChangedPaths(baseRef, headRefOid);
           if (isDocOnlyDiff(paths)) {
             console.log("✅ docs-only 豁免：diff 全部为 docs/ 或仓根文档，无需检视回执");
             process.exitCode = 0;
@@ -248,7 +251,7 @@ export function main(argv = process.argv.slice(2)) {
           }
         } catch (err) {
           // diff 失败（未 fetch base 等）不豁免——fail-closed 继续走 review 判定
-          console.error(`[check-pr-review-closure] 警告：文件查询失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
+          console.error(`[check-pr-review-closure] 警告：${presentation ? "文件查询" : "diff 判断"}失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
         }
       }
     } else if (jsonFileIdx >= 0) {
@@ -277,7 +280,7 @@ export function main(argv = process.argv.slice(2)) {
   } else {
     console.log(`❌ 检视断环（status=${result.status}）：`);
     for (const r of result.reasons) console.log(`   - ${r}`);
-    if (result.status !== "undeterminable") console.log(RECEIPT_GUIDE.join("\n"));
+    if (presentation && result.status !== "undeterminable") console.log(RECEIPT_GUIDE.join("\n"));
     process.exitCode = 1;
   }
 }

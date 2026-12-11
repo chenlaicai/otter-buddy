@@ -483,7 +483,7 @@ async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string
     return `[错误] 不能确定呈递的 PR（fail-closed）：${err instanceof Error ? err.message : String(err)}`;
   }
   const checker = ctx.reviewClosureChecker ?? (async (prNumber: number, repo?: string) => {
-    const result = await checkReviewClosureOnPr(prNumber, repo, "呈递");
+    const result = await checkPresentationClosureOnPr(prNumber, repo);
     return result.terminal?.content[0]?.text ?? null;
   });
   for (const [prNumber, repo] of targets) {
@@ -1431,24 +1431,52 @@ function checkApprovalGates(
  *  dist/interface-adapters（实际是 dist/src/interface-adapters，深一层），
  *  拼出不存在的 dist/scripts 路径，首次真实合入即崩且被 fail-closed
  *  包装成「无有效检视回执」误导排障方向。 */
-async function checkReviewClosureOnPr(prNumber: number, repo?: string, action: "合入" | "呈递" = "合入"): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
+async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
+  try {
+    const scriptPath = resolve(getRepoRoot(), "scripts", "check-pr-review-closure.mjs");
+    await execFileAsync(
+      "node",
+      [scriptPath, "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
+      { timeout: 60_000, maxBuffer: 1024 * 1024 },
+    );
+    return {}; // exit 0 = 闭环放行
+  } catch (err) {
+    const e = err as { code?: number | string; stdout?: string; stderr?: string };
+    const output = String(e.stderr || e.stdout || "").trim();
+    const brief = output.split("\n").slice(0, 6).join("\n");
+    // 事实前置：退出码与子进程原始输出放首行——基础设施错误（如 module not found）
+    // 与检视断环的退出码可能同为 1，靠语义文案猜方向会误导排障，原始输出不猜。
+    const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
+    return {
+      terminal: errorResponse(
+        `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
+        `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
+        `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
+        `补 delta 复核（检视者覆盖当前 head 的通过回执）或搭档显式豁免后重试；` +
+        `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
+      ),
+    };
+  }
+}
+
+async function checkPresentationClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
   try {
     const repoRoot = getRepoRoot();
     const scriptPath = resolve(repoRoot, "scripts", "check-pr-review-closure.mjs");
     // 呈递兼容的本仓简写锚在服务安装仓，而不是任意的进程 cwd。
-    const cwd = action === "呈递" && !repo ? repoRoot : undefined;
+    const cwd = !repo ? repoRoot : undefined;
     await execFileAsync(
       "node",
-      [scriptPath, "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
+      [scriptPath, "--presentation", "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
       { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 },
     );
     return {}; // exit 0 = 闭环放行
   } catch (err) {
-    return { terminal: reviewClosureFailure(err, prNumber, repo, action) };
+    return { terminal: presentationClosureFailure(err, prNumber, repo) };
   }
 }
 
-function reviewClosureFailure(err: unknown, prNumber: number, repo: string | undefined, action: "合入" | "呈递") {
+function presentationClosureFailure(err: unknown, prNumber: number, repo: string | undefined) {
   const e = err as { code?: number | string; stdout?: string; stderr?: string };
   // 文件证据查询失败可以伴随真实断环；保留断环原因与回执格式，而非用辅助警告覆盖。
   const closureOutput = e.code === 1 && e.stdout?.startsWith("❌ 检视断环") ? e.stdout : undefined;
@@ -1457,7 +1485,7 @@ function reviewClosureFailure(err: unknown, prNumber: number, repo: string | und
   // 退出码 1 也可能是进程出错，保留原始输出供实际排障。
   const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
   return errorResponse(
-    `[错误] 检视闭环闸拒绝${action}（fail-closed），子进程退出码 ${exitCode}。\n` +
+    `[错误] 检视闭环闸拒绝呈递（fail-closed），子进程退出码 ${exitCode}。\n` +
     `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
     `若上方输出为检视缺口描述：PR #${prNumber}${repo ? `（${repo}）` : ""} 当前 head 未持有有效独立检视通过回执，` +
     `请让独立检视者覆盖当前 head 复核并提交回执后重试；` +

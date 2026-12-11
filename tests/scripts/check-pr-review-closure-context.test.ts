@@ -8,7 +8,7 @@ const BASE = "a".repeat(40);
 const HEAD = "b".repeat(40);
 const PR = "321";
 const REPO = "test-org/target-repo";
-const ARGS = ["--pr-number", PR, "--repo", REPO];
+const ARGS = ["--presentation", "--pr-number", PR, "--repo", REPO];
 const DOC = { filename: "docs/guide.md", status: "modified" };
 const SNAPSHOT = { number: Number(PR), url: `https://github.com/${REPO}/pull/${PR}`, baseRefOid: BASE, headRefOid: HEAD, changedFiles: 1, reviews: [] };
 const ORIG_EXIT_CODE = process.exitCode;
@@ -41,6 +41,14 @@ describe("闭环闸目标仓与文件来源", () => {
   it("显式仓库的纯文档 PR 无需本地持有 head", () => {
     expect(run(ARGS, SNAPSHOT, { files: [DOC] })).toMatchObject({ exit: 0, output: expect.stringContaining("docs-only 豁免") });
     expect(vi.mocked(execFileSync).mock.calls.some(([cmd]) => cmd === "git")).toBe(false);
+  });
+
+  it("合入使用的原参数仍查本地 diff，不从远程比较获得豁免", () => {
+    const result = run(["--pr-number", PR, "--repo", REPO], SNAPSHOT, { files: [DOC] });
+    expect(result).toMatchObject({ exit: 1, output: expect.stringContaining("no_review") });
+    expect(vi.mocked(execFileSync).mock.calls.map(([cmd, args]) => [cmd, args?.[0]])).toEqual([["gh", "pr"], ["git", "diff"]]);
+    expect(vi.mocked(execFileSync).mock.calls[0]?.[1]).toContain("headRefOid,baseRefName,author,reviews");
+    expect(result.output).not.toContain("## 审查者");
   });
 
   it("不带 repo 的本仓 docs-only 调用保持原有行为", () => {
