@@ -67,7 +67,8 @@ export default function ConversationPage() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false)
   /** 跨回宽屏断点时复位抽屉状态（避免 resize 后按钮 aria-expanded 与实际不符） */
   useEffect(() => {
-    if (isLgUp && isMdUp) { setLeftDrawerOpen(false); setRightDrawerOpen(false) }
+    if (isMdUp) setLeftDrawerOpen(false)
+    if (isLgUp) setRightDrawerOpen(false)
   }, [isLgUp, isMdUp])
 
   // 滚动状态（更名 pinRef——语义从几何快照升级为 scroll-pin 状态机的贴底跟随标志）
@@ -1432,6 +1433,7 @@ export default function ConversationPage() {
   }, [activeId, batchUpdateMessages, syncInvokeStatesFromServer])
 
   const handleSelectConv = useCallback((id: string) => {
+    setLeftDrawerOpen(false)
     navigate(`/conversation/${id}`)
   }, [navigate])
   const handleNewConv = () => setModal({ type: 'new-conv' })
@@ -1455,6 +1457,7 @@ export default function ConversationPage() {
       setConversations(prev => [conv, ...prev])
       setModal({ type: 'none' })
       showToast('对话已创建', 'success')
+      setLeftDrawerOpen(false)
       navigate(`/conversation/${conv.id}`)
     } catch { showToast('创建对话失败', 'error') }
   }
@@ -1620,10 +1623,10 @@ export default function ConversationPage() {
       {/* 三栏布局响应式降级——外层 relative 为窄屏抽屉提供定位上下文。
           断点策略（Tailwind 默认）：≥lg(1024px) 三栏全开；md(768px)~lg 右栏折叠为悬浮抽屉；
           <md 左右栏均抽屉化，聊天区独占。面板组件保持挂载（状态不丢），仅容器显隐。 */}
-      <div className="relative flex flex-1 overflow-hidden p-3 gap-3">
-        {/* 窄屏抽屉开关条：lg 以下显示。fixed 定位不挤压聊天区（issue 核心诉求）。 */}
-        {!(isLgUp && isMdUp) && (
-          <>
+      <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-hidden p-3 max-md:p-2">
+        {/* 面板按钮留在布局内，避免浮在输入框上、覆盖发送热区。 */}
+        {!isLgUp && (
+          <div className="flex shrink-0 justify-between gap-2 md:justify-end">
             {!isMdUp && (
               <button
                 type="button"
@@ -1631,73 +1634,77 @@ export default function ConversationPage() {
                 aria-expanded={leftDrawerOpen}
                 aria-controls="left-panel-drawer"
                 aria-label={leftDrawerOpen ? '收起对话列表面板' : '展开对话列表面板'}
-                className="fixed left-3 bottom-3 z-40 w-9 h-9 rounded-full drawer-fab flex items-center justify-center text-stone-500 hover:text-otter-500 transition shadow-bubble"
+                className="flex min-h-10 items-center gap-2 rounded-xl drawer-fab px-3 text-xs text-stone-600"
               >
-                <PanelLeft className="w-4 h-4" />
+                <PanelLeft className="w-4 h-4" /> 对话列表
               </button>
             )}
-            {!isLgUp && (
-              <button
-                type="button"
-                onClick={() => { setRightDrawerOpen(o => !o); setLeftDrawerOpen(false) }}
-                aria-expanded={rightDrawerOpen}
-                aria-controls="right-panel-drawer"
-                aria-label={rightDrawerOpen ? '收起参与者面板' : '展开参与者面板'}
-                className="fixed right-3 bottom-3 z-40 w-9 h-9 rounded-full drawer-fab flex items-center justify-center text-stone-500 hover:text-otter-500 transition shadow-bubble"
-              >
-                <PanelRight className="w-4 h-4" />
-              </button>
-            )}
-          </>
+            <button
+              type="button"
+              onClick={() => { setRightDrawerOpen(o => !o); setLeftDrawerOpen(false) }}
+              aria-expanded={rightDrawerOpen}
+              aria-controls="right-panel-drawer"
+              aria-label={rightDrawerOpen ? '收起参与者面板' : '展开参与者面板'}
+              className="flex min-h-10 items-center gap-2 rounded-xl drawer-fab px-3 text-xs text-stone-600"
+            >
+              <PanelRight className="w-4 h-4" /> 参与者
+            </button>
+          </div>
         )}
-        {/* 左栏：≥md 常驻；<md 抽屉化（absolute 悬浮，不挤压聊天区） */}
-        <div
-          id="left-panel-drawer"
-          className={`${isMdUp ? 'contents' : `${leftDrawerOpen ? '' : 'hidden '}absolute left-3 top-3 bottom-3 z-50`}`}
-        >
-          <LeftPanel conversations={conversations} activeId={activeId || ''} onSelect={handleSelectConv} onNewConversation={handleNewConv} onContextMenu={handleContextMenu} otters={Object.values(allOtters).flat()} />
-        </div>
-        <ChatView conversation={activeConv} messages={activeMessages} state={pageState} onSend={handleSend} onStopStream={stopStream} onRetryMessage={handleRetryMessage} onRetry={() => { setPageState('normal'); showToast('正在重试...', 'info') }} onGoToSettings={() => navigate('/settings')} onArchive={handleArchive} otters={activeOtters} runningInvokes={runningInvokes} conversationId={activeId || ''} pinRef={pinRef} newMessagesCount={newMessagesCount} onJumpToBottom={handleJumpToBottom} onPinnedToBottom={handlePinnedToBottom} onLoadMore={loadMoreBefore} loadingMore={loadingMore} hasMoreBefore={hasMoreBefore} loadMoreError={loadMoreError} unreadSeparatorSeq={unreadSeparatorSeq} highlightMessageId={highlightMessageId} cardPreview={cardPreview} onConfirmCard={confirmCardPreview} onRejectCard={rejectCardPreview} userName={userName} linkedResources={activeLinkedRes} showProcessDetail={showProcessDetail} onToggleProcessDetail={() => setShowProcessDetail(v => !v)} />
-        {/* 右栏：≥lg 常驻；<lg 抽屉化。md~lg 区间聊天区 = 全宽 - 左栏(224px)，不再被右栏挤 <500px */}
-        <div
-          id="right-panel-drawer"
-          className={`${isLgUp ? 'contents' : `${rightDrawerOpen ? '' : 'hidden '}absolute right-3 top-3 bottom-3 z-50`}`}
-        >
-          <RightPanel
-          conversation={activeConv || conversations[0]}
-          otters={activeOtters}
-          sessions={sessions}
-          invokeStates={invokeStates}
-          onOpenSession={(otterId) => {
-            const otter = (allOtters[activeId || ''] || []).find(o => o.id === otterId)
-            if (otter) setSessionModalOtter(otter)
-          }}
-          onAbortInvoke={handleAbortInvoke}
-          onRetryInvoke={handleRetryInvoke}
-          /* linkedResources 及其管理 props 随关键资源 tab 退役——
-             产物展示走中间栏时间轴（ChatView），管理走对话通道 */
-          onCreateSmallOtter={() => setModal({ type: 'create-otter' })}
-          onDissolveOtter={(oid) => setModal({ type: 'dissolve', otterId: oid })}
-          onRestartOtter={(oid) => setModal({ type: 'restart', otterId: oid })}
-          onOpenOtterDetail={(oid) => setModal({ type: 'otter-detail', otterId: oid })}
-          // 定时任务 props
-          scheduledTasks={scheduledTasks}
-          scheduledTasksLoading={scheduledTasksLoading}
-          onToggleScheduledTask={toggleScheduledTaskStatus}
-          onCreateScheduledTask={() => setScheduledTaskModal({ type: 'create' })}
-          onEditScheduledTask={(task) => setScheduledTaskModal({ type: 'edit', task })}
-          onDeleteScheduledTask={async (taskId) => {
-            if (confirm('确定要删除这个定时任务吗？')) {
-              await deleteScheduledTask(taskId)
-            }
-          }}
-          onTriggerScheduledTask={triggerScheduledTask}
-          onViewScheduledTaskHistory={(taskId) => setExecutionHistoryTaskId(taskId)}
-          // 待办板裁决回执路由——owner 在场显式路由 owner 代执行；owner 已解散传 null 走默认派发（大獭兜底）。
-          // 处置严重1/建议1：handleSend 返回 Promise（成功 resolve / 失败 throw），
-          // onRouteToOtter 改 async 让 useMatters 的 act/register 能接真实发送结果再 toast——不再 fire-and-forget。
-          onRouteToOtter={async (body, ownerOtterId) => { await handleSend(body, ownerOtterId ? [ownerOtterId] : undefined) }}
-          />
+        <div className="relative flex min-h-0 flex-1 gap-3">
+          {((!isMdUp && leftDrawerOpen) || (!isLgUp && rightDrawerOpen)) && (
+            <div aria-hidden="true" className="absolute inset-0 z-40 rounded-3xl bg-stone-950/20"
+              onClick={() => { setLeftDrawerOpen(false); setRightDrawerOpen(false) }} />
+          )}
+          {/* 左栏：≥md 常驻；<md 抽屉化（absolute 悬浮，不挤压聊天区） */}
+          <div
+            id="left-panel-drawer"
+            className={`${isMdUp ? 'contents' : `${leftDrawerOpen ? '' : 'hidden '}absolute inset-y-0 left-0 z-50`}`}
+          >
+            <LeftPanel conversations={conversations} activeId={activeId || ''} onSelect={handleSelectConv} onNewConversation={handleNewConv} onContextMenu={handleContextMenu} otters={Object.values(allOtters).flat()} />
+          </div>
+          <ChatView conversation={activeConv} messages={activeMessages} state={pageState} onSend={handleSend} onStopStream={stopStream} onRetryMessage={handleRetryMessage} onRetry={() => { setPageState('normal'); showToast('正在重试...', 'info') }} onGoToSettings={() => navigate('/settings')} onArchive={handleArchive} otters={activeOtters} runningInvokes={runningInvokes} conversationId={activeId || ''} pinRef={pinRef} newMessagesCount={newMessagesCount} onJumpToBottom={handleJumpToBottom} onPinnedToBottom={handlePinnedToBottom} onLoadMore={loadMoreBefore} loadingMore={loadingMore} hasMoreBefore={hasMoreBefore} loadMoreError={loadMoreError} unreadSeparatorSeq={unreadSeparatorSeq} highlightMessageId={highlightMessageId} cardPreview={cardPreview} onConfirmCard={confirmCardPreview} onRejectCard={rejectCardPreview} userName={userName} linkedResources={activeLinkedRes} showProcessDetail={showProcessDetail} onToggleProcessDetail={() => setShowProcessDetail(v => !v)} />
+          {/* 右栏：≥lg 常驻；<lg 抽屉化。md~lg 区间聊天区 = 全宽 - 左栏(224px)，不再被右栏挤 <500px */}
+          <div
+            id="right-panel-drawer"
+            className={`${isLgUp ? 'contents' : `${rightDrawerOpen ? '' : 'hidden '}absolute inset-y-0 right-0 z-50`}`}
+          >
+            <RightPanel
+              conversation={activeConv || conversations[0]}
+              otters={activeOtters}
+              sessions={sessions}
+              invokeStates={invokeStates}
+              onOpenSession={(otterId) => {
+                const otter = (allOtters[activeId || ''] || []).find(o => o.id === otterId)
+                if (otter) setSessionModalOtter(otter)
+              }}
+              onAbortInvoke={handleAbortInvoke}
+              onRetryInvoke={handleRetryInvoke}
+              /* linkedResources 及其管理 props 随关键资源 tab 退役——
+                 产物展示走中间栏时间轴（ChatView），管理走对话通道 */
+              onCreateSmallOtter={() => setModal({ type: 'create-otter' })}
+              onDissolveOtter={(oid) => setModal({ type: 'dissolve', otterId: oid })}
+              onRestartOtter={(oid) => setModal({ type: 'restart', otterId: oid })}
+              onOpenOtterDetail={(oid) => setModal({ type: 'otter-detail', otterId: oid })}
+              // 定时任务 props
+              scheduledTasks={scheduledTasks}
+              scheduledTasksLoading={scheduledTasksLoading}
+              onToggleScheduledTask={toggleScheduledTaskStatus}
+              onCreateScheduledTask={() => setScheduledTaskModal({ type: 'create' })}
+              onEditScheduledTask={(task) => setScheduledTaskModal({ type: 'edit', task })}
+              onDeleteScheduledTask={async (taskId) => {
+                if (confirm('确定要删除这个定时任务吗？')) {
+                  await deleteScheduledTask(taskId)
+                }
+              }}
+              onTriggerScheduledTask={triggerScheduledTask}
+              onViewScheduledTaskHistory={(taskId) => setExecutionHistoryTaskId(taskId)}
+              // 待办板裁决回执路由——owner 在场显式路由 owner 代执行；owner 已解散传 null 走默认派发（大獭兜底）。
+              // 处置严重1/建议1：handleSend 返回 Promise（成功 resolve / 失败 throw），
+              // onRouteToOtter 改 async 让 useMatters 的 act/register 能接真实发送结果再 toast——不再 fire-and-forget。
+              onRouteToOtter={async (body, ownerOtterId) => { await handleSend(body, ownerOtterId ? [ownerOtterId] : undefined) }}
+            />
+          </div>
         </div>
       </div>
 

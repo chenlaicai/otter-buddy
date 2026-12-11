@@ -14,7 +14,7 @@ import { ApiError } from '../api/client'
  * 由 main.tsx 的根 Route 渲染一次，子路由通过 <Outlet /> 填充内容。
  *
  * Why: min-h-0 + overflow-y-auto 兜底——
- * body overflow:hidden + h-screen 骨架下，页面忘写滚动容器会让超出视口的内容被裁掉且无滚动条
+ * body overflow:hidden + 视口高骨架下，页面忘写滚动容器会让超出视口的内容被裁掉且无滚动条
  * （IM 页第三次现场，前两次 /）。
  * 显式 overflow-* 声明优先于本兜底，不受影响。
  *
@@ -24,7 +24,7 @@ import { ApiError } from '../api/client'
 /** 全屏加载占位（会话探测/懒加载页面共用形态） */
 export function LoadingFullScreen() {
   return (
-    <div className="flex h-screen items-center justify-center">
+    <div className="app-viewport flex items-center justify-center">
       <div className="flex gap-1">
         <span className="w-2 h-2 rounded-full bg-otter-400 animate-dot" />
         <span className="w-2 h-2 rounded-full bg-otter-400 animate-dot" style={{ animationDelay: '0.15s' }} />
@@ -47,6 +47,23 @@ export function AppLayout() {
       .catch(() => setAssistantWebEnabled(true)) // settings 拉取失败默认开（降级不藏入口）
   }, [state])
 
+  useEffect(() => {
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const root = document.documentElement
+    const sync = () => {
+      // 手机软键盘可能只缩小可视视口；捏合缩放时不压缩应用布局。
+      if (viewport.scale === 1) root.style.setProperty('--app-visual-height', `${viewport.height}px`)
+      else root.style.removeProperty('--app-visual-height')
+    }
+    sync()
+    viewport.addEventListener('resize', sync)
+    return () => {
+      viewport.removeEventListener('resize', sync)
+      root.style.removeProperty('--app-visual-height')
+    }
+  }, [])
+
   if (state === 'loading') return <LoadingFullScreen />
   if (state === 'unauthenticated') {
     return (
@@ -65,7 +82,7 @@ export function AppLayout() {
   }
 
   return (
-    <div className="flex flex-col h-screen">
+    <div className="app-viewport flex flex-col">
       <TopBar />
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto" data-testid="app-content-scroll">
         <Outlet />

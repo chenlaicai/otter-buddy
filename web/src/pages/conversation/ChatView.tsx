@@ -213,14 +213,14 @@ export function ChatView(props: ChatViewProps) {
     // 属性只留 -webkit-（不建 CB）→ 覆盖层漂到外层 wrapper 底、探出 main 13px、死区 38px
     // （CI 实测，检视獭发现；本地 dev 25px 绿是环境差异掩盖的断言失实）。relative 使两
     // 环境一致锚 main，不依赖 backdrop-filter 副作用。
-    <main className="relative flex-1 glass rounded-3xl flex flex-col overflow-hidden">
+    <main className="relative min-w-0 flex-1 glass rounded-3xl flex flex-col overflow-hidden">
       {/* Chat Header */}
-      <div className="px-1 py-3 flex items-center justify-between border-b border-white/40 flex-shrink-0">
-        <div className="flex items-center gap-2">
-          <h1 className="text-sm font-semibold text-stone-700">{c?.title || '对话'}</h1>
+      <div className="px-1 py-3 flex items-center justify-between gap-1 border-b border-white/40 flex-shrink-0">
+        <div className="flex min-w-0 items-center gap-2">
+          <h1 className="truncate text-sm font-semibold text-stone-700" title={c?.title}>{c?.title || '对话'}</h1>
           {c && (
             <span
-              className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${
+              className={`shrink-0 text-[10px] font-medium px-2 py-0.5 rounded-full ${
                 c.status === 'active'
                   ? 'bg-teal-400/15 text-teal-500'
                   : 'bg-stone-400/15 text-stone-400'
@@ -232,7 +232,7 @@ export function ChatView(props: ChatViewProps) {
           )}
         </div>
         {c && (
-          <div className="flex gap-1.5">
+          <div className="flex shrink-0 gap-1.5">
             {/* 过程明细开关——内存态，刷新回默认关闭 */}
             {props.onToggleProcessDetail && (
               <button

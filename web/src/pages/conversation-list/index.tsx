@@ -220,7 +220,7 @@ export default function ConversationListPage() {
 
   return (
     <>
-      <div className="flex flex-1 overflow-hidden p-3 gap-3">
+      <div className="flex min-h-0 flex-1 gap-3 overflow-hidden p-3 max-md:[&>aside]:w-full">
         <LeftPanel
           conversations={conversations}
           activeId=""
@@ -229,7 +229,7 @@ export default function ConversationListPage() {
           onContextMenu={handleContextMenu}
           otters={[]}
         />
-        <div className="flex-1 flex items-center justify-center">
+        <div className="hidden flex-1 items-center justify-center md:flex">
           <div className="text-center">
             <div className="text-4xl mb-4">🦦</div>
             <div className="text-lg font-medium text-stone-600 mb-2">选择一个对话</div>
