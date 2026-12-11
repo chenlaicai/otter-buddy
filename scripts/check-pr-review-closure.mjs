@@ -28,13 +28,24 @@
  *
  * 退出码：0 闭环（含 docs-only 豁免）/ 1 断环 / 2 拒判（数据不足或查询失败——fail-closed 同态）。
  * 用法：
- *   node scripts/check-pr-review-closure.mjs --pr-number <n> [--base <ref>]    调 gh 拉数据（默认 base origin/main）
+ *   node scripts/check-pr-review-closure.mjs --pr-number <n> [--repo <owner/name> | --base <ref>]    调 gh 拉数据（本地默认 base origin/main）
  *   node scripts/check-pr-review-closure.mjs --json-file <path>                读本地 JSON（CI/测试注入，跳过 docs-only）
  * 环境变量：GH_TOKEN（CI 拉 gh 用，本地已登录可省略）。
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
+// 提示与解析共用段名；不把推荐回执骨架变成额外的必填格式。
+const REVIEWER_SECTION = "审查者";
+const CONCLUSION_SECTION = "审查结论";
+const DISPOSITION_SECTION = "上轮处置确认";
+const RECEIPT_GUIDE = [
+  "请由独立检视者复核当前 head 后提交回执（推荐格式）：",
+  `## ${REVIEWER_SECTION} — 填写检视者名号`,
+  `## ${CONCLUSION_SECTION} — 填写实际复核结论（也接受首行粗体结论）`,
+  `## ${DISPOSITION_SECTION} — 说明如何逐条验证上轮发现的处置`,
+];
 
 /** 通过结论词（「## 审查结论」段内） */
 const PASS_RE = /(通过|闭环|复核确认|至此闭合|均已处置|全部落实)/;
@@ -43,9 +54,9 @@ const FAIL_RE = /(需要修改|存在以下问题|request[ _-]?changes)/i;
 /** PASS 负向排除（防「未通过/没有通过/未闭环」等否定式误受） */
 const PASS_NEG_RE = /(未通过|没有通过|不通过|尚未通过|未闭环|未均已处置|未全部落实)/;
 /** 审查者署名（防 self-PASS——字符串在场，真实性由 抽样兜底） */
-const REVIEWER_RE = /(##\s*审查者|reviewer-[\w-]+|检视獭)/;
+const REVIEWER_RE = new RegExp(`(##\\s*${REVIEWER_SECTION}|reviewer-[\\w-]+|检视獭)`);
 /** 处置确认段/逐条核实语义（上轮处置确认——空段即断环） */
-const DISPOSITION_RE = /(##\s*(上轮处置确认|处置确认|发现处置|逐条处置核实)|逐条(核实|处置|确认)|处置核实|均已处置|全部(正确|处置|落实))/;
+const DISPOSITION_RE = new RegExp(`(##\\s*(${DISPOSITION_SECTION}|处置确认|发现处置|逐条处置核实)|逐条(核实|处置|确认)|处置核实|均已处置|全部(正确|处置|落实))`);
 
 /** 提取指定二级标题段（标题到下一个 ## 或文末；标题行允许带后缀）。 */
 export function extractSection(body, titlePattern) {
@@ -59,10 +70,10 @@ export function extractSection(body, titlePattern) {
 
 /** 结论提取：兼容旧二级标题段与新首行格式；只取结论本身，不扫整篇回执。 */
 function extractConclusion(body) {
-  const section = extractSection(body, "审查结论");
+  const section = extractSection(body, CONCLUSION_SECTION);
   if (section) return section;
   const firstLine = body.split("\n").find((line) => line.trim());
-  const inline = firstLine?.match(/^\*\*审查结论[：:]\s*([^*]+)\*\*/);
+  const inline = firstLine?.match(new RegExp(`^\\*\\*${CONCLUSION_SECTION}[：:]\\s*([^*]+)\\*\\*`));
   return inline ? inline[1] : null;
 }
 
@@ -152,7 +163,7 @@ export function checkReviewClosure(pr) {
 export function fetchPrReviewData(prNumber, repo) {
   const stdout = execFileSync(
     "gh",
-    ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "headRefOid,baseRefName,author,reviews"],
+    ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", repo ? "number,url,headRefOid,baseRefOid,changedFiles,author,reviews" : "headRefOid,baseRefName,author,reviews"],
     { encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 },
   );
   return JSON.parse(stdout);
@@ -168,6 +179,38 @@ export function fetchChangedPaths(baseRef, headRefOid) {
   return stdout.split("\n").map((s) => s.trim()).filter(Boolean);
 }
 
+// 使用固定 SHA 而非分支名或活动 PR 的分页文件端点，避免比较期间 push 把别的 head 的文件带进来。
+function fetchTargetChangedPaths(repo, pr) {
+  const { baseRefOid, headRefOid, changedFiles } = pr;
+  const sha = /^[a-f0-9]{40}$/i;
+  // GitHub compare 的文件清单最多 300 条；未知或超限时不能证明纯文档。
+  if (!sha.test(baseRefOid) || !sha.test(headRefOid) || !Number.isInteger(changedFiles) || changedFiles < 1 || changedFiles > 300) {
+    throw new Error("PR 缺少可比较的提交或完整文件数");
+  }
+  const { files } = JSON.parse(execFileSync(
+    "gh", ["api", "--hostname", "github.com", `repos/${repo}/compare/${baseRefOid}...${headRefOid}`],
+    { encoding: "utf8", timeout: 20_000, maxBuffer: 1024 * 1024 },
+  ));
+  if (!Array.isArray(files) || files.length !== changedFiles || new Set(files.map(file => file?.filename)).size !== changedFiles) {
+    throw new Error("GitHub 比较结果未返回完整文件清单");
+  }
+  return files.flatMap(file => {
+    const { filename, status, previous_filename } = file ?? {};
+    const knownStatus = ["added", "removed", "modified", "renamed", "copied", "changed", "unchanged"].includes(status);
+    const isPath = path => typeof path === "string" && path.length > 0 && !path.includes("\0");
+    if (!knownStatus || !isPath(filename) || ((previous_filename !== undefined || status === "renamed" || status === "copied") && !isPath(previous_filename))) {
+      throw new Error("GitHub 比较结果缺少文件路径或变更类型");
+    }
+    return previous_filename === undefined ? [filename] : [filename, previous_filename];
+  });
+}
+
+function validateExplicitTarget(repo, prNumber, pr) {
+  if (pr?.number !== Number(prNumber) || pr?.url?.toLowerCase() !== `https://github.com/${repo.toLowerCase()}/pull/${prNumber}`) {
+    throw new Error("GitHub 返回的 PR 与指定目标仓或编号不符");
+  }
+}
+
 /** CLI 入口：--pr-number / --json-file；退出码 0/1/2。 */
 export function main(argv = process.argv.slice(2)) {
   const prNumberIdx = argv.indexOf("--pr-number");
@@ -176,26 +219,28 @@ export function main(argv = process.argv.slice(2)) {
   try {
     if (prNumberIdx >= 0) {
       const prNumber = argv[prNumberIdx + 1];
-      if (!prNumber) {
-        console.error("[check-pr-review-closure] --pr-number 缺参数");
+      if (!/^[1-9]\d*$/.test(prNumber) || !Number.isSafeInteger(Number(prNumber))) {
+        console.error("[check-pr-review-closure] --pr-number 需要有效的正整数");
         process.exitCode = 2;
         return;
       }
       const repoIdx = argv.indexOf("--repo");
       const repo = repoIdx >= 0 ? argv[repoIdx + 1] : undefined;
-      if (repoIdx >= 0 && !repo) {
-        console.error("[check-pr-review-closure] --repo 缺参数");
+      const baseIdx = argv.indexOf("--base");
+      if (repoIdx >= 0 && (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || repo.split("/").some(part => part === "." || part === ".."))) {
+        console.error("[check-pr-review-closure] --repo 需要明确的 owner/name");
         process.exitCode = 2;
         return;
       }
+      if (repo && baseIdx >= 0) throw new Error("--repo 的文件查询固定按 PR base/head，不支持同时指定本地 --base");
       pr = fetchPrReviewData(prNumber, repo);
-      // docs-only 豁免：diff 全 docs/ 或仓根文档 → 直接闭环（纯文档不改行为面）
-      const baseIdx = argv.indexOf("--base");
+      if (repo) validateExplicitTarget(repo, prNumber, pr);
+      // docs-only 豁免：显式仓不得退到当前目录的 git diff。
       const baseRef = baseIdx >= 0 ? argv[baseIdx + 1] : "origin/main";
       const headRefOid = pr?.headRefOid;
       if (headRefOid && baseRef) {
         try {
-          const paths = fetchChangedPaths(baseRef, headRefOid);
+          const paths = repo ? fetchTargetChangedPaths(repo, pr) : fetchChangedPaths(baseRef, headRefOid);
           if (isDocOnlyDiff(paths)) {
             console.log("✅ docs-only 豁免：diff 全部为 docs/ 或仓根文档，无需检视回执");
             process.exitCode = 0;
@@ -203,7 +248,7 @@ export function main(argv = process.argv.slice(2)) {
           }
         } catch (err) {
           // diff 失败（未 fetch base 等）不豁免——fail-closed 继续走 review 判定
-          console.error(`[check-pr-review-closure] 警告：diff 判断失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
+          console.error(`[check-pr-review-closure] 警告：文件查询失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
         }
       }
     } else if (jsonFileIdx >= 0) {
@@ -232,6 +277,7 @@ export function main(argv = process.argv.slice(2)) {
   } else {
     console.log(`❌ 检视断环（status=${result.status}）：`);
     for (const r of result.reasons) console.log(`   - ${r}`);
+    if (result.status !== "undeterminable") console.log(RECEIPT_GUIDE.join("\n"));
     process.exitCode = 1;
   }
 }

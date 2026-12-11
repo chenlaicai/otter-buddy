@@ -20,7 +20,7 @@ const DECISION_CARD = [
   "```",
 ].join("\n");
 
-function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>): { ctx: ToolContext; speakCalls: SpeakEntryParams[]; yieldCalls: unknown[] } {
+function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>, registered: string[] = []): { ctx: ToolContext; speakCalls: SpeakEntryParams[]; yieldCalls: unknown[] } {
   const speakCalls: SpeakEntryParams[] = [];
   const yieldCalls: unknown[] = [];
   const ctx = {
@@ -48,7 +48,8 @@ function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>
           ],
         },
       },
-      dispatch: { markDispatched: async () => undefined },
+      resource: { list: async () => registered.map(url => ({ url })) },
+    dispatch: { markDispatched: async () => undefined },
       otter: { getById: async () => ({ id: "otter-1", name: "大獭" }) },
     },
     otterId: "otter-1",
@@ -257,5 +258,41 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
 
     expect(res.isError).toBeUndefined();
     expect(yieldCalls).toHaveLength(1);
+  });
+});
+
+describe("按目标仓校验 PR 呈递闭环", () => {
+  const targetUrl = "https://github.com/test-org/target-repo/pull/1960";
+  const secondUrl = "https://github.com/test-org/another-repo/pull/1960";
+
+  it.each([
+    ["正文显式 URL + reason 裸编号", targetUrl, [targetUrl]],
+    ["只提供编号且唯一登记", "PR #1960", [targetUrl]],
+  ])("%s 只核目标仓一次", async (_label, reference, registered) => {
+    const { ctx, yieldCalls } = makeCtx(undefined, registered);
+    const checked: unknown[] = [];
+    ctx.reviewClosureChecker = async (prNumber, repo) => {
+      checked.push([prNumber, repo]);
+      return repo === "test-org/target-repo" ? null : "[错误] 假 PR 不在默认仓";
+    };
+    const tools = createTools(ctx);
+    await findTool(tools, "speak").execute("c1", { body: `${reference}\n\n${DECISION_CARD}` });
+    const result = await findTool(tools, "yield").execute("c2", { to: ["user"], expects_partner_decision: true, reason: "PR #1960 待拍板" });
+
+    expect(result.content[0].text).not.toContain("假 PR 不在默认仓");
+    expect(result.isError).toBeUndefined();
+    expect(checked).toEqual([[1960, "test-org/target-repo"]]);
+    expect(yieldCalls).toHaveLength(1);
+  });
+
+  it("只提供编号且登记跨仓同号时拒绝，不猜目标仓", async () => {
+    const { ctx, yieldCalls } = makeCtx(undefined, [targetUrl, secondUrl]);
+    const tools = createTools(ctx);
+    await findTool(tools, "speak").execute("c1", { body: `PR #1960\n\n${DECISION_CARD}` });
+    const result = await findTool(tools, "yield").execute("c2", { to: ["user"], expects_partner_decision: true, reason: "PR #1960 待拍板" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("目标仓不明确");
+    expect(yieldCalls).toHaveLength(0);
   });
 });

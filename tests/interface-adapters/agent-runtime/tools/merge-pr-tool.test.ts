@@ -184,6 +184,27 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 
+  it('文件查询警告伴随断环 → 回显回执段说明，仍不合入', async () => {
+    stubGh('OPEN');
+    const prevImpl = execFileMock.getMockImplementation();
+    execFileMock.mockImplementation((cmd: string, args: string[], opts: unknown, cb: (error: Error) => void) => {
+      if (cmd !== 'node') return prevImpl?.(cmd, args, opts, cb);
+      cb(Object.assign(new Error('mock closure rejection'), {
+        code: 1,
+        stderr: '警告：文件查询失败，跳过 docs-only 豁免',
+        stdout: '❌ 检视断环（status=no_review）：\n原因\n回执格式\n## 审查者 — 说明\n## 审查结论 — 说明\n## 上轮处置确认 — 说明',
+      }));
+    });
+    const tool = findMergePr(makeCtx());
+    const result = await tool.execute('t7-guide', { prNumber: 1095, partnerApproval: '1095合入，你更新下' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('no_review');
+    for (const section of ['## 审查者', '## 审查结论', '## 上轮处置确认']) {
+      expect(result.content[0]?.text).toContain(section);
+    }
+    expect(execFileMock.mock.calls.some(c => (c[1] as string[])[1] === 'merge')).toBe(false);
+  });
+
   it('检视闭环闸：基础设施错误（module not found）→ 原始 stderr 首行前置展示，不排向检视断环方向（#1976）', async () => {
     stubGh('OPEN', DEFAULT_PR_CREATED_AT, 'Merged PR #1095', 1);
     // 覆盖闭环闸调用形态：node check-pr-review-closure.mjs → 模拟 Cannot find module 失败

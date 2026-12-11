@@ -30,7 +30,7 @@ export declare function checkReviewClosure(pr: PrReviewData): {
   reasons: string[];
 };
 
-export declare function fetchPrReviewData(prNumber: number | string): PrReviewData;
+export declare function fetchPrReviewData(prNumber: number | string, repo?: string): PrReviewData;
 
 export declare function fetchChangedPaths(baseRef: string, headRefOid: string): string[];
 
