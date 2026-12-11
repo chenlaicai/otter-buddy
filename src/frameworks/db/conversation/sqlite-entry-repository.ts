@@ -209,6 +209,16 @@ export class SqliteEntryRepository implements EntryRepository {
     return entry;
   }
 
+  async getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null> {
+    // 用对话索引缩小搜索空间；比较字面前缀，不让模式通配符参与匹配。
+    const rows = this.db.prepare(`
+      SELECT * FROM entries WHERE conversation_id = ? AND substr(id, 1, 8) = ? COLLATE NOCASE LIMIT 2
+    `).all(conversationId, prefix) as EntryRow[];
+    if (rows.length === 0) return null;
+    if (rows.length > 1) return "ambiguous";
+    return (await this.hydrateEntries(rows))[0];
+  }
+
   async getEntries(
     conversationId: string,
     options?: GetEntriesOptions,

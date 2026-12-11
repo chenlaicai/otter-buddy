@@ -70,6 +70,8 @@ export interface EntryRepository {
 
   // Entry 查询
   getEntryById(id: string): Promise<Entry | null>;
+  /** 仅在指定对话内解析前缀；歧义时不返回任何条目。 */
+  getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null>;
   getEntries(
     conversationId: string,
     options?: GetEntriesOptions,

@@ -2,7 +2,7 @@ import type { MemoryContentType } from "@entities/memory/memory-entry";
 import type { EdgeType } from "@entities/memory/memory-edge";
 import type { ArtifactStatus } from "@entities/conversation/conversation";
 import type { UseCases } from "./types";
-import type { OtterToolClient } from "@usecases/ports/otter-tool-client";
+import type { OtterToolClient, ToolMessageEntry } from "@usecases/ports/otter-tool-client";
 import type { DispatchRecordRepository } from "@usecases/dispatch/dispatch-record-repository";
 import type { AgentInvoker } from "../interface-adapters/agent-runtime/agent-invoker";
 import { HANDOFF_SYNTHESIZE_PAST_DEFAULT } from "../interface-adapters/agent-runtime/agent-invoker";
@@ -152,6 +152,10 @@ export function capSyncErrorDetails(errors: Array<{ file: string; error: string 
   return errors.slice(0, SYNC_ERROR_DETAILS_LIMIT);
 }
 
+function toToolMessageEntry(e: ToolMessageEntry): ToolMessageEntry {
+  return { id: e.id, conversationId: e.conversationId, entryType: e.entryType, senderType: e.senderType, senderId: e.senderId, body: e.body, status: e.status, sequenceNum: e.sequenceNum, createdAt: e.createdAt, completedAt: e.completedAt };
+}
+
 // eslint-disable-next-line max-lines-per-function -- 加 docs.sync 后超 60 行；Composition Root 集中装配，拆分降低可读性
 export function buildOtterToolClient(
   uc: UseCases,
@@ -238,8 +242,11 @@ export function buildOtterToolClient(
         // 批4a：SDK 工具切 entries（get_message/list_messages）；get_turn_history 已随 turn 退役
         getEntryById: async (entryId: string) => {
           const e = await uc.sendEntry.getEntryById(entryId);
-          if (!e) return null;
-          return { id: e.id, conversationId: e.conversationId, entryType: e.entryType, senderType: e.senderType, senderId: e.senderId, body: e.body, status: e.status, sequenceNum: e.sequenceNum, createdAt: e.createdAt, completedAt: e.completedAt };
+          return e ? toToolMessageEntry(e) : null;
+        },
+        getEntryByShortAnchor: async (conversationId, prefix) => {
+          const e = await uc.sendEntry.getEntryByShortAnchor(conversationId, prefix);
+          return e === null || e === "ambiguous" ? e : toToolMessageEntry(e);
         },
         listEntries: async (convId: string, opts?: { entryType?: string; limit?: number }) => {
           const entries = await uc.sendEntry.getEntries(convId, opts);
