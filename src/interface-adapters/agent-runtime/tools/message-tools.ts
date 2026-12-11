@@ -19,10 +19,14 @@ export function createGetMessageTool(ctx: ToolContext): AgentTool {
         return errorResponse("[错误] messageId 必须是非空字符串");
       }
       const isShortAnchor = messageId.length === 8 && /^[0-9a-f]{8}$/i.test(messageId);
+      const { conversationId } = ctx;
+      if (isShortAnchor && (typeof conversationId !== "string" || !conversationId.trim())) {
+        return errorResponse("[错误] 缺少当前对话，无法读取消息短锚");
+      }
       const entries = ctx.client.conversation.entry;
       // 其余字符串只做精确匹配，保留迁移条目等非 UUID 完整 ID 的读法。
       const e = isShortAnchor
-        ? await entries.getEntryByShortAnchor(ctx.conversationId, messageId)
+        ? await entries.getEntryByShortAnchor(conversationId, messageId)
         : await entries.getEntryById(messageId);
       if (e === "ambiguous") return errorResponse("[错误] 短锚在当前对话匹配多个条目，请使用完整条目 ID");
       if (!e) return errorResponse(isShortAnchor

@@ -120,6 +120,30 @@ describe("get_message with a conversation-scoped short anchor", () => {
     expect(JSON.parse(result.content[0].text).id).toBe(foreignOnlyId);
   });
 
+  it.each(["", " \t", undefined])("rejects a short anchor without a current conversation (%j) before either repository lookup", async (conversationId) => {
+    // SQLite permits an empty conversation key; denial must not depend on database contents.
+    db.prepare("INSERT INTO conversations (id, title) VALUES ('', 'synthetic empty conversation')").run();
+    const orphanId = "a1b2c3d4-0000-4000-8000-000000000004";
+    seed(orphanId, "", 1, "synthetic empty context candidate");
+    Object.assign(ctx, { conversationId });
+    const shortLookup = vi.spyOn(SqliteEntryRepository.prototype, "getEntryByShortAnchor");
+    const exactLookup = vi.spyOn(SqliteEntryRepository.prototype, "getEntryById");
+    try {
+      const denied = await getMessage("a1b2c3d4", { conversationId: current });
+      expect(shortLookup).not.toHaveBeenCalled();
+      expect(exactLookup).not.toHaveBeenCalled();
+      expect(denied.isError).toBe(true);
+      expect(denied.content[0].text).toContain("缺少当前对话");
+      const exact = await getMessage(entryId);
+      expect(exactLookup).toHaveBeenCalledExactlyOnceWith(entryId);
+      expect(exact.isError).toBeUndefined();
+      expect(JSON.parse(exact.content[0].text).id).toBe(entryId);
+    } finally {
+      shortLookup.mockRestore();
+      exactLookup.mockRestore();
+    }
+  });
+
   it.each([undefined, null, 12345678, [], "", "a1b2c3d", "a1b2c3d40", "a1b2c3d4\n", " a1b2c3d4", "a1b2c3d%", "a1b2c3d_", "a1b2c3d*", "a1b2c3d?", "[a1b2c3]"].map(input => [input]))(
     "does not resolve malformed or wildcard input %j as a short anchor", async (input) => {
       const result = await getMessage(input);
