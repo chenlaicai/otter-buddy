@@ -45,6 +45,38 @@ LOCAL_APP_DIR="./extensions/colink-agent-app"
 # Missing frontmatter（实证：一次带上 7914 个 ._*，同步 errors 刷屏）。
 export COPYFILE_DISABLE=1
 
+# 只读检查必须在构建、传输和安装 unit 之前。systemd 以 root 读取 EnvironmentFile；
+# SSH admin 无法穿过 0700 状态目录，不能用其 test 判断配置是否存在。
+$SSH 'set -eu
+  env_file=/etc/otter-buddy.env
+  state=/var/lib/otter-buddy
+  config="$state/config.yaml"
+  legacy=/etc/otter-buddy/config.yaml
+  if ! sudo test -f "$env_file" || ! sudo test -r "$env_file"; then
+    echo "FATAL: systemd 必需的 $env_file 缺失或不可读；参照 ECS 部署说明及旧单元升级记录准备现有环境后再部署。线上未换装。" >&2
+    exit 1
+  fi
+  if sudo test -e "$state" || sudo test -L "$state"; then
+    if sudo test -L "$state" || ! sudo -u otter test -d "$state" \
+       || ! sudo -u otter test -x "$state" || ! sudo -u otter test -w "$state"; then
+      echo "FATAL: 配置父目录必须可写且可进入，并且不能是符号链接：${state}。线上未换装。" >&2
+      exit 1
+    fi
+  fi
+  if sudo test -e "$config" || sudo test -L "$config"; then
+    if ! sudo test ! -L "$config" || ! sudo -u otter test -f "$config" || ! sudo -u otter test -r "$config"; then
+      echo "FATAL: $config 必须是 otter 可读的普通文件且不是符号链接。线上未换装。" >&2
+      exit 1
+    fi
+    if ! sudo -u otter test -w "$config"; then
+      echo "FATAL: 配置文件必须可写：${config}。线上未换装。" >&2
+      exit 1
+    fi
+  elif ! sudo test -f "$legacy" || ! sudo test -r "$legacy"; then
+    echo "FATAL: 既没有 ${config}，也没有可导入的 ${legacy}。线上未换装。" >&2
+    exit 1
+  fi'
+
 # 本地构建（dist/ 生成；模型下载失败不阻断——云端嵌入走 off 开关）
 npm run build
 
@@ -81,15 +113,16 @@ tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='
       && sudo ln -sfn /var/lib/otter-buddy/data ${REMOTE_CODE}/data \
       && [ \"\$(readlink ${REMOTE_CODE}/data)\" = \"/var/lib/otter-buddy/data\" ] \
       && sudo -u otter test -w /var/lib/otter-buddy/data \
-      && { if [ ! -f /var/lib/otter-buddy/config.yaml ] && [ -f /etc/otter-buddy/config.yaml ]; then \
+      && { if sudo test ! -e /var/lib/otter-buddy/config.yaml && sudo test ! -L /var/lib/otter-buddy/config.yaml && sudo test -f /etc/otter-buddy/config.yaml; then \
              sudo install -m 600 -o otter -g otter /etc/otter-buddy/config.yaml /var/lib/otter-buddy.config.import \
              && sudo mv -T /var/lib/otter-buddy.config.import /var/lib/otter-buddy/config.yaml \
              && sudo cmp -s /etc/otter-buddy/config.yaml /var/lib/otter-buddy/config.yaml \
              && echo '已把配置迁到 /var/lib/otter-buddy/config.yaml（旧 /etc 文件留备份；内容已比对一致）'; \
            fi; } \
+      && sudo test ! -L /var/lib/otter-buddy/config.yaml \
+      && sudo -u otter test -f /var/lib/otter-buddy/config.yaml \
       && { sudo -u otter chmod 600 /var/lib/otter-buddy/config.yaml 2>/dev/null \
            || echo 'WARN: 配置权限未能归位 0600（条目异常，请人工检查；不阻断部署）' >&2; } \
-      && { [ -f /var/lib/otter-buddy/config.yaml ] && [ ! -L /var/lib/otter-buddy/config.yaml ]; } \
       && sudo -u otter test -r /var/lib/otter-buddy/config.yaml \
       && sudo -u otter test -w /var/lib/otter-buddy \
       && sudo -u otter test -w /var/lib/otter-buddy/config.yaml \
