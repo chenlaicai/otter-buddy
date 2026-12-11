@@ -67,7 +67,7 @@ interface LiveConnection {
 export class ConnectorWsGateway {
   private readonly wss: WebSocketServer;
   private readonly connections = new Map<string, LiveConnection>(); // key: sessionId
-  /** deviceId → sessionId 反查（动作帧路由用；顶替上线时刷新） */
+  /** deviceId → 最近上线 sid（路由仍须命中 connections；收尾时用于判定投影归属） */
   private readonly deviceIndex = new Map<string, string>();
   private readonly actionResultHandlers: Array<(frame: Extract<ConnectorFrame, { type: "action.result" }>) => void> = [];
   private readonly actionOutputHandlers: Array<(frame: Extract<ConnectorFrame, { type: "action.output" }>) => void> = [];
@@ -284,15 +284,19 @@ export class ConnectorWsGateway {
   /** 下线五步的通道侧：库表 offline（幂等）→ Registry 注销投影 → 关通道。
    * queued/running 动作收尾与晚到回执丢弃随 remote_action_requests 落地。 */
   private async shutdown(live: LiveConnection, reason: ConnectorSessionDownReason, code: number, message: string): Promise<void> {
-    this.connections.delete(live.sessionId);
-    if (this.deviceIndex.get(live.deviceId) === live.sessionId) this.deviceIndex.delete(live.deviceId);
+    // 在通知和 await 前领取该 sid 的唯一收尾权；主动 close 回调可能再次进入。
+    if (!this.connections.delete(live.sessionId)) return;
     for (const handler of this.sessionDownHandlers) handler(live.sessionId, live.deviceId, reason);
     try {
       await this.repo.closeOnlineSession(live.sessionId, reason, new Date(this.now()).toISOString());
     } catch (err) {
       this.logger.error("connector offline persist failed", err instanceof Error ? err : new Error(String(err)), { sessionId: live.sessionId });
     }
-    this.machineRegistry.unregister(live.deviceId);
+    // 落库等待期间可能已经重连。旧 sid 只能注销自己的投影。
+    if (this.deviceIndex.get(live.deviceId) === live.sessionId) {
+      this.deviceIndex.delete(live.deviceId);
+      this.machineRegistry.unregister(live.deviceId);
+    }
     this.logger.info("connector device offline", { deviceId: live.deviceId, sessionId: live.sessionId, reason });
     try {
       this.deps.onDeviceOffline?.(live.deviceId, reason);
