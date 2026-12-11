@@ -541,6 +541,10 @@ export class SendEntry {
   /** 批4a：按 ID 取条目（get_message 工具） */
   async getEntryById(entryId: string): Promise<Entry | null> { return this.entryRepo.getEntryById(entryId); }
 
+  async getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null> {
+    return this.entryRepo.getEntryByShortAnchor(conversationId, prefix);
+  }
+
   /** 收尾批3：全文搜索（entries_fts——search_messages 工具数据源） */
   async searchEntries(conversationId: string, query: string, limit?: number): Promise<Entry[]> {
     return this.entryRepo.searchEntries(conversationId, query, limit);

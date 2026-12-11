@@ -12,6 +12,13 @@ import type { DetailLevel, MemoryContentType } from "@entities/memory/memory-ent
 import type { RetrievalResult } from "@usecases/memory/search-memory";
 import type { EdgeType, RelatedEntryItem } from "@entities/memory/memory-edge";
 
+export interface ToolMessageEntry {
+  id: string; conversationId: string; entryType: string;
+  senderType: string | null; senderId: string | null; body: string | null;
+  status: string; sequenceNum: number;
+  createdAt: string; completedAt: string | null;
+}
+
 /** 记忆条目（search_memory 返回结构，渐进式披露） */
 export interface MemorySearchEntry {
   id: string;
@@ -93,12 +100,8 @@ export interface OtterToolClient {
       /** 批3：全文搜索（entries_fts，时间线唯一真相源） */
       searchEntries(conversationId: string, query: string, limit?: number): Promise<Array<{ id: string; entryType: string; senderId: string | null; senderType: string | null; body: string | null; sequenceNum: number; createdAt: string }>>;
       /** 批4a：按 ID 取条目（get_message 工具——卡片全文回看源） */
-      getEntryById(entryId: string): Promise<{
-        id: string; conversationId: string; entryType: string;
-        senderType: string | null; senderId: string | null; body: string | null;
-        status: string; sequenceNum: number;
-        createdAt: string; completedAt: string | null;
-      } | null>;
+      getEntryById(entryId: string): Promise<ToolMessageEntry | null>;
+      getEntryByShortAnchor(conversationId: string, prefix: string): Promise<ToolMessageEntry | "ambiguous" | null>;
       /** 批4a：时间线倒序分页（list_messages 工具） */
       listEntries(conversationId: string, opts?: { entryType?: string; limit?: number }): Promise<Array<{
         id: string; entryType: string; senderType: string | null; senderId: string | null;

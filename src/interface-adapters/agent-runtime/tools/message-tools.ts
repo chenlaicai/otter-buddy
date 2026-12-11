@@ -9,14 +9,25 @@ export function createGetMessageTool(ctx: ToolContext): AgentTool {
     parameters: {
       type: "object",
       properties: {
-        messageId: { type: "string", description: "条目 ID（entry id）" },
+        messageId: { type: "string", description: "完整条目 ID，或当前对话内唯一的 8 位十六进制 UUID 前缀" },
       },
       required: ["messageId"],
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
-      // 批4a：数据源切 entries（messages 停写——卡片全文回看源）
-      const e = await ctx.client.conversation.entry.getEntryById(params.messageId as string);
-      if (!e) return errorResponse(`[错误] 条目 ${params.messageId} 不存在`);
+      const { messageId } = params;
+      if (typeof messageId !== "string" || !messageId.trim()) {
+        return errorResponse("[错误] messageId 必须是非空字符串");
+      }
+      const isShortAnchor = messageId.length === 8 && /^[0-9a-f]{8}$/i.test(messageId);
+      const entries = ctx.client.conversation.entry;
+      // 其余字符串只做精确匹配，保留迁移条目等非 UUID 完整 ID 的读法。
+      const e = isShortAnchor
+        ? await entries.getEntryByShortAnchor(ctx.conversationId, messageId)
+        : await entries.getEntryById(messageId);
+      if (e === "ambiguous") return errorResponse("[错误] 短锚在当前对话匹配多个条目，请使用完整条目 ID");
+      if (!e) return errorResponse(isShortAnchor
+        ? `[错误] 当前对话不存在短锚为 ${messageId} 的条目`
+        : `[错误] 条目 ${messageId} 不存在`);
       return textResponse(JSON.stringify({
         id: e.id, senderType: e.senderType, senderId: e.senderId, entryType: e.entryType,
         body: e.body, status: e.status,
