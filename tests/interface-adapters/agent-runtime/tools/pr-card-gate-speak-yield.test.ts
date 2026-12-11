@@ -7,7 +7,7 @@
  * - 检视獭 yield 回大獭（to 不含 user）不触发主闸；
  * - 已合入通报（过去式）不拦。
  */
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
 import type { ToolContext, AgentTool } from "@usecases/ports/agent-tools";
 
@@ -283,6 +283,36 @@ describe("按目标仓校验 PR 呈递闭环", () => {
     expect(result.isError).toBeUndefined();
     expect(checked).toEqual([[1960, "test-org/target-repo"]]);
     expect(yieldCalls).toHaveLength(1);
+  });
+
+  it.each([".", "!", ";", "："])("已登记目标出现在自然语言中，尾标点 %s 不改变仓和编号", async (punctuation) => {
+    const { ctx, yieldCalls } = makeCtx(undefined, [targetUrl]);
+    const checker = vi.fn(async () => null);
+    ctx.reviewClosureChecker = checker;
+    const tools = createTools(ctx);
+    await findTool(tools, "speak").execute("c1", { body: `${targetUrl}\n\n${DECISION_CARD}` });
+    const result = await findTool(tools, "yield").execute("c2", {
+      to: ["user"], expects_partner_decision: true, reason: `待拍板：${targetUrl}${punctuation}`,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(checker.mock.calls).toEqual([[1960, "test-org/target-repo"]]);
+    expect(yieldCalls).toHaveLength(1);
+  });
+
+  it("身份尾部不是标点时不截短成有效 PR", async () => {
+    const { ctx, yieldCalls } = makeCtx(undefined, [targetUrl]);
+    const checker = vi.fn(async () => null);
+    ctx.reviewClosureChecker = checker;
+    const tools = createTools(ctx);
+    await findTool(tools, "speak").execute("c1", { body: `${targetUrl}\n\n${DECISION_CARD}` });
+    const result = await findTool(tools, "yield").execute("c2", {
+      to: ["user"], expects_partner_decision: true, reason: `待拍板：${targetUrl}/files.`,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(checker).not.toHaveBeenCalled();
+    expect(yieldCalls).toHaveLength(0);
   });
 
   it("只提供编号且登记跨仓同号时拒绝，不猜目标仓", async () => {

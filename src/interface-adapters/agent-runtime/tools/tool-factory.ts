@@ -436,7 +436,8 @@ function bindPresentedPr(targets: PresentedPrTargets, prNumber: number, repo?: s
 function collectExplicitPrTargets(text: string, targets: PresentedPrTargets): void {
   for (const match of text.matchAll(/https?:\/\/github\.com[^\s<>()[\]{}"',，。；]+/gi)) {
     if (!/\/pull\//i.test(match[0])) continue;
-    const identity = parseGitHubPrUrl(match[0]);
+    // 只剥正文句末标点，完整 URL 仍必须通过严格的身份解析。
+    const identity = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ""));
     if (!identity) throw new Error("无法解析 GitHub PR 链接，请提供完整 https://github.com/owner/repo/pull/编号 链接。");
     bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
   }
