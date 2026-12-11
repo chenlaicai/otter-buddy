@@ -3,7 +3,12 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
+import { seedLocalExecutionMachine } from "../capability/helpers/boot";
+import { createTestDb } from "./db";
 
 it("runs commands in the capability sandbox without inheriting parent credentials", () => {
   const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "cap-tool-env-")));
@@ -29,6 +34,30 @@ it("runs commands in the capability sandbox without inheriting parent credential
     expect(fixture.status, fixture.stderr).toBe(0);
     expect(fixture.stdout.trim()).toBe("0");
   } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+
+it("uses the isolated environment through the capability boot registration", async () => {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "cap-tool-registry-")));
+  const db = createTestDb();
+  // Observe the arguments at the real registered factory's SDK boundary, without spawning.
+  const exec = vi.spyOn(NodeExecutionEnv.prototype, "exec").mockResolvedValue({ ok: true, value: { exitCode: 0 } });
+  try {
+    const executionMachines = new ExecutionMachineRegistry();
+    seedLocalExecutionMachine({ db, executionMachines }, sandbox);
+    expect(db.prepare("SELECT status FROM online_sessions WHERE device_id = ?").get("cap-local")).toEqual({ status: "online" });
+    const env = executionMachines.resolve("cap-local").createExecutionEnvironment?.(sandbox);
+    expect(env?.cwd).toBe(sandbox);
+    await env?.exec("fixture-command", { inheritEnv: true, env: { SYNTHETIC_OPTION_CREDENTIAL: "fixture-only" } }, BACKGROUND_CONTEXT);
+    expect(exec).toHaveBeenCalledExactlyOnceWith("fixture-command", {
+      inheritEnv: false,
+      env: { PATH: [dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter), HOME: sandbox, TMPDIR: sandbox },
+    }, BACKGROUND_CONTEXT);
+  } finally {
+    exec.mockRestore();
+    db.close();
     rmSync(sandbox, { recursive: true, force: true });
   }
 });

@@ -29,3 +29,4 @@ intent:
 |---|---|---|
 | 合成父进程凭证隔离 | `npx vitest run tests/helpers/capability-tool-execution-env.test.ts`；测试以独立、显式构造的父环境运行，不读取宿主凭证 | 默认构造对照：1 失败，退出码 17 表示至少一个合成键可见；修复后：1 通过，两个键均不存在，Node 命令可通过 PATH 查找，cwd、HOME、TMPDIR 与命令参数符合预期 |
 | 原执行机器工具装配 | `npx vitest run tests/frameworks/agent/{machine-scoped-coding-tools,durable-execution-machine}.test.ts` | 15 通过；现有定位和执行路径保持 |
+| 启动注册接线 | 用内存库和真实执行机注册表调用能力测试的注册入口；从注册的执行机取环境、拦截 SDK exec 调用（不启动进程或模型） | 只恢复未接隔离的注册方式：原子进程测试仍通过、新接线测试失败；正确接线后两项均通过，exec 收到 `inheritEnv: false` 及最小环境 |

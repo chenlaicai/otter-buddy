@@ -191,7 +191,7 @@ async function buildFauxModels(config: AppConfig): Promise<{ model: Model<Api>; 
  *  devices + online_sessions 行让机器池投影可见（gate 读池），Registry 注册真
  *  NodeExecutionEnv 机器（SDK coding 工具 env 面）。没有它，獭的 bash/read/write/edit
  *  全部 fail-closed「机器池为空」——能力测试根本到不了交付行为。 */
-function seedLocalExecutionMachine(built: BuiltApp, sandbox: string): void {
+export function seedLocalExecutionMachine(built: Pick<BuiltApp, "db" | "executionMachines">, sandbox: string): void {
   const id = "cap-local";
   const now = new Date().toISOString();
   built.db.prepare(
