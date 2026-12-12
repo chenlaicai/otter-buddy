@@ -82,6 +82,9 @@ describe("RemoteExecutionEnv 文件面（回环全链）", () => {
     expect((await env.truncateFile("d/f.txt", 4, BACKGROUND_CONTEXT)).ok).toBe(true);
     expect((await env.readTextFile("d/f.txt", BACKGROUND_CONTEXT))).toMatchObject({ ok: true, value: "abcd" });
     expect((await env.flushFile("d/f.txt", BACKGROUND_CONTEXT)).ok).toBe(true);
+    // flushDir：目录落盘；对文件路径报 not_directory（SDK 契约：no directory）
+    expect((await env.flushDir("d", BACKGROUND_CONTEXT)).ok).toBe(true);
+    expect(await env.flushDir("d/f.txt", BACKGROUND_CONTEXT)).toMatchObject({ ok: false, error: { code: "not_directory" } });
     expect((await env.renameFile("d/f.txt", "d/g.txt", BACKGROUND_CONTEXT)).ok).toBe(true);
     expect((await env.exists("d/f.txt", BACKGROUND_CONTEXT))).toMatchObject({ ok: true, value: false });
     expect((await env.exists("d/g.txt", BACKGROUND_CONTEXT))).toMatchObject({ ok: true, value: true });

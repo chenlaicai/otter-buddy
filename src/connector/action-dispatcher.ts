@@ -58,7 +58,7 @@ const SUPPORTED_ACTION_TYPES = new Set<string>([
   "file.read", "file.readLines", "file.readBinary", "file.write", "file.append", "file.truncate",
   "file.rename", "file.remove", "file.mkdir", "file.stat", "file.list", "file.exists",
   "file.canonicalPath", "file.absolutePath", "file.joinPath",
-  "file.createTempDir", "file.createTempFile", "file.flush",
+  "file.createTempDir", "file.createTempFile", "file.flush", "file.flushDir",
   "file.openReader", "file.readerRead", "file.readerScanLines", "file.readerInfo",
   "file.openDirReader", "file.dirReaderNext", "file.openLineReader", "file.lineReaderRead",
   "file.resourceClose",

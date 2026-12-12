@@ -54,19 +54,19 @@
   "license": "MIT",
   "type": "module",
   "dependencies": {
-    "@earendil-works/chord": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0",
-    "@earendil-works/pi-mcp": "1.7.0",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-mcp": "1.8.0",
     "@hono/node-server": "^2.1.11",
     "@huggingface/transformers": "^4.3.2",
-    "@larksuiteoapi/node-sdk": "^1.76.0",
+    "@larksuiteoapi/node-sdk": "^1.77.0",
     "@node-rs/jieba": "^2.0.3",
     "@types/busboy": "^1.5.4",
     "better-sqlite3": "^13.2.0",
     "busboy": "^1.6.0",
-    "croner": "^11.0.1",
+    "croner": "^11.1.0",
     "hono": "^4.13.23",
     "js-yaml": "^5.5.0",
     "pino": "^10.4.0",
@@ -81,16 +81,16 @@
     "silk-wasm": "^3.7.1",
     "sqlite-vec": "^0.1.9",
     "unist-util-visit": "^5.2.0",
-    "ws": "^8.21.0",
+    "ws": "^8.23.1",
     "yaml": "^2.9.1"
   },
   "overrides": {
     "@earendil-works/pi-coding-agent": {
-      "@earendil-works/chord": "1.7.0",
-      "@earendil-works/pi-agent-core": "1.7.0",
-      "@earendil-works/pi-codemode": "1.7.0",
-      "@earendil-works/pi-mcp": "1.7.0",
-      "@earendil-works/pi-tui": "1.7.0"
+      "@earendil-works/chord": "1.8.0",
+      "@earendil-works/pi-agent-core": "1.8.0",
+      "@earendil-works/pi-codemode": "1.8.0",
+      "@earendil-works/pi-mcp": "1.8.0",
+      "@earendil-works/pi-tui": "1.8.0"
     },
     "@huggingface/transformers": {
       "onnxruntime-node": "1.23.2"
@@ -107,9 +107,9 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "patch-package": "^8.0.1",
     "pixelmatch": "^8.0.0",
-    "playwright": "1.65.0",
+    "playwright": "1.65.2",
     "pngjs": "^7.0.0",
-    "tsc-alias": "^1.9.10",
+    "tsc-alias": "^1.9.12",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.2"

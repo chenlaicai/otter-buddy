@@ -1,8 +1,8 @@
 diff --git a/node_modules/@earendil-works/pi-durable/dist/env/index.d.ts b/node_modules/@earendil-works/pi-durable/dist/env/index.d.ts
-index 1852e44..651e5dd 100644
+index e30c237..56cab5e 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/env/index.d.ts
 +++ b/node_modules/@earendil-works/pi-durable/dist/env/index.d.ts
-@@ -241,6 +241,7 @@ export interface ShellExecOptions {
+@@ -252,6 +252,7 @@ export interface ShellExecOptions {
      env?: Record<string, string>;
      inheritEnv?: boolean;
      timeout?: number;
@@ -11,10 +11,10 @@ index 1852e44..651e5dd 100644
       * Every decoded chunk of stdout and stderr as it arrives, in arrival order, with the stream it came from: raw,
       * unbounded, and unthrottled. Each stream is decoded separately, so a character split across chunks survives.
 diff --git a/node_modules/@earendil-works/pi-durable/dist/env/node.js b/node_modules/@earendil-works/pi-durable/dist/env/node.js
-index 120ff20..105f17a 100644
+index 118ab7a..a300bac 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/env/node.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/env/node.js
-@@ -746,8 +746,15 @@ export class NodeExecutionEnv {
+@@ -791,8 +791,15 @@ export class NodeExecutionEnv {
                      stdio: [stdinCommand === undefined ? "ignore" : "pipe", "pipe", "pipe"],
                      windowsHide: true,
                  });
