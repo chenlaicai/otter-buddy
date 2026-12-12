@@ -947,8 +947,6 @@ import { resolve } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
-/** 单次探测预算（含连接端下发）；条件等待仍保留 560 秒上限。 */
-const WAIT_UNTIL_TIMEOUT_MS = 30_000;
 /** 返回上下文的输出限制；连接端流量在 probeUntil 内另有硬预算。 */
 const WAIT_UNTIL_OUTPUT_MAX = 2048;
 const WAIT_UNTIL_POLL_INTERVAL_MS = 10_000;
@@ -1006,12 +1004,19 @@ async function runUntilPolling(
   const deadline = Date.now() + seconds * 1000;
   let attempts = 0;
   let lastFailure = "unknown";
+  let lastExitCode: number | undefined;
 
   while (attempts === 0 || Date.now() < deadline) {
     signal?.throwIfAborted();
     attempts += 1;
     const remainingMs = Math.max(1, deadline - Date.now());
-    const probe = await probeUntil(target, Math.min(WAIT_UNTIL_TIMEOUT_MS, remainingMs), signal);
+    const probe = await probeUntil(target, remainingMs, signal).catch((error: unknown) => {
+      signal?.throwIfAborted();
+      if (lastExitCode === undefined) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${message}\n最后一次有回执的结果（不是本次结果）：${cmd} exit code ${lastExitCode}。`, { cause: error });
+    });
+    lastExitCode = probe.exitCode;
     if (probe.ready && Date.now() <= deadline) {
       const elapsedSeconds = seconds - Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       return `\nuntil 条件通过（第 ${attempts} 次探测，已等待 ${elapsedSeconds} 秒）。\n苏醒检查（${cmd}）${probe.text}`;
@@ -1032,7 +1037,7 @@ async function runUntilPolling(
     await waitDelay(Math.min(WAIT_UNTIL_POLL_INTERVAL_MS, remainingAfterCheckMs), signal);
   }
 
-  return `\nuntil 条件未通过（共 ${attempts} 次探测；最后一次 ${lastFailure}）。\n请按 until 的退出码语义判断是尚未就绪还是已经失败；仅确认仍在等待时再增大 seconds。`;
+  return `\nuntil 条件未通过（共 ${attempts} 次探测；最后一次 ${lastFailure}）。条件等待总预算耗尽。\n请按 until 的退出码语义判断是尚未就绪还是已经失败；仅确认仍在等待时再增大 seconds。`;
 }
 /** until 禁用的 shell 元字符 + 单双引号（③：sh -c '…' 形态经空白切 argv 语义扭曲，显式拒绝给出可操作提示）。
  *  用 RegExp 构造避免字符类内裸引号——lint 的 stripTsComments 不解析正则字面量，

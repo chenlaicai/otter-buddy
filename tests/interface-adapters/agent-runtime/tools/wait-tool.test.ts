@@ -528,3 +528,60 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+describe("条件等待的截止回执", () => {
+  it.each([
+    { seconds: 60, advanceMs: 30_000, limitedBy: "单次探测上限（30 秒）" },
+    { seconds: 30, advanceMs: 30_000, limitedBy: "条件等待总预算耗尽" },
+    { seconds: 5, advanceMs: 5_000, limitedBy: "条件等待总预算耗尽" },
+  ])("未收到进程回执时报告真正到达的截止：$limitedBy（预算 $seconds 秒）", async ({ seconds, advanceMs, limitedBy }) => {
+    let finish!: (result: ShellExecActionResult) => void;
+    probe.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const resultPromise = findWait().execute("t1", { seconds, machine: MACHINE, until: "gh pr checks 123 --repo demo/repo" });
+    await vi.advanceTimersByTimeAsync(advanceMs);
+    const result = await resultPromise;
+    expect(result.isError).toBe(true);
+    expect(probe.mock.calls.map(([, machine]) => machine)).toEqual([MACHINE]);
+    expect(probe.mock.calls[0]![2].abortSignal?.aborted).toBe(true);
+    expect(result.content[0].text).toContain(limitedBy);
+    expect(result.content[0].text).toContain("未确认结果，不继续轮询");
+    expect(result.content[0].text).not.toContain("确认 CI 失败");
+    finish({ exitCode: 0 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(probe.mock.calls.map(([, machine]) => machine)).toEqual([MACHINE]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("区分最后一次有回执的未就绪与最新一次没有回执", async () => {
+    let finish!: (result: ShellExecActionResult) => void;
+    probe.mockResolvedValueOnce({ exitCode: 8 });
+    probe.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const resultPromise = findWait().execute("t1", { seconds: 15, machine: MACHINE, until: "gh pr checks 123 --repo demo/repo" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    const result = await resultPromise;
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("条件未确认：条件等待总预算耗尽");
+    expect(result.content[0].text).toContain("未确认结果，不继续轮询");
+    expect(result.content[0].text).toContain("最后一次有回执的结果");
+    expect(result.content[0].text).toContain("exit code 8");
+    expect(result.content[0].text).not.toContain("确认 CI 失败");
+    expect(probe.mock.calls[1]![2].abortSignal?.aborted).toBe(true);
+    finish({ exitCode: 0 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(probe.mock.calls.map(([, machine]) => machine)).toEqual([MACHINE, MACHINE]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("收到 pending 退出后耗尽总预算，明确区分于未确认回执", async () => {
+    mockProbeAlwaysFail(8, "pending fixture");
+    const resultPromise = findWait().execute("t1", { seconds: 15, machine: MACHINE, until: "gh pr checks 123 --repo demo/repo" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    const result = await resultPromise;
+    expect(result.isError).toBeUndefined();
+    expect(probe.mock.calls.map(([, machine]) => machine)).toEqual([MACHINE, MACHINE]);
+    expect(result.content[0].text).toContain("条件等待总预算耗尽");
+    expect(result.content[0].text).toContain("exit code 8");
+    expect(result.content[0].text).not.toContain("条件未确认");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
