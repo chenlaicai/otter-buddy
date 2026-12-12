@@ -21,6 +21,10 @@ export interface ScheduledTaskRepository {
   getAll(): Promise<ScheduledTask[]>;
   update(task: ScheduledTask): Promise<void>;
   updateStatus(id: string, status: ScheduledTaskStatus, updatedAt: string): Promise<void>;
+  /** 仅在写入时仍匹配启用的一次性时隙才落终态；任务已变更或删除时返回 false。 */
+  updateStatusForActiveOnceSlot(
+    id: string, triggerAt: string | null, status: 'disabled' | 'error', updatedAt: string,
+  ): Promise<boolean>;
   delete(id: string): Promise<void>;
 
   // 连续失败管理

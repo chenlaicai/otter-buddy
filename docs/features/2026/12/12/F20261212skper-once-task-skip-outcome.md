@@ -7,7 +7,7 @@ change_type: fix
 created_at: 2026-12-12
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 from: [F20261020wgrt]
-modules: [src/usecases/scheduler/scheduler-service.ts, tests/usecases/scheduler/scheduler-service.test.ts]
+modules: [src/usecases/scheduler/scheduler-service.ts, src/usecases/scheduled-task/scheduled-task-repository.ts, src/frameworks/db/scheduled-task/sqlite-scheduled-task-repository.ts, tests/usecases/scheduler/scheduler-service.test.ts]
 intent:
   problem: 一次性任务四次都只记录看门狗停止等待，却被置为错误并通知连续失败，用户无法区分未确认与失败。
   expected_effect: 最后一次等待被放弃时，任务暂停、执行记录保留且不发连续失败告警；实际失败耗尽仍保留错误终态。
@@ -30,7 +30,9 @@ capability_test: 'n/a: 调度器终态由代码分类，以受控时钟和执行
 
 不改成无限追跑、长退避或自动重新启用（#1975 的产品边界允许一次漏跑）。也不采用「仅改文案、继续把纯跳过归成错误高告警」：这会让状态和可观测记录仍自相矛盾。不能走成功删除：停止等待不等于成功，删任务还会级联删执行历史。没有为 `disabled` 增加自动恢复；由人先确认这次是否已经完成，再决定要不要另约时间。
 
-机制清单：未新增配置、枚举、存储、定时器、跨模块调用、信号类型或独立生命周期；命中既有终态分支内的持久状态选择，实质是耗尽条件不变、把已存在的非活跃分类从 `error` 纠正为 `disabled`。既有通知渠道不变。`Modification-Class: narrow-fix`。未改变重试生命周期的其余行为（包括成功后删除，也没有为运行期间的人工改期引入代际机制）。
+末次读到原任务后，人仍可能先改期、停用或换成周期调度，再轮到旧链写终态。把「ID 相同、仍启用、仍为一次性、触发时间相同」放进同一条 SQLite `UPDATE`；零行更新表示已不匹配，不发暂停或停跑告警。多读一次仍有交错窗口；进程内锁不能替代数据库的写入条件。沿用既有时隙字段，不引入任务代际、存储迁移或额外调度。
+
+机制清单：持久终态分流与条件写入命中状态分支和仓储调用路径，但条件写入替代旧的无条件写入，仍走原仓储边界，不增加新的模块依赖、状态、配置、定时器、信号或独立生命周期。既有通知渠道不变。`Modification-Class: narrow-fix`。不改重试生命周期的其余行为，包括成功后删除。
 
 ## 验证
 
@@ -39,10 +41,13 @@ capability_test: 'n/a: 调度器终态由代码分类，以受控时钟和执行
 | 连续四次停止等待 | 在受控时钟上调度一次性任务，四次均返回看门狗放弃 | 四条仍是 `skipped`，失败计数仍为零，状态暂停；结果未确认，无高严重度连败告警 |
 | 历史里同时有失败与跳过 | 分别测试最后一次放弃等待、最后一次确实失败 | 早期事实不被改写，前者暂停、后者错误；没有把四次尝试说成四次失败 |
 | 最后一次尝试期间已改期 | 改期后再让旧尝试返回看门狗放弃 | 新时隙保留 `active`，旧结果不覆盖新调度 |
-| 全部都是真实失败、成功等既有分支 | 运行调度器测试目录 | 真实连败仍标 `error`，成功及原看门狗测试无回归 |
+| 最后一次读完任务后、写终态前改动 | 真实 SQLite 上穿插改期、停用、转为周期任务；另跑未变更对照 | 四种交错保留新调度或手动停用状态、不发旧链终态通知；未变更时仍写暂停或错误并通知 |
+| 全部都是真实失败、成功等既有分支 | 运行调度器及任务仓储测试 | 真实连败仍标 `error`，成功及原看门狗测试无回归 |
 
 - 修复前：同一组新断言运行 `npx vitest run tests/usecases/scheduler/scheduler-service.test.ts -t '一次性任务重试耗尽'`，4 条失败：两条 `expected 'error' to be 'disabled'`，一条错误的「连续 4 次执行失败」通知，一条旧链将已改期任务误置 `error`。
-- 修复后：同一断言（仅移至独立 `describe` 以满足 ESLint，断言块 SHA-256 `b0c66d01d297aa947003c8a0a5ee54e77315187c3bb3d83e3e69285f38172837`）及 `npx vitest run tests/usecases/scheduler/` 共 222/222 通过。复用调度器、任务仓储与既有通知，未引入外部依赖。
+- 同一组分类断言修复后通过（断言块 SHA-256 `b0c66d01d297aa947003c8a0a5ee54e77315187c3bb3d83e3e69285f38172837`）。
+- 条件写入对照：以 `40192c56e` 为基线只加「一次性任务耗尽写入窗口」用例，四种交错中，旧重试均把人工更新后的状态改错；两个未变更对照通过。原样重跑六个场景，修复后全部通过。命令：`npx vitest run tests/usecases/scheduler/scheduler-service.test.ts -t '一次性任务耗尽写入窗口'`。
+- 回归：`npx vitest run tests/usecases/scheduler/ tests/usecases/scheduled-task/ tests/frameworks/db/scheduled-task/`，13 文件、300/300 通过。已核过原有 SQLite 条件更新写法；原子性来自单条 SQL，无额外库、锁或查询。
 
 未在现网上启用或重跑原任务，不回填旧状态，不保证旧尝试实际上未执行。按 #2175 关闭标准，以同版 PR 合入且单测可复跑作为代码路径验收依据。
 

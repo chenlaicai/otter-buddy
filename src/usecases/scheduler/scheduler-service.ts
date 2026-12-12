@@ -1230,16 +1230,22 @@ export class SchedulerService {
   }
 
   private async finishOnceRetries(task: ScheduledTask, lastError: unknown): Promise<void> {
-    const now = new Date().toISOString();
-    if (!(lastError instanceof WatchdogAbandonedError)) {
-      this.logger.error(`Once task ${task.id} exhausted all retries, marking as error`);
-      await this.taskRepo.updateStatus(task.id, 'error', now);
+    // 看门狗放弃并不证明上次没跑完；用既有暂停状态保留记录，也不承诺有下一时隙。
+    const waitAbandoned = lastError instanceof WatchdogAbandonedError;
+    const updated = await this.taskRepo.updateStatusForActiveOnceSlot(
+      task.id, task.triggerAt, waitAbandoned ? 'disabled' : 'error', new Date().toISOString(),
+    );
+    if (!updated) {
+      this.logger.info(`Once task ${task.id} schedule no longer matches, dropping old retry outcome`);
+      return;
+    }
+
+    if (!waitAbandoned) {
+      this.logger.error(`Once task ${task.id} exhausted all retries, marked as error`);
       await this.notifyTaskErrored(task.id, { attempts: ONCE_MAX_RETRIES + 1 }, 'once task exhausted all retries');
       return;
     }
 
-    // 看门狗放弃并不证明上次没跑完；用既有暂停状态保留记录，也不承诺有下一时隙。
-    await this.taskRepo.updateStatus(task.id, 'disabled', now);
     const body = `[定时任务结果未确认] 一次性任务「${task.name}」的最后一次尝试已停止等待。任务已暂停并保留执行记录，不会自动补跑。请先核对是否已完成，再决定是否重新安排。`;
     try {
       await this.publishTaskNotice(task, body);

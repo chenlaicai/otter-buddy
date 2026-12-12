@@ -45,6 +45,12 @@ function mockRepo() {
         task.updatedAt = updatedAt;
       }
     }),
+    updateStatusForActiveOnceSlot: vi.fn(async (id, triggerAt, status, updatedAt) => {
+      const task = storedTasks.get(id);
+      if (!task || task.status !== 'active' || task.scheduleType !== 'once' || task.triggerAt !== triggerAt) return false;
+      storedTasks.set(id, { ...task, status, updatedAt });
+      return true;
+    }),
     delete: vi.fn(async (id: string) => {
       storedTasks.delete(id);
     }),
