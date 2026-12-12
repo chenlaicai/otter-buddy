@@ -762,6 +762,10 @@ export class SchedulerService {
    *  搭档看到通知需知道该等一等还是该查名册。 */
   private async notifyOnceSkipUnavailable(task: ScheduledTask, reasonClause: string): Promise<void> {
     const body = `[定时任务未执行] 一次性任务「${task.name}」触发时${reasonClause}，本轮已记 skipped；任务将按 once 语义删除，承诺未执行。请需要时重新创建任务或手动补执行。`;
+    await this.publishTaskNotice(task, body);
+  }
+
+  private async publishTaskNotice(task: ScheduledTask, body: string): Promise<void> {
     const { entry } = await this.sendEntry.createSystemEntry({ conversationId: task.conversationId, body });
     this.messageBroadcaster?.broadcastEvent(task.conversationId, {
       event: 'entry.system',
@@ -1092,13 +1096,13 @@ export class SchedulerService {
         this.nextExpectedTrigger.delete(task.id); // 清理缓存条目，防长期泄漏
         await this.taskRepo.delete(task.id);
       } catch (error) {
-        this.logger.error(`Failed to trigger once task ${task.id}, starting retry`, error as Error);
-        // 触发失败，走 once 专用重试
-        // 本处位于 catch 块内 await——若重试链内部抛错（如 
-        // fail-closed「scheduled task 不存在」、getById DB 错误），会从本 async
-        // setTimeout 回调逃逸成 unhandledRejection → main.ts 全局处理器 process.exit(1)
-        // 杀掉整个进程。重试链自身故障仅落日志告警，不杀进程。
-        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES).catch(err => {
+        if (error instanceof WatchdogAbandonedError) {
+          this.logger.info(`Once task ${task.id} wait abandoned, starting retry`, { reason: error.message });
+        } else {
+          this.logger.error(`Failed to trigger once task ${task.id}, starting retry`, error as Error);
+        }
+        // 重试链内部抛错不能从定时器回调逃逸成未处理的 rejection。
+        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES, error).catch(err => {
           this.logger.error(`Once task ${task.id} retry chain crashed`, err as Error);
         });
       }
@@ -1191,35 +1195,65 @@ export class SchedulerService {
     }
   }
 
-  /** once 任务专用重试：失败后延迟重试，最多 maxRetries 次 */
-  private async triggerOnceWithRetry(task: ScheduledTask, retriesLeft: number): Promise<void> {
-    if (retriesLeft <= 0) {
-      this.logger.error(`Once task ${task.id} exhausted all retries, marking as error`);
-      await this.taskRepo.updateStatus(task.id, 'error', new Date().toISOString());
-      // once 任务重试耗尽同样落通知，消灭静默死亡
-      await this.notifyTaskErrored(task.id, ONCE_MAX_RETRIES + 1, 'once task exhausted all retries');
-      return;
+  /** once 任务重试：次数预算和失败计数分开；耗尽时保留最终执行结果的分类。 */
+  private async triggerOnceWithRetry(task: ScheduledTask, retriesLeft: number, lastError: unknown): Promise<void> {
+    if (retriesLeft > 0) {
+      this.metrics?.recordRetry('once');
+      await new Promise(r => setTimeout(r, ONCE_RETRY_DELAY_MS));
     }
 
-    this.metrics?.recordRetry('once');
-    await new Promise(r => setTimeout(r, ONCE_RETRY_DELAY_MS));
-
-    // 二次检查：任务是否仍为 active（可能已被用户手动禁用）
+    // 等待或执行期间可能改期；旧时隙不能继续触发，也不能给新时隙标终态。
     const current = await this.taskRepo.getById(task.id);
-    if (!current || current.status !== 'active') {
-      this.logger.info(`Once task ${task.id} no longer active (status=${current?.status}), aborting retry`);
+    if (!current || current.status !== 'active' || current.scheduleType !== 'once' || current.triggerAt !== task.triggerAt) {
+      this.logger.info(`Once task ${task.id} schedule no longer matches, stopping retry chain`);
+      return;
+    }
+    if (retriesLeft <= 0) {
+      await this.finishOnceRetries(current, lastError);
       return;
     }
 
     try {
       // once 任务重试时跳过 handleExecutionFailure 的 consecutiveFailures 追踪，
       // 让 triggerOnceWithRetry 独立控制重试/error 语义。
-      await this.triggerTask(task, { skipConsecutiveFailureTracking: true });
+      await this.triggerTask(current, { skipConsecutiveFailureTracking: true });
       // Why: 一次性任务重试成功后直接删除，不保留历史
       await this.taskRepo.delete(task.id);
     } catch (error) {
-      this.logger.error(`Once task ${task.id} retry failed (${retriesLeft - 1} left)`, error as Error);
-      await this.triggerOnceWithRetry(task, retriesLeft - 1);
+      if (error instanceof WatchdogAbandonedError) {
+        this.logger.info(`Once task ${task.id} wait abandoned (${retriesLeft - 1} retries left)`, { reason: error.message });
+      } else {
+        this.logger.error(`Once task ${task.id} retry failed (${retriesLeft - 1} left)`, error as Error);
+      }
+      await this.triggerOnceWithRetry(task, retriesLeft - 1, error);
+    }
+  }
+
+  private async finishOnceRetries(task: ScheduledTask, lastError: unknown): Promise<void> {
+    // 看门狗放弃并不证明上次没跑完；用既有暂停状态保留记录，也不承诺有下一时隙。
+    const waitAbandoned = lastError instanceof WatchdogAbandonedError;
+    const updated = await this.taskRepo.updateStatusForActiveOnceSlot(
+      task.id, task.triggerAt, waitAbandoned ? 'disabled' : 'error', new Date().toISOString(),
+    );
+    if (!updated) {
+      this.logger.info(`Once task ${task.id} schedule no longer matches, dropping old retry outcome`);
+      return;
+    }
+
+    if (!waitAbandoned) {
+      this.logger.error(`Once task ${task.id} exhausted all retries, marked as error`);
+      await this.notifyTaskErrored(task.id, { attempts: ONCE_MAX_RETRIES + 1 }, 'once task exhausted all retries');
+      return;
+    }
+
+    const body = `[定时任务结果未确认] 一次性任务「${task.name}」的最后一次尝试已停止等待。任务已暂停并保留执行记录，不会自动补跑。请先核对是否已完成，再决定是否重新安排。`;
+    try {
+      await this.publishTaskNotice(task, body);
+    } catch (error) {
+      this.logger.warn('Once task outcome notice failed (non-fatal)', {
+        taskId: task.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -1833,7 +1867,7 @@ export class SchedulerService {
         lastProgressAt = this.now();
       } else if (this.now() - lastProgressAt >= silenceMs) {
         throw new WatchdogAbandonedError(
-          `看门狗放弃：锚点后 ${Math.round(silenceMs / 60_000)} 分钟无新产出，停止等待（非任务失败；下次调度可补跑，信号由补扫消化）`,
+          `看门狗放弃：锚点后 ${Math.round(silenceMs / 60_000)} 分钟无新产出，停止等待（本轮结果未确认，不代表任务失败）`,
         );
       }
     }
@@ -1904,7 +1938,7 @@ export class SchedulerService {
       // 防御：无锚点无法探测活性，退化为静默窗一刀切（不应发生——createSystemMessage 必有 id）
       await Promise.race([settled, new Promise(r => setTimeout(r, this.resolveChainSilenceMs(task)))]);
       if (this.settleOutcome(chainSettled)) return;
-      throw new WatchdogAbandonedError('看门狗放弃：静默窗内链无新产出，停止等待（非任务失败；下次调度可补跑）');
+      throw new WatchdogAbandonedError('看门狗放弃：静默窗内链无新产出，停止等待（本轮结果未确认，不代表任务失败）');
     }
 
     const silenceMs = this.resolveChainSilenceMs(task);
@@ -1928,7 +1962,7 @@ export class SchedulerService {
       if (!alive) {
         if (this.settleOutcome(chainSettled)) return;
         // 判死即放弃（放弃≠失败——教训：误杀被 3 连败熔断放大成静默停跑）
-        throw new WatchdogAbandonedError('看门狗放弃：静默窗内锚点后无新产出，停止等待（非任务失败；下次调度可补跑）');
+        throw new WatchdogAbandonedError('看门狗放弃：静默窗内锚点后无新产出，停止等待（本轮结果未确认，不代表任务失败）');
       }
 
       // 检测链是否卡在 429 重试循环
@@ -2158,31 +2192,29 @@ export class SchedulerService {
       await this.taskRepo.updateStatus(taskId, 'error', now);
       // error 不再静默——置 error 的同时在任务所属对话注入系统消息 + 写 healing event，
       // 消灭「3 次熔断停跑、用户看板偶遇才发现」的静默死亡。通知失败不阻塞状态变更本身。
-      await this.notifyTaskErrored(taskId, failures, errorMessage);
+      await this.notifyTaskErrored(taskId, { consecutiveFailures: failures }, errorMessage);
     }
   }
 
-  /** 任务进入 error 状态的通知（批2：system entry + healing event，均 best-effort） */
-  private async notifyTaskErrored(taskId: string, failures: number, errorMessage: string): Promise<void> {
+  /** 任务进入 error 状态的通知；一次性任务耗尽的是尝试次数，不一定都是失败。 */
+  private async notifyTaskErrored(
+    taskId: string,
+    counts: { consecutiveFailures: number } | { attempts: number },
+    errorMessage: string,
+  ): Promise<void> {
     const task = await this.taskRepo.getById(taskId).catch(() => null);
     if (!task) {
       this.logger.warn('notifyTaskErrored: task not found, skipping notification', { taskId });
       return;
     }
     const now = new Date().toISOString();
-    const body = `[定时任务错误] 「${task.name}」连续 ${failures} 次执行失败，已自动停跑（status=error）。最近错误：${errorMessage}。请检查任务配置或手动恢复（update status='active'）后重试。`;
+    const onceRetriesExhausted = 'attempts' in counts;
+    const body = onceRetriesExhausted
+      ? `[定时任务错误] 一次性任务「${task.name}」已用尽 ${counts.attempts} 次尝试，任务已停跑。请核对各次执行记录，再决定是否重新安排。`
+      : `[定时任务错误] 「${task.name}」连续 ${counts.consecutiveFailures} 次执行失败，已自动停跑（status=error）。最近错误：${errorMessage}。请检查任务配置或手动恢复（update status='active'）后重试。`;
 
-    // 1) 系统条目注入任务所属对话（批2：entries 唯一落点；错误通知无目标，居中系统条目）
     try {
-      const { entry } = await this.sendEntry.createSystemEntry({
-        conversationId: task.conversationId,
-        body,
-      });
-      this.messageBroadcaster?.broadcastEvent(task.conversationId, {
-        event: "entry.system",
-        // 契约收口：字段名统一 sequenceNum
-        data: { entryId: entry.id, content: entry.body, sequenceNum: entry.sequenceNum, createdAt: entry.createdAt },
-      });
+      await this.publishTaskNotice(task, body);
     } catch (err) {
       this.logger.warn('notifyTaskErrored: system entry failed (non-fatal)', {
         taskId,
@@ -2200,9 +2232,13 @@ export class SchedulerService {
           otterId: task.talkingStonePassedTo[0] ?? '',
           errorType: 'performance',
           severity: 'high',
-          description: `定时任务「${task.name}」连续 ${failures} 次失败停跑`,
-          suggestion: `检查任务执行日志与错误「${errorMessage}」，修复后手动恢复 active`,
-          context: { taskId, executionError: errorMessage, consecutiveFailures: failures },
+          description: onceRetriesExhausted
+            ? `一次性任务「${task.name}」用尽 ${counts.attempts} 次尝试后停跑`
+            : `定时任务「${task.name}」连续 ${counts.consecutiveFailures} 次失败停跑`,
+          suggestion: onceRetriesExhausted
+            ? '按各次执行记录区分失败与结果未确认，再决定是否重新安排。'
+            : `检查任务执行日志与错误「${errorMessage}」，修复后手动恢复 active`,
+          context: { taskId, executionError: errorMessage, ...counts },
           status: 'open',
           resolution: null,
           createdAt: now,
