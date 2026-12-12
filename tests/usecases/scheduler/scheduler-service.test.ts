@@ -1462,6 +1462,66 @@ describe('SchedulerService - onChange', () => {
   // once 任务调度测试已移至独立 describe 块
 });
 
+describe('SchedulerService - 一次性任务重试终态', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+    it.each([
+      { scenario: '每次都放弃等待', outcomes: ['skipped', 'skipped', 'skipped', 'skipped'], status: 'disabled', rescheduled: false },
+      { scenario: '曾真实失败但最后放弃等待', outcomes: ['failed', 'skipped', 'failed', 'skipped'], status: 'disabled', rescheduled: false },
+      { scenario: '有过跳过但最后真实失败', outcomes: ['skipped', 'failed', 'skipped', 'failed'], status: 'error', rescheduled: false },
+      { scenario: '最后一次放弃等待之前已改期', outcomes: ['skipped', 'skipped', 'skipped', 'skipped'], status: 'active', rescheduled: true },
+    ])('一次性任务重试耗尽：$scenario', async ({ outcomes, status, rescheduled }) => {
+      const taskRepo = createMockTaskRepo();
+      const convRepo = createMockConvRepo();
+      const sendEntry = createMockSendEntry();
+      const agentInvoke = createMockAgentInvoke();
+      const healingRepo = makeObservableHealingRepo();
+      const triggerAt = new Date(Date.now() + 1_000).toISOString();
+      taskRepo._store.set('task-1', makeTask({ scheduleType: 'once', cron: '', triggerAt }));
+      convRepo._addConversation('conv-1', { status: 'active' });
+
+      let attempt = 0;
+      let revisedTriggerAt: string | undefined;
+      agentInvoke.invokeConversation = vi.fn(async () => {
+        const outcome = outcomes[attempt++];
+        if (rescheduled && attempt === outcomes.length) {
+          revisedTriggerAt = new Date(Date.now() + 3_600_000).toISOString();
+          await taskRepo.update({ ...taskRepo._store.get('task-1')!, triggerAt: revisedTriggerAt });
+        }
+        if (outcome === 'skipped') throw new WatchdogAbandonedError('看门狗停止等待');
+        throw new Error('执行方明确失败');
+      });
+      const service = new SchedulerService({
+        taskRepo: taskRepo as unknown as ScheduledTaskRepository,
+        convRepo: convRepo as unknown as ConversationRepository,
+        sendEntry: sendEntry as unknown as SendEntry,
+        entryRepo: createMockEntryRepo() as unknown as EntryRepository,
+        agentInvokePort: agentInvoke as unknown as AgentTurnPort,
+        cronParser: createMockCronParser(new Date(triggerAt)) as unknown as CronParser,
+        logger: mockLogger,
+        healingRepo: healingRepo as never,
+      });
+      await service.start();
+      try {
+        await vi.advanceTimersByTimeAsync(1_000 + 65_000 * 4);
+        expect([...taskRepo._executions.values()].map(row => row.status)).toEqual(outcomes);
+        expect(taskRepo._store.get('task-1')?.status).toBe(status);
+        if (rescheduled) expect(taskRepo._store.get('task-1')?.triggerAt).toBe(revisedTriggerAt);
+        if (!outcomes.includes('failed')) expect(taskRepo._getFailureCount()).toBe(0);
+
+        const notices = vi.mocked(sendEntry.createSystemEntry).mock.calls.map(([entry]) => entry.body);
+        const high = healingRepo._events.filter(event => event.severity === 'high');
+        expect(notices.some(body => body?.includes('连续 4 次执行失败'))).toBe(false);
+        expect(notices.some(body => body?.includes('结果未确认') && body.includes('不会自动补跑'))).toBe(status === 'disabled');
+        expect(high).toHaveLength(status === 'error' ? 1 : 0);
+        if (status === 'error') expect(high[0]).toMatchObject({ context: { attempts: 4 } });
+      } finally {
+        service.stop();
+      }
+    });
+});
+
 describe('SchedulerService - once 任务调度', () => {
   beforeEach(() => {
     vi.useFakeTimers();
