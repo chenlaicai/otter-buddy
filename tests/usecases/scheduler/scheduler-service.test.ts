@@ -5,7 +5,7 @@ import type { ConversationRepository } from '@usecases/conversation/conversation
 import type { SendEntry } from '@usecases/conversation/send-entry';
 import type { EntryRepository } from '@usecases/conversation/entry-repository';
 import type { AgentTurnPort } from '@usecases/ports/agent-turn-port';
-import type { ManageScheduledTask, TaskChangeCallback } from '@usecases/scheduled-task/manage-scheduled-task';
+import { ManageScheduledTask, type TaskChangeCallback, type UpdateScheduledTaskInput } from '@usecases/scheduled-task/manage-scheduled-task';
 import type { MessageBroadcaster } from '@usecases/im/message-broadcaster';
 import type { ScheduledTask } from '@entities/scheduled-task/scheduled-task';
 import type { ManageSession } from '@usecases/otter/manage-session';
@@ -16,6 +16,7 @@ import type { DispatchChainEngine } from '@usecases/conversation/dispatch-chain-
 import { haltRegistry } from '@usecases/signal/halt-registry';
 import { createTestDb } from '../../helpers/db';
 import { SqliteScheduledTaskPendingItemRepository } from '@frameworks/db/scheduled-task/sqlite-pending-item-repository';
+import { SqliteScheduledTaskRepository } from '@frameworks/db/scheduled-task/sqlite-scheduled-task-repository';
 import type Database from 'better-sqlite3';
 
 // ─── 辅助工具 ─────────────────────────────────────────────
@@ -120,6 +121,13 @@ function createMockTaskRepo() {
         task.status = status as ScheduledTask['status'];
       }
       statusUpdates.push({ id, status });
+    }),
+    updateStatusForActiveOnceSlot: vi.fn<ScheduledTaskRepository['updateStatusForActiveOnceSlot']>(async (id, triggerAt, status, updatedAt) => {
+      const task = store.get(id);
+      if (!task || task.status !== 'active' || task.scheduleType !== 'once' || task.triggerAt !== triggerAt) return false;
+      store.set(id, { ...task, status, updatedAt });
+      statusUpdates.push({ id, status });
+      return true;
     }),
     delete: vi.fn(async (id: string) => {
       store.delete(id);
@@ -1460,6 +1468,152 @@ describe('SchedulerService - onChange', () => {
   });
 
   // once 任务调度测试已移至独立 describe 块
+});
+
+describe('SchedulerService - 一次性任务重试终态', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+    it.each([
+      { scenario: '每次都放弃等待', outcomes: ['skipped', 'skipped', 'skipped', 'skipped'], status: 'disabled', rescheduled: false },
+      { scenario: '曾真实失败但最后放弃等待', outcomes: ['failed', 'skipped', 'failed', 'skipped'], status: 'disabled', rescheduled: false },
+      { scenario: '有过跳过但最后真实失败', outcomes: ['skipped', 'failed', 'skipped', 'failed'], status: 'error', rescheduled: false },
+      { scenario: '最后一次放弃等待之前已改期', outcomes: ['skipped', 'skipped', 'skipped', 'skipped'], status: 'active', rescheduled: true },
+    ])('一次性任务重试耗尽：$scenario', async ({ outcomes, status, rescheduled }) => {
+      const taskRepo = createMockTaskRepo();
+      const convRepo = createMockConvRepo();
+      const sendEntry = createMockSendEntry();
+      const agentInvoke = createMockAgentInvoke();
+      const healingRepo = makeObservableHealingRepo();
+      const triggerAt = new Date(Date.now() + 1_000).toISOString();
+      taskRepo._store.set('task-1', makeTask({ scheduleType: 'once', cron: '', triggerAt }));
+      convRepo._addConversation('conv-1', { status: 'active' });
+
+      let attempt = 0;
+      let revisedTriggerAt: string | undefined;
+      agentInvoke.invokeConversation = vi.fn(async () => {
+        const outcome = outcomes[attempt++];
+        if (rescheduled && attempt === outcomes.length) {
+          revisedTriggerAt = new Date(Date.now() + 3_600_000).toISOString();
+          await taskRepo.update({ ...taskRepo._store.get('task-1')!, triggerAt: revisedTriggerAt });
+        }
+        if (outcome === 'skipped') throw new WatchdogAbandonedError('看门狗停止等待');
+        throw new Error('执行方明确失败');
+      });
+      const service = new SchedulerService({
+        taskRepo: taskRepo as unknown as ScheduledTaskRepository,
+        convRepo: convRepo as unknown as ConversationRepository,
+        sendEntry: sendEntry as unknown as SendEntry,
+        entryRepo: createMockEntryRepo() as unknown as EntryRepository,
+        agentInvokePort: agentInvoke as unknown as AgentTurnPort,
+        cronParser: createMockCronParser(new Date(triggerAt)) as unknown as CronParser,
+        logger: mockLogger,
+        healingRepo: healingRepo as never,
+      });
+      await service.start();
+      try {
+        await vi.advanceTimersByTimeAsync(1_000 + 65_000 * 4);
+        expect([...taskRepo._executions.values()].map(row => row.status)).toEqual(outcomes);
+        expect(taskRepo._store.get('task-1')?.status).toBe(status);
+        if (rescheduled) expect(taskRepo._store.get('task-1')?.triggerAt).toBe(revisedTriggerAt);
+        if (!outcomes.includes('failed')) expect(taskRepo._getFailureCount()).toBe(0);
+
+        const notices = vi.mocked(sendEntry.createSystemEntry).mock.calls.map(([entry]) => entry.body);
+        const high = healingRepo._events.filter(event => event.severity === 'high');
+        expect(notices.some(body => body?.includes('连续 4 次执行失败'))).toBe(false);
+        expect(notices.some(body => body?.includes('结果未确认') && body.includes('不会自动补跑'))).toBe(status === 'disabled');
+        expect(high).toHaveLength(status === 'error' ? 1 : 0);
+        if (status === 'error') expect(high[0]).toMatchObject({ context: { attempts: 4 } });
+      } finally {
+        service.stop();
+      }
+    });
+});
+
+describe('SchedulerService - 真实 SQLite 一次性任务耗尽写入窗口', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const cases = [
+    { label: '停止等待时改期', last: 'skipped', change: 'move', status: 'active' },
+    { label: '执行失败时改期', last: 'failed', change: 'move', status: 'active' },
+    { label: '执行失败时人工停用', last: 'failed', change: 'disable', status: 'disabled' },
+    { label: '原触发时间不变但已改成周期调度', last: 'failed', change: 'cron', status: 'active' },
+    { label: '未变更、最后停止等待', last: 'skipped', change: 'none', status: 'disabled' },
+    { label: '未变更、最后执行失败', last: 'failed', change: 'none', status: 'error' },
+  ] as const;
+
+  for (const { label, last, change, status } of cases) {
+    it(`一次性任务耗尽写入窗口：${label}`, { timeout: 20_000 }, async () => {
+      const db = createTestDb();
+      const taskRepo = new SqliteScheduledTaskRepository(db);
+      const manageScheduledTask = new ManageScheduledTask(taskRepo);
+      const convRepo = createMockConvRepo();
+      const sendEntry = createMockSendEntry();
+      const agentInvoke = createMockAgentInvoke();
+      const healingRepo = makeObservableHealingRepo();
+      const now = new Date().toISOString();
+      const triggerAt = new Date(Date.now() + 1_000).toISOString();
+      const revisedTriggerAt = new Date(Date.now() + 3_600_000).toISOString();
+      const task = makeTask({ scheduleType: 'once', cron: '', triggerAt });
+      db.prepare('INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)')
+        .run(task.conversationId, 'Test', now, now);
+      convRepo._addConversation(task.conversationId, { status: 'active' });
+      await taskRepo.create(task);
+
+      let attempts = 0;
+      agentInvoke.invokeConversation = vi.fn(async () => {
+        if (++attempts === 4 && last === 'failed') throw new Error('执行方明确失败');
+        throw new WatchdogAbandonedError('看门狗停止等待');
+      });
+      const changes: Record<Exclude<typeof change, 'none'>, UpdateScheduledTaskInput> = {
+        move: { triggerAt: revisedTriggerAt },
+        disable: { status: 'disabled' },
+        cron: { scheduleType: 'cron', cron: '0 9 * * *' },
+      };
+      const readTask = taskRepo.getById.bind(taskRepo);
+      let changed = false;
+      vi.spyOn(taskRepo, 'getById').mockImplementation(async id => {
+        const snapshot = await readTask(id);
+        // 真失败先读任务写单次告警；等告警已落账，才在收尾读到旧快照后提交并发修改。
+        const lastAttemptRecorded = attempts === 4 && (last === 'skipped' || healingRepo._events.length > 0);
+        if (snapshot && !changed && change !== 'none' && lastAttemptRecorded) {
+          changed = true;
+          await manageScheduledTask.update(id, changes[change]);
+        }
+        return snapshot;
+      });
+      const service = new SchedulerService({
+        taskRepo,
+        convRepo: convRepo as unknown as ConversationRepository,
+        sendEntry: sendEntry as unknown as SendEntry,
+        entryRepo: createMockEntryRepo() as unknown as EntryRepository,
+        agentInvokePort: agentInvoke as unknown as AgentTurnPort,
+        cronParser: createMockCronParser(new Date(revisedTriggerAt)) as unknown as CronParser,
+        logger: mockLogger,
+        healingRepo: healingRepo as never,
+        manageScheduledTask,
+      });
+      try {
+        await service.start();
+        await vi.advanceTimersByTimeAsync(1_000 + 65_000 * 4);
+        const executions = await taskRepo.getExecutions(task.id);
+        expect(executions.map(execution => execution.status)).toEqual([last, 'skipped', 'skipped', 'skipped']);
+        expect(await readTask(task.id)).toMatchObject({
+          triggerAt: change === 'move' ? revisedTriggerAt : triggerAt,
+          scheduleType: change === 'cron' ? 'cron' : 'once',
+          status,
+        });
+        const terminalNotices = vi.mocked(sendEntry.createSystemEntry).mock.calls
+          .map(([entry]) => entry.body).filter(body => /结果未确认|已用尽/.test(body ?? ''));
+        expect(terminalNotices).toHaveLength(change === 'none' ? 1 : 0);
+        expect(healingRepo._events.filter(event => event.severity === 'high')).toHaveLength(status === 'error' ? 1 : 0);
+      } finally {
+        service.stop();
+        db.close();
+      }
+    });
+  }
 });
 
 describe('SchedulerService - once 任务调度', () => {

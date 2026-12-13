@@ -97,6 +97,17 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     assertUpdated(result, 'scheduled task', id);
   }
 
+  async updateStatusForActiveOnceSlot(
+    id: string, triggerAt: string | null, status: 'disabled' | 'error', updatedAt: string,
+  ): Promise<boolean> {
+    // Why: 在同一条语句检查原时隙并更新，避免读完后改期却被旧结果覆盖。
+    const result = this.db.prepare(`
+      UPDATE scheduled_tasks SET status = ?, updated_at = ?
+      WHERE id = ? AND status = 'active' AND schedule_type = 'once' AND trigger_at IS ?
+    `).run(status, updatedAt, id, triggerAt);
+    return result.changes > 0;
+  }
+
   async delete(id: string): Promise<void> {
     this.db.prepare('DELETE FROM scheduled_tasks WHERE id = ?').run(id);
   }
