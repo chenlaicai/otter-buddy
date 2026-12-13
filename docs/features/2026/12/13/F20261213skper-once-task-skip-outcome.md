@@ -1,10 +1,10 @@
 ---
-id: F20261212skper
+id: F20261213skper
 title: 一次性任务重试耗尽时区分停止等待与执行失败
 summary: 一次性任务最后一次尝试仍未确认结果时保留执行记录，暂停并通知；确实遇到失败而耗尽机会时保留错误终态，但不把跳过的尝试称为失败。原有快速重试次数、延迟和周期任务调度不变。
 doc_type: feature
 change_type: fix
-created_at: 2026-12-12
+created_at: 2026-12-13
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 from: [F20261020wgrt]
 modules: [src/usecases/scheduler/scheduler-service.ts, src/usecases/scheduled-task/scheduled-task-repository.ts, src/frameworks/db/scheduled-task/sqlite-scheduled-task-repository.ts, tests/usecases/scheduler/scheduler-service.test.ts]
