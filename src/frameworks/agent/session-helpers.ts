@@ -191,6 +191,11 @@ export class SimpleLockManager {
     this.stealThresholdMs = stealThresholdMs;
   }
 
+  isHeldBy(key: string, epoch: object): boolean {
+    const lock = this.locks.get(key);
+    return lock?.held === true && lock.holderEpoch === epoch;
+  }
+
   isHandoffMode(key: string): boolean {
     return this.handoffModeKeys.has(key);
   }

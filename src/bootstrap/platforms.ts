@@ -203,6 +203,18 @@ export async function createAgentGateway(options: {
   };
 }
 
+function chainDelivery(gateway?: PiSessionFactory): Partial<ConstructorParameters<typeof DispatchChainEngine>[0]> {
+  if (!gateway) return {};
+  return {
+    isRunning: (otterId, conversationId) => gateway.isRunning(otterId, conversationId),
+    followUp: (otterId, text, options) => options?.delegated
+      ? gateway.followUp(otterId, text, { delegated: true, reason: 'chain', delegatedOptions: options })
+      : gateway.followUp(otterId, text),
+    steerSession: (otterId, text) => gateway.steerSession(otterId, text),
+    admitCommittedYield: input => gateway.admitCommittedYield(input),
+  };
+}
+
 export function createDispatchChainEngine(repos: Repositories, uc: UseCases, appConfig: AppConfig, logger: Logger, options?: { agentMetrics?: AgentMetricsPort; agentGateway?: PiSessionFactory; /** 渲染链 resolver 外置注入（全局实例——飞书扫码首号运行时写入 addPartnerId）；缺省内部构造（行为不变） */ partnerResolver?: PartnerResolver }): DispatchChainEngine {
   return new DispatchChainEngine({
     conversationRepo: repos.conversation,
@@ -211,20 +223,7 @@ export function createDispatchChainEngine(repos: Repositories, uc: UseCases, app
     settingsRepo: repos.settings,
     metrics: options?.agentMetrics,
     // 链调度主防线——同獭忙碌时委托 SDK 队列，不撞锁。
-    isRunning: options?.agentGateway ? (otterId, conversationId) => options.agentGateway!.isRunning(otterId, conversationId) : undefined,
-    followUp: options?.agentGateway ? async (otterId, text, followOptions) => {
-      if (followOptions?.delegated) return options.agentGateway!.followUp(otterId, text, {
-        delegated: true,
-        reason: 'chain',
-        delegatedOptions: {
-          conversationId: followOptions.conversationId ?? '',
-          requiredExecutionMachineIds: followOptions.requiredExecutionMachineIds,
-        },
-      });
-      return options.agentGateway!.followUp(otterId, text);
-    } : undefined,
-    // 标急打断：mode=interrupt 的链式派工走 steer
-    steerSession: options?.agentGateway ? (otterId, text) => options.agentGateway!.steerSession(otterId, text) : undefined,
+    ...chainDelivery(options?.agentGateway),
     // 单飞行拒绝的人话系统通知（send-entry 用例闭包）
     systemEntryRepo: uc.sendEntry,
     // 搭档身份静态判定。未配置时 PartnerResolver 降级（动态推断）

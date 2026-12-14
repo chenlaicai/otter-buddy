@@ -540,7 +540,7 @@ async function publishYieldPresentation(
 ): Promise<string> {
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
   if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
-  try { origin.onYieldCommitted?.(result.yieldEntry.id); } catch (err) { report(err); }
+  try { origin.onYieldCommitted?.(result.yieldEntry.id, origin.speakEntryId); } catch (err) { report(err); }
   const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent };
   const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result).catch(report);
   await emitYieldEvent(committedCtx, result, targets).catch(report);

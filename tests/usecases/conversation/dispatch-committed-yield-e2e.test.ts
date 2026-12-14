@@ -1,9 +1,17 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createModels } from "@earendil-works/pi-ai";
+import { fauxProvider, fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { ModelPool } from "@frameworks/llm/model-pool";
+import { DurableSession } from "@frameworks/agent/durable-session";
+import { registerModelSource } from "@frameworks/agent/durable-model-runtime";
 import { Hono } from "hono";
 import { InvokeController } from "@interface-adapters/http/controllers/invoke-controller";
 import type { InvokeEpoch } from "@frameworks/agent/invoke-epoch";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { createTestExecutionMachineRegistry } from "../../helpers/execution-machine";
+import { createTestExecutionMachineRegistry, inlineNodeMachine } from "../../helpers/execution-machine";
 import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
 import { buildOtterToolClient } from "../../../src/bootstrap/clients";
@@ -22,10 +30,10 @@ import { SendEntry } from "@usecases/conversation/send-entry";
 import { QueryOtter } from "@usecases/otter/query-otter";
 import type { ManageSession } from "@usecases/otter/manage-session";
 import { WorkLedgerBinder } from "@usecases/health/work-ledger-binder";
-import { getTraceContext } from "@usecases/ports/trace-context";
+import { getTraceContext, runWithTrace } from "@usecases/ports/trace-context";
 import type { SdkInvokePort } from "@usecases/ports/sdk-invoke-port";
 
-vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {} }) }));
+vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {}, contextQuality: { sdkOverflowReserveTokens: 50_000 } }) }));
 vi.setConfig({ testTimeout: 20_000 });
 
 type InvokeOptions = NonNullable<Parameters<SdkInvokePort["invoke"]>[2]>;
@@ -693,4 +701,203 @@ it("发送者提交后以 rejected 结算也不撤销接棒，链等待接棒者
   expect(result.recipientStillPending).toBe(true);
   expect(result.speaks).toContain("c 开始后交回搭档，请确认是否继续。");
   expect([...result.starts].sort()).toEqual(["a", "c", "p4"]);
+});
+
+
+const liveYieldScenarios = ["queue", "interrupt", "bookkeeping", "idle-before-admit", "throw-before-write", "throw-after-write", "explicit-machine"] as const;
+
+function expectedOwnerStarts(scenario: typeof liveYieldScenarios[number]): number {
+  if (scenario === "idle-before-admit") return 3;
+  return scenario === "explicit-machine" ? 2 : 1;
+}
+
+function expectLiveYieldAdmissions(scenario: typeof liveYieldScenarios[number], admits: Array<{ mode: string; state: string; holder?: string }>, ownerId: string) {
+  if (scenario === "explicit-machine") { expect(admits).toEqual([]); return; }
+  expect(admits.map(a => a.mode)).toEqual([scenario === "interrupt" ? "interrupt" : "queue", "queue"]);
+  if (scenario === "idle-before-admit") {
+    expect(admits.map(a => a.state)).toEqual(["not-accepted", "not-accepted"]);
+    return;
+  }
+  expect(admits.map(a => a.state)).toEqual([scenario.startsWith("throw-") ? "unknown" : "accepted", "accepted"]);
+  expect(admits.map(a => a.holder)).toEqual([ownerId, ownerId]);
+}
+
+it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)", async scenario => {
+  const dir = await mkdtemp(join(tmpdir(), "otter-live-yield-"));
+  const db = createTestDb();
+  const logger = createTestLogger();
+  const repos = initRepositories(db, logger);
+  const { now } = seedParticipants(db, { closeQueuedTurn: true });
+  db.prepare("INSERT INTO otters(id,name,type,status,created_at) VALUES ('barrier','Barrier','small','active',?)").run(now);
+  db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id,status,created_at) VALUES ('p-barrier','conv','barrier','active',?)").run(now);
+  for (const id of ["a", "c", "p4"]) db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,'active',?)").run(`gen-${id}`, id, now);
+  const entered = gate(), release = gate(), idle = gate(), settle = gate(), p4Entered = gate();
+  const workerSettled = [gate(), gate()];
+  const mode = scenario === "interrupt" || scenario === "explicit-machine" ? "interrupt" : "queue";
+  const machine = "test-node";
+  const reports = ["回执-甲-原始内容", "回执-乙-原始内容"];
+  const received: string[] = [];
+  const owner = fauxProvider({ provider: "live-yield-owner" });
+  const first = fauxProvider({ provider: "live-yield-first" });
+  const second = fauxProvider({ provider: "live-yield-second" });
+  const models = createModels();
+  const providers = [["a", owner], ["c", first], ["p4", second]] as const;
+  for (const [, faux] of providers) models.setProvider(faux.provider);
+  const pool = new ModelPool("a", new Map(providers.map(([id, faux]) => [id, { config: { alias: id } as never, model: faux.getModel() }])));
+  registerModelSource(pool, models);
+  const tool = (name: string, args: Parameters<typeof fauxToolCall>[1], id: string) => fauxAssistantMessage(fauxToolCall(name, args, { id }), { stopReason: "toolUse" });
+  owner.setResponses([
+    tool("speak", { body: "原轮已经开始" }, "owner-start"),
+    ...(scenario === "idle-before-admit" ? [tool("yield", { to: ["user"] }, "original-yield")] : []),
+    async () => {
+      entered.resolve();
+      await release.promise;
+      // Native Steer is placed after a tool round. Keep the final boundary for FollowUp.
+      return scenario === "interrupt" ? tool("speak", { body: "原任务还在执行" }, "owner-tool-boundary") : fauxAssistantMessage("原工作收尾");
+    },
+    ...reports.flatMap((_, i) => {
+      let to = "user";
+      return [
+        (context: Parameters<FauxResponseFactory>[0]) => {
+          const lastUser = context.messages.filter(m => m.role === "user" && JSON.stringify(m.content).includes("## 链式交棒")).at(-1) ?? context.messages.filter(m => m.role === "user").at(-1);
+          const input = JSON.stringify(lastUser?.content);
+          received.push(input);
+          const index = input.includes(reports[1]) ? 1 : 0;
+          to = scenario === "explicit-machine" ? "user" : index === 0 ? "C" : "P4";
+          return tool("speak", { body: `已处理 ${reports[index]}` }, `owner-speak-${i}`);
+        },
+        () => tool("yield", { to: [to] }, `owner-handback-${i}`),
+        fauxAssistantMessage("本条回执处理完毕"),
+      ];
+    }),
+  ]);
+  first.setResponses([
+    async () => { await entered.promise; return tool("speak", { body: reports[0] }, "first-speak"); },
+    tool("yield", { to: ["A", "P4"], ...(mode === "interrupt" && { mode, reason: "先看甲的阻塞" }) }, "first-yield"),
+    async () => { await p4Entered.promise; return fauxAssistantMessage("甲结束"); },
+    tool("speak", { body: "收到甲处理结果" }, "first-ack"),
+    tool("yield", { to: ["user"] }, "first-ack-yield"),
+    fauxAssistantMessage("甲确认结束"),
+  ]);
+  second.setResponses([
+    () => { p4Entered.resolve(); return tool("speak", { body: reports[1] }, "second-speak"); },
+    tool("yield", { to: ["A", "Barrier"] }, "second-yield"),
+    fauxAssistantMessage("乙结束"),
+    tool("speak", { body: "收到乙处理结果" }, "second-ack"),
+    tool("yield", { to: ["user"] }, "second-ack-yield"),
+    fauxAssistantMessage("乙确认结束"),
+  ]);
+  const sendEntry = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger });
+  const queryOtter = new QueryOtter(repos.otter);
+  const client = buildOtterToolClient({ sendEntry, queryOtter, manageParticipant: new ManageParticipant(repos.conversation, repos.otter, { entryRepo: repos.entry, invokeRepo: repos.invoke }) } as UseCases);
+  const factory = new PiSessionFactory({
+    executionMachines: createTestExecutionMachineRegistry(inlineNodeMachine(machine)), db, sessionDir: join(dir, "sessions"),
+    otterToolClient: client, model: owner.getModel(), modelPool: pool, createTools,
+    otterConfigProvider: new SqliteOtterConfigProvider(db), otterRepo: repos.otter,
+    healingRepo: repos.healingEvent,
+    dataDir: dir, identityPromptDir: join(process.cwd(), "prompts", "identity"), promptAssetRoot: process.cwd(),
+  }, logger);
+  const originalPrompt = DurableSession.prototype.prompt;
+  const originalFollowUp = DurableSession.prototype.followUp;
+  let heldIdle = false;
+  const admissionExceptions: string[] = [];
+  const promptSpy = vi.spyOn(DurableSession.prototype, "prompt").mockImplementation(async function (this: DurableSession, ...args) {
+    await originalPrompt.apply(this, args);
+    if (scenario === "idle-before-admit" && this.model.provider === owner.getModel().provider && !heldIdle) {
+      heldIdle = true;
+      idle.resolve();
+      await settle.promise;
+    }
+  });
+  const followUpSpy = vi.spyOn(DurableSession.prototype, "followUp").mockImplementation(async function (this: DurableSession, ...args) {
+    if (args[0].includes(reports[0]) && scenario === "throw-before-write") throw new Error("fixture: admission outcome unavailable");
+    const result = await originalFollowUp.apply(this, args).catch((error: Error) => {
+      admissionExceptions.push(error.name);
+      throw error;
+    });
+    if (args[0].includes(reports[0]) && scenario === "throw-after-write") throw new Error("fixture: admission outcome unavailable");
+    return result;
+  });
+  const healingSpy = scenario === "bookkeeping"
+    ? vi.spyOn(repos.healingEvent, "create").mockRejectedValue(new Error("fixture: healing write unavailable"))
+    : undefined;
+  try {
+    await factory.warmup();
+    for (const [id] of providers) await factory.create(id, { systemPrompt: id, modelAlias: id, context: { otterType: id === "a" ? "big" : "small" } });
+    const invoker = new AgentInvoker(
+      factory, new QueryMessage(repos.conversation, repos.entry),
+      { getActiveSession: async () => null } as unknown as ManageSession, queryOtter, logger,
+      undefined, undefined, undefined, undefined, undefined, repos.conversation, undefined, undefined,
+      undefined, undefined, undefined, sendEntry, repos.invoke,
+    );
+    const admissions: Array<{ mode: string; state: string; holder?: string }> = [];
+    const engine = new DispatchChainEngine({
+      conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
+      isRunning: (id, conversationId) => factory.isRunning(id, conversationId),
+      followUp: (id, text, options) => factory.followUp(id, text, { delegated: true, delegatedOptions: options }),
+      systemEntryRepo: sendEntry,
+      admitCommittedYield: async input => {
+        if (scenario === "idle-before-admit") { release.resolve(); await idle.promise; }
+        if (scenario === "interrupt") {
+          expect(await factory.admitCommittedYield({ ...input, conversationId: "other-conversation" })).toEqual({ state: "not-accepted" });
+          expect(await runWithTrace({ traceId: "other-chain" }, () => factory.admitCommittedYield(input))).toEqual({ state: "not-accepted" });
+        }
+        const result = await factory.admitCommittedYield(input);
+        admissions.push({ mode: input.mode, state: result.state, holder: "holderInvokeId" in result ? result.holderInvokeId : undefined });
+        return result;
+      },
+    });
+    const workerStarts = { c: 0, p4: 0 };
+    await engine.executeChain({
+      conversationId: "conv", userMessageContent: "开始真实交棒", senderId: "user", initialTargets: ["a", "c"],
+      ...(scenario === "explicit-machine" && { requiredExecutionMachineIds: [machine] }),
+      invokeFn: params => {
+        // Both committed return routes were processed before this independent target starts.
+        if (params.otterId === "barrier") {
+          return Promise.all(workerSettled.map(gate => gate.promise)).then(() => {
+            release.resolve(); settle.resolve(); return { messageId: "barrier" };
+          });
+        }
+        const worker = params.otterId === "c" ? 0 : params.otterId === "p4" ? 1 : undefined;
+        const first = worker === 0 ? ++workerStarts.c === 1 : worker === 1 ? ++workerStarts.p4 === 1 : false;
+        return invoker.invokeConversation({ ...params, onYieldCommitted: (...args) => {
+          params.onYieldCommitted(...args);
+          if (params.otterId === "c") params.onYieldCommitted(...args);
+        } }).finally(() => { if (worker !== undefined && first) workerSettled[worker].resolve(); });
+      },
+    });
+    const invokes = db.prepare("SELECT id FROM invokes WHERE otter_id='a' ORDER BY rowid").all() as Array<{ id: string }>;
+    expect(invokes).toHaveLength(expectedOwnerStarts(scenario));
+    const yields = await repos.entry.getEntries("conv", { entryType: "yield" });
+    expectLiveYieldAdmissions(scenario, admissions, invokes[0].id);
+    if (scenario === "explicit-machine") return;
+    expect(admissionExceptions).toEqual(scenario === "idle-before-admit" ? ["ConversationIdle", "ConversationIdle"] : []);
+    const seenReports = scenario === "throw-before-write" ? reports.slice(1) : reports;
+    expect(received).toHaveLength(seenReports.length);
+    for (const [i, report] of seenReports.entries()) {
+      expect(received[i]).toContain(report);
+      expect(received[i]).not.toContain(reports.find(candidate => candidate !== report));
+    }
+    if (scenario === "interrupt") expect(received[0]).toContain("打断理由：先看甲的阻塞");
+    const ownerYields = yields.filter(row => invokes.some(invoke => row.invokeId === invoke.id) && (scenario !== "idle-before-admit" || row.invokeId !== invokes[0].id));
+    const speaks = (await repos.entry.getEntries("conv", { entryType: "speak" })).filter(row => invokes.some(invoke => row.invokeId === invoke.id));
+    expect(speaks.map(row => row.body)).toEqual(expect.arrayContaining(seenReports.map(report => `已处理 ${report}`)));
+    expect(ownerYields.map(row => row.yieldTargets)).toEqual(expect.arrayContaining(seenReports.map(report => [report === reports[0] ? "c" : "p4"])));
+    expect(ownerYields).toHaveLength(seenReports.length);
+    if (scenario.startsWith("throw-")) {
+      const sender = db.prepare("SELECT id FROM invokes WHERE otter_id='c' ORDER BY rowid").get() as { id: string };
+      const sourceYield = yields.find(row => row.invokeId === sender.id && row.yieldTargets?.includes("a"));
+      const notices = await repos.entry.getEntries("conv", { entryType: "system" });
+      expect(notices.filter(row => row.body?.includes("接纳状态不明")).map(row => row.body)).toEqual([
+        expect.stringContaining(`${sourceYield!.id}）接纳状态不明，接收运行：${invokes[0].id}`),
+      ]);
+    }
+    if (scenario === "bookkeeping") expect(healingSpy?.mock.calls.filter(([event]) => event.context?.reason === "chain-delegated")).toHaveLength(2);
+  } finally {
+    release.resolve(); settle.resolve(); p4Entered.resolve();
+    promptSpy.mockRestore(); followUpSpy.mockRestore(); healingSpy?.mockRestore();
+    await factory.close();
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

@@ -107,6 +107,8 @@ export interface InvokeOptions {
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
+  serialYield?: boolean;
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;

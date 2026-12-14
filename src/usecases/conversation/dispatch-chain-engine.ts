@@ -1,4 +1,4 @@
-import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield } from "@usecases/ports/yield-routing";
+import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield, type LiveYieldDisposition, type LiveYieldInput } from "@usecases/ports/yield-routing";
 import { stripHtmlCardsOnly } from "@entities/conversation/message-body-projection";
 import { projectAttachments } from "@entities/conversation/attachment-projection";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -52,6 +52,7 @@ export interface InvokeFnParams {
   onYieldCommitted: PublishCommittedYield;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  serialYield?: boolean;
 }
 
 export interface InvokeFnResult {
@@ -108,10 +109,12 @@ interface ChainHop {
   committedYield?: boolean;
   yieldVerificationFailed?: boolean;
   returningFailure?: boolean;
+  committedText?: string;
+  serialYield?: boolean;
 }
 
 type ChainEvent =
-  | { type: "yield"; hop: ChainHop; entryId: string; invokeId: string }
+  | { type: "yield"; hop: ChainHop; entryId: string; invokeId: string; speakEntryId?: string }
   | { type: "settled"; hop: ChainHop; result: PromiseSettledResult<InvokeFnResult> };
 
 /** The publisher only wakes the chain's own await continuation. An SDK callback must
@@ -143,6 +146,12 @@ interface CommittedYieldRow {
   id: string;
   entryType?: string;
   status?: string;
+  body?: string | null;
+  senderId?: string | null;
+  senderName?: string;
+  senderType?: string | null;
+  sequenceNum?: number;
+  attachments?: AttachmentRef[];
   conversationId?: string;
   invokeId?: string | null;
   yieldTargets?: string[] | null;
@@ -189,6 +198,7 @@ export class DispatchChainEngine {
       };
       /** 链式派工的目标忙碌判定与同 session followUp 注入。
        *  factory 与 session 保持架构边界；旧测试/装配缺省时维持直接 invoke。 */
+      admitCommittedYield?: (input: LiveYieldInput) => Promise<LiveYieldDisposition>;
       isRunning?: (otterId: string, conversationId?: string) => boolean;
       followUp?: (otterId: string, text: string, options?: { delegated?: boolean; conversationId?: string; requiredExecutionMachineIds?: string[] }) => Promise<boolean>;
       /** 标急打断注入：mode=interrupt 的链式派工走 steer 而非排队；缺省时降级 followUp 排队。 */
@@ -251,20 +261,19 @@ export class DispatchChainEngine {
     const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({
       otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
     }));
-    const running = new Set<string>();
+    const running = new Map<string, ChainHop>();
     const seen = new Set<string>();
     const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as Error | undefined };
 
     while (pending.length || running.size) {
-      // Each target has one slot. In-chain returns stay pending without taking the SDK's
-      // external delegation slot or preventing other targets from starting.
+      // One slot per target for starting invokes, not for admitting input to that invoke.
       for (const hop of this.takeRunnableHops(pending, running)) {
         observation.depth = Math.max(observation.depth, hop.depth);
         this.startHop(input, hop, reminder, inbox);
       }
       const event = await inbox.next();
       if (event.type === "yield") {
-        this.pushCoalesced(pending, await this.routeCommittedYield(input, event, seen));
+        await this.acceptCommittedRoutes(input, event, seen, pending, running);
         continue;
       }
       const { hop, result } = event;
@@ -293,7 +302,7 @@ export class DispatchChainEngine {
     this.emitTelemetryGapWarning(input.conversationId, observation.depth, observation.tokens, pending.map(item => item.otterId));
   }
 
-  private takeRunnableHops(pending: ChainHop[], running: Set<string>): ChainHop[] {
+  private takeRunnableHops(pending: ChainHop[], running: Map<string, ChainHop>): ChainHop[] {
     const batch: ChainHop[] = [];
     let blocked = 0;
     for (const hop of pending) {
@@ -301,7 +310,7 @@ export class DispatchChainEngine {
         pending[blocked++] = hop;
         continue;
       }
-      running.add(hop.otterId);
+      running.set(hop.otterId, hop);
       batch.push(hop);
     }
     pending.length = blocked;
@@ -310,8 +319,8 @@ export class DispatchChainEngine {
 
   private startHop(input: ChainInput, hop: ChainHop, reminder: string | null, inbox: ChainInbox): void {
     let active = true;
-    const publish: PublishCommittedYield = (entryId, invokeId) => {
-      if (active) inbox.push({ type: "yield", hop, entryId, invokeId });
+    const publish: PublishCommittedYield = (entryId, invokeId, speakEntryId) => {
+      if (active) inbox.push({ type: "yield", hop, entryId, invokeId, speakEntryId });
     };
     const settle = (result: PromiseSettledResult<InvokeFnResult>) => {
       active = false;
@@ -333,37 +342,114 @@ export class DispatchChainEngine {
     for (const hop of hops) {
       const existingIdx = hop.assignmentRole
         ? -1
-        : pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure && !h.assignmentRole);
+        : pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure && !h.assignmentRole && !h.committedText);
       if (existingIdx < 0) { pending.push(hop); continue; }
       const prev = pending[existingIdx]!;
       pending[existingIdx] = { ...hop, steerText: hop.steerText ?? prev.steerText };
     }
   }
 
+  private async acceptCommittedRoutes(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>, pending: ChainHop[], running: Map<string, ChainHop>): Promise<void> {
+    const routes = await this.routeCommittedYield(input, event, seen);
+    for (const hop of routes) {
+      if (!hop.committedText) { this.pushCoalesced(pending, [hop]); continue; }
+      const holder = running.get(hop.otterId);
+      if (holder && !holder.assignmentRole && !holder.roomAssignmentKey && !holder.returningFailure && await this.admitLiveYield(input.conversationId, hop)) continue;
+      // Explicit non-admission: use the existing per-target serial slot, without merging other yields.
+      pending.push(hop);
+    }
+  }
+
+  private async admitLiveYield(conversationId: string, hop: ChainHop): Promise<boolean> {
+    const { otterId, yieldEntryId, yieldMode, committedText } = hop;
+    let result: LiveYieldDisposition | undefined;
+    try {
+      result = await this.deps.admitCommittedYield!({ conversationId, otterId, yieldEntryId: yieldEntryId!, mode: yieldMode ?? "queue", text: committedText! });
+    } catch (error) {
+      // Port bugs also cannot establish non-admission.
+      this.deps.logger.warn("Committed yield admission could not be verified", { conversationId, otterId, yieldEntryId, error: String(error) });
+    }
+    if (result?.state === "not-accepted") return false;
+    if (result?.state !== "accepted") {
+      const holder = result?.holderInvokeId ?? "未能确认";
+      await this.reportYieldRoutingGap(conversationId, `交棒（${yieldEntryId}）接纳状态不明，接收运行：${holder}。没有自动重投，也不能确认对方已收到。`);
+    }
+    return true;
+  }
+
+  private async reportYieldRoutingGap(conversationId: string, body: string): Promise<void> {
+    try { await this.deps.systemEntryRepo?.createSystemEntry({ conversationId, body }); }
+    catch (error) { this.deps.logger.warn("Committed yield notice write failed", { conversationId, body, error: String(error) }); }
+  }
+
   private async routeCommittedYield(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>): Promise<ChainHop[]> {
     if (seen.has(event.entryId)) return [];
-    const { hop, entryId } = event;
+    const { hop } = event;
     const entry = await this.readCommittedYield(input.conversationId, event);
     if (!entry) {
       // An unverified notice is not proof that this hop had no committed yield.
       hop.yieldVerificationFailed = true;
       return [];
     }
-    seen.add(entryId);
+    // The completed row fixes the target set; dedup the notice plus the targets within it.
+    seen.add(entry.id);
     hop.committedYield = true; // Includes user; a later failure cannot take back a committed yield.
     if (input.externalProfile) return [];
+    return this.mapCommittedTargets(input, event, entry);
+  }
+
+  private async mapCommittedTargets(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow): Promise<ChainHop[]> {
+    const { hop, entryId } = event;
     const targets = [...new Set(entry.yieldTargets)].filter(id => id !== "user");
-    const guard = targets.includes(hop.otterId)
+    const reviewer = entry.metadata?.assignmentRole === "reviewer";
+    const protectedRoute = this.isProtectedYield(input, entry);
+    const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute && targets.some(id => id !== hop.otterId);
+    const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry) : undefined;
+    const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
       : { aborted: false };
-    return targets.filter(id => !guard.aborted || id !== hop.otterId).map(otterId => ({
-      otterId, depth: hop.depth + 1, yieldEntryId: entryId,
-      assignmentRole: entry.metadata?.assignmentRole === "reviewer" ? "reviewer" : undefined,
-      yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" as const : undefined,
+    const common: Omit<ChainHop, "otterId"> = {
+      depth: hop.depth + 1, yieldEntryId: entryId, fromOtterId: hop.otterId,
+      assignmentRole: reviewer ? "reviewer" : undefined,
+      yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" : undefined,
       yieldReason: typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined,
-      fromOtterId: hop.otterId,
-      steerText: otterId === hop.otterId ? guard.steerText : undefined,
-    }));
+    };
+    return targets.flatMap<ChainHop>(otterId => {
+      if (otterId === hop.otterId) return self.aborted ? [] : [{ ...common, otterId, serialYield: protectedRoute, steerText: self.steerText }];
+      if (liveRoute && !source) return [];
+      return [{ ...common, otterId, serialYield: protectedRoute || liveRoute, committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined }];
+    });
+  }
+
+  private isProtectedYield(input: ChainInput, entry: CommittedYieldRow): boolean {
+    return entry.metadata?.assignmentRole === "reviewer" || !!entry.metadata?.roomAssignments
+      || !!input.initialRoomAssignmentKey || input.requiredExecutionMachineIds !== undefined;
+  }
+
+  private async readYieldSpeech(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow): Promise<CommittedYieldRow | undefined> {
+    try {
+      const speak = event.speakEntryId ? await this.deps.entryRepo?.getEntryById?.(event.speakEntryId) : undefined;
+      if (speak && this.matchesYieldSpeech(speak, event, entry, conversationId)) return speak;
+    } catch (error) {
+      this.deps.logger.warn("Committed yield speech lookup failed", { conversationId, yieldEntryId: entry.id, error: String(error) });
+    }
+    await this.reportYieldRoutingGap(conversationId, `交棒（${entry.id}）未能校验对应发言，未将其他发言替代投递。`);
+    return undefined;
+  }
+
+  private matchesYieldSpeech(speak: CommittedYieldRow, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow, conversationId: string): boolean {
+    return speak.id === event.speakEntryId && speak.entryType === "speak" && speak.status === "completed"
+      && speak.senderType === "otter" && speak.senderId === event.hop.otterId && speak.conversationId === conversationId
+      && speak.invokeId === event.invokeId && !!speak.body?.trim()
+      && speak.sequenceNum !== undefined && entry.sequenceNum !== undefined && speak.sequenceNum < entry.sequenceNum;
+  }
+
+  private renderCommittedYield(entry: CommittedYieldRow, speak: CommittedYieldRow, target: string): string {
+    const mode = entry.metadata?.yieldMode === "interrupt" ? "标急打断" : "排队消化";
+    const safeReason = typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason.replace(/\s*\n+\s*/g, " / ").slice(0, 200) : "";
+    const reason = mode === "标急打断" ? `\n打断理由：${safeReason}` : "";
+    const from = speak.senderName ?? speak.senderId;
+    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n处理本条后，请 speak 结果，再 yield 交还「${from}」。\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {
@@ -439,6 +525,12 @@ export class DispatchChainEngine {
   private async invokeHop(input: ChainInput, hop: ChainHop, reminder: string | null, onYieldCommitted: PublishCommittedYield): Promise<InvokeFnResult> {
     const { conversationId, senderId, userMessageContent, externalProfile, images, triggerMessageId, requiredExecutionMachineIds } = input;
     const { otterId, assignmentRole, yieldEntryId, roomAssignmentKey, steerText, yieldMode, yieldReason, fromOtterId } = hop;
+    if (hop.committedText) {
+      return input.invokeFn({
+        otterId, conversationId, senderId, userMessageContent: hop.committedText, externalProfile,
+        triggerMessageId, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
+      });
+    }
     const roster = await this.buildRoster(conversationId, senderId);
     const excludeIds = new Set(hop.depth === 1 ? input.excludeMessageIds : undefined);
     if (triggerMessageId) excludeIds.add(triggerMessageId);
@@ -447,12 +539,12 @@ export class DispatchChainEngine {
     if (steerText) fullMessage = `${steerText}\n\n${fullMessage}`;
     if (reminder) fullMessage += `\n\n${reminder}`;
     // Restricted input must never be delegated into the ordinary session pool.
-    const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId });
+    const delegatedHop = externalProfile || hop.serialYield ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId });
     if (delegatedHop) return delegatedHop;
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
-      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds,
+      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield,
     });
   }
 

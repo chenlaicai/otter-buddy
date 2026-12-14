@@ -184,6 +184,48 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
   });
 });
 
+it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender"] as const)("空闲接收者只使用已提交交棒的严格发言锚 (%s)", async scope => {
+  const m = makeMocks();
+  let started!: () => void;
+  const recipientStarted = new Promise<void>(resolve => { started = resolve; });
+  const seed = { id: "yield-1", entryType: "yield", status: "completed", conversationId: "conv-1", invokeId: "source", yieldTargets: ["owner"], sequenceNum: 3 };
+  const speech = {
+    id: "speak-1", entryType: "speak", status: "completed", senderType: "otter", senderName: "发出者",
+    senderId: scope === "foreign-sender" ? "other-worker" : "worker", sequenceNum: 2,
+    conversationId: scope === "foreign-conversation" ? "other" : "conv-1", invokeId: scope === "foreign-invoke" ? "another-invoke" : "source",
+    body: "本条报告", attachments: [{ kind: "image", originalName: "来自原发言.png" }],
+  };
+  m.getInvokeById.mockResolvedValue({ id: "source", conversationId: "conv-1", otterId: "worker", status: "completed", talkingStonePassedTo: null, endedAt: null });
+  vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => (id === seed.id ? seed : speech) as never);
+  const notice = vi.fn(async () => undefined);
+  const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
+  const messages: string[] = [];
+  await new DispatchChainEngine({ ...m, admitCommittedYield: admit, systemEntryRepo: { createSystemEntry: notice } }).executeChain({
+    conversationId: "conv-1", userMessageContent: "原轮的独立任务", senderId: "user", initialTargets: ["worker"],
+    invokeFn: async params => {
+      if (params.otterId === "worker") {
+        params.onYieldCommitted(seed.id, "source", speech.id);
+        // An idle owner must start without waiting for the sender to settle.
+        if (scope === "valid") await recipientStarted;
+      } else {
+        messages.push(params.userMessageContent);
+        started();
+      }
+      return { messageId: params.otterId };
+    },
+  });
+  expect(admit).not.toHaveBeenCalled();
+  if (scope !== "valid") {
+    expect(messages).toEqual([]);
+    expect(notice).toHaveBeenCalledExactlyOnceWith({ conversationId: "conv-1", body: expect.stringContaining("未能校验对应发言") });
+    return;
+  }
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("本条报告");
+  expect(messages[0]).toContain("来自原发言.png");
+  expect(messages[0]).not.toContain("原轮的独立任务");
+});
+
 describe("executeChain 同目标 pending 合并：普通回执合并，派工与失败回传独立", () => {
   it("目标忙碌期间的多次同目标回执合并为一次补点，归因取最新", async () => {
     const m = makeMocks();

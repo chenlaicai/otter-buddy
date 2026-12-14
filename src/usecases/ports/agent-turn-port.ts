@@ -49,6 +49,8 @@ export interface InvokeConversationParams {
   /** 冷开从 Pi 权威记录带出的派工键；仅在业务 yield 尚未投影时使用。 */
   roomAssignmentKey?: string;
   requiredExecutionMachineIds?: string[];
+  /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
+  serialYield?: boolean;
 }
 
 export interface AgentTurnPort {
