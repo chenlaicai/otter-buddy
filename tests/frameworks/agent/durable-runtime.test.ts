@@ -417,10 +417,11 @@ describe("durable-native runtime 压缩感知（迁移不兼容修复回归守�
     await session.prompt("warm up", undefined, new DurableEventStream(), BACKGROUND_CONTEXT);
 
     // delta 修复后：compaction 事件双通道（总线喂 outputGuard + invoke stream 喂 handleStreamEvent）
-    const events: string[] = [];
-    const unsub = session.subscribe((e: unknown) => { const t = (e as { type?: string })?.type; if (t?.startsWith("compaction")) events.push(t); });
-    const streamEvents: string[] = [];
-    const invokeStream = new DurableEventStream((e: unknown) => { const t = (e as { type?: string })?.type; if (t?.startsWith("compaction")) streamEvents.push(t); });
+    type CompactionEvent = { type: string; reason?: string };
+    const events: CompactionEvent[] = [];
+    const unsub = session.subscribe((event: unknown) => { const e = event as CompactionEvent; if (e.type.startsWith("compaction")) events.push(e); });
+    const streamEvents: CompactionEvent[] = [];
+    const invokeStream = new DurableEventStream(event => { if (event.type.startsWith("compaction")) streamEvents.push(event); });
     // 重放一次 prompt 让 promptWatch 指向我们的 invoke stream（compact 事件经 sink.dispatch 双投）
     faux.setResponses([fauxAssistantMessage("rewarm")]);
     await session.prompt("rewarm", undefined, invokeStream, BACKGROUND_CONTEXT);
@@ -430,11 +431,12 @@ describe("durable-native runtime 压缩感知（迁移不兼容修复回归守�
     await session.compact("test");
     await new Promise(r => setTimeout(r, 300));
 
-    expect(events).toContain("compaction_start");
-    expect(events).toContain("compaction_end");
-    // invoke stream 侧（handleStreamEvent 同链）也必须收到——delta 严重发现的回归点
-    expect(streamEvents).toContain("compaction_start");
-    expect(streamEvents).toContain("compaction_end");
+    const edges = [
+      { type: "compaction_start", reason: "manual" },
+      { type: "compaction_end", reason: "manual" },
+    ];
+    expect(events).toEqual(edges);
+    expect(streamEvents).toEqual(edges);
     unsub();
     await session.close(BACKGROUND_CONTEXT);
   });
@@ -449,19 +451,17 @@ describe("durable-native runtime 压缩感知（迁移不兼容修复回归守�
     for (let i = 0; i < 8; i++) {
       await session.prompt("turn " + i + " " + "w".repeat(10000), undefined, new DurableEventStream(), BACKGROUND_CONTEXT);
     }
-    const failures: string[] = [];
-    const streamFailures: string[] = [];
-    // delta 断言真正的消费者——invoke stream（handleStreamEvent 链）收到 errorMessage
-    const invokeStream = new DurableEventStream((e: unknown) => {
-      const ev = e as { type?: string; errorMessage?: string };
-      if (ev?.type === "compaction_end" && ev.errorMessage) streamFailures.push(ev.errorMessage);
-    });
+    type FailureEvent = { type?: string; reason?: unknown; errorMessage?: unknown };
+    const failures: FailureEvent[] = [];
+    const streamFailures: FailureEvent[] = [];
+    const collectFailure = (target: FailureEvent[]) => (event: unknown) => {
+      const e = event as FailureEvent;
+      if (e.type === "compaction_end" && typeof e.errorMessage === "string") target.push(e);
+    };
+    const invokeStream = new DurableEventStream(collectFailure(streamFailures));
     faux.setResponses([fauxAssistantMessage("rewarm")]);
     await session.prompt("rewarm2", undefined, invokeStream, BACKGROUND_CONTEXT);
-    const unsub = session.subscribe((e: unknown) => {
-      const ev = e as { type?: string; errorMessage?: string };
-      if (ev?.type === "compaction_end" && ev.errorMessage) failures.push(ev.errorMessage);
-    });
+    const unsub = session.subscribe(collectFailure(failures));
     // 非重试类错误（GoUsageLimitError 不匹配 retryable 模式）→ 直接 failCompactionStatus → pi.live.compactionFailure
     faux.setResponses([() => {
       const m = fauxAssistantMessage("fallback");
@@ -471,11 +471,11 @@ describe("durable-native runtime 压缩感知（迁移不兼容修复回归守�
     }]);
     await session.compact("force-fail").catch(() => undefined);
     await new Promise(r => setTimeout(r, 500));
-    expect(failures.length).toBeGreaterThanOrEqual(1);
-    expect(failures[0]).toContain("GoUsageLimitError");
-    // invoke stream 侧必须收到（agent-invoker:853 warn 的真实喂数链）
-    expect(streamFailures.length).toBeGreaterThanOrEqual(1);
-    expect(streamFailures[0]).toContain("GoUsageLimitError");
+    const expected = [expect.objectContaining({
+      type: "compaction_end", reason: "manual", errorMessage: expect.stringContaining("GoUsageLimitError"),
+    })];
+    expect(failures).toEqual(expected);
+    expect(streamFailures).toEqual(expected);
     unsub();
     await session.close(BACKGROUND_CONTEXT);
   }, 60000);

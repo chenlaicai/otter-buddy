@@ -21,8 +21,7 @@ import type { ExecutionMachineResolver } from "@usecases/ports/execution-machine
 import { bashGuardGate, haltToolCallGuard, loopBlockGuard, otterInvokeStorage } from "./model-runtime-registry";
 import { DurableWaitSteer } from "./durable-wait-steer";
 import { toDurableTool } from "./durable-tool-registry";
-import { DurableEventStream } from "./durable-event-stream";
-import { contextTokensFromUsage } from "./durable-event-stream";
+import { DurableEventStream, DurableLiveEdges, contextTokensFromUsage } from "./durable-event-stream";
 import { DurableToolSearch } from "./durable-tool-search";
 import type { InvokeRegister } from "./tool-builder";
 import { accumulateTokenUsage, diffTokenUsage, emptyTokenUsage, type TokenUsage } from "@usecases/conversation/token-usage";
@@ -82,12 +81,11 @@ export class DurableSession {
   private promptWatch?: DurableEventStream;
   private waitSteer?: DurableWaitSteer;
   private watcherStarted = false;
-  /** pi.live compactions 状态的边沿检测（false→true 发 compaction_start，true→false 发 end） */
-  private wasCompacting = false;
-  /** pi.live.compactionFailure 去重锚（同 taskId 只发一次失败事件） */
-  private lastCompactionFailureTaskId?: number;
-  /** pi.live.generation.retry 边沿检测锚（auto_retry 生命周期） */
-  private wasRetrying = false;
+  private readonly liveEdges = new DurableLiveEdges(event => {
+    // 分发到当前轮也会经过 session 订阅总线；没有调用方时仍通知订阅者。
+    if (this.promptWatch) this.promptWatch.dispatch(event);
+    else this.emit(event);
+  });
   private lastWatchedEntry?: number;
   /** 当前 prompt 的四分量增量；undefined=本次尚未完成测量，绝不复用上一轮或伪造零。 */
   private invocationTokens?: TokenUsage;
@@ -305,51 +303,13 @@ export class DurableSession {
   // and future consumers each own their subscription; emitting to the current
   // DurableEventStream outlet replaces the single-listener override the SDK had.
   private readonly listeners = new Set<(event: unknown) => void>();
-  /** 迁移不兼容修复：pi.live 状态边沿检测——重建 compaction/auto_retry 生命周期事件。
-   * 第二次误判教训（2026-11-06 搭档批评）：durable 把一切瞬时通知改为 pi.live 状态文档，
-   * 逐项核查须「先问 durable 机制、再对照旧字段」，而非拿旧事件名找不到即断言「无信号源」。 */
-  private readLiveDoc(view: ConversationView): { compactions?: unknown[]; compactionFailure?: { error?: unknown }; generation?: { retry?: { at: number; error: string } } } | undefined {
-    return (view.docs as Record<string, { compactions?: unknown[]; compactionFailure?: { error?: unknown }; generation?: { retry?: { at: number; error: string } } } | undefined> | undefined)?.["pi.live"];
-  }
 
-  /** auto_retry 边沿：generation.retry 出现 = 退避中（auto_retry_start + errorMessage 透传，
-   * 恢复 abort 归因观测窗的信号源）；消失 = 退避结束（auto_retry_end）。 */
-  private detectRetryEdge(live: { generation?: { retry?: { at: number; error: string } } } | undefined): void {
-    const retryingNow = live?.generation?.retry !== undefined;
-    if (retryingNow === this.wasRetrying) return;
-    this.wasRetrying = retryingNow;
-    const error = retryingNow ? live?.generation?.retry?.error : undefined;
-    this.forwardCompactionEvent({ type: retryingNow ? "auto_retry_start" : "auto_retry_end", errorMessage: error });
-  }
-
-  private detectLiveEdges(view: ConversationView): void {
-    const live = this.readLiveDoc(view);
-    this.detectRetryEdge(live);
-    const compactions = live?.compactions;
-    const compactingNow = Array.isArray(compactions) && compactions.length > 0;
-    if (compactingNow !== this.wasCompacting) {
-      this.wasCompacting = compactingNow;
-      this.forwardCompactionEvent({ type: compactingNow ? "compaction_start" : "compaction_end" });
+  private async watchConversation(): Promise<WatchHandle<ConversationView>> {
+    if (!this.watcher) {
+      this.watcher = await this.conversation.watch(BACKGROUND_CONTEXT, { min: 100, max: 200 });
+      this.liveEdges.seed(this.watcher.value);
     }
-    // 压缩失败上报（delta 残余补全）：pi.live.compactionFailure 随 watch 分发，
-    // 9/22 事故同款呼救信号——agent-invoker 的 compaction_end(errorMessage) warn 恢复喂数。
-    // 每 taskId 只报一次（failure 对象在后续视图会保持存在，靠 lastFailureTaskId 去重）。
-    const failure = live?.compactionFailure;
-    const taskId = (failure as { taskId?: number } | undefined)?.taskId;
-    if (failure && typeof taskId === "number" && taskId !== this.lastCompactionFailureTaskId) {
-      this.lastCompactionFailureTaskId = taskId;
-      const error = failure.error;
-      this.forwardCompactionEvent({ type: "compaction_end", errorMessage: typeof error === "string" ? error : JSON.stringify(error) });
-    }
-  }
-
-  /** delta 修复：compaction 事件双通道送达。sink.dispatch 经构造回调一次双投——
-   *  emit 进 subscribe 总线（outputGuard 等订阅者）+ stream.dispatch 进当前 invoke 的
-   *  消费链（handleStreamEvent：agent-invoker:853 的失败 warn / metrics / 域事件映射）。
-   * 仅 emit 总线时 invoke 侧收不到（delta 严重发现）；无活跃 sink（非 invoke 期）回落总线。 */
-  private forwardCompactionEvent(evt: { type: string; errorMessage?: string }): void {
-    if (this.promptWatch) this.promptWatch.dispatch(evt);
-    else this.emit(evt);
+    return this.watcher;
   }
 
   emit(event: unknown): void {
@@ -396,10 +356,9 @@ export class DurableSession {
     // （熔断器/看门狗/编排守卫/outputGuard 经 subscribe 消费），再分发到调用方 stream；
     // sink 同时是派生状态（lastMessage/lastUsage）真相源，promptWatch 指向 sink。
     // 不依赖 factory 层包装：任何直接调 prompt 的路径（含测试）守卫均在场。
-    this.watcher ??= await this.conversation.watch(BACKGROUND_CONTEXT, { min: 100, max: 200 });
-    // watch 的初始 value 含历史 transcript；只把本轮 submit 之后的新 entry 送入当前 invoke 事件流。
-    // 否则上一任务的 speak/tool_call 会被持久化到本次 invoke_events，伪装成「本轮已调用」。
-    const entryBoundary = Math.max(0, ...this.watcher.value.entries.map(entry => Number(entry.id)));
+    const watcher = await this.watchConversation();
+    // 初始值含历史条目；历史工具调用和压缩摘要都不属于当前轮次。
+    const entryBoundary = Math.max(0, ...watcher.value.entries.map(entry => Number(entry.id)));
     const sink = new DurableEventStream(event => { this.emit(event); stream.dispatch(event); }, undefined, entryBoundary);
     this.promptWatch = sink;
     // alpha 实测修复（bug4）：chord Watch.start() 不允许二次调用，watcher 只能 start 一次；
@@ -407,13 +366,9 @@ export class DurableSession {
     // 修复前同进程同獭第二次 invoke 必炸「Watch is already started」。
     if (!this.watcherStarted) {
       this.watcherStarted = true;
-      this.watcher.start(async (call: { kind: string; value?: ConversationView; ops?: readonly unknown[] }) => {
+      watcher.start(async (call: { kind: string; value?: ConversationView; ops?: readonly unknown[] }) => {
         if (call.kind === "value" && call.value) {
-          // 迁移不兼容修复（2026-11-06 搭档定调）：pi-durable 把压缩状态写入 pi.live 文档
-          // （compactions 列表非空 = 压缩进行中），随 watch 视图分发——旧 runtime 的
-          // compaction_start/end 事件链在此重建，outputGuard 的压缩期避让（pause/resume）
-          // 恢复喂数。此前回调只取 entries，丢弃了 docs，守卫在压缩期间盲超时。
-          this.detectLiveEdges(call.value);
+          this.liveEdges.observe(call.value);
           const before = this.lastWatchedEntry;
           const ids = call.value.entries.map(entry => Number(entry.id));
           const newest = Math.max(0, ...ids);
@@ -441,7 +396,7 @@ export class DurableSession {
     // Keep the current invoke/abort/tool ownership alive until durable has drained it .
     await this.conversation.waitForIdle(context);
     this._state = "idle";
-    await sink.apply(this.watcher.value, []);
+    await sink.apply(watcher.value, []);
     // （dspro RESIDUAL-3）：回合结束即清除当前工具调用 id（置于 unanswered
     // 抛错之前——异常回合同样清除，非工具期 env 动作不误归属）。
     if (scope) scope.currentToolCallId = undefined;

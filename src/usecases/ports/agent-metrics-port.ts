@@ -55,6 +55,7 @@ export interface AgentMetricsPort {
   recordToolDuration(tool: string, durationMs: number): void;
   recordToolError(tool: string): void;
   recordCompaction(reason: string, aborted: boolean): void;
+  recordCompactionFailure(reason: string): void;
   recordSessionRebuild(): void;
   recordChainHops(count: number): void;
   recordChainTokenUsage(tokens: number): void;

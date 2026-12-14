@@ -11,6 +11,9 @@
  * 3. no_yield 失败文案不区分 length 截断与普通未 yield —— 死因误导
  */
 import { describe, it, expect } from "vitest";
+import { AgentMetrics } from "@frameworks/metrics/agent-metrics";
+import { MetricsRegistry } from "@frameworks/metrics/registry";
+import type { AgentMetricsPort } from "@usecases/ports/agent-metrics-port";
 import { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
 import type { SdkInvokePort, AgentStreamEvent } from "@usecases/ports/sdk-invoke-port";
 import type { QueryMessage } from "@usecases/conversation/query-message";
@@ -64,9 +67,11 @@ function mockAgentInvokeNoYield(opts: {
   lastStopReason?: string;
   compactionEvents?: AgentStreamEvent[];
 }): SdkInvokePort {
+  let compactionsSent = false;
   const invokeImpl = async (_o: string, _m: string, callOpts?: { onEvent?: (e: AgentStreamEvent) => void }) => {
-    for (const evt of opts.compactionEvents ?? []) {
-      callOpts?.onEvent?.(evt);
+    if (!compactionsSent) {
+      compactionsSent = true;
+      for (const evt of opts.compactionEvents ?? []) callOpts?.onEvent?.(evt);
     }
     // no_yield：返回文本但永不 yield；带 ctxTokens（模型确实跑了）+ lastStopReason
     return {
@@ -83,7 +88,7 @@ function mockAgentInvokeNoYield(opts: {
   } as unknown as SdkInvokePort;
 }
 
-function makeInvoker(sdk: SdkInvokePort, logger?: Logger) {
+function makeInvoker(sdk: SdkInvokePort, logger?: Logger, metrics?: AgentMetricsPort) {
   const sendEntry = mockSendEntry();
   const invoker = new AgentInvoker(
     sdk,
@@ -91,7 +96,7 @@ function makeInvoker(sdk: SdkInvokePort, logger?: Logger) {
     mockManageSession(),
     mockQueryOtter(),
     logger ?? createTestLogger(),
-    undefined, undefined, undefined, undefined, undefined,
+    undefined, undefined, undefined, metrics, undefined,
     undefined, undefined, undefined, undefined, undefined,
     { getOtterContextWindow: () => 262_144, getOtterHandoffThresholdTokens: () => 40_000 } as never,
     sendEntry,
@@ -140,6 +145,33 @@ describe("水位失明修复失败证据（F20260922wbfx）", () => {
     });
 
     expect(warns.some(m => m.includes("ompaction") && m.includes("failed"))).toBe(true);
+  });
+
+  it("分别统计写入的压缩摘要和失败，单纯结束的压缩不计成功", async () => {
+    const logger = createTestLogger();
+    const registry = new MetricsRegistry(logger);
+    const sdk = mockAgentInvokeNoYield({
+      compactionEvents: [
+        { type: "compaction_start", reason: "manual" },
+        { type: "compaction_end", reason: "manual" },
+        { type: "compaction_end", reason: "threshold" },
+        { type: "compaction_committed", reason: "threshold" },
+        { type: "compaction_committed", reason: "overflow" },
+        { type: "compaction_end", reason: "overflow", errorMessage: "summary failed" },
+      ],
+    });
+    const { invoker } = makeInvoker(sdk, logger, new AgentMetrics(registry));
+    await invoker.invokeConversation({
+      otterId: "otter-1", conversationId: "conv-1",
+      userMessageContent: "Hi", senderId: "user-1",
+    });
+
+    const samples = (await registry.metricsText()).split("\n").filter(line => line.startsWith("agent_compaction_"));
+    expect(samples.sort()).toEqual([
+      'agent_compaction_failed_total{reason="overflow"} 1',
+      'agent_compaction_total{reason="overflow",aborted="false"} 1',
+      'agent_compaction_total{reason="threshold",aborted="false"} 1',
+    ]);
   });
 
   it("断点3：no_yield 耗尽 + lastStopReason=length → 失败文案写明截断而非「未调用 yield」", async () => {

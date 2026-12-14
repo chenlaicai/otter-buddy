@@ -15,7 +15,8 @@
  * - agent_tool_calls_total{tool}                                    counter  工具调用次数
  * - agent_tool_duration_ms{tool}                                    histogram 工具执行耗时
  * - agent_tool_errors_total{tool}                                   counter  工具执行错误次数
- * - agent_compaction_total{reason, aborted}                         counter  SDK compaction 次数
+ * - agent_compaction_total{reason, aborted}                         counter  已写入摘要的压缩次数
+ * - agent_compaction_failed_total{reason}                          counter  压缩失败次数
  * - agent_session_rebuild_total                                     counter  session 重建次数（丢失/损坏/重启）
  * - agent_chain_hops                                                histogram 发言链 hop 数
  * - agent_chain_telemetry_gap_total                                 counter  计量缺口链数（仅观测）
@@ -69,6 +70,7 @@ export class AgentMetrics implements AgentMetricsPort {
   private readonly toolDuration: Histogram<string>;
   private readonly toolErrorsTotal: Counter<string>;
   private readonly compactionTotal: Counter<string>;
+  private readonly compactionFailedTotal: Counter<string>;
   private readonly sessionRebuildTotal: Counter<string>;
   private readonly chainHops: Histogram<string>;
   private readonly chainTokenUsage: Histogram<string>;
@@ -92,6 +94,7 @@ export class AgentMetrics implements AgentMetricsPort {
     this.retryTotal = retryGuard.retryTotal;
     this.guardAbortTotal = retryGuard.guardAbortTotal;
     this.compactionTotal = retryGuard.compactionTotal;
+    this.compactionFailedTotal = retryGuard.compactionFailedTotal;
     this.sessionRebuildTotal = retryGuard.sessionRebuildTotal;
 
     const tool = AgentMetrics.buildToolMetrics(registry);
@@ -178,8 +181,13 @@ export class AgentMetrics implements AgentMetricsPort {
       }),
       compactionTotal: registry.counter({
         name: "agent_compaction_total",
-        help: "SDK context compaction events",
+        help: "Committed SDK context compaction summaries",
         labelNames: COMPACTION_LABELS,
+      }),
+      compactionFailedTotal: registry.counter({
+        name: "agent_compaction_failed_total",
+        help: "SDK context compaction failures by trigger",
+        labelNames: ["reason"],
       }),
       sessionRebuildTotal: registry.counter({
         name: "agent_session_rebuild_total",
@@ -274,6 +282,10 @@ export class AgentMetrics implements AgentMetricsPort {
 
   recordCompaction(reason: string, aborted: boolean): void {
     this.compactionTotal.inc({ reason: reason || "unknown", aborted: String(aborted) });
+  }
+
+  recordCompactionFailure(reason: string): void {
+    this.compactionFailedTotal.inc({ reason: reason || "unknown" });
   }
 
   recordSessionRebuild(): void {
