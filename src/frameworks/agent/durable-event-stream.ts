@@ -1,4 +1,4 @@
-import type { ConversationView, EntryRecord } from "@earendil-works/pi-durable";
+import { CompactionEntry, type ConversationView, type EntryRecord, type LiveState } from "@earendil-works/pi-durable";
 import type { AgentEvent } from "./agent-event-utils";
 import type { TokenUsage } from "@usecases/conversation/token-usage";
 import type { Usage } from "@earendil-works/pi-ai";
@@ -61,6 +61,12 @@ export class DurableEventStream {
     this.endedEntries.add(String(entry.id));
     if (entry.kind === "pi.assistant") this.applyAssistant(entry);
     else if (entry.kind === "pi.tool-result") this.applyToolResult(entry);
+    else if (entry.kind === CompactionEntry.kind) {
+      // 按已提交的摘要记成功；和暂停/恢复输出检查的实时事件相互独立。
+      const data = entry.data;
+      const reason = data && typeof data === "object" && "reason" in data ? data.reason : undefined;
+      this.emit({ type: "compaction_committed", reason });
+    }
   }
 
   private applyAssistant(entry: EntryRecord): void {
@@ -111,6 +117,56 @@ export class DurableEventStream {
   private emit(event: AgentEvent): void {
     this.onFirstEvent?.();
     this.onEvent?.(event);
+  }
+}
+
+type SessionLiveState = Pick<LiveState, "compactions" | "compactionFailure" | "generation">;
+
+/** 会话范围的实时观察；调用轮次更换时不重发仍存在的失败或暂停事件。 */
+export class DurableLiveEdges {
+  private activeCompactionReason?: string;
+  private lastFailureTaskId?: number;
+  private wasRetrying = false;
+
+  constructor(private readonly emit: (event: AgentEvent) => void) {}
+
+  seed(view: ConversationView): void {
+    // 首次快照里的失败属于历史，不能在会话重开后重新计数。
+    this.lastFailureTaskId = this.live(view)?.compactionFailure?.taskId;
+  }
+
+  observe(view: ConversationView): void {
+    const live = this.live(view);
+    this.retryEdge(live?.generation?.retry);
+    this.compactionEdge(live?.compactions);
+    const failure = live?.compactionFailure;
+    if (failure && typeof failure.taskId === "number" && failure.taskId !== this.lastFailureTaskId) {
+      this.lastFailureTaskId = failure.taskId;
+      this.emit({ type: "compaction_end", reason: failure.trigger, errorMessage: failure.error });
+    }
+  }
+
+  private live(view: ConversationView): SessionLiveState | undefined {
+    return view.docs?.["pi.live"] as SessionLiveState | undefined;
+  }
+
+  private retryEdge(retry: NonNullable<LiveState["generation"]>["retry"]): void {
+    const retrying = retry !== undefined;
+    if (this.wasRetrying === retrying) return;
+    this.wasRetrying = retrying;
+    this.emit({ type: retrying ? "auto_retry_start" : "auto_retry_end", errorMessage: retry?.error });
+  }
+
+  private compactionEdge(compactions: LiveState["compactions"]): void {
+    const current = Array.isArray(compactions) ? compactions[0] : undefined;
+    const previousReason = this.activeCompactionReason;
+    this.activeCompactionReason = current ? current.trigger ?? "unknown" : undefined;
+    if (current && previousReason === undefined) {
+      this.emit({ type: "compaction_start", reason: this.activeCompactionReason });
+    } else if (!current && previousReason !== undefined) {
+      // 只负责恢复暂停的输出检查；列表清空不代表有摘要写入。
+      this.emit({ type: "compaction_end", reason: previousReason });
+    }
   }
 }
 

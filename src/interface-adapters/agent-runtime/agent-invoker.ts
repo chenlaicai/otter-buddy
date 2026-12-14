@@ -893,12 +893,16 @@ export class AgentInvoker implements AgentTurnPort {
       case "auto_retry_start":
         this.metrics.recordRetry("sdk_auto");
         break;
-      case "compaction_end":
-        this.metrics.recordCompaction(String(e.reason ?? ""), e.aborted === true);
-        break;
       default:
+        this.recordCompactionMetric(this.metrics, e);
         break;
     }
+  }
+
+  private recordCompactionMetric(metrics: AgentMetricsPort, event: AgentStreamEvent): void {
+    const reason = typeof event.reason === "string" ? event.reason : "";
+    if (event.type === "compaction_committed") metrics.recordCompaction(reason, false);
+    if (event.type === "compaction_end" && typeof event.errorMessage === "string") metrics.recordCompactionFailure(reason);
   }
 
   /** 工具执行结束：按 toolCallId 配对计时 + 顶层 isError 错误计数 */
