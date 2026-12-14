@@ -13,6 +13,7 @@ const OWNER = "owner";
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 type Routing = Pick<CreateYieldEntryInput, "assignmentRole" | "yieldMode" | "yieldReason">;
+type ChainTrigger = Pick<Parameters<DispatchChainEngine["executeChain"]>[0], "senderId" | "triggerSenderType" | "initialRoomAssignmentKey">;
 type Script = (turn: InvokeFnParams, handOff: (text: string, targets: string[], routing?: Routing) => Promise<string>) => Promise<void>;
 
 // Real speak/yield commits, read cursor and chain context construction. Only the
@@ -39,8 +40,8 @@ function fixture(db: ReturnType<typeof createTestDb>, workers: string[]) {
 
   const starts: Array<{ otterId: string; at: number; yieldEntryId?: string; assignmentRole?: "reviewer"; text: string }> = [];
   const ownerReturns = () => starts.filter(start => start.otterId === OWNER && start.yieldEntryId);
-  const run = (script: Script, initialTargets = [OWNER]) => engine.executeChain({
-    conversationId: CONVERSATION, initialTargets, senderId: "user", triggerSenderType: "user", userMessageContent: "开始",
+  const run = (script: Script, initialTargets = [OWNER], trigger?: ChainTrigger) => engine.executeChain({
+    conversationId: CONVERSATION, initialTargets, senderId: "user", triggerSenderType: "user", userMessageContent: "开始", ...trigger,
     invokeFn: async turn => {
       const { otterId, yieldEntryId, assignmentRole, userMessageContent, batchMaxSeq } = turn;
       starts.push({ otterId, at: performance.now(), yieldEntryId, assignmentRole, text: userMessageContent });
@@ -77,30 +78,31 @@ afterEach(() => {
 
 describe("发言链普通回执合批", () => {
   it("现场时序：旧回合停手 5 秒后另一条回执到达，三条结果只唤醒一次", async () => {
-    const workers = ["early", "middle", "late"];
-    const { run, ownerReturns } = fixture(db, workers);
+    const { run, ownerReturns } = fixture(db, ["early", "reassigned"]);
     const reports = new Map<string, string>();
+    let firstAssignment: string;
     const chain = run(async ({ otterId, yieldEntryId }, handOff) => {
       if (otterId === OWNER) {
-        if (!yieldEntryId) {
-          await handOff("分派三个任务", workers);
-          await delay(145_000);
-        } else {
-          await delay(21_000);
-        }
+        if (yieldEntryId) return delay(21_000);
+        await handOff("分派第一个任务", ["early"]);
+        await delay(95_000);
+        firstAssignment = await handOff("分派第二个任务", ["reassigned"]);
+        await delay(50_000);
+        // The late report came from a fresh task given to the same worker at the
+        // end of the previous run, not a third worker from the original dispatch.
+        await handOff("向同一小獭再派第三个任务", ["reassigned"]);
         return;
       }
-      // First two reports precede the owner's settlement; the third comes after
-      // the baseline has started the second owner run but before it settles.
-      await delay({ early: 0, middle: 110_000, late: 150_000 }[otterId]!);
-      reports.set(otterId, await handOff(`结果「${otterId}」`, [OWNER]));
+      const report = otterId === "early" ? "early" : yieldEntryId === firstAssignment ? "middle" : "late";
+      await delay({ early: 0, middle: 15_000, late: 5_000 }[report]);
+      reports.set(report, await handOff(`结果「${report}」`, [OWNER]));
     });
     await vi.runAllTimersAsync();
     await chain;
 
     expect(ownerReturns().map(start => start.at), "收到三条回执后实际追加启动的大獭回合").toEqual([150_000]);
     expect(ownerReturns()[0]?.yieldEntryId).toBe(reports.get("late"));
-    for (const worker of workers) expect(ownerReturns()[0]?.text).toContain(`结果「${worker}」`);
+    for (const report of ["early", "middle", "late"]) expect(ownerReturns()[0]?.text).toContain(`结果「${report}」`);
   });
 
   it("一对多压测：15 条错峰回执分三批，三次启动读取全部结果", async () => {
@@ -167,6 +169,69 @@ describe("发言链普通回执合批", () => {
 
     expect(ownerReturns().map(start => [start.at, start.yieldEntryId])).toEqual([
       [3_000, reports.get("urgent")], [3_500, reports.get("fast")],
+    ]);
+  });
+
+  it("同一派工者还有已排队未起跑的任务，首条普通回执继续收批", async () => {
+    const { run, ownerReturns, starts } = fixture(db, ["busy", "fast"]);
+    const chain = run(async ({ otterId, yieldEntryId }, handOff) => {
+      if (otterId === OWNER) {
+        if (!yieldEntryId) await handOff("分派忙小獭的下一项及一个快任务", ["busy", "fast"]);
+        return;
+      }
+      if (otterId === "busy" && !yieldEntryId) return delay(5_000);
+      await delay(otterId === "fast" ? 3_000 : 500);
+      await handOff(`结果「${otterId}」`, [OWNER]);
+    }, [OWNER, "busy"]);
+    await vi.runAllTimersAsync();
+    await chain;
+
+    expect(starts.filter(start => start.otterId === "busy").map(start => start.at)).toEqual([0, 5_000]);
+    expect(ownerReturns().map(start => start.at)).toEqual([5_500]);
+    expect(ownerReturns()[0]?.text).toContain("结果「fast」");
+    expect(ownerReturns()[0]?.text).toContain("结果「busy」");
+  });
+
+  it("房间恢复链仍透传恢复键，后续回执不启用普通链的收集窗", async () => {
+    const { run, ownerReturns } = fixture(db, ["room-dispatcher", "fast", "slow"]);
+    const roomAssignmentKey = "recovered-assignment";
+    const chain = run(async ({ otterId, yieldEntryId, roomAssignmentKey: key }, handOff) => {
+      if (otterId === OWNER) {
+        if (!yieldEntryId) {
+          expect(key).toBe(roomAssignmentKey);
+          await handOff("分派两项后续任务", ["fast", "slow"]);
+        }
+        return;
+      }
+      await delay(otterId === "fast" ? 1_000 : 5_000);
+      await handOff(`结果「${otterId}」`, [OWNER]);
+    }, [OWNER], { senderId: "room-dispatcher", triggerSenderType: "otter", initialRoomAssignmentKey: roomAssignmentKey });
+    await vi.runAllTimersAsync();
+    await chain;
+
+    expect(ownerReturns().map(start => start.at)).toEqual([1_000, 5_000]);
+    expect(ownerReturns()[0]?.text).toContain("结果「fast」");
+    expect(ownerReturns()[1]?.text).toContain("结果「slow」");
+  });
+
+  it("没有派工来源的多条普通交棒不能彼此覆盖，目标释放后各启动一次", async () => {
+    const { run, ownerReturns } = fixture(db, ["peer"]);
+    const assignments: string[] = [];
+    const chain = run(async ({ otterId, yieldEntryId }, handOff) => {
+      if (otterId === OWNER) {
+        if (!yieldEntryId) await delay(4_000);
+        else await delay(500);
+        return;
+      }
+      await delay(1_000);
+      assignments.push(await handOff("要求接手第一项", [OWNER]));
+      assignments.push(await handOff("要求接手第二项", [OWNER]));
+    }, [OWNER, "peer"]);
+    await vi.runAllTimersAsync();
+    await chain;
+
+    expect(ownerReturns().map(start => [start.at, start.yieldEntryId])).toEqual([
+      [4_000, assignments[0]], [4_500, assignments[1]],
     ]);
   });
 

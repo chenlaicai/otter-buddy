@@ -318,7 +318,9 @@ export class DispatchChainEngine {
 
   private takeRunnableHops(pending: ChainHop[], running: Map<string, ChainHop>): { batch: ChainHop[]; deadline?: number } {
     const batch: ChainHop[] = [];
-    const awaiting = this.dispatchersAwaitingReturns(running.values());
+    // A dispatched task can still be queued behind another turn on the worker.
+    // Include it when deciding whether more replies may arrive within the window.
+    const awaiting = this.dispatchersAwaitingReturns([...running.values(), ...pending]);
     const independent = new Set(pending.filter(hop => !hop.returnBatch).map(hop => hop.otterId));
     const now = performance.now();
     let blocked = 0;
@@ -352,9 +354,9 @@ export class DispatchChainEngine {
     return undefined;
   }
 
-  private dispatchersAwaitingReturns(running: Iterable<ChainHop>): Set<string> {
+  private dispatchersAwaitingReturns(unsettled: Iterable<ChainHop>): Set<string> {
     const awaiting = new Set<string>();
-    for (const hop of running) {
+    for (const hop of unsettled) {
       const dispatcher = dispatcherOf(hop);
       if (dispatcher && !hop.returnedToDispatcher) awaiting.add(dispatcher);
     }
