@@ -137,6 +137,15 @@ interface HopSettlement {
   usage?: TokenUsage;
   telemetryGap?: boolean;
   wiringError?: Error;
+  /** 本 hop 只委托到 SDK 队列（忙转交），不建 invoke、不写终态——链 settle ≠ 本次执行收尾 */
+  delegated?: boolean;
+}
+
+/** 链结束证据（进程内返回值，不落库）。链引擎跟踪全部已承接 hop，
+ *  pending/running 均空才走到这里；delegated 标出其中存在只被委托到队列的 hop。 */
+export interface ChainOutcome {
+  otterReply?: string;
+  delegated?: boolean;
 }
 
 interface CommittedYieldRow {
@@ -212,7 +221,7 @@ export class DispatchChainEngine {
    *
    * 整条链包在 trace scope 内（链级 traceId，所有 hop 共享）。
    */
-  async executeChain(params: ChainInput): Promise<{ otterReply?: string }> {
+  async executeChain(params: ChainInput): Promise<ChainOutcome> {
     return runWithTrace({ traceId: newTraceId(), source: "chain" }, () => this.executeChainInner(params));
   }
 
@@ -243,7 +252,7 @@ export class DispatchChainEngine {
     }
   }
 
-  private async executeChainInner(params: ChainInput): Promise<{ otterReply?: string }> {
+  private async executeChainInner(params: ChainInput): Promise<ChainOutcome> {
     const { conversationId } = params;
     const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(conversationId) ? "restricted" as const : undefined) };
     const reminder = this.buildStopWordReminder(input);
@@ -253,7 +262,7 @@ export class DispatchChainEngine {
     }));
     const running = new Set<string>();
     const seen = new Set<string>();
-    const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as Error | undefined };
+    const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, delegated: false, wiringError: undefined as Error | undefined };
 
     while (pending.length || running.size) {
       // Each target has one slot. In-chain returns stay pending without taking the SDK's
@@ -277,15 +286,16 @@ export class DispatchChainEngine {
     const { depth, tokens, telemetryGap, wiringError } = observation;
     this.recordChainObservation(conversationId, depth, tokens, telemetryGap, []);
     if (wiringError) throw wiringError;
-    return { otterReply: undefined };
+    return { otterReply: undefined, ...(observation.delegated ? { delegated: true } : {}) };
   }
 
   private observeSettlement(
     input: ChainInput,
-    observation: { depth: number; tokens: Required<TokenUsage>; telemetryGap: boolean; wiringError?: Error },
+    observation: { depth: number; tokens: Required<TokenUsage>; telemetryGap: boolean; delegated: boolean; wiringError?: Error },
     settlement: HopSettlement,
     pending: ChainHop[],
   ): void {
+    observation.delegated ||= !!settlement.delegated;
     if (settlement.usage) accumulateTokenUsage(observation.tokens, settlement.usage);
     observation.wiringError ??= settlement.wiringError;
     if (!settlement.telemetryGap || observation.telemetryGap) return;
@@ -393,7 +403,7 @@ export class DispatchChainEngine {
       }
       return { wiringError: result.reason instanceof MissingYieldPublisherError ? result.reason : undefined };
     }
-    if (result.value.delegated) return {};
+    if (result.value.delegated) return { delegated: true };
     const usage = result.value.tokenUsageDelta;
     const canReturn = await this.canReturnFailure(input, hop, result.value);
     return { usage, telemetryGap: !usage || result.value.tokenUsageComplete === false, next: canReturn ? { otterId: input.senderId, depth: hop.depth + 1, returningFailure: true } : undefined };

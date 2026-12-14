@@ -19,7 +19,7 @@ import { healingAlertRegistry } from '@usecases/healing/healing-alert-registry';
 import { classifyHealingErrorType, HEALING_ENVIRONMENT_TYPES, HEALING_FEEDBACK_TYPES } from '@entities/healing/healing-event';
 import type { SchedulerMetricsPort } from './scheduler-metrics-port';
 import type { DispatchChainEngine } from '@usecases/conversation/dispatch-chain-engine';
-import type { SignalRouter } from '@usecases/conversation/signal-router';
+import type { SignalRouter, ChainEvidence } from '@usecases/conversation/signal-router';
 import { DirectChainGatedError } from '@usecases/conversation/signal-router';
 import type { FunctionRegistry } from './function-registry';
 import type { ModelPoolLike } from '@usecases/ports/model-pool-like';
@@ -1771,8 +1771,23 @@ export class SchedulerService {
         //    直投被闸门拒时抛 DirectChainGatedError，调用方记 skipped（非 failed），
         //    信号保留在台账，恢复后由补扫/下次触发消化。
         // 补扫兜底：若路由器点火前进程崩溃，锚点消息无账，重启补扫按台账判据点燃（双跑被幂等记账+阻尼挡住）。
-        await this.signalRouter.routeDirectSignal(task.conversationId, anchorMessageId, executorOtterId);
-        await this.watchExecutionByLedger(task, anchorMessageId);
+        // 本次链结束证据：路由器点火持有 executeChain 的 Promise（链引擎跟踪全部已承接 hop），
+        // 沿本次直投调用交回，取代「锚点后头 N 条里猜目标是否产出」的近似终态（本工单根因）。
+        let chain: Promise<ChainEvidence> | undefined;
+        await this.signalRouter.routeDirectSignal(task.conversationId, anchorMessageId, executorOtterId,
+          started => { chain = started; });
+        if (chain) {
+          // 复用链路径既有等待/分类：链 settle 即释放；委托到队列/点火吞错属「证据不完备」，
+          // 折叠成 WatchdogAbandonedError → skipped 不计熔断（不记成功、不主动再投）。
+          await this.watchChainWithActivity(task, anchorMessageId, chain.then(outcome => {
+            if (outcome.delegated || outcome.invocationFailed) {
+              throw new WatchdogAbandonedError('点火链未取得本次完整终态证据，停止等待（本轮结果未确认，不代表任务失败）');
+            }
+          }));
+        } else {
+          // 热池注入/忙转交（followed_up/steered）没有本次锚点的新链，信息不足时保守等待。
+          await this.watchExecutionByLedger(task, anchorMessageId);
+        }
         return;
       }
       // 防御：无锚点/无目标（不应发生——createSystemMessage 必有 id，tsp 创建时必填）回退直连链路径
