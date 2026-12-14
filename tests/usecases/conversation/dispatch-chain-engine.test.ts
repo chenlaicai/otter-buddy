@@ -268,6 +268,28 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
     expect(calls[2]!.yieldEntryId).toBe(published[2]);
   });
 
+  it("房间内忙碌接收者保留两份独立回执归因，即使交棒通知没有可选标记", async () => {
+    const m = makeMocks();
+    const attributions: Array<string | undefined> = [];
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
+    await new DispatchChainEngine({ ...m, isRoom: () => true, admitCommittedYield: admit }).executeChain({
+      conversationId: "conv-1", userMessageContent: "房间原任务", senderId: "owner-otter", initialTargets: ["owner-otter", "otter-worker"],
+      invokeFn: async params => {
+        if (params.otterId === "owner-otter") { attributions.push(params.yieldEntryId); await blocked; }
+        else {
+          m.commits.publish(params, "room-worker-first", ["owner-otter"]);
+          m.commits.publish(params, "room-worker-second", ["owner-otter"]);
+          release();
+        }
+        return { messageId: "room-result" };
+      },
+    });
+    expect(admit).not.toHaveBeenCalled();
+    expect(attributions).toEqual([undefined, "yield-fixture-1", "yield-fixture-2"]);
+  });
+
   it("带派工角色的 yield 与普通回执各自独立入队，互不合并", async () => {
     const m = makeMocks();
     const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId" | "assignmentRole">> = [];

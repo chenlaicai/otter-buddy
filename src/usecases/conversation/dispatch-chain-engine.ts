@@ -99,6 +99,7 @@ interface ChainHop {
   depth: number;
   yieldEntryId?: string;
   roomAssignmentKey?: string;
+  roomLedgerYield?: boolean;
   assignmentRole?: "reviewer";
   steerText?: string;
   /** 投递方式：interrupt=目标忙碌时走 steer 标急打断而非排队 */
@@ -344,7 +345,7 @@ export class DispatchChainEngine {
     for (const hop of hops) {
       const existingIdx = hop.assignmentRole
         ? -1
-        : pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure && !h.assignmentRole && !h.committedText);
+        : pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure && !h.assignmentRole && !h.committedText && !h.roomLedgerYield);
       if (existingIdx < 0) { pending.push(hop); continue; }
       const prev = pending[existingIdx]!;
       pending[existingIdx] = { ...hop, steerText: hop.steerText ?? prev.steerText };
@@ -354,6 +355,7 @@ export class DispatchChainEngine {
   private async acceptCommittedRoutes(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>, pending: ChainHop[]): Promise<void> {
     const routes = await this.routeCommittedYield(input, event, seen);
     for (const hop of routes) {
+      if (hop.roomLedgerYield) { pending.push(hop); continue; }
       if (!hop.committedText) {
         this.pushCoalesced(pending, [hop]);
         continue;
@@ -406,14 +408,15 @@ export class DispatchChainEngine {
     const { hop, entryId } = event;
     const targets = [...new Set(entry.yieldTargets)].filter(id => id !== "user");
     const reviewer = entry.metadata?.assignmentRole === "reviewer";
-    const protectedRoute = this.isProtectedYield(input, entry);
+    const roomLedgerYield = this.isRoomLedgerYield(input, entry);
+    const protectedRoute = roomLedgerYield || this.isProtectedAssignment(input, entry);
     const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute && targets.some(id => id !== hop.otterId);
     const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry) : undefined;
     const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
       : { aborted: false };
     const common: Omit<ChainHop, "otterId"> = {
-      depth: hop.depth + 1, yieldEntryId: entryId, fromOtterId: hop.otterId,
+      depth: hop.depth + 1, yieldEntryId: entryId, fromOtterId: hop.otterId, roomLedgerYield,
       assignmentRole: reviewer ? "reviewer" : undefined,
       yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" : undefined,
       yieldReason: typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined,
@@ -425,9 +428,12 @@ export class DispatchChainEngine {
     });
   }
 
-  private isProtectedYield(input: ChainInput, entry: CommittedYieldRow): boolean {
-    return entry.metadata?.assignmentRole === "reviewer" || !!entry.metadata?.roomAssignments
-      || !!input.initialRoomAssignmentKey || input.requiredExecutionMachineIds !== undefined
+  private isProtectedAssignment(input: ChainInput, entry: CommittedYieldRow): boolean {
+    return entry.metadata?.assignmentRole === "reviewer" || input.requiredExecutionMachineIds !== undefined;
+  }
+
+  private isRoomLedgerYield(input: ChainInput, entry: CommittedYieldRow): boolean {
+    return !!entry.metadata?.roomAssignments || !!input.initialRoomAssignmentKey
       || this.deps.isRoom?.(input.conversationId) === true;
   }
 
