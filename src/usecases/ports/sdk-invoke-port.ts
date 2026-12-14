@@ -109,6 +109,7 @@ export interface InvokeOptions {
   requiredExecutionMachineIds?: string[];
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  yieldHolderExcluded?: boolean;
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;

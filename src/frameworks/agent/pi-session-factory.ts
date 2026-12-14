@@ -1,4 +1,3 @@
-import { getTraceContext } from "@usecases/ports/trace-context";
 import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
 /**
  * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
@@ -286,6 +285,7 @@ export interface InvokeOptions {
   requiredExecutionMachineIds?: string[];
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  yieldHolderExcluded?: boolean;
   /** 外部 conversation/connector 已审公开配置；绝不回退普通 otter systemPrompt。 */
   externalTaskConfig?: ExternalTaskConfig;
   /** SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
@@ -378,7 +378,7 @@ export class PiSessionFactory implements AgentGateway {
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
   // 匹配时执行（stale steal 后旧 invoke 苏醒不得删新 invoke 的条目）。epoch 缺失 = 铸造点
   // 未执行（真 bug），set 侧拒绝注册 + warn（fail-loud）。
-  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; chainTraceId?: string }>();
+  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; yieldHolderExcluded?: boolean }>();
   private readonly circuitBreakerConfig: CircuitBreakerConfig;
   private readonly lockManager: SimpleLockManager;
   private readonly roomRuntime: RoomRuntimeManager;
@@ -1297,7 +1297,7 @@ export class PiSessionFactory implements AgentGateway {
         await this._resetSessionCwd(existing.session, options?.conversationId ?? "");
         existing.session.updateOptions({ currentInvokeId: options?.currentInvokeId });
         this._transferPoolOwnership(existing, otterId);
-        this._registerActiveSession(sessionKey, existing.session, options?.conversationId, otterId);
+        this._registerActiveSession(sessionKey, existing.session, options, otterId);
         return { session: existing.session, sessionKey, toolContext: existing.toolContext, turnText, isPooled: true, createdNew: false };
       }
     }
@@ -1690,7 +1690,8 @@ export class PiSessionFactory implements AgentGateway {
    *  有意取舍：拒绝注册意味着该 invoke 运行期 abort/steer 入口缺失（行为不同于
    *  旧代码的无条件 set）——「双轨并存 = 根因复制」的优先级高于降级面完全等价
    * （方案），降级发生 = epoch 关键路径失效信号，不允许静默。 */
-  private _registerActiveSession(sessionKey: string, session: DurableSession, conversationId: string | undefined, otterId: string): void {
+  private _registerActiveSession(sessionKey: string, session: DurableSession, options: InvokeOptions | undefined, otterId: string): void {
+    const conversationId = options?.conversationId;
     const epoch = invokeEpochStorage.getStore();
     if (!epoch) {
       this._warnEpochMissing('active-sessions-register', sessionKey);
@@ -1705,7 +1706,7 @@ export class PiSessionFactory implements AgentGateway {
       epoch,
       otterId,
       conversationId,
-      chainTraceId: getTraceContext().source === "chain" ? getTraceContext().traceId : undefined,
+      yieldHolderExcluded: options?.yieldHolderExcluded || options?.requiredExecutionMachineIds !== undefined,
     });
   }
 
@@ -1867,7 +1868,7 @@ export class PiSessionFactory implements AgentGateway {
 
     const poolKey = this.poolKey(otterId, options?.conversationId);
     const sessionKey = options?.messageId ? `${poolKey}:${options.messageId}` : poolKey;
-    this._registerActiveSession(sessionKey, session, options?.conversationId, otterId);
+    this._registerActiveSession(sessionKey, session, options, otterId);
 
     return { session, sessionKey, toolContext };
   }
@@ -1982,10 +1983,9 @@ export class PiSessionFactory implements AgentGateway {
     const holder = this.poolMeta.get(key);
     if (!holder?.epoch || this.lockManager.isHandoffMode(lock) || !this.lockManager.isHeldBy(lock, holder.epoch)) return;
     const invokeId = holder.register.currentInvokeId;
-    const traceId = getTraceContext().traceId;
-    if (!invokeId || !traceId) return;
+    if (!invokeId) return;
     const active = this.activeSessions.get(`${key}:${invokeId}`);
-    if (active?.chainTraceId !== traceId || active.epoch !== holder.epoch || active.conversationId !== conversationId) return;
+    if (active?.epoch !== holder.epoch || active.conversationId !== conversationId || active.yieldHolderExcluded) return;
     return { session: holder.session, invokeId };
   }
 

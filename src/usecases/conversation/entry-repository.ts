@@ -79,6 +79,8 @@ export interface EntryRepository {
   /** 决定性记录：指定 yield 之前的 user / 相关 yield，DESC，不让透明条目挤掉证据。 */
   getSelfYieldDecisionEntries(conversationId: string, otterId: string, beforeYieldEntryId: string, limit: number): Promise<Entry[]>;
   /** 取指定条目之前的 N 条（时间线回看） */
+  /** Legacy yield rows without a persisted speech ID: find the prior decision boundary of this exact invoke. */
+  getLegacyYieldSpeech?(conversationId: string, invokeId: string, yieldSequence: number): Promise<Entry | null>;
   getEntriesBefore(entryId: string, count: number): Promise<Entry[]>;
   getEntriesAfter(entryId: string, count: number): Promise<Entry[]>;
   /** 按 senderName 取 since 之后最早的 system entry（ASC——窗口内最早一条 = 本次触发锚点，

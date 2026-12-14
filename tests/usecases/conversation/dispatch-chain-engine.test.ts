@@ -184,11 +184,11 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
   });
 });
 
-it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender"] as const)("空闲接收者只使用已提交交棒的严格发言锚 (%s)", async scope => {
+it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender", "wrong-anchor", "lookup-fault", "room-without-markers", "serial-rejection"] as const)("空闲接收者只使用已提交交棒的严格发言锚 (%s)", async scope => {
   const m = makeMocks();
   let started!: () => void;
   const recipientStarted = new Promise<void>(resolve => { started = resolve; });
-  const seed = { id: "yield-1", entryType: "yield", status: "completed", conversationId: "conv-1", invokeId: "source", yieldTargets: ["owner"], sequenceNum: 3 };
+  const seed = { id: "yield-1", entryType: "yield", status: "completed", conversationId: "conv-1", invokeId: "source", yieldTargets: ["owner"], sequenceNum: 3, metadata: { yieldSpeakEntryId: "speak-1" } };
   const speech = {
     id: "speak-1", entryType: "speak", status: "completed", senderType: "otter", senderName: "发出者",
     senderId: scope === "foreign-sender" ? "other-worker" : "worker", sequenceNum: 2,
@@ -196,26 +196,42 @@ it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender"] as
     body: "本条报告", attachments: [{ kind: "image", originalName: "来自原发言.png" }],
   };
   m.getInvokeById.mockResolvedValue({ id: "source", conversationId: "conv-1", otterId: "worker", status: "completed", talkingStonePassedTo: null, endedAt: null });
-  vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => (id === seed.id ? seed : speech) as never);
+  vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => {
+    if (id === seed.id) return seed as never;
+    if (scope === "lookup-fault") throw new Error("speech read failed");
+    return speech as never;
+  });
   const notice = vi.fn(async () => undefined);
   const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
   const messages: string[] = [];
-  await new DispatchChainEngine({ ...m, admitCommittedYield: admit, systemEntryRepo: { createSystemEntry: notice } }).executeChain({
+  await new DispatchChainEngine({ ...m, admitCommittedYield: admit, isRoom: () => scope === "room-without-markers", systemEntryRepo: { createSystemEntry: notice } }).executeChain({
     conversationId: "conv-1", userMessageContent: "原轮的独立任务", senderId: "user", initialTargets: ["worker"],
     invokeFn: async params => {
       if (params.otterId === "worker") {
-        params.onYieldCommitted(seed.id, "source", speech.id);
+        params.onYieldCommitted(seed.id, "source", scope === "wrong-anchor" ? "wrong-entry" : speech.id);
         // An idle owner must start without waiting for the sender to settle.
         if (scope === "valid") await recipientStarted;
       } else {
+        if (scope === "serial-rejection") throw new Error("lock unavailable");
         messages.push(params.userMessageContent);
         started();
       }
       return { messageId: params.otterId };
     },
   });
-  expect(admit).not.toHaveBeenCalled();
+  if (scope === "room-without-markers") {
+    expect(admit).not.toHaveBeenCalled();
+    expect(messages[0]).not.toContain("## 链式交棒");
+    expect(messages[0]).toContain("原轮的独立任务");
+    return;
+  }
+  if (scope === "serial-rejection") {
+    expect(admit).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledExactlyOnceWith({ conversationId: "conv-1", body: expect.stringContaining("接收运行未能正常接续") });
+    return;
+  }
   if (scope !== "valid") {
+    expect(admit).not.toHaveBeenCalled();
     expect(messages).toEqual([]);
     expect(notice).toHaveBeenCalledExactlyOnceWith({ conversationId: "conv-1", body: expect.stringContaining("未能校验对应发言") });
     return;

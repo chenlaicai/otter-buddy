@@ -51,6 +51,7 @@ export interface InvokeConversationParams {
   requiredExecutionMachineIds?: string[];
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  yieldHolderExcluded?: boolean;
 }
 
 export interface AgentTurnPort {

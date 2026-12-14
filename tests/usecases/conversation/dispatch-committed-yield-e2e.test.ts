@@ -704,22 +704,32 @@ it("发送者提交后以 rejected 结算也不撤销接棒，链等待接棒者
 });
 
 
-const liveYieldScenarios = ["queue", "interrupt", "bookkeeping", "idle-before-admit", "throw-before-write", "throw-after-write", "explicit-machine"] as const;
+const liveYieldScenarios = ["queue", "interrupt", "bookkeeping", "idle-before-admit", "throw-before-write", "throw-after-write", "explicit-machine", "direct-holder", "legacy-unanchored", "bound-direct-holder"] as const;
 
 function expectedOwnerStarts(scenario: typeof liveYieldScenarios[number]): number {
-  if (scenario === "idle-before-admit") return 3;
-  return scenario === "explicit-machine" ? 2 : 1;
+  if (scenario === "idle-before-admit" || scenario === "bound-direct-holder" || scenario === "explicit-machine") return 3;
+  return 1;
 }
 
 function expectLiveYieldAdmissions(scenario: typeof liveYieldScenarios[number], admits: Array<{ mode: string; state: string; holder?: string }>, ownerId: string) {
   if (scenario === "explicit-machine") { expect(admits).toEqual([]); return; }
   expect(admits.map(a => a.mode)).toEqual([scenario === "interrupt" ? "interrupt" : "queue", "queue"]);
-  if (scenario === "idle-before-admit") {
+  if (scenario === "idle-before-admit" || scenario === "bound-direct-holder") {
     expect(admits.map(a => a.state)).toEqual(["not-accepted", "not-accepted"]);
     return;
   }
   expect(admits.map(a => a.state)).toEqual([scenario.startsWith("throw-") ? "unknown" : "accepted", "accepted"]);
   expect(admits.map(a => a.holder)).toEqual([ownerId, ownerId]);
+}
+
+async function startFixtureDirectHolder(scenario: typeof liveYieldScenarios[number], invoker: AgentInvoker, entered: Promise<void>, machine: string) {
+  if (scenario !== "direct-holder" && scenario !== "bound-direct-holder") return {};
+  const directHolder = runWithTrace({ traceId: "fixture-direct-holder", source: "direct" }, () => invoker.invokeConversation({
+    conversationId: "conv", otterId: "a", userMessageContent: "独立直连原任务", senderId: "user", onYieldCommitted: () => {},
+    ...(scenario === "bound-direct-holder" && { requiredExecutionMachineIds: [machine] }),
+  }));
+  await entered;
+  return { directHolder };
 }
 
 it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)", async scenario => {
@@ -748,7 +758,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
   const tool = (name: string, args: Parameters<typeof fauxToolCall>[1], id: string) => fauxAssistantMessage(fauxToolCall(name, args, { id }), { stopReason: "toolUse" });
   owner.setResponses([
     tool("speak", { body: "原轮已经开始" }, "owner-start"),
-    ...(scenario === "idle-before-admit" ? [tool("yield", { to: ["user"] }, "original-yield")] : []),
+    ...((scenario === "idle-before-admit" || scenario === "bound-direct-holder") ? [tool("yield", { to: ["user"] }, "original-yield")] : []),
     async () => {
       entered.resolve();
       await release.promise;
@@ -801,7 +811,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
   const originalFollowUp = DurableSession.prototype.followUp;
   let heldIdle = false;
   const admissionExceptions: string[] = [];
-  const promptSpy = vi.spyOn(DurableSession.prototype, "prompt").mockImplementation(async function (this: DurableSession, ...args) {
+  vi.spyOn(DurableSession.prototype, "prompt").mockImplementation(async function (this: DurableSession, ...args) {
     await originalPrompt.apply(this, args);
     if (scenario === "idle-before-admit" && this.model.provider === owner.getModel().provider && !heldIdle) {
       heldIdle = true;
@@ -809,7 +819,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
       await settle.promise;
     }
   });
-  const followUpSpy = vi.spyOn(DurableSession.prototype, "followUp").mockImplementation(async function (this: DurableSession, ...args) {
+  vi.spyOn(DurableSession.prototype, "followUp").mockImplementation(async function (this: DurableSession, ...args) {
     if (args[0].includes(reports[0]) && scenario === "throw-before-write") throw new Error("fixture: admission outcome unavailable");
     const result = await originalFollowUp.apply(this, args).catch((error: Error) => {
       admissionExceptions.push(error.name);
@@ -837,10 +847,10 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
       followUp: (id, text, options) => factory.followUp(id, text, { delegated: true, delegatedOptions: options }),
       systemEntryRepo: sendEntry,
       admitCommittedYield: async input => {
+        if (input.otterId !== "a") return factory.admitCommittedYield(input);
         if (scenario === "idle-before-admit") { release.resolve(); await idle.promise; }
         if (scenario === "interrupt") {
           expect(await factory.admitCommittedYield({ ...input, conversationId: "other-conversation" })).toEqual({ state: "not-accepted" });
-          expect(await runWithTrace({ traceId: "other-chain" }, () => factory.admitCommittedYield(input))).toEqual({ state: "not-accepted" });
         }
         const result = await factory.admitCommittedYield(input);
         admissions.push({ mode: input.mode, state: result.state, holder: "holderInvokeId" in result ? result.holderInvokeId : undefined });
@@ -848,8 +858,9 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
       },
     });
     const workerStarts = { c: 0, p4: 0 };
+    const { directHolder } = await startFixtureDirectHolder(scenario, invoker, entered.promise, machine);
     await engine.executeChain({
-      conversationId: "conv", userMessageContent: "开始真实交棒", senderId: "user", initialTargets: ["a", "c"],
+      conversationId: "conv", userMessageContent: "开始真实交棒", senderId: "user", initialTargets: directHolder ? ["c"] : ["a", "c"],
       ...(scenario === "explicit-machine" && { requiredExecutionMachineIds: [machine] }),
       invokeFn: params => {
         // Both committed return routes were processed before this independent target starts.
@@ -860,12 +871,17 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
         }
         const worker = params.otterId === "c" ? 0 : params.otterId === "p4" ? 1 : undefined;
         const first = worker === 0 ? ++workerStarts.c === 1 : worker === 1 ? ++workerStarts.p4 === 1 : false;
-        return invoker.invokeConversation({ ...params, onYieldCommitted: (...args) => {
-          params.onYieldCommitted(...args);
-          if (params.otterId === "c") params.onYieldCommitted(...args);
+        return invoker.invokeConversation({ ...params, onYieldCommitted: (yieldEntryId, invokeId, speechId) => {
+          if (scenario === "legacy-unanchored") {
+            db.prepare("UPDATE entries SET metadata = json_remove(metadata, '$.yieldSpeakEntryId') WHERE id = ?").run(yieldEntryId);
+            speechId = undefined;
+          }
+          params.onYieldCommitted(yieldEntryId, invokeId, speechId);
+          if (params.otterId === "c") params.onYieldCommitted(yieldEntryId, invokeId, speechId);
         } }).finally(() => { if (worker !== undefined && first) workerSettled[worker].resolve(); });
       },
     });
+    await directHolder;
     const invokes = db.prepare("SELECT id FROM invokes WHERE otter_id='a' ORDER BY rowid").all() as Array<{ id: string }>;
     expect(invokes).toHaveLength(expectedOwnerStarts(scenario));
     const yields = await repos.entry.getEntries("conv", { entryType: "yield" });
@@ -879,7 +895,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
       expect(received[i]).not.toContain(reports.find(candidate => candidate !== report));
     }
     if (scenario === "interrupt") expect(received[0]).toContain("打断理由：先看甲的阻塞");
-    const ownerYields = yields.filter(row => invokes.some(invoke => row.invokeId === invoke.id) && (scenario !== "idle-before-admit" || row.invokeId !== invokes[0].id));
+    const ownerYields = yields.filter(row => invokes.some(invoke => row.invokeId === invoke.id) && (expectedOwnerStarts(scenario) === 1 || row.invokeId !== invokes[0].id));
     const speaks = (await repos.entry.getEntries("conv", { entryType: "speak" })).filter(row => invokes.some(invoke => row.invokeId === invoke.id));
     expect(speaks.map(row => row.body)).toEqual(expect.arrayContaining(seenReports.map(report => `已处理 ${report}`)));
     expect(ownerYields.map(row => row.yieldTargets)).toEqual(expect.arrayContaining(seenReports.map(report => [report === reports[0] ? "c" : "p4"])));
@@ -892,10 +908,10 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
         expect.stringContaining(`${sourceYield!.id}）接纳状态不明，接收运行：${invokes[0].id}`),
       ]);
     }
-    if (scenario === "bookkeeping") expect(healingSpy?.mock.calls.filter(([event]) => event.context?.reason === "chain-delegated")).toHaveLength(2);
+    if (healingSpy) expect(healingSpy.mock.calls.filter(([event]) => event.context?.reason === "chain-delegated")).toHaveLength(2);
   } finally {
     release.resolve(); settle.resolve(); p4Entered.resolve();
-    promptSpy.mockRestore(); followUpSpy.mockRestore(); healingSpy?.mockRestore();
+    vi.restoreAllMocks();
     await factory.close();
     db.close();
     await rm(dir, { recursive: true, force: true });
