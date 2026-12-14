@@ -103,8 +103,10 @@ interface ChainHop {
   yieldMode?: "interrupt";
   /** interrupt 时派工方填的打断理由（steer 注入文本用） */
   yieldReason?: string;
-  /** 本 hop 的派发方（上游 yield 者）——排队注入文本「谁派的/交还谁」用 */
+  /** 本 hop 的交棒者，仅从已验证的上游交棒取得。 */
   fromOtterId?: string;
+  returnedToDispatcher?: boolean;
+  returnBatch?: { count: number; deadline?: number };
   committedYield?: boolean;
   yieldVerificationFailed?: boolean;
   returningFailure?: boolean;
@@ -113,6 +115,16 @@ interface ChainHop {
 type ChainEvent =
   | { type: "yield"; hop: ChainHop; entryId: string; invokeId: string }
   | { type: "settled"; hop: ChainHop; result: PromiseSettledResult<InvokeFnResult> };
+
+// Bound the extra wait only when other responses are possible; a worker may finish
+// late or be waiting for its dispatcher, so collecting cannot be a join barrier.
+const RETURN_COLLECTION_MS = 30_000;
+
+function dispatcherOf(hop: ChainHop): string | undefined {
+  // A return did not assign work back to the dispatcher. The dispatcher can
+  // immediately give the reporter another real assignment without merging it away.
+  return hop.returnBatch || hop.otterId === hop.fromOtterId ? undefined : hop.fromOtterId;
+}
 
 /** The publisher only wakes the chain's own await continuation. An SDK callback must
  * never start a hop in the inherited invoke epoch / reentrant lock scope. */
@@ -126,9 +138,20 @@ class ChainInbox {
     this.wake = undefined;
   }
 
-  async next(): Promise<ChainEvent> {
-    if (!this.queue.length) await new Promise<void>((resolve) => { this.wake = resolve; });
-    return this.queue.shift()!;
+  async next(deadline?: number): Promise<ChainEvent | undefined> {
+    if (!this.queue.length) {
+      await new Promise<void>((resolve) => {
+        const timer = deadline === undefined ? undefined : setTimeout(() => {
+          this.wake = undefined;
+          resolve();
+        }, Math.max(0, Math.ceil(deadline - performance.now())));
+        this.wake = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+    return this.queue.shift();
   }
 }
 
@@ -244,27 +267,28 @@ export class DispatchChainEngine {
   }
 
   private async executeChainInner(params: ChainInput): Promise<{ otterReply?: string }> {
-    const { conversationId } = params;
-    const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(conversationId) ? "restricted" as const : undefined) };
+    const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(params.conversationId) ? "restricted" as const : undefined) };
     const reminder = this.buildStopWordReminder(input);
     const inbox = new ChainInbox();
     const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({
       otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
     }));
-    const running = new Set<string>();
+    const running = new Map<string, ChainHop>();
     const seen = new Set<string>();
     const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as Error | undefined };
 
     while (pending.length || running.size) {
       // Each target has one slot. In-chain returns stay pending without taking the SDK's
       // external delegation slot or preventing other targets from starting.
-      for (const hop of this.takeRunnableHops(pending, running)) {
+      const { batch, deadline } = this.takeRunnableHops(pending, running);
+      for (const hop of batch) {
         observation.depth = Math.max(observation.depth, hop.depth);
         this.startHop(input, hop, reminder, inbox);
       }
-      const event = await inbox.next();
+      const event = await inbox.next(deadline);
+      if (!event) continue; // The oldest eligible return reached its collection deadline.
       if (event.type === "yield") {
-        this.pushCoalesced(pending, await this.routeCommittedYield(input, event, seen));
+        this.enqueueHops(pending, await this.routeCommittedYield(input, event, seen));
         continue;
       }
       const { hop, result } = event;
@@ -274,9 +298,8 @@ export class DispatchChainEngine {
       this.observeSettlement(input, observation, settlement, pending);
     }
 
-    const { depth, tokens, telemetryGap, wiringError } = observation;
-    this.recordChainObservation(conversationId, depth, tokens, telemetryGap, []);
-    if (wiringError) throw wiringError;
+    this.recordChainObservation(input.conversationId, observation.depth, observation.tokens, observation.telemetryGap, []);
+    if (observation.wiringError) throw observation.wiringError;
     return { otterReply: undefined };
   }
 
@@ -293,19 +316,49 @@ export class DispatchChainEngine {
     this.emitTelemetryGapWarning(input.conversationId, observation.depth, observation.tokens, pending.map(item => item.otterId));
   }
 
-  private takeRunnableHops(pending: ChainHop[], running: Set<string>): ChainHop[] {
+  private takeRunnableHops(pending: ChainHop[], running: Map<string, ChainHop>): { batch: ChainHop[]; deadline?: number } {
     const batch: ChainHop[] = [];
+    const awaiting = this.dispatchersAwaitingReturns(running.values());
+    const independent = new Set(pending.filter(hop => !hop.returnBatch).map(hop => hop.otterId));
+    const now = performance.now();
     let blocked = 0;
+    let deadline: number | undefined;
     for (const hop of pending) {
       if (running.has(hop.otterId)) {
         pending[blocked++] = hop;
         continue;
       }
-      running.add(hop.otterId);
+      const until = this.collectionDeadline(hop, awaiting, independent, now);
+      if (until !== undefined && now < until) {
+        pending[blocked++] = hop;
+        deadline = Math.min(deadline ?? until, until);
+        continue;
+      }
+      running.set(hop.otterId, hop);
       batch.push(hop);
     }
     pending.length = blocked;
-    return batch;
+    return { batch, deadline };
+  }
+
+  private collectionDeadline(hop: ChainHop, awaiting: Set<string>, independent: Set<string>, now: number): number | undefined {
+    const { returnBatch } = hop;
+    if (!returnBatch) return undefined;
+    // A collecting batch cannot jump ahead of a real dispatch, even if that
+    // dispatch itself closed the last outstanding child. Once due use normal FIFO.
+    if (independent.has(hop.otterId) && returnBatch.deadline !== undefined) return returnBatch.deadline;
+    // Open the window when this wake could actually run, not during the previous turn.
+    if (awaiting.has(hop.otterId)) return returnBatch.deadline ??= now + RETURN_COLLECTION_MS;
+    return undefined;
+  }
+
+  private dispatchersAwaitingReturns(running: Iterable<ChainHop>): Set<string> {
+    const awaiting = new Set<string>();
+    for (const hop of running) {
+      const dispatcher = dispatcherOf(hop);
+      if (dispatcher && !hop.returnedToDispatcher) awaiting.add(dispatcher);
+    }
+    return awaiting;
   }
 
   private startHop(input: ChainInput, hop: ChainHop, reminder: string | null, inbox: ChainInbox): void {
@@ -324,19 +377,14 @@ export class DispatchChainEngine {
     );
   }
 
-  /** 同目标 pending 合并（仅普通回执）：目标獭已有排队的普通回执 hop 时，新回执只刷新
-   *  归因不追加 hop——被唤醒的 invoke 读当前全量条目上下文，多次排队不带来新信息，
-   *  只造成旧回执反复补点的空转。两类 hop 不参与合并、各自存活各醒一次：
-   *  带 assignmentRole 的独立派工（审视轮次按启动实例记账，归因各归各的交棒条目）；
-   *  returningFailure 失败回传（防重复回传标记必须独立存活）。 */
-  private pushCoalesced(pending: ChainHop[], hops: ChainHop[]): void {
+  /** Merge wake-ups, not transcript entries or jobs. Keep the oldest deadline so a
+   * stream of replies cannot keep moving the batch out while the dispatcher waits. */
+  private enqueueHops(pending: ChainHop[], hops: ChainHop[]): void {
     for (const hop of hops) {
-      const existingIdx = hop.assignmentRole
-        ? -1
-        : pending.findIndex(h => h.otterId === hop.otterId && !h.returningFailure && !h.assignmentRole);
-      if (existingIdx < 0) { pending.push(hop); continue; }
-      const prev = pending[existingIdx]!;
-      pending[existingIdx] = { ...hop, steerText: hop.steerText ?? prev.steerText };
+      const index = hop.returnBatch ? pending.findIndex(h => h.otterId === hop.otterId && h.returnBatch) : -1;
+      if (index < 0) { pending.push(hop); continue; }
+      const batch = pending[index]!.returnBatch!;
+      pending[index] = { ...hop, returnBatch: { ...batch, count: batch.count + 1 } };
     }
   }
 
@@ -352,18 +400,33 @@ export class DispatchChainEngine {
     seen.add(entryId);
     hop.committedYield = true; // Includes user; a later failure cannot take back a committed yield.
     if (input.externalProfile) return [];
+    return this.buildYieldHops(input, event, entry);
+  }
+
+  private async buildYieldHops(input: ChainInput, { hop, entryId, invokeId }: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow): Promise<ChainHop[]> {
     const targets = [...new Set(entry.yieldTargets)].filter(id => id !== "user");
     const guard = targets.includes(hop.otterId)
-      ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
+      ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, invokeId)
       : { aborted: false };
+    const assignmentRole = entry.metadata?.assignmentRole === "reviewer" ? "reviewer" : undefined;
+    const yieldMode = entry.metadata?.yieldMode === "interrupt" ? "interrupt" : undefined;
+    const yieldReason = typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined;
+    const dispatcher = this.recordReturn(hop, targets);
+    const batchTarget = !assignmentRole && !yieldMode && !input.initialRoomAssignmentKey ? dispatcher : undefined;
     return targets.filter(id => !guard.aborted || id !== hop.otterId).map(otterId => ({
-      otterId, depth: hop.depth + 1, yieldEntryId: entryId,
-      assignmentRole: entry.metadata?.assignmentRole === "reviewer" ? "reviewer" : undefined,
-      yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" as const : undefined,
-      yieldReason: typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined,
+      otterId, depth: hop.depth + 1, yieldEntryId: entryId, assignmentRole, yieldMode, yieldReason,
       fromOtterId: hop.otterId,
+      returnBatch: otterId === batchTarget ? { count: 1 } : undefined,
       steerText: otterId === hop.otterId ? guard.steerText : undefined,
     }));
+  }
+
+  private recordReturn(hop: ChainHop, targets: string[]): string | undefined {
+    // Unknown provenance is work, not a return: merging it can swallow a new task.
+    const dispatcher = dispatcherOf(hop);
+    if (!dispatcher || !targets.includes(dispatcher)) return undefined;
+    hop.returnedToDispatcher = true;
+    return dispatcher;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {
@@ -449,7 +512,7 @@ export class DispatchChainEngine {
     // Restricted input must never be delegated into the ordinary session pool.
     const delegatedHop = externalProfile ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId });
     if (delegatedHop) return delegatedHop;
-    this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
+    this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId, returnCount: hop.returnBatch?.count });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
       batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds,

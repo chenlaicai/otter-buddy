@@ -192,22 +192,51 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
     let releaseOwner!: () => void;
     const ownerGate = new Promise<void>(resolve => { releaseOwner = resolve; });
     await new DispatchChainEngine(m).executeChain({
-      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["owner-otter", "otter-worker"],
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "owner-otter", initialTargets: ["owner-otter"],
       invokeFn: async params => {
         calls.push({ otterId: params.otterId, yieldEntryId: params.yieldEntryId });
-        if (params.otterId === "owner-otter") await ownerGate; // 大獭一直在忙（wait 等人/读报告）
+        if (params.otterId === "owner-otter" && !params.yieldEntryId) {
+          m.commits.publish(params, "m-dispatch", ["otter-worker"]);
+          await ownerGate;
+        }
         if (params.otterId === "otter-worker") {
-          // 回执密集场景：大獭忙碌期间连续 3 次 yield 回它（检视獭多轮报告 + 终审盲读各交一次）
           for (let i = 0; i < 3; i++) published.push(m.commits.publish(params, `m-work-${i}`, ["owner-otter"]));
           releaseOwner();
         }
         return { messageId: "m-work-final" };
       },
     });
-    // 修复前：3 条已提交 yield 各排一个 hop，大獭空转补点 3 次（每次读到同一份上下文，只能说「还在等」）；
-    // 修复后：忙碌期间的同目标唤醒合并为一次补点，归因刷新为最新已提交 yield 条目
+    // 三条都交回实际派工者。即使它仍忙，后两条也只能刷新同一次补点。
     expect(calls.map(c => c.otterId)).toEqual(["owner-otter", "otter-worker", "owner-otter"]);
     expect(calls[2]!.yieldEntryId).toBe(published[2]);
+  });
+
+  it("派工者收到回执后，向回执作者再派两件事不是回执，两个任务都启动", async () => {
+    const { commits, ...deps } = makeMocks();
+    const workStarts: Array<string | undefined> = [];
+    const nextAssignments: string[] = [];
+    let initialAssignment: string;
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>(resolve => { releaseWorker = resolve; });
+    await new DispatchChainEngine(deps).executeChain({
+      conversationId: "conv-1", userMessageContent: "hi", senderId: "user", initialTargets: ["owner"],
+      invokeFn: async turn => {
+        if (turn.otterId === "owner" && !turn.yieldEntryId) initialAssignment = commits.publish(turn, "owner-0", ["worker"]);
+        else if (turn.otterId === "owner") {
+          nextAssignments.push(commits.publish(turn, "owner-1", ["worker"]), commits.publish(turn, "owner-1", ["worker"]));
+          releaseWorker();
+        } else {
+          workStarts.push(turn.yieldEntryId);
+          if (turn.yieldEntryId === initialAssignment) {
+            commits.publish(turn, "worker-0", ["owner"]);
+            await workerGate;
+          }
+        }
+        return { messageId: turn.otterId };
+      },
+    });
+    expect(workStarts).toEqual([initialAssignment!, ...nextAssignments]);
+    expect(workStarts).toHaveLength(3);
   });
 
   it("带派工角色的 yield 与普通回执各自独立入队，互不合并", async () => {
@@ -282,7 +311,7 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
     expect(calls[5]!.yieldEntryId).toBe("yield-fixture-2"); // 普通回执 hop：归因独立保留
   });
 
-  it("不同来源回执对同一目标合并：空闲首接一次 + 忙碌补点一次", async () => {
+  it("无回执出处的独立交棒：空闲直接接棒，另一次交棒仍独立启动", async () => {
     const m = makeMocks();
     const invoked: string[] = [];
     await new DispatchChainEngine(m).executeChain({
@@ -293,12 +322,11 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
         return { messageId: `ret-${params.otterId}` };
       },
     });
-    // 本用例只断言调用次数与顺序约束（两次唤醒：首接 + 合并补点）；
-    // 「接棒者在发送者结算前启动」的强时序由 dispatch-committed-yield-e2e 的放行前断言覆盖
+    // 「接棒者在发送者结算前启动」的强时序由真实提交链测试覆盖。
     expect(invoked).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
   });
 
-  it("目标运行期间到达的新 yield 仍保留一次补点（不被合并吞掉）", async () => {
+  it("目标运行期间到达的新派工从自己的交棒条目启动", async () => {
     const m = makeMocks();
     const calls: Array<Pick<Parameters<InvokeFn>[0], "otterId" | "yieldEntryId">> = [];
     let ownerStarted!: () => void;
@@ -313,8 +341,7 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
         return { messageId: `ret-${params.otterId}-${calls.length}` };
       },
     });
-    // owner 第一次唤醒处理 worker-a 的回执；运行期间 worker-b 的新回执必须再补点一次，
-    // 且补点 hop 归因正是 worker-b 的新 yield（证明新信息通道没断）
+    // 两个发送者都没有经 owner 派工，不能把 worker-b 的任务归给 worker-a。
     expect(calls.map(c => c.otterId)).toEqual(["worker-a", "worker-b", "owner-otter", "owner-otter"]);
     expect(calls[3]!.yieldEntryId).toBe("yield-fixture-2");
   });
