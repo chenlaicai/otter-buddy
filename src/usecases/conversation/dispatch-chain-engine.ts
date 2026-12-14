@@ -355,8 +355,7 @@ export class DispatchChainEngine {
     const routes = await this.routeCommittedYield(input, event, seen);
     for (const hop of routes) {
       if (!hop.committedText) {
-        if (hop.serialYield && hop.otterId !== hop.fromOtterId) pending.push(hop);
-        else this.pushCoalesced(pending, [hop]);
+        this.pushCoalesced(pending, [hop]);
         continue;
       }
       if (await this.admitLiveYield(input.conversationId, hop)) continue;

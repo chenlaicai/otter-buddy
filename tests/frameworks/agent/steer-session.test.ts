@@ -13,7 +13,7 @@ import { createTestDb } from "../../helpers/db";
 import { createTestLogger } from "../../helpers/logger";
 import type { DurableSession } from "@frameworks/agent/durable-session";
 import { invokeEpochStorage, mintEpoch } from "@frameworks/agent/invoke-epoch";
-import { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
+import { PiSessionFactory, type InvokeOptions } from "@frameworks/agent/pi-session-factory";
 import { SqliteOtterRepository } from "@frameworks/db/otter/sqlite-otter-repository";
 
 function makeFactory() {
@@ -33,7 +33,7 @@ function makeFactory() {
     otterRepo: new SqliteOtterRepository(db),
   }, createTestLogger());
   return { factory, internals: factory as unknown as {
-    _registerActiveSession(key: string, session: DurableSession, conversationId?: string): void;
+    _registerActiveSession(key: string, session: DurableSession, options: InvokeOptions, otterId: string): void;
     activeSessions: Map<string, { abort: () => Promise<void>; steer?: (text: string) => Promise<void>; toolCallCount: number }>;
   }, db };
 }
@@ -57,7 +57,7 @@ describe("steerSession（#1788 真实 admission 后才算成功）", () => {
     const { factory, internals, db } = makeFactory();
     const steer = vi.fn(async () => {});
     invokeEpochStorage.run(mintEpoch("o1", "invoke-1"), () => {
-      internals._registerActiveSession("o1:invoke-1", { steer } as unknown as DurableSession, "conv-1");
+      internals._registerActiveSession("o1:invoke-1", { steer } as unknown as DurableSession, { conversationId: "conv-1" }, "o1");
     });
     await expect(factory.steerSession("o1", "foreign", { wakeWaitInConversationId: "conv-2" })).resolves.toBe(true);
     await expect(factory.steerSession("o1", "same", { wakeWaitInConversationId: "conv-1" })).resolves.toBe(true);

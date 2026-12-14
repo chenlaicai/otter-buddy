@@ -707,7 +707,8 @@ it("发送者提交后以 rejected 结算也不撤销接棒，链等待接棒者
 const liveYieldScenarios = ["queue", "interrupt", "bookkeeping", "idle-before-admit", "throw-before-write", "throw-after-write", "explicit-machine", "direct-holder", "legacy-unanchored", "bound-direct-holder"] as const;
 
 function expectedOwnerStarts(scenario: typeof liveYieldScenarios[number]): number {
-  if (scenario === "idle-before-admit" || scenario === "bound-direct-holder" || scenario === "explicit-machine") return 3;
+  if (scenario === "explicit-machine") return 2;
+  if (scenario === "idle-before-admit" || scenario === "bound-direct-holder") return 3;
   return 1;
 }
 
@@ -730,6 +731,27 @@ async function startFixtureDirectHolder(scenario: typeof liveYieldScenarios[numb
   }));
   await entered;
   return { directHolder };
+}
+
+async function verifyActualSteerEntryPoints(factory: PiSessionFactory, input: Parameters<PiSessionFactory["admitCommittedYield"]>[0]) {
+  expect(await factory.admitCommittedYield({ ...input, conversationId: "other-conversation" })).toEqual({ state: "not-accepted" });
+  const steer = vi.spyOn(DurableSession.prototype, "steer");
+  try {
+    steer.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    await expect(factory.steerSession(input.otterId, "探测外会话权限", { wakeWaitInConversationId: "other-conversation" })).resolves.toBe(true);
+    await expect(factory.steerSession(input.otterId, "探测同会话权限", { wakeWaitInConversationId: input.conversationId })).resolves.toBe(true);
+    expect(steer).toHaveBeenNthCalledWith(1, "探测外会话权限", expect.anything(), { wakeWait: false });
+    expect(steer).toHaveBeenNthCalledWith(2, "探测同会话权限", expect.anything(), { wakeWait: true });
+    const result = await factory.admitCommittedYield(input);
+    expect(steer).toHaveBeenNthCalledWith(3, input.text, expect.anything());
+    return result;
+  } finally {
+    steer.mockRestore();
+  }
+}
+
+function recordOwnerAttribution(targetId: string, yieldEntryId: string | undefined, attributions: Array<string | undefined>) {
+  if (targetId === "a") attributions.push(yieldEntryId);
 }
 
 it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)", async scenario => {
@@ -849,15 +871,13 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
       admitCommittedYield: async input => {
         if (input.otterId !== "a") return factory.admitCommittedYield(input);
         if (scenario === "idle-before-admit") { release.resolve(); await idle.promise; }
-        if (scenario === "interrupt") {
-          expect(await factory.admitCommittedYield({ ...input, conversationId: "other-conversation" })).toEqual({ state: "not-accepted" });
-        }
-        const result = await factory.admitCommittedYield(input);
+        const result = input.mode === "interrupt" ? await verifyActualSteerEntryPoints(factory, input) : await factory.admitCommittedYield(input);
         admissions.push({ mode: input.mode, state: result.state, holder: "holderInvokeId" in result ? result.holderInvokeId : undefined });
         return result;
       },
     });
     const workerStarts = { c: 0, p4: 0 };
+    const ownerAttributions: Array<string | undefined> = [];
     const { directHolder } = await startFixtureDirectHolder(scenario, invoker, entered.promise, machine);
     await engine.executeChain({
       conversationId: "conv", userMessageContent: "开始真实交棒", senderId: "user", initialTargets: directHolder ? ["c"] : ["a", "c"],
@@ -869,6 +889,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
             release.resolve(); settle.resolve(); return { messageId: "barrier" };
           });
         }
+        recordOwnerAttribution(params.otterId, params.yieldEntryId, ownerAttributions);
         const worker = params.otterId === "c" ? 0 : params.otterId === "p4" ? 1 : undefined;
         const first = worker === 0 ? ++workerStarts.c === 1 : worker === 1 ? ++workerStarts.p4 === 1 : false;
         return invoker.invokeConversation({ ...params, onYieldCommitted: (yieldEntryId, invokeId, speechId) => {
@@ -886,7 +907,11 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     expect(invokes).toHaveLength(expectedOwnerStarts(scenario));
     const yields = await repos.entry.getEntries("conv", { entryType: "yield" });
     expectLiveYieldAdmissions(scenario, admissions, invokes[0].id);
-    if (scenario === "explicit-machine") return;
+    if (scenario === "explicit-machine") {
+      const latest = [...yields].filter(row => row.yieldTargets?.includes("a")).sort((a, b) => b.sequenceNum! - a.sequenceNum!)[0];
+      expect(ownerAttributions).toEqual([undefined, latest.id]);
+      return;
+    }
     expect(admissionExceptions).toEqual(scenario === "idle-before-admit" ? ["ConversationIdle", "ConversationIdle"] : []);
     const seenReports = scenario === "throw-before-write" ? reports.slice(1) : reports;
     expect(received).toHaveLength(seenReports.length);
