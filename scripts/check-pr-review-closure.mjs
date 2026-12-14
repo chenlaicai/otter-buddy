@@ -29,7 +29,11 @@
  * 退出码：0 闭环（含 docs-only 豁免）/ 1 断环 / 2 拒判（数据不足或查询失败——fail-closed 同态）。
  * 用法：
  *   node scripts/check-pr-review-closure.mjs --pr-number <n> [--repo <owner/name>] [--base <ref>]
+ *     默认合入/CI 检查：--repo 只指定 PR 的仓库，文件比对使用当前 Git 仓库的本地对象。
  *   node scripts/check-pr-review-closure.mjs --presentation --pr-number <n> [--repo <owner/name>]
+ *     从本仓手动核对另一仓 PR：显式传 --repo，不同时传 --base。
+ *     在目标仓按该 PR 的固定提交查询文件清单，不需要把目标仓拉到本地。
+ *     查不到完整清单就不作纯文档豁免，仍检查检视回执。此模式只读，不代替合入检查。
  *   node scripts/check-pr-review-closure.mjs --json-file <path>                读本地 JSON（CI/测试注入，跳过 docs-only）
  * 环境变量：GH_TOKEN（CI 拉 gh 用，本地已登录可省略）。
  */
