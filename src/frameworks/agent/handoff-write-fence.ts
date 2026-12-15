@@ -17,7 +17,7 @@ export class HandoffWriteBlocked extends Error {
   constructor() { super('Pi binding reserved for handoff'); }
 }
 
-interface WriteOwnership { file: string; live: boolean }
+interface WriteOwnership { file: string; live: boolean; exclusive?: boolean }
 
 function canonicalBinding(path: string): string {
   try { return realpathSync(path); } catch (error) {
@@ -29,7 +29,7 @@ function canonicalBinding(path: string): string {
   }
 }
 
-interface InFlight { writers: number; inspection?: Promise<void> }
+interface InFlight { writers: number; exclusive?: boolean; inspection?: Promise<void> }
 
 /** Opt-in prototype for one hub writer process. Do not wire into startup without
  * an application-side admission/settlement owner and the complete recovery path. */
@@ -61,12 +61,31 @@ export class HandoffWriteFence {
     if (owner?.live && owner.file === file) return run();
     const state = this.state(file);
     while (state.inspection) await state.inspection;
-    if (this.reserved(file)) throw new HandoffWriteBlocked();
+    if (state.exclusive || this.reserved(file)) throw new HandoffWriteBlocked();
     state.writers++;
     const ticket = { file, live: true };
     try { return await this.ownership.run(ticket, run); } finally {
       ticket.live = false;
       state.writers--;
+    }
+  }
+
+  holdsGeneration(path: string): boolean {
+    const owner = this.ownership.getStore();
+    return !!(owner?.live && owner.exclusive && owner.file === canonicalBinding(path));
+  }
+
+  /** Never wait for another writer while the caller holds the Pi session lock. */
+  async generation<T>(path: string, run: () => Promise<T>): Promise<T> {
+    const file = canonicalBinding(path);
+    if (this.holdsGeneration(file)) return run();
+    const state = this.state(file);
+    if (state.exclusive || state.writers || state.inspection || this.reserved(file)) throw new HandoffWriteBlocked();
+    state.exclusive = true;
+    const ticket = { file, live: true, exclusive: true };
+    try { return await this.ownership.run(ticket, run); } finally {
+      ticket.live = false;
+      state.exclusive = false;
     }
   }
 
@@ -96,7 +115,7 @@ export class HandoffWriteFence {
     const file = realpathSync(path);
     const state = this.state(file);
     // Do not interfere with an active writer or wait while holding its hot-entry path.
-    if (state.writers || state.inspection || this.reserved(file)) return false;
+    if (state.exclusive || state.writers || state.inspection || this.reserved(file)) return false;
     let done!: () => void;
     state.inspection = new Promise(resolve => { done = resolve; });
     try {

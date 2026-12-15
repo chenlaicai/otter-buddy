@@ -51,8 +51,8 @@ export class ManageSession {
     private readonly modelPool?: ModelPoolLike,
   ) {}
 
-  private generationWrite<T>(otterId: string, write: () => Promise<T>): Promise<T> {
-    return this.agentGateway.withGenerationWrite?.(otterId, write) ?? write();
+  private generationWrite<T>(otterId: string, write: () => Promise<T>, resetChannel?: 'normal' | 'handoff'): Promise<T> {
+    return this.agentGateway.withGenerationWrite?.(otterId, write, resetChannel) ?? write();
   }
 
   /**
@@ -126,7 +126,7 @@ export class ManageSession {
     if (!this.agentGateway.withGenerationWrite) return this.archiveSessionOwned(sessionId, params, channel);
     const session = await this.repo.getSessionById(sessionId);
     if (!session) throw new DomainError(`Session ${sessionId} not found`, 'not_found');
-    return this.generationWrite(session.otterId, () => this.archiveSessionOwned(sessionId, params, channel));
+    return this.generationWrite(session.otterId, () => this.archiveSessionOwned(sessionId, params, channel), channel ?? 'normal');
   }
 
   private async archiveSessionOwned(sessionId: string, params: ArchiveSessionInput, channel?: 'normal' | 'handoff'): Promise<OtterSession> {
@@ -233,7 +233,7 @@ export class ManageSession {
     /** Agent reset 渠道——handoff=交接冻结锁已由调用方持有（锁旁路）。缺省 normal。 */
     channel?: 'normal' | 'handoff',
   ): Promise<OtterSession> {
-    return this.generationWrite(otterId, () => this.restartSessionOwned(otterId, summary, modelAlias, reason, channel));
+    return this.generationWrite(otterId, () => this.restartSessionOwned(otterId, summary, modelAlias, reason, channel), channel ?? 'normal');
   }
 
   // eslint-disable-next-line complexity -- 保留原重启顺序与兼容分支，只将所有权放到外层。
@@ -278,7 +278,9 @@ export class ManageSession {
       });
       return session;
     } catch (err) {
-      // 4. 竞态认领
+      // An unexplained active row is not a receipt for an exclusive switch.
+      if (this.agentGateway.holdsGenerationWrite?.(otterId)) throw err;
+      // 4. 竞态认领（仅旧装配）
       if (err instanceof DomainError && err.kind === "conflict") {
         const adopted = await this.repo.getActiveSession(otterId);
         if (adopted) {

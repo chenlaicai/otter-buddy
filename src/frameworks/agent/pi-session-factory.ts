@@ -714,6 +714,9 @@ export class PiSessionFactory implements AgentGateway {
       }
       this.logger.warn('[handoff-swap] resetForHandoff not implemented, degrading to normal reset (lock path)', { otterId });
     }
+    if (this.cfg.handoffWriteFence?.holdsGeneration(this.durableFile(otterId))) {
+      return this._resetInternal(otterId, context);
+    }
     const release = await this.lockManager.acquire(`session:${otterId}`);
     try {
       await this._resetInternal(otterId, context);
@@ -742,18 +745,39 @@ export class PiSessionFactory implements AgentGateway {
     await this._resetInternal(otterId, context);
   }
 
-  withGenerationWrite<T>(otterId: string, write: () => Promise<T>): Promise<T> {
+  holdsGenerationWrite(otterId: string): boolean {
+    return this.cfg.handoffWriteFence?.holdsGeneration(this.durableFile(otterId)) ?? false;
+  }
+
+  async withGenerationWrite<T>(otterId: string, write: () => Promise<T>, resetChannel?: 'normal' | 'handoff'): Promise<T> {
     const fence = this.cfg.handoffWriteFence;
-    return fence ? fence.write(this.durableFile(otterId), write) : write();
+    if (!fence) return write();
+    const file = this.durableFile(otterId);
+    if (!resetChannel) return fence.generation(file, write);
+    if (fence.holdsGeneration(file)) throw new Error('Generation reset requires the Pi session lock first');
+    // Unified handoff already owns this same lock; ordinary restart must acquire it first.
+    const release = resetChannel === 'normal' ? await this.lockManager.acquire(`session:${otterId}`) : undefined;
+    try {
+      return await fence.generation(file, async () => {
+        this.assertNotRunningForReset(otterId);
+        return write();
+      });
+    } finally { release?.(); }
+  }
+
+  private assertNotRunningForReset(otterId: string): void {
+    if (this.isRunning(otterId)) throw new Error(`generation reset refused while session running (otter=${otterId})`);
   }
 
   private async _resetInternal(otterId: string, context?: AgentContext): Promise<void> {
-    return this.withGenerationWrite(otterId, () => this._resetWithOwnership(otterId, context));
+    const fence = this.cfg.handoffWriteFence;
+    return fence ? fence.generation(this.durableFile(otterId), () => this._resetWithOwnership(otterId, context))
+      : this._resetWithOwnership(otterId, context);
   }
 
   private async _resetWithOwnership(otterId: string, context?: AgentContext): Promise<void> {
     const roomKeys = [...this.poolMeta.keys()].filter(key => key.startsWith('room:') && this.poolMeta.get(key)?.otterId === otterId);
-    if (this.isRunning(otterId)) throw new Error(`generation reset refused while session running (otter=${otterId})`);
+    this.assertNotRunningForReset(otterId);
     for (const key of roomKeys) {
       this.pool.markStale(key);
       this.poolMeta.delete(key);

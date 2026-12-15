@@ -60,7 +60,9 @@ describe('prototype: Pi writer ownership', () => {
     expect(await fence.tryReserve(f.file, reservation, async () => {
       let errors = 0;
       const observe = <T>(attempt: Promise<T>) => attempt.catch((error: unknown) => { errors++; return error; });
-      competing = [observe(f.openSession(fence)), observe(f.factory(f.db,fence).resetForHandoff('otter'))];
+      competing = [observe(f.openSession(fence))];
+      // The writer-open may wait; a generation change may instead return a retryable conflict.
+      await expect(f.factory(f.db,fence).resetForHandoff('otter')).rejects.toBeInstanceOf(HandoffWriteBlocked);
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(errors).toBe(0);
     })).toBe(true);
@@ -176,6 +178,81 @@ describe('prototype: Pi writer ownership', () => {
     try {
       expect(persisted.prepare(`SELECT COUNT(*) AS count FROM entries WHERE json_extract(record,'$.kind')='pi.reset'`).get())
         .toEqual({count:1});
+    } finally { persisted.close(); }
+  });
+  it('review: rejected reset releases the ticket but must not strand the active generation', async () => {
+    const f=fixture(); const seed=await f.openSession(); await seed.close(ctx);
+    const fence=new HandoffWriteFence(f.db); const factory=f.factory(f.db,fence);
+    const repo=new SqliteOtterRepository(f.db);
+    const manage=new ManageSession(repo,factory,{getIdsByOtterId:async()=>[]} as never,{} as never,log);
+    const source=await manage.createSession('otter');
+    factory.isRunning=()=>true;
+    await expect(manage.restartSession('otter','busy')).rejects.toThrow('generation reset refused while session running');
+    expect(await fence.tryReserve(f.file,{...reservation,source:source.id})).toBe(true);
+    expect(await repo.getActiveSession('otter')).toMatchObject({id:source.id,status:'active'});
+  });
+  it('review: normal restart excludes independent generation backfill until reset', async () => {
+    const f=fixture(); const seed=await f.openSession(); await seed.close(ctx);
+    const fence=new HandoffWriteFence(f.db); const factory=f.factory(f.db,fence);
+    const repo=new SqliteOtterRepository(f.db);
+    const manage=new ManageSession(repo,factory,{getIdsByOtterId:async()=>[]} as never,{} as never,log);
+    await manage.createSession('otter');
+    const reset=factory.reset.bind(factory);
+    let announce!:()=>void, unblock!:()=>void;
+    const arrived=new Promise<void>(r=>{announce=r}); const allow=new Promise<void>(r=>{unblock=r});
+    factory.reset=async (...args)=>{announce(); await allow; return reset(...args);};
+    const main=manage.restartSession('otter','original');
+    await arrived;
+    const contender=manage.createSession('otter',{summary:'unrelated'});
+    try { await expect(contender).rejects.toBeInstanceOf(HandoffWriteBlocked); }
+    finally {unblock(); await main;}
+    expect(await repo.getSessionHistory('otter')).toHaveLength(2);
+    expect(await repo.getActiveSession('otter')).toMatchObject({summary:'original'});
+  });
+
+  it('Pi session lock is acquired before exclusive app ownership; wrong binding cannot reuse it', async () => {
+    const f = fixture();
+    const seed = await f.openSession(); await seed.close(ctx);
+    const fence = new HandoffWriteFence(f.db);
+    const factory = f.factory(f.db, fence);
+    const repo = new SqliteOtterRepository(f.db);
+    const manage = new ManageSession(repo, factory, {getIdsByOtterId:async()=>[]} as never, {} as never, log);
+    const prior = await manage.createSession('otter');
+    const release = await factory.acquireSessionLock('otter');
+    const restart = manage.restartSession('otter','serialized');
+    try {
+      // While the restart waits for the session lock, a writer already under it must not be blocked.
+      const underLock = await f.openSession(fence);
+      await underLock.close(ctx);
+      expect(await repo.getActiveSession('otter')).toMatchObject({id:prior.id});
+      const other = join(f.dir, 'other.sqlite');
+      const durable = await Harness.open(await openNodeSqliteStorage(other),{models,registry:createRegistry()},ctx);
+      await durable.root(ctx); await durable.close(ctx);
+      expect(await fence.tryReserve(other,{...reservation,key:'other-work'})).toBe(true);
+      await fence.generation(f.file, async () => {
+        await expect(fence.write(other, async () => { throw Error('wrong binding admitted'); })).rejects.toBeInstanceOf(HandoffWriteBlocked);
+      });
+    } finally { release(); }
+    await expect(restart).resolves.toMatchObject({previousSessionId:prior.id});
+  });
+
+  it('known gap: a committed Pi reset has no exact receipt when legacy app insert fails', async () => {
+    const f = fixture();
+    const seed = await f.openSession(); await seed.close(ctx);
+    const fence = new HandoffWriteFence(f.db);
+    const repo = new SqliteOtterRepository(f.db);
+    const manage = new ManageSession(repo, f.factory(f.db,fence), {getIdsByOtterId:async()=>[]} as never, {} as never, log);
+    await manage.createSession('otter');
+    const createSession = repo.createSession.bind(repo);
+    repo.createSession = async () => { throw Error('fixture: write failed after Pi reset'); };
+    await expect(manage.restartSession('otter','first')).rejects.toThrow('write failed after Pi reset');
+    repo.createSession = createSession;
+    await manage.restartSession('otter','retry');
+    const persisted = new Database(f.file,{readonly:true,fileMustExist:true});
+    try {
+      const count = persisted.prepare(`SELECT COUNT(*) AS count FROM entries WHERE json_extract(record,'$.kind')='pi.reset'`).get();
+      if (process.env.HANDOFF_FENCE_REQUIRE_RECEIPT === '1') expect(count).toEqual({count:1});
+      else expect(count).toEqual({count:2});
     } finally { persisted.close(); }
   });
 });
