@@ -51,6 +51,10 @@ export class ManageSession {
     private readonly modelPool?: ModelPoolLike,
   ) {}
 
+  private generationWrite<T>(otterId: string, write: () => Promise<T>): Promise<T> {
+    return this.agentGateway.withGenerationWrite?.(otterId, write) ?? write();
+  }
+
   /**
    * 创建新 Session。
    * 前置条件：该 otter 无 active session。
@@ -62,6 +66,10 @@ export class ManageSession {
     otterId: string,
     params?: { summary?: string },
   ): Promise<OtterSession> {
+    return this.generationWrite(otterId, () => this.createSessionOwned(otterId, params));
+  }
+
+  private async createSessionOwned(otterId: string, params?: { summary?: string }): Promise<OtterSession> {
     /** 前置条件检查：不允许同时存在两个 active session */
     const activeSession = await this.repo.getActiveSession(otterId);
     if (activeSession) {
@@ -115,6 +123,13 @@ export class ManageSession {
      *  缺省 normal=常规 invoke 池复用锁路径。 */
     channel?: 'normal' | 'handoff',
   ): Promise<OtterSession> {
+    if (!this.agentGateway.withGenerationWrite) return this.archiveSessionOwned(sessionId, params, channel);
+    const session = await this.repo.getSessionById(sessionId);
+    if (!session) throw new DomainError(`Session ${sessionId} not found`, 'not_found');
+    return this.generationWrite(session.otterId, () => this.archiveSessionOwned(sessionId, params, channel));
+  }
+
+  private async archiveSessionOwned(sessionId: string, params: ArchiveSessionInput, channel?: 'normal' | 'handoff'): Promise<OtterSession> {
     // 二轮审视repo.archiveSession 会把 params.summary 写入旧行
     // otter_sessions.summary（restart/dissolve 传 LLM 原文），入口统一脱敏
     const safeParams: ArchiveSessionInput = params.summary
@@ -210,7 +225,6 @@ export class ManageSession {
    * 在域层区分世代成因（UI Session Chain / 统计可按 reason 区分）；缺省 'restart' 兼容全部既有调用方。
    * 硬约束：archive 成功后 → 写 config → createSession，顺序不可调换。
    */
-  // eslint-disable-next-line complexity -- config 写回 + reason 参数（硬约束顺序内聚，拆分降低可读性）
   async restartSession(
     otterId: string,
     summary?: string,
@@ -219,12 +233,18 @@ export class ManageSession {
     /** Agent reset 渠道——handoff=交接冻结锁已由调用方持有（锁旁路）。缺省 normal。 */
     channel?: 'normal' | 'handoff',
   ): Promise<OtterSession> {
+    return this.generationWrite(otterId, () => this.restartSessionOwned(otterId, summary, modelAlias, reason, channel));
+  }
+
+  // eslint-disable-next-line complexity -- 保留原重启顺序与兼容分支，只将所有权放到外层。
+  private async restartSessionOwned(otterId: string, summary: string | undefined, modelAlias: string | undefined,
+    reason: ArchiveSessionInput['reason'], channel?: 'normal' | 'handoff'): Promise<OtterSession> {
     // 1. 归档当前 active session（含 agent session reset，确保旧 agent 会话被清理）
     // summary 是 LLM 自由文本，入口统一脱敏（archive/create/adopt 各路径与返回值一致）
     const safeSummary = summary ? redactSecrets(summary) : undefined;
     const active = await this.repo.getActiveSession(otterId);
     if (active) {
-      await this.archiveSession(active.id, {
+      await this.archiveSessionOwned(active.id, {
         reason,
         isNegativeCase: false,
         summary: safeSummary,
@@ -249,7 +269,7 @@ export class ManageSession {
 
     // 3. 创建新 session（写入前情摘要 + 解析后的新模型快照）
     try {
-      const session = await this.createSession(otterId, { summary: safeSummary });
+      const session = await this.createSessionOwned(otterId, { summary: safeSummary });
       this.logger.info("Session restarted", {
         otterId,
         sessionId: session.id,

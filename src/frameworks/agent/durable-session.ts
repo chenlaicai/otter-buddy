@@ -39,7 +39,10 @@ export interface DurableToolBundle {
   toolExposure?: Record<string, "direct" | "deferred">;
 }
 
+import type { HandoffWriteFence } from "./handoff-write-fence";
+
 export interface DurableSessionOptions {
+  handoffWriteFence?: HandoffWriteFence;
   otterId: string;
   file: string;
   models: Models;
@@ -168,11 +171,17 @@ export class DurableSession {
   }
 
   static async open(options: DurableSessionOptions): Promise<DurableSession> {
+    const fence = options.room ? undefined : options.handoffWriteFence;
+    if (fence) return fence.write(options.file, () => this.openUnchecked(options));
+    return this.openUnchecked(options);
+  }
+
+  private static async openUnchecked(options: DurableSessionOptions): Promise<DurableSession> {
     const session = new DurableSession(options);
     await session.ensureDir();
     if (!options.room) {
       const storage = await openNodeSqliteStorage(options.file);
-      session.harness = await Harness.open(storage, buildDurableHarnessOptions({
+      session.harness = await Harness.open(options.handoffWriteFence?.wrap(options.file, storage) ?? storage, buildDurableHarnessOptions({
         models: options.models, model: options.model, cwd: options.cwd,
         registry: session.registry, onCwd: cwd => { session.lastEnvCwd = cwd; },
       }), options.context);
@@ -458,14 +467,19 @@ export class DurableSession {
     return { content: [{ type: "text", text }, ...options.images] };
   }
 
+  private writeInBinding<T>(run: () => Promise<T>): Promise<T> {
+    const fence = this.options.room ? undefined : this.options.handoffWriteFence;
+    return fence ? fence.write(this.options.file, run) : run();
+  }
+
   async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean }): Promise<void> {
     const scope = options?.wakeWait ? this.waitSteer : undefined;
-    const admission = await this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context);
+    const admission = await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context));
     if (scope && scope === this.waitSteer) scope.accepted(admission.id);
   }
 
   async followUp(text: string, context: Context): Promise<"queued"> {
-    await this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context);
+    await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context));
     return "queued";
   }
 
@@ -520,7 +534,7 @@ export class DurableSession {
     if (this.isStreaming) {
       throw new Error(`durable generation reset refused while running (otter=${this.options.otterId})`);
     }
-    await this.conversation.reset(undefined, context);
+    await this.writeInBinding(() => this.conversation.reset(undefined, context));
     const page = await this.conversation.entries({ order: "descending" }, 1, undefined, context);
     const newest = page.items[0];
     if (!newest || newest.kind !== "pi.reset" || newest.head == null) {

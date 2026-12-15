@@ -373,6 +373,8 @@ export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
   return batchMaxSeq > 0;
 }
 
+import type { HandoffWriteFence } from './handoff-write-fence';
+
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
@@ -413,6 +415,7 @@ export class PiSessionFactory implements AgentGateway {
     private readonly cfg: {
       db: Database.Database;
       sessionDir: string;
+      handoffWriteFence?: HandoffWriteFence;
       otterToolClient: OtterToolClient | null;
       model: Model<Api>;
       modelPool?: ModelPool;
@@ -739,7 +742,16 @@ export class PiSessionFactory implements AgentGateway {
     await this._resetInternal(otterId, context);
   }
 
+  withGenerationWrite<T>(otterId: string, write: () => Promise<T>): Promise<T> {
+    const fence = this.cfg.handoffWriteFence;
+    return fence ? fence.write(this.durableFile(otterId), write) : write();
+  }
+
   private async _resetInternal(otterId: string, context?: AgentContext): Promise<void> {
+    return this.withGenerationWrite(otterId, () => this._resetWithOwnership(otterId, context));
+  }
+
+  private async _resetWithOwnership(otterId: string, context?: AgentContext): Promise<void> {
     const roomKeys = [...this.poolMeta.keys()].filter(key => key.startsWith('room:') && this.poolMeta.get(key)?.otterId === otterId);
     if (this.isRunning(otterId)) throw new Error(`generation reset refused while session running (otter=${otterId})`);
     for (const key of roomKeys) {
@@ -811,6 +823,7 @@ export class PiSessionFactory implements AgentGateway {
     const session = await DurableAgentSession.open({
       otterId,
       file: this.durableFile(otterId),
+      handoffWriteFence: this.cfg.handoffWriteFence,
       models: getModelSource(this.cfg.modelPool),
       model: resolvedModel,
       ...(resolvedThinkingLevel ? { thinkingLevel: resolvedThinkingLevel } : {}),
@@ -1848,6 +1861,7 @@ export class PiSessionFactory implements AgentGateway {
     const session = await DurableAgentSession.open({
       otterId,
       file: sessionFile,
+      handoffWriteFence: !room && !external ? this.cfg.handoffWriteFence : undefined,
       models: getModelSource(this.cfg.modelPool),
       model: resolvedModel,
       thinkingLevel: this.cfg.modelPool?.getThinkingLevel(resolvedAlias),
