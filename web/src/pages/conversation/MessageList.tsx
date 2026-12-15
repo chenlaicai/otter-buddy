@@ -934,7 +934,7 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
     const isYield = entryKind === 'yield'
     // yield targets 历史路径是 otterId（mapEntryDTO 原样透出），渲染前映射显示名；
     // 实时路径已由 index.tsx 映射，双重 map 幂等（名字不是 otterId 时原样返回）
-    const mappedTargets = m.yieldTargets?.map(t => otters.find(o => o.id === t)?.name || t)
+    const mappedTargets = m.yieldTargets?.map(t => t === 'user' ? t : (otters.find(o => o.id === t)?.name || t))
     const text = centeredEntryText(mappedTargets ? { ...m, yieldTargets: mappedTargets } : m)
     // 过程明细（foldedEvents 携带时渲染——开关打开 + 后端投影返回）
     const steps = m.foldedEvents
@@ -951,6 +951,9 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
           <span className="truncate" title={text}>{text}</span>
           <span className="msg-meta text-[10px] flex-shrink-0">{fmtTime(m.ts)}</span>
         </div>
+        {isYield && m.yieldTargets?.includes('user') && (
+          <span className="text-[10px] text-stone-500">交棒记录不代表需要回复；操作以待办板或审批卡为准。</span>
+        )}
         {/* 工具调用过程明细（折叠步——call/think/speak/error/user 五形） */}
         {steps && steps.length > 0 && (
           <div className="mt-1.5 w-full max-w-md rounded-xl border border-stone-200/50 bg-stone-50/40 px-3 py-2 space-y-1">

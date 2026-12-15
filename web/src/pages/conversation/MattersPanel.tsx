@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { ClipboardList, Plus, ChevronDown, ChevronRight } from 'lucide-react'
 import type { MatterDTO } from '../../api/client'
 import { OTTER_GRADIENT } from '../../lib/otter-colors'
-import { useMatters, type MatterAction } from './hooks/useMatters'
+import { useMatters } from './hooks/useMatters'
+import type { MatterAction } from '@contract/web/matter-actions'
 
 /**
  * 只读板 + 交互层。
@@ -144,6 +145,7 @@ function MatterItem({
 }) {
   const badge = STATE_BADGE[matter.state] ?? { label: matter.state, className: 'bg-stone-400/15 text-stone-400' }
   const hot = matter.state === 'WAITING_PARTNER'
+  const confirm = matter.state === 'DONE_PENDING_CONFIRM'
   return (
     <div
       data-testid="matter-item"
@@ -151,7 +153,9 @@ function MatterItem({
     >
       <div className="flex items-start gap-1.5">
         <span className="text-[9px] font-mono text-stone-400 mt-0.5 flex-shrink-0">{shortAnchor(matter.id)}</span>
-        <span className="text-xs text-stone-700 flex-1 min-w-0 leading-snug">{matter.title}</span>
+        <span className="text-xs text-stone-700 flex-1 min-w-0 leading-snug">
+          {confirm ? '确认本事项收尾' : matter.title}
+        </span>
       </div>
       <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
         <span className={`text-[9px] font-semibold px-1.5 py-0.5 rounded-full ${badge.className}`}>
@@ -162,7 +166,14 @@ function MatterItem({
         )}
         <span className="text-[9px] text-stone-400">{fmtWaited(matter.createdAt, tickNow)}</span>
       </div>
-      {(matter.waitingFor || matter.ownerOtterId) && (
+      {confirm && (
+        <div className="text-[10px] text-stone-600 mt-1 space-y-1">
+          <p>原事项：{matter.title}</p>
+          <p>交付结果：{matter.resolution || '板上未记录；确认前请查看对话中的交付汇报。'}</p>
+          <p>「确认闭环」只收尾，不批准继续执行；如需补做，请选「打回」。</p>
+        </div>
+      )}
+      {(!confirm && (matter.waitingFor || matter.ownerOtterId)) && (
         <div className="text-[9px] text-stone-400 mt-1 truncate">
           {matter.waitingFor ? `在等：${matter.waitingFor}` : ''}
           {matter.waitingFor && matter.ownerOtterId ? ' · ' : ''}
@@ -183,8 +194,11 @@ function MatterItem({
       {matter.payload && matter.state === 'WAITING_PARTNER' && (
         <MatterBrief payload={matter.payload} />
       )}
-      {matter.state === 'WAITING_PARTNER' && (
-        <WaitingPartnerActions busy={busy} onAct={action => onAct(matter, action)} />
+      {hot && (
+        <>
+          <p className="text-[10px] text-stone-600 mt-1">在待办板裁决：批准按本事项所列范围推进；打回请负责獭修改；否决则不做。</p>
+          <WaitingPartnerActions busy={busy} onAct={action => onAct(matter, action)} />
+        </>
       )}
       {matter.state === 'DONE_PENDING_CONFIRM' && (
         <ConfirmActions busy={busy} onAct={action => onAct(matter, action)} />
@@ -277,7 +291,7 @@ export function MattersPanel({
   conversationId: string
   onRouteToOtter?: MatterRouteFn
 }) {
-  const { matters, loading, recentClosed, pending, act, register } = useMatters(conversationId, onRouteToOtter)
+  const { matters, loading, loadError, recentClosed, pending, act, register } = useMatters(conversationId, onRouteToOtter)
   const [showClosed, setShowClosed] = useState(false)
   /** 走秒时钟复用容器 tickNow 太贵——这里用惰性 Date.now() 渲染即可（30s 轮询驱动重渲染） */
   const tickNow = Date.now()
@@ -309,16 +323,19 @@ export function MattersPanel({
         </span>
       </h3>
       <RegisterForm onRegister={register} />
+      {loadError && (
+        <p role="status" className="text-[11px] text-stone-600">没能核实最新待办；如有上次结果，仍显示在下方。</p>
+      )}
       {loading ? (
-        <div className="space-y-2">
+        <div className="space-y-2" role="status" aria-label="正在读取待办">
           <div className="h-16 bg-white/20 rounded-xl animate-pulse" />
           <div className="h-16 bg-white/20 rounded-xl animate-pulse" />
         </div>
-      ) : sorted.length === 0 ? (
+      ) : sorted.length === 0 ? (loadError ? null : (
         <div className="text-[11px] text-stone-400 px-1.5 py-1" data-testid="matter-empty">
           待办板为空——本对话无未闭环事项
         </div>
-      ) : (
+      )) : (
         <div>
           {sorted.map(m => (
             <MatterItem key={m.id} matter={m} tickNow={tickNow} busy={!!pending[m.id]} onAct={act} />

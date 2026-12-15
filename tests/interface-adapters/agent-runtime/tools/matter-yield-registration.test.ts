@@ -1,3 +1,5 @@
+import { Hono } from 'hono';
+import { MatterController } from '@interface-adapters/http/controllers/matter-controller';
 /**
  * yield 打标自动登记 matter 集成测试（准入路径 1）。
  *
@@ -237,4 +239,48 @@ describe('transition_matter 代执行（§3.5 通道 A 工具面——S1 修复�
     const after = await repo.findById(id);
     expect(after!.payload).toBe('{"brief":"三层简报 JSON"}');
   });
+});
+
+// actual yield/transition tools, actual SQLite matter repo, actual HTTP reader.
+// Stubbed: entry writer/dispatch setup, model interpreting a user action, POST chat/SSE.
+it('ordinary returns do not add matters; genuine confirmation and unrelated matter remain visible', async () => {
+  const db = new Database(':memory:');
+  try {
+    initSchema(db);
+    const repo = new SqliteMatterRepository(db);
+    const app = new Hono();
+    const logger = { info() {}, warn() {}, error() {}, debug() {} } as never;
+    const ctrl = new MatterController(repo, logger);
+    app.get('/api/conversations/:id/matters', c => ctrl.listOpenByConversation(c));
+    const read = async (includeClosed = false) => {
+      const res = await app.request(`/api/conversations/conv-1/matters${includeClosed ? '?includeClosed=1' : ''}`);
+      expect(res.status).toBe(200);
+      return await res.json() as Array<{ id: string; state: string; originMessageId: string; closureKind: string | null }>;
+    };
+    const transition = (p: Record<string, unknown>) => createTools(makeCtx(repo).ctx)
+      .find(t => t.name === 'transition_matter')!.execute('synthetic-transition', p);
+    for (let i = 0; i < 2; ++i) await runYield(makeCtx(repo).ctx, { to: ['user'] });
+    expect(await read(true)).toEqual([]);
+    const own = makeCtx(repo);
+    const other = makeCtx(repo);
+    await runYield(own.ctx, { to: ['user'], expects_partner_decision: true, reason: '单次原型是否做' });
+    await runYield(other.ctx, { to: ['user'], expects_partner_decision: true, reason: '无关的决策' });
+    const created = await read();
+    const current = created.find(m => m.originMessageId === own.yieldEntryId)!;
+    const unrelated = created.find(m => m.originMessageId === other.yieldEntryId)!;
+    // The approval path in the existing matrix requires the partner proxy.
+    await transition({ matter_id: current.id, to: 'DONE_PENDING_CONFIRM', on_behalf_of: 'partner', resolution: '代搭档执行：同意只做一次原型' });
+    await runYield(makeCtx(repo).ctx, { to: ['user'] });
+    expect(await read()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: current.id, state: 'DONE_PENDING_CONFIRM', closureKind: null }),
+      expect.objectContaining({ id: unrelated.id, state: 'WAITING_PARTNER' }),
+    ]));
+    // Existing contract: the same L2 decision/null cannot be made informational by owner closing it.
+    await transition({ matter_id: current.id, to: 'CLOSED', resolution: '合成原型已完成，不代表搭档已确认' });
+    expect((await read()).find(m => m.id === current.id)?.state).toBe('DONE_PENDING_CONFIRM');
+    // Lower-layer existing tool only, not owner-model behavior or real send path.
+    await transition({ matter_id: current.id, to: 'CLOSED', on_behalf_of: 'partner', resolution: '代搭档执行：确认闭环' });
+    expect(await read()).toEqual([expect.objectContaining({ id: unrelated.id, state: 'WAITING_PARTNER' })]);
+    expect((await read(true)).find(m => m.id === current.id)?.state).toBe('CLOSED');
+  } finally { db.close(); }
 });

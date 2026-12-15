@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import type { MatterDTO } from '../../../api/client'
+import { ACTION_LABEL, buildMatterActionBody, buildMatterRegisterBody, type MatterAction, type MatterDTO } from '@contract/web/matter-actions'
 import * as api from '../../../api/client'
 import { showToast } from '../../../components/Toast'
 
@@ -17,63 +17,10 @@ import { showToast } from '../../../components/Toast'
  * owner 已解散时后端 resolveSendTargets 自动退派在场大獭兜底，按钮仍可用。
  */
 
-/** 板上裁决动作（按钮 → 目标态；to 由按钮声明、獭代执行透传——不让獭自由判映射） */
-export type MatterAction = 'approve' | 'reject' | 'sendback' | 'confirm_close' | 'confirm_sendback' | 'reopen'
-
-/** 动作 → 目标态（矩阵的 partner 专属迁移行） */
-const ACTION_TO_STATE: Record<MatterAction, string> = {
-  /** WAITING_PARTNER → DONE_PENDING_CONFIRM（批准，獭按裁决执行后转待确认） */
-  approve: 'DONE_PENDING_CONFIRM',
-  /** WAITING_PARTNER → ABANDONED（否决 = 明确不做） */
-  reject: 'ABANDONED',
-  /** WAITING_PARTNER → WAITING_OTTER（打回/再改） */
-  sendback: 'WAITING_OTTER',
-  /** DONE_PENDING_CONFIRM → CLOSED（确认闭环） */
-  confirm_close: 'CLOSED',
-  /** DONE_PENDING_CONFIRM → WAITING_OTTER（闭环打回） */
-  confirm_sendback: 'WAITING_OTTER',
-  /** CLOSED → OPEN（翻案） */
-  reopen: 'OPEN',
-}
-
-/** 各动作的人可读搭档意图（回执正文 + resolution 留痕原文） */
-const ACTION_LABEL: Record<MatterAction, string> = {
-  approve: '批准',
-  reject: '否决（不做了）',
-  sendback: '打回再改',
-  confirm_close: '确认闭环',
-  confirm_sendback: '打回续办',
-  reopen: '翻案重开',
-}
-
-/** 构造板上裁决回执 body（人可读 + html-matter-action 围栏——獭解析 matter/to/on_behalf_of） */
-export function buildMatterActionBody(matter: MatterDTO, action: MatterAction): string {
-  const to = ACTION_TO_STATE[action]
-  const label = ACTION_LABEL[action]
-  const anchor = `M-${matter.id.slice(0, 8)}`
-  return (
-    `【待办·板上${label}】${anchor}「${matter.title}」—— 请代我执行板上迁移：${matter.state} → ${to}。\n\n` +
-    `\`\`\`html-matter-action matter="${anchor}" to="${to}" on_behalf_of="partner"\n` +
-    `{"matter":"${matter.id}","to":"${to}","on_behalf_of":"partner","partner_intent":"${label}"}\n` +
-    `\`\`\``
-  )
-}
-
-/** 「+」登记回执 body（准入路径 2——搭档手动登记 initialState=OPEN，由被唤醒獭调 RegisterMatter）。
- * 载体声明：搭档手动登记的事由搭档注意力承载（搭档看板=载体，stalled 口径仍盯）——
- * 回执自带 partner_board 载体，獭调 register_matter 时照传；獭主动登记须用 scheduled_task/issue。 */
-export function buildMatterRegisterBody(title: string): string {
-  return (
-    `【待办·登记一件事】${title} —— 请登记到本对话待办板（initialState=OPEN，准入路径 2：搭档手动登记）。\n\n` +
-    `\`\`\`html-matter-action register="true" initial_state="OPEN"\n` +
-    `{"title":"${title.replace(/"/g, "'")}","initial_state":"OPEN","origin":"partner-manual","carrier_kind":"partner_board"}\n` +
-    `\`\`\``
-  )
-}
-
 export interface UseMattersResult {
   matters: MatterDTO[]
   loading: boolean
+  loadError: boolean
   /** 近期闭环（closed 清单——折叠「近期闭环」区 = 翻案入口）；created_at DESC 前 N 条 */
   recentClosed: MatterDTO[]
   /** 正在发送回执的 matter id（按钮 pending/防重——建议1，一个 matter 同时只发一条裁决） */
@@ -94,7 +41,10 @@ export function useMatters(
 ): UseMattersResult {
   const [matters, setMatters] = useState<MatterDTO[]>([])
   const [recentClosed, setRecentClosed] = useState<MatterDTO[]>([])
-  const [loading, setLoading] = useState(false)
+  // A snapshot is valid only for the conversation it was read from.
+  const [snapshotFor, setSnapshotFor] = useState<string | null>(null)
+  const [failedFor, setFailedFor] = useState<string | null>(null)
+  const request = useRef(0)
   /** 正在发送回执的 matter id（pending/防重——建议1） */
   const [pending, setPending] = useState<Record<string, boolean>>({})
   /** ref 穿透：act/register 在回调闭包里读最新路由函数（不重建回调） */
@@ -103,25 +53,32 @@ export function useMatters(
 
   const fetchAll = useCallback(() => {
     if (!conversationId) return
-    setLoading(true)
+    const requestId = ++request.current
     // open 清单（主区）+ 含终态（近期闭环区）——同端点两次查询，面板薄可接受
     Promise.all([
       api.listMatters(conversationId),
       api.listMatters(conversationId, { includeClosed: true }),
     ])
       .then(([open, all]) => {
+        if (requestId !== request.current) return
         setMatters(open)
+        setSnapshotFor(conversationId)
+        setFailedFor(null)
         // 近期闭环区 = 终态翻案入口：CLOSED（翻案）+ ABANDONED（推翻「不做」恢复，严重2/）
         setRecentClosed(
           all.filter(m => ['CLOSED', 'SUPERSEDED', 'ABANDONED'].includes(m.state))
             .slice(0, RECENT_CLOSED_LIMIT),
         )
       })
-      .catch(() => {})
-      .finally(() => setLoading(false))
+      .catch(() => {
+        if (requestId === request.current) setFailedFor(conversationId)
+      })
   }, [conversationId])
 
-  useEffect(() => { fetchAll() }, [fetchAll])
+  useEffect(() => {
+    fetchAll()
+    return () => { request.current++ }
+  }, [fetchAll])
 
   useEffect(() => {
     if (!conversationId) return
@@ -183,5 +140,12 @@ export function useMatters(
     }
   }, [])
 
-  return { matters, loading, recentClosed, pending, act, register }
+  const hasSnapshot = snapshotFor === conversationId && !!conversationId
+  const loadError = failedFor === conversationId && !!conversationId
+  return {
+    matters: hasSnapshot ? matters : [],
+    recentClosed: hasSnapshot ? recentClosed : [],
+    loading: !!conversationId && !hasSnapshot && !loadError,
+    loadError, pending, act, register,
+  }
 }
