@@ -14,6 +14,8 @@ modules:
   - src/usecases/ports/execution-machine.ts
   - src/connector/action-dispatcher.ts
   - src/connector/file-action-executor.ts
+  - src/frameworks/agent/durable-slice-source.ts
+  - tests/frameworks/agent/durable-slice-source.test.ts
 capability_test: "n/a: 依赖升级与远程文件系统接口适配；无本仓 prompt 或 LLM 编排改动，上游行为面由全量测试与 CI 覆盖"
 created_in_conversation: 46b7a6af-b37c-47d7-bbdc-64dae9b6f24a
 created_at: 2026-12-15
@@ -36,39 +38,48 @@ intent:
 - 根依赖：`chord` / `pi-ai` / `pi-coding-agent` / `pi-durable` / `pi-mcp` 1.7.0 → 1.10.0。
 - overrides：`pi-agent-core` / `pi-codemode` / `pi-mcp` / `pi-tui` / `chord` 同步 1.10.0。
 - connector：`pi-durable` / `chord` pin 同步 1.10.0，保持 hub 与设备侧同版。
-- 未纳入其他依赖升级，也不修改既有模型 alias、默认模型或 OAuth 凭证。
+- 其他依赖升级不重复实现：PR #2166 已提供全绿的 1.8.0 基线、其他依赖升级和 Windows 探针修正；本 PR 暂时以该分支为 base，只承载 1.10.0/Astra 增量及新增兼容修复。#2166 合入后本 PR 回到 main 交付。
+- 不修改既有模型 alias、默认模型或 OAuth 凭证。
 
 ## 不兼容与适配
 
 1. **durable 本地补丁**：旧 `1.5.0` 补丁在 1.10.0 上冲突。上游仍未提供 `ShellExecOptions.onSpawn`，按 1.10.0 上下文重生成 `1.10.0` 补丁；`check-sdk-patch` 继续机械校验声明与运行调用点。
 2. **新增 `FileSystem.flushDir`**：1.8.0 起为必需接口。hub 的 `RemoteExecutionEnv` 新增 `file.flushDir` 远程动作，经 action map、dispatcher 白名单到 connector 的 `NodeExecutionEnv.flushDir`；不在 hub 模拟 fsync，也不静默降级。
-3. **上游存储/任务版本前进**：1.8.0 起包含存储迁移，1.10.0 的 `pi.tool` 版本继续前进。升级后的新数据不应直接回滚给 1.7.0；回滚需先停写并使用升级前备份。
-4. **Astra thinking 档位**：上游说明其拒绝 `none` / `minimal` reasoning effort，因此 `off` 不可用；本 PR 不伪造该档位。
-5. **其他 breaking 面**：`codemode.reachesTools`、Windows shell 配置、SessionManager 新会话目录、Chord 插件/页面构建均有变化。本仓生产代码未引用前两者相关扩展点；`SessionManager.open` 用于打开既有会话，不依赖新会话落目录变化；全量类型检查与测试作为防线。
+3. **旧 Durable 库只读冷开**：SDK 1.10.0 的 v2→v3 迁移含 DDL/UPDATE，直接物理只读打开会以 `SQLITE_READONLY` 失败。`openExistingDurableStorageReadOnly` 改为先用 SQLite backup 创建一致性临时副本，再在副本上执行 SDK 迁移；原库字节与 schema_version 不变，Storage close 回收副本。正常可写打开仍会迁移原库，因此回滚备份必须在升级首次打开前取得，而不是等到产生新对话之后。
+4. **上游存储/任务版本前进**：1.8.0 起包含存储迁移，1.10.0 的 `pi.tool` 版本继续前进。升级后的新数据不应直接回滚给旧版本；回滚需先停写并使用升级前备份。
+5. **Astra thinking 档位**：上游说明其拒绝 `none` / `minimal` reasoning effort，因此 `off` 不可用；本 PR 不伪造该档位。
+6. **其他 breaking 面**：`codemode.reachesTools`、Windows shell 配置、SessionManager 新会话目录、Chord 插件/页面构建均有变化。本仓生产代码未引用相关扩展点；`SessionManager.open` 用于打开既有会话，不依赖新会话落目录变化。Windows 不再靠推导：#2166 修正孙进程 argv[2] 与按 PID 识别孙进程的探针，并以该基线的 Windows CI 为证据，本 PR 新 HEAD 仍需重跑。
+7. **Modification-Class**：`file.flushDir` 是新增跨模块、可线上分发的调用路径，符合 mechanism-addition，不再以 narrow-fix 概括。它是 SDK 必需接口的适配，但适配方式仍按新增机制审视。
 
 ## 验证
 
 - `npx tsc --noEmit` 与 `npx tsc -p tsconfig.connector.json --noEmit`：通过。
 - `node scripts/check-sdk-patch.mjs`：通过，验证 durable 1.10.0 与 onSpawn 补丁面。
 - `npm run build`：通过，含主仓编译、connector closure、connector 与 app 打包。
-- 定向测试：`remote-execution-env` + `file-action-executor` 21/21 通过，覆盖 flushDir 成功链及文件当目录时的 `not_directory`。
+- 定向测试：`remote-execution-env` + `file-action-executor` 21/21 通过；跨线 `not_directory` 映射有断言。成功路径的 `machine.run` 参数 spy 虽能提高假成功判别力，但违反本仓禁止绑定调用参数的 lint，保留返回值/跨线错误与静态全链审查，不引入该测试。
+- 旧库回归：`durable-slice-source` + `room-runtime` + `room-dispatch-integration` 13/13 通过；v2 用例同时走历史投影与 `readColdInventory`，并校验原库 SHA-256、schema_version=2 不变。
 - 模型注册：经 `openaiCodexProvider()` + `createModels().setProvider()` 注册后，`getModel("openai-codex", "gpt-6.3-astra")` 返回 GPT-6.3 Astra，272K context、128K output、text/image。
 - 全量测试：首轮 595/597 文件、7768 个测试通过，仅浏览器可执行文件未安装导致 2 文件/4 用例失败；安装 Playwright Chromium 后复跑这 2 文件共 12/12 通过。最终 CI 另行验证。
 - `npm run smoke:boot`：通过，全新库与存量库双形态均通过。
 - `npm run lint:intent` / `npm run lint:docs`：通过，仅存量警告。
 
+## 本地配置口径
+
+建议 alias 为 `codex-6.3-astra`，provider/model 分别为 `openai-codex` / `gpt-6.3-astra`。`handoffThresholdTokens: 240000` 仅沿用现有同 272K 窗口的 6.2 Sol 本地配置，留 32K 余量；它不是 Astra 压测结论，也不代表每轮需要预留 128K 最大输出。启用后应观察长回复、工具输出与下一轮增长，再按实测调整。
+
 ## 风险与回滚
 
 - SDK 跨 3 个 minor，包含存储、codemode、prompt 发布与模型行为变化；不能仅凭类型检查宣称零行为变化。
 - 新 `flushDir` 要求 connector 同步升级；旧 connector 不认识该动作，部署时需按既有设备更新流程升级。
-- 回滚代码可 revert 本 PR；已写入的新版本 SDK 会话/任务数据可能不能被 1.7.0 读取，数据回滚依赖升级前备份。
+- 回滚代码可 revert 本 PR；可写打开本就会迁移旧库，升级后的数据可能不能被旧版本读取，数据回滚依赖升级首次打开前的备份。只读冷开修复本身不写原库。
 
 ## 验收结果
 
-实现者自检已完成上述类型检查、补丁校验、构建、21 个定向测试与模型注册断言；全量测试的 7768 个非浏览器用例通过，浏览器环境补齐后的 12 个用例复跑通过，双形态启动冒烟通过。独立对抗审视与最终 CI 结果在 PR 中持续留痕。
+以下为实现者本机自检陈述（除独立审查明确复验项外，均标未复验，不冒充可点击机器锚点）：类型检查、补丁校验、构建、21 个文件接口定向测试、13 个旧库/房间测试与模型注册断言通过；首轮全量 7768 个非浏览器用例通过，浏览器环境补齐后的 12 个用例复跑通过，双形态启动冒烟通过。独立对抗审视与最终 CI 结果在 PR 中持续留痕。
 
 ## Links
 
 - 前序家族升级与模型目录事故：F20261202pbump
 - 家族整族同步口径：F20261202dpbch
+- 叠放基线与 Windows 探针修正：PR #2166
 - 搭档指令：2026-12-15「那你提个Pr升级sdk」

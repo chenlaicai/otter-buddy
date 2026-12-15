@@ -16,7 +16,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "ws": "^8.21.0",
+    "ws": "^8.23.1",
     "better-sqlite3": "^13.0.3",
     "@earendil-works/pi-durable": "1.10.0",
     "@earendil-works/chord": "1.10.0"

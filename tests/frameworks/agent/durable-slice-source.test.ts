@@ -9,8 +9,9 @@ import { createTestExecutionMachineRegistry } from "../../helpers/execution-mach
  * ④ 切片器端到端（keptEntries 含前世 speak 原文）；⑤ 工厂 durable 分支接线。
  */
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { existsSync, mkdtempSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -24,7 +25,8 @@ import {
   readDurableActiveEntries,
   readDurableActiveSessionEntries,
 } from "../../../src/frameworks/agent/durable-slice-source";
-import type { EntryRecord, Storage } from "@earendil-works/pi-durable";
+import { createRegistry, type EntryRecord, type Storage } from "@earendil-works/pi-durable";
+import { readColdInventory } from "../../../src/frameworks/agent/room-cold-open";
 import { sliceSessionEntries } from "../../../src/frameworks/agent/session-slicer";
 import { PiSessionFactory } from "../../../src/frameworks/agent/pi-session-factory";
 import { SqliteOtterRepository } from "../../../src/frameworks/db/otter/sqlite-otter-repository";
@@ -95,6 +97,39 @@ describe("durable-slice-source：只读投影（R2）", () => {
       expect(msgs[i].parentId).toBe(msgs[i - 1].id);
       expect(msgs[i].timestamp > msgs[i - 1].timestamp).toBe(true);
     }
+  });
+
+  it("v2 旧库冷开：副本迁移可读，原库字节与 schema_version 不变", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "otter-slice-v2-"));
+    const file = path.join(dir, "session.sqlite");
+    const { session } = await openSession(file, [fauxAssistantMessage("v2-migrated-copy")]);
+    await session.prompt("v2 历史原料", undefined, new DurableEventStream(), BACKGROUND_CONTEXT);
+    await session.close(BACKGROUND_CONTEXT);
+
+    // v3→v2 只逆向上游 v3 的纯文本字段变化，结构与其余 v2 schema 保持一致。
+    const writer = new Database(file);
+    writer.exec(`
+      UPDATE durable_schema SET version = 2 WHERE singleton = 1;
+      UPDATE tasks SET kind = json_quote(kind);
+      UPDATE submissions SET request_id = json_quote(request_id) WHERE request_id IS NOT NULL;
+      UPDATE documents SET kind = json_quote(kind), key_value = json_quote(key_value);
+    `);
+    writer.close();
+    const digest = async () => createHash("sha256").update(await readFile(file)).digest("hex");
+    const before = await digest();
+
+    const entries = await readDurableActiveSessionEntries(file);
+    expect(JSON.stringify(entries)).toContain("v2 历史原料");
+    await expect(readColdInventory(file, {
+      models: createModels(), registry: createRegistry(),
+    }, BACKGROUND_CONTEXT)).resolves.toBeInstanceOf(Array);
+
+    const original = new Database(file, { readonly: true });
+    original.pragma("query_only = ON");
+    expect(original.prepare("SELECT version FROM durable_schema WHERE singleton = 1").get()).toEqual({ version: 2 });
+    expect(original.prepare("SELECT json_valid(kind) AS valid FROM tasks LIMIT 1").get()).toEqual({ valid: 1 });
+    original.close();
+    expect(await digest()).toBe(before);
   });
 
   it("世代边界：reset 后只投影当前世代（前世不混入合成原料）", async () => {
