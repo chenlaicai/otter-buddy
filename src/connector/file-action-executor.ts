@@ -81,6 +81,7 @@ export class FileActionExecutor implements FileExecutorLike {
     "file.canonicalPath": (env, i) => this.plain("file.canonicalPath", i, p => env.canonicalPath(p, BACKGROUND_CONTEXT)),
     "file.absolutePath": (env, i) => this.plain("file.absolutePath", i, p => env.absolutePath(p, BACKGROUND_CONTEXT)),
     "file.flush": (env, i) => this.plain("file.flush", i, p => env.flushFile(p, BACKGROUND_CONTEXT)),
+    "file.flushDir": (env, i) => this.plain("file.flushDir", i, p => env.flushDir(p, BACKGROUND_CONTEXT)),
     "file.joinPath": (env, i) => this.joinPath(env, i),
     "file.createTempDir": (env, i) => this.tempDir(env, i),
     "file.createTempFile": (env, i) => this.tempFile(env, i),

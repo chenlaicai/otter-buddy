@@ -154,6 +154,10 @@ describe("FileActionExecutor", () => {
     const tempFile = await ctx.executor.run("file.createTempFile", input({ prefix: "otter-test-", suffix: ".txt" }), { actionId: "fp-8" });
     expect(tempFile.status).toBe("succeeded");
     await rm((tempFile as { result: string }).result, { force: true });
+    const flushDir = await ctx.executor.run("file.flushDir", input({ path: "." }), { actionId: "fp-9" });
+    expect(flushDir.status).toBe("succeeded");
+    const flushFileAsDir = await ctx.executor.run("file.flushDir", input({ path: "real.txt" }), { actionId: "fp-10" });
+    expect(flushFileAsDir).toMatchObject({ status: "failed", errorCode: "not_directory" });
     // 路径类/读类不入账
     expect(await ctx.ledger!.getByActionId("fp-1")).toBeNull();
   });
