@@ -9,6 +9,7 @@ function setup() {
   const ends: string[] = [];
   const invoke = { id: "invoke-1", status: "running", toolCallCount: 0, tokenUsageInput: null, tokenUsageOutput: null };
   const callbacks: TurnCallbacks = {
+    completeYieldedInvoke: async () => null,
     getInvokeById: async () => invoke,
     updateInvokeStatus: async (_id, status) => { statuses.push(status); invoke.status = status; },
     updateInvokeTokenUsage: async () => {},

@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimYieldCommit, claimYieldedInvokeEnd, hasOpenCompletedContinuation, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type { Entry, EntryMetadata, EntryStatus } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -7,7 +7,7 @@ import type {
   CreateEntryOptions,
   EntryRepository,
   GetEntriesOptions,
-  SuccessfulInvokeEnd,
+  YieldCommit,
   RoomYieldFence,
   RoomYieldProjection,
   RoomYieldReceipt,
@@ -133,21 +133,29 @@ export class SqliteEntryRepository implements EntryRepository {
     return Promise.all(entries.map(async entry => (await this.getEntryById(entry.id)) ?? entry));
   }
 
-  async completeInvokeAtomic(input: SuccessfulInvokeEnd) {
+  async commitYieldAtomic(input: YieldCommit) {
     return this.db.transaction(() => {
-      const invoke = claimSuccessfulInvokeEnd(this.db, input);
+      const invoke = claimYieldCommit(this.db, input);
       if (!invoke) return null;
       const { yieldEntry, endEntry } = input;
-      if (yieldEntry) this.insertWithSequence({
+      this.insertWithSequence({
         ...yieldEntry, metadata: { ...yieldEntry.metadata, yieldSpeakEntryId: input.speakEntryId },
       });
-      this.insertWithSequence(endEntry);
+      if (endEntry) this.insertWithSequence(endEntry);
       const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");
       return {
         invoke,
-        invokeEndEntry: rowToEntry(byId.get(endEntry.id) as EntryRow),
-        ...(yieldEntry && { yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow) }),
+        yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow),
+        ...(endEntry && { invokeEndEntry: rowToEntry(byId.get(endEntry.id) as EntryRow) }),
       };
+    })();
+  }
+
+  async completeYieldedInvokeAtomic(end: Entry, otterId: string): Promise<Entry | null> {
+    return this.db.transaction(() => {
+      if (!claimYieldedInvokeEnd(this.db, end, otterId)) return null;
+      this.insertWithSequence(end);
+      return rowToEntry(this.db.prepare("SELECT * FROM entries WHERE id = ?").get(end.id) as EntryRow);
     })();
   }
 

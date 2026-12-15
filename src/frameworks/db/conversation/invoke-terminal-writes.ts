@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 import type { Entry } from "@entities/conversation/entry";
-import type { RoomYieldFence, RoomYieldProjection, RoomYieldReceipt, RoomYieldReservation, SuccessfulInvokeEnd } from "@usecases/conversation/entry-repository";
+import type { RoomYieldFence, RoomYieldProjection, RoomYieldReceipt, RoomYieldReservation, YieldCommit } from "@usecases/conversation/entry-repository";
 import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
 import { rowToInvoke, type InvokeRow } from "./sqlite-invoke-repository";
 
@@ -37,26 +37,20 @@ export function claimAbnormalInvokeEnd(db: Database.Database, end: Entry, otterI
     otterId, returnTargets: returnTargets ? JSON.stringify(returnTargets) : null }).changes;
 }
 
-function routingBindings(yieldEntry?: Entry) {
-  if (!yieldEntry) return { routed: 0, targets: null, role: null, externalAllowed: 0 };
+function routingBindings(yieldEntry: Entry) {
   const targets = yieldEntry.yieldTargets ?? [];
   const role = yieldEntry.metadata?.assignmentRole ?? null;
   return {
-    routed: 1,
     targets: targets.length ? JSON.stringify(targets) : null,
     role,
     externalAllowed: targets.length === 1 && targets[0] === 'user' && !role ? 1 : 0,
   };
 }
 
-const SUCCESSFUL_END_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
+const YIELD_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
       AND i.status IN ('running', 'completed')
-      AND ((@routed = 0
-        AND COALESCE(json_extract(i.metadata, '$.assignmentRole'), '') <> 'reviewer'
-        AND COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted'
-        AND EXISTS (SELECT 1 FROM otters o WHERE o.id = i.otter_id AND o.type = 'big'))
-        OR (@routed = 1 AND @targets IS NOT NULL
-          AND (COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted' OR @externalAllowed = 1)))
+      AND @targets IS NOT NULL
+      AND (COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted' OR @externalAllowed = 1)
       AND EXISTS (
         SELECT 1 FROM entries s
         WHERE s.id = @speakEntryId AND s.conversation_id = i.conversation_id AND s.invoke_id = i.id
@@ -64,28 +58,39 @@ const SUCCESSFUL_END_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id =
           AND s.status = 'completed' AND LENGTH(TRIM(s.body)) > 0
           AND NOT EXISTS (
             SELECT 1 FROM entries e WHERE e.conversation_id = i.conversation_id AND e.invoke_id = i.id
-              AND e.entry_type IN ('invoke_end', 'speak') AND e.sequence_num > s.sequence_num
+              AND e.entry_type IN ('invoke_end', 'speak', 'yield') AND e.sequence_num > s.sequence_num
           )
       )`;
 
-/** 同一轮归属/新鲜度谓词，不因是否接棒走两套仲裁。角色条件只限各自行为。 */
-export function claimSuccessfulInvokeEnd(db: Database.Database, { endEntry, otterId, speakEntryId, yieldEntry }: SuccessfulInvokeEnd) {
+/** 普通交棒只更新路由。房间交回 user 才一并终结；事务内复核模式与发言新鲜度。 */
+export function claimYieldCommit(db: Database.Database, { endEntry, otterId, speakEntryId, yieldEntry }: YieldCommit) {
   const row = db.prepare(`
-    UPDATE invokes AS i SET status = 'completed', ended_at = @now,
-      talking_stone_passed_to = COALESCE(@targets, talking_stone_passed_to),
-      metadata = CASE WHEN @routed = 0 THEN metadata
-        WHEN @role IS NULL THEN json_remove(metadata, '$.yieldAssignmentRole')
+    UPDATE invokes AS i SET status = CASE WHEN @now IS NULL THEN status ELSE 'completed' END,
+      ended_at = COALESCE(@now, ended_at), talking_stone_passed_to = @targets,
+      metadata = CASE WHEN @role IS NULL THEN json_remove(metadata, '$.yieldAssignmentRole')
         ELSE json_set(COALESCE(metadata, '{}'), '$.yieldAssignmentRole', @role) END
-    ${SUCCESSFUL_END_WHERE}
+    ${YIELD_WHERE}
+      AND ((@now IS NULL AND i.status = 'running' AND json_extract(i.metadata, '$.executionMode') IS NOT @roomMode)
+        OR (@now IS NOT NULL AND json_extract(i.metadata, '$.executionMode') = @roomMode))
       AND (json_extract(i.metadata, '$.roomYieldFence') IS NULL OR EXISTS (
         SELECT 1 FROM entries y WHERE y.invoke_id = i.id AND y.entry_type = 'yield'
           AND json_extract(y.metadata, '$.roomAssignments') IS NOT NULL))
     RETURNING *
   `).get({
-    now: endEntry.createdAt, invokeId: endEntry.invokeId, conversationId: endEntry.conversationId, otterId, speakEntryId,
+    now: endEntry?.createdAt ?? null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId, speakEntryId,
     ...routingBindings(yieldEntry),
   }) as InvokeRow | undefined;
   return row ? rowToInvoke(row) : null;
+}
+
+/** 不看末次 speak：交棒后仍可发言。running CAS 保证重复收尾或取消后不能补写成功。 */
+export function claimYieldedInvokeEnd(db: Database.Database, end: Entry, otterId: string): boolean {
+  return !!db.prepare(`UPDATE invokes AS i SET status = 'completed', ended_at = @now
+    WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
+      AND i.status = 'running' AND json_extract(i.metadata, '$.executionMode') IS NOT @roomMode
+      AND EXISTS (SELECT 1 FROM entries y WHERE y.invoke_id = i.id AND y.conversation_id = i.conversation_id
+        AND y.entry_type = 'yield' AND y.status = 'completed')
+  `).run({ now: end.createdAt, invokeId: end.invokeId, conversationId: end.conversationId, otterId, roomMode: ROOM_EXECUTION_MODE }).changes;
 }
 
 function sameTargets(left: readonly string[] | null, right: readonly string[] | null): boolean {
@@ -121,7 +126,7 @@ export function reserveRoomYield(db: Database.Database, input: RoomYieldReservat
     const participants = [...new Set([otterId, ...targets])];
     const participantBindings = Object.fromEntries(participants.map((id, index) => [`participant${index}`, id]));
     const won = db.prepare(`UPDATE invokes AS i SET metadata = json_set(metadata, '$.roomYieldFence', json(@fence))
-      ${SUCCESSFUL_END_WHERE}
+      ${YIELD_WHERE}
       AND json_extract(i.metadata, '$.externalProfile') IS NOT 'restricted'
       AND json_extract(i.metadata, '$.executionMode') = @roomMode
       AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = i.conversation_id AND c.status = 'active' AND c.kind = 'normal')

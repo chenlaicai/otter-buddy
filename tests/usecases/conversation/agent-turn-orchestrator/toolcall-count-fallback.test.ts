@@ -45,6 +45,7 @@ function makeCallbacks(): TurnCallbacks & Captured {
   const invokeEnds: Captured["invokeEnds"] = [];
   const noop = async () => undefined;
   return {
+    completeYieldedInvoke: async () => null,
     getInvokeById: async () => ({ status: "running", toolCallCount: 0 }),
     updateInvokeStatus: noop,
     createInvokeEndEntry: async (_id: string, _status: string, body: string) => {
