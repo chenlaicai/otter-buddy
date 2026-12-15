@@ -57,7 +57,7 @@ describe("A3: 模型可见内容重建比对（录音网关确定性场景）", 
     await gateway?.stop();
   });
 
-  it("两轮对话各完成两次模型请求，收尾事件与历史对齐且无接棒", async () => {
+  it("默认房间两轮对话各完成两次模型请求，收尾事件与历史对齐且无接棒", async () => {
     const convId = await createConversation(ctx, "A3 比对场景");
     const sent = await ctx.built.app.request(`/api/conversations/${convId}/messages`, {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -65,19 +65,19 @@ describe("A3: 模型可见内容重建比对（录音网关确定性场景）", 
     });
     expect(sent.status).toBe(200);
     const events = await readSSEEvents(sent);
-    // 普通交棒先路由，真实结束事件才投影结束条目。
+    // 新建对话默认走房间，交回搭档即移交执行权。
     const yieldEvents = events.filter(e => e.event === "entry.yield");
     expect(yieldEvents).toHaveLength(1);
-    expect(yieldEvents[0]!.data.invokeEndEntryId).toBeUndefined();
+    expect(yieldEvents[0]!.data.invokeEndEntryId).toBeTruthy();
     // 无接棒：交给搭档（yieldTargets 仅 user，无其他獭）；旧 protocol 下这里用「无 entry.yield」表达，现已变为非空。
     expect(yieldEvents[0]!.data.yieldTargets).toEqual(["user"]);
     expect(events.filter(e => e.event === "entry.retry")).toEqual([]);
     const invokeEnd = events.filter(e => e.event === "invoke.end" && e.data.status === "completed");
     expect(invokeEnd).toHaveLength(1);
-    expect(invokeEnd[0]!.data.invokeEndEntryId).toBeTruthy();
+    expect(invokeEnd[0]!.data.invokeEndEntryId).toBeUndefined();
     const history = await (await ctx.built.app.request(`/api/conversations/${convId}/entries?limit=20`)).json() as { entries: unknown[] };
     expect(history.entries).toContainEqual(expect.objectContaining({
-      id: invokeEnd[0]!.data.invokeEndEntryId, entryType: "invoke_end",
+      id: yieldEvents[0]!.data.invokeEndEntryId, entryType: "invoke_end",
     }));
     const listed = await (await ctx.built.app.request("/api/conversations")).json() as { items: unknown[] };
     expect(listed.items).toContainEqual(expect.objectContaining({ id: convId, activityStatus: "idle" }));
@@ -151,3 +151,37 @@ describe("A3: 模型可见内容重建比对（录音网关确定性场景）", 
     }
   });
 });
+
+// 独立录音网关，不让普通回合的自然退出请求混入房间的四请求快照。
+it("普通对话交棒不终结，第三次请求自然停手后唯一结束事件与历史同 ID", async () => {
+  const gateway = await RecordingGateway.start();
+  let ctx: CapabilityContext | undefined;
+  try {
+    gateway.queue([speakScript("普通对话答复。"), yieldScript(), { text: "结束。" }]);
+    ctx = await bootCapabilityApp({ recordingGatewayUrl: gateway.url });
+    const id = await createConversation(ctx, "普通交棒");
+    // 在首次发消息前，仅将临时库中本用例的会话还原成没有房间路由的存量会话。
+    expect(ctx.built.db.prepare("DELETE FROM conversation_runtime_routes WHERE conversation_id = ? AND mode = 'room'").run(id).changes).toBe(1);
+    const sent = await ctx.built.app.request(`/api/conversations/${id}/messages`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ senderId: "capability-tester", body: "请直接收尾。" }),
+    });
+    expect(sent.status).toBe(200);
+    const events = await readSSEEvents(sent);
+    const yields = events.filter(e => e.event === "entry.yield");
+    const ends = events.filter(e => e.event === "invoke.end");
+    expect(yields).toHaveLength(1);
+    expect(yields[0]!.data.yieldTargets).toEqual(["user"]);
+    expect(yields[0]!.data).not.toHaveProperty("invokeEndEntryId");
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.data).toMatchObject({ status: "completed", invokeEndEntryId: expect.any(String) });
+    expect(events.indexOf(ends[0]!)).toBeGreaterThan(events.indexOf(yields[0]!));
+    expect(events.some(e => e.event === "entry.retry")).toBe(false);
+    expect(gateway.requests).toHaveLength(3);
+    const history = await (await ctx.built.app.request(`/api/conversations/${id}/entries?limit=20`)).json() as { entries: { id: string; entryType: string }[] };
+    expect(history.entries.filter(e => e.entryType === "invoke_end").map(e => e.id)).toEqual([ends[0]!.data.invokeEndEntryId]);
+  } finally {
+    ctx?.cleanup();
+    await gateway.stop();
+  }
+}, 120_000);
