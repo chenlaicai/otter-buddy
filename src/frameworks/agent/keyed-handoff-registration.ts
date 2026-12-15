@@ -1,3 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
+import { createModels } from '@earendil-works/pi-ai';
+import { Harness, createRegistry } from '@earendil-works/pi-durable';
+import type { OtterSession } from '@entities/otter/otter-session';
+import { SqliteOtterRepository } from '../db/otter/sqlite-otter-repository';
+import { openExistingDurableStorageReadOnly } from './durable-slice-source';
 import type Database from 'better-sqlite3';
 import { realpathSync } from 'node:fs';
 import { exactResumeKey } from '@entities/conversation/exact-resume-key';
@@ -26,6 +33,45 @@ export class KeyedHandoffRegistration {
     db.exec(`CREATE TABLE IF NOT EXISTS prototype_keyed_handoffs (
       work_key TEXT PRIMARY KEY, admission_json TEXT NOT NULL, receipt INTEGER
     )`);
+  }
+
+  /** Admission boundary for AgentInvoker's opt-in watermark lane. */
+  async admitWatermark(input: { conversationId: string; otterId: string; triggerEntryId: string }, bootEpoch: number,
+    clock: () => Date = () => new Date()): Promise<{ register(archive: string): Promise<OtterSession> } | null> {
+    const binding = this.db.prepare('SELECT session_file, pi_session_id FROM agent_sessions WHERE otter_id=?')
+      .get(input.otterId) as { session_file: string | null; pi_session_id: string } | undefined;
+    const repo = new SqliteOtterRepository(this.db);
+    const source = await repo.getActiveSession(input.otterId);
+    if (!binding?.session_file || !source) return null;
+    let file: string;
+    try { file = realpathSync(binding.session_file); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    const harness = await Harness.open(await openExistingDurableStorageReadOnly(file),
+      { models: createModels(), registry: createRegistry(), readOnly: true }, ctx);
+    let piConversation: number;
+    try { piConversation = (await harness.root(ctx)).id; } finally { await harness.close(ctx); }
+    const key = exactResumeKey(input.conversationId, input.otterId, input.triggerEntryId);
+    const target = randomUUID();
+    if (!await this.admit({ ...input, file, source: source.id, target, piConversation,
+      piSession: binding.pi_session_id, summary: '' }, clock().toISOString())) {
+      if (await this.queue.getByInvokeId(key)) throw Error('Exact handoff is already admitted');
+      return null;
+    }
+    const token = randomUUID();
+    if (!await this.queue.claimPendingResume(key, { token, pid: process.pid, bootEpoch })) {
+      throw Error('Accepted handoff already held by another owner');
+    }
+    return { register: async archive => {
+      this.owned(key, token);
+      this.db.prepare(`UPDATE prototype_keyed_handoffs SET admission_json=json_set(admission_json,'$.summary',?)
+        WHERE work_key=? AND receipt IS NULL`).run(archive, key);
+      await this.register(key, token, clock().toISOString());
+      const registered = await repo.getSessionById(target);
+      if (!registered) throw Error('Missing registered target');
+      return registered;
+    } };
   }
 
   admit(input: Admission, now: string): Promise<boolean> {

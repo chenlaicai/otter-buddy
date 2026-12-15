@@ -40,3 +40,9 @@ intent:
 旧手动重启不承诺按相同参数去重。本轮只承诺隔离层的明确自交棒身份：事务保留精确来源和预定新世，同时写入同一个恢复表；校验 Pi 文件、ledger 和 conversation ID 后，用现有 `commit/admit` 提交、重读不进入模型的 keyed reset 回执。应用 source 直到 Pi 提交后才归档；应用事务内复核 claim 和 source/target，登记预定 active 和回执。另一个请求键、过期认领和无键旧重启不能借用保留。
 
 `tests/frameworks/agent/handoff-write-fence.test.ts` 的 `reserved keyed registration` 及工作区 `drafts/20261215-colink5-keyed-registration.sh`：真实 Pi 提交后、应用事务前 SIGKILL，新进程拿同一工作键补登记预定目标，Pi reset 仍一条。exact SQLite 接纳、真实 invoke 与 claim 绑定也有事务回滚/重复对照。测试未使真实 invoker 使用这些接口：现有消费者仍不处理 exact 项；未接冻结锁到实际 keyed 路径、保留释放与 `@` 唤醒，四个停机点尚无首调或旧工具计数。不应装配或部署此局部实现。
+
+## 第一段应用接线：交接前持久接纳当次自交棒
+
+`AgentInvoker` 在水位门实际命中后、写交接进度或调用换世前，只认同房内已完成且发送者和目标均为当前獭的 `yieldEntryId`。链的首个 `triggerMessageId` 不参与工作键；它仍是旧 invoke 字段的来源。测试装配将接纳口接到 `KeyedHandoffRegistration.admitWatermark`，用上文的保留与同队列事务，并在冻结锁内按预定世代登记，不在有键接纳后降级为旧无键重启。无键或忙而未接纳走原路径。现有 hub 不装配此端口；已接纳路径不能越过尚未实现的准确 invoke 入场检查。
+
+`bash drafts/20261215-colink5-watermark-admission.sh`：临时双库走实际 invoker，写进度后、尚未换世停机，或者真实换世已登记、新 invoke 尚未创建时停机；重开运行 `postInitDatabase`，各有且只有一条 `exact-resume:v1:["conv","otter","fixture-yield"]` pending，再跑扫描也不变。无键、误用首消息 ID、已有在途写而未接纳均为零候选。复跑脚本用 `SIGKILL` 和不同 PID 校验，测试归档使用假的合成输入、不调用模型。未验证消费者认领后的派发、首调或 `@`；不能上线。

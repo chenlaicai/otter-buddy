@@ -198,6 +198,14 @@ function ordinaryRecoveryValue<T>(externalProfile: 'restricted' | undefined, val
   return externalProfile ? undefined : value;
 }
 
+export interface AcceptedWatermarkHandoff {
+  register(archive: string): Promise<OtterSession>;
+}
+
+export interface WatermarkHandoffAdmission {
+  admit(input: { conversationId: string; otterId: string; triggerEntryId: string }): Promise<AcceptedWatermarkHandoff | null>;
+}
+
 export class AgentInvoker implements AgentTurnPort {
   /** Messages explicitly aborted by the user (written only by abort()) */
   private readonly userAbortedMessages = new Set<string>();
@@ -300,6 +308,22 @@ export class AgentInvoker implements AgentTurnPort {
    *  （同 dispatchChainEngine/entryRepo/agentInvokePort），覆盖无语义差异 */
   attachAgentDispatchService(service: AgentDispatchService): void {
     this.agentDispatchService = service;
+  }
+
+  private watermarkAdmission?: WatermarkHandoffAdmission;
+
+  /** Isolated assembly until the existing recovery consumer can bind the actual invoke. */
+  attachWatermarkHandoffAdmission(admission: WatermarkHandoffAdmission): void {
+    this.watermarkAdmission = admission;
+  }
+
+  private async admitWatermarkHandoff(params: InvokeConversationParams): Promise<AcceptedWatermarkHandoff | null> {
+    const { yieldEntryId, conversationId, otterId } = params;
+    if (!this.watermarkAdmission || !yieldEntryId) return null;
+    const entry = await this.sendEntry?.getEntryById(yieldEntryId);
+    if (!entry || entry.entryType !== 'yield' || entry.status !== 'completed' || entry.conversationId !== conversationId
+      || entry.senderType !== 'otter' || entry.senderId !== otterId || !entry.yieldTargets?.includes(otterId)) return null;
+    return this.watermarkAdmission.admit({ conversationId, otterId, triggerEntryId: yieldEntryId });
   }
 
   /** 入座獺谓词（RoomService.isSeated）延迟挂接——
@@ -473,9 +497,11 @@ export class AgentInvoker implements AgentTurnPort {
         lastCtxTokens: this.handoffState.getLastCtxTokens(otterId),
         threshold: this.ctxWindowProvider?.getOtterHandoffThresholdTokens(otterId),
       });
+      const accepted = await this.admitWatermarkHandoff(params);
       try {
-        await this.unifiedHandoff(otterId, conversationId, { trigger: '水位', synthesizePast: HANDOFF_SYNTHESIZE_PAST_DEFAULT });
+        await this.unifiedHandoff(otterId, conversationId, { accepted, trigger: '水位', synthesizePast: HANDOFF_SYNTHESIZE_PAST_DEFAULT });
       } catch (err) {
+        if (accepted) throw err;
         // 水位路径交接失败也计入熔断（锁冲突
         // （SessionLockConflictError——交接窗口内本獭 invoke 撞车，属正常互斥非合成失败）不计入，
         // 否则一次普通并发就会累积熔断计数。语义：锁冲突不该算「交接失败」。
@@ -493,6 +519,7 @@ export class AgentInvoker implements AgentTurnPort {
           lockConflict: isSessionLockConflictError(err),
         });
       }
+      if (accepted) throw new DomainError('Keyed handoff awaits exact invoke registration', 'conflict');
       // 交接完成后继续本 invoke——新世 session 由 restartSession 建立，本消息成为新世首个输入，
       // 起始档案经 dynamicContext（buildDynamicContext 读新 session.summary + 借用式 context）注入
     }
@@ -1224,6 +1251,7 @@ export class AgentInvoker implements AgentTurnPort {
     params: {
       trigger: '水位' | '手动' | '自重启' | '熔断' | '恢复';
       selfSummary?: string;
+      accepted?: AcceptedWatermarkHandoff | null;
       synthesizePast: boolean;
       modelAlias?: string;
       /** 层积岩清理：lockMode 'none' 死分支删除（注释自认无调用方，
@@ -1514,7 +1542,9 @@ export class AgentInvoker implements AgentTurnPort {
       //  acquireSessionLock），换世的 archive→reset 必须走锁旁路（resetForHandoff），
       //  否则二次取同一把 per-otter 锁 = 自死锁（9/23 实证 4 獭连续「Lock acquire timeout」，
       //  holderHeldForMs 恂 ≈120s、queueLength=0——等的是自己）。
-      const session = await this.manageSession.restartSession(otterId, archive, modelAlias, reason, 'handoff');
+      const session = params.accepted
+        ? await params.accepted.register(archive)
+        : await this.manageSession.restartSession(otterId, archive, modelAlias, reason, 'handoff');
       // 水位状态已在 unifiedHandoff 入口统一清理），此处不再重复。
       // 熔断清零挂「合成成功」（narrativeSummary 非空）而非
       // 「交接成功」——死亡链场景每次交接都是「合成失败→机械档案→restart 成功」，清零挂交接成功
