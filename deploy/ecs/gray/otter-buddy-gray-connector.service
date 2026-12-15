@@ -1,0 +1,34 @@
+# 灰度同机执行器持久 unit 模板。只复用 Hub 的 release、设备身份和工作区，
+# 不读取 Hub 环境文件，不启用 --managed，也不随 Hub restart/stop 级联。
+[Unit]
+Description=Otter Buddy Gray Connector
+After=network-online.target otter-buddy-gray.service
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ottergray
+Group=ottergray
+WorkingDirectory=@RELEASE_ROOT@
+Environment=PATH=/opt/node24/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/var/lib/otter-buddy-gray/data/hub-connector-home
+ExecStart=/opt/node24/bin/node @RELEASE_ROOT@/dist/src/connector/main.js --hub http://127.0.0.1:13100 --workspace-root /var/lib/otter-buddy-gray/data
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+MemoryHigh=320M
+MemoryMax=384M
+MemorySwapMax=0
+CPUQuota=50%
+TasksMax=64
+ReadWritePaths=/var/lib/otter-buddy-gray/data
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
