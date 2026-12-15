@@ -228,6 +228,7 @@ export function migrateDatabase(db: Database.Database, logger: Logger): void {
   /** entries 表 (conversation_id, sequence_num) 普通索引升级 UNIQUE（存量库）。
  *  schema.ts 新库已建成 UNIQUE；存量库同名普通索引需 DROP+CREATE 重建（见函数头注）。 */
   ensureEntriesConversationSeqUnique(db, logger);
+  ensureEntryReplyOrigin(db);
 
   /** healing_events 表添加 bound_issue / bound_at 两列（存量库迁移）。
  *  归口链结构化：batch_bind 写入，bind≠resolve（对齐 RHI signals.issue_number 字段化先例）。
@@ -2273,4 +2274,23 @@ function ensureRestartPendingResumesClaimColumns(db: Database.Database, logger: 
       logger.info(`Added ${name} column to restart_pending_resumes table`);
     }
   }
+}
+
+function ensureEntryReplyOrigin(db: Database.Database): void {
+  const columns = db.prepare("PRAGMA table_info(entries)").all() as Array<{ name: string }>;
+  db.transaction(() => {
+    if (!columns.some(column => column.name === "reply_origin_target_id")) {
+      db.exec("ALTER TABLE entries ADD COLUMN reply_origin_target_id TEXT");
+    }
+    if (!columns.some(column => column.name === "reply_origin_kind")) {
+      db.exec(`ALTER TABLE entries ADD COLUMN reply_origin_kind TEXT CHECK (
+        (reply_origin_target_id IS NULL AND reply_origin_kind IS NULL) OR
+        (reply_origin_target_id IS NOT NULL AND reply_origin_kind IS NOT NULL AND reply_origin_kind IN ('declared_reply','direct_input','handoff'))
+      )`);
+    }
+    db.exec(`
+      -- lint-schema:allow-index-before-column — entries 的基础列由 schema.ts 创建；可空目标列在上方幂等补齐。
+      CREATE INDEX IF NOT EXISTS idx_entries_reply_origin ON entries(conversation_id, reply_origin_target_id, sequence_num) WHERE reply_origin_target_id IS NOT NULL
+    `);
+  })();
 }

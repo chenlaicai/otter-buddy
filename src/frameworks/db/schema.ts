@@ -1280,6 +1280,11 @@ function createEntryTables(db: Database.Database): void {
       source TEXT,
       metadata TEXT,
       sender_name TEXT NOT NULL DEFAULT '',
+      reply_origin_target_id TEXT,
+      reply_origin_kind TEXT CHECK (
+        (reply_origin_target_id IS NULL AND reply_origin_kind IS NULL) OR
+        (reply_origin_target_id IS NOT NULL AND reply_origin_kind IS NOT NULL AND reply_origin_kind IN ('declared_reply','direct_input','handoff'))
+      ),
       context_tokens INTEGER,
       context_tokens_max INTEGER,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),

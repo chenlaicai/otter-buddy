@@ -159,7 +159,7 @@ export function projectRoomYield(db: Database.Database, fence: RoomYieldFence, r
       }
       return { invoke: rowToInvoke(row), yieldEntry: previous, invokeEndEntry: io.read(endEntry.id)! };
     }
-    io.insert({ ...yieldEntry, metadata: { ...yieldEntry.metadata, roomAssignments: receipt.assignments } });
+    io.insert({ ...yieldEntry, metadata: { ...yieldEntry.metadata, roomAssignments: receipt.assignments, yieldSpeakEntryId: fence.speakEntryId } });
     io.insert(endEntry);
     const updated = db.prepare(`UPDATE invokes SET status = 'completed', ended_at = ?, talking_stone_passed_to = ?
       WHERE id = ? RETURNING *`).get(endEntry.createdAt, JSON.stringify(yieldEntry.yieldTargets), endEntry.invokeId) as InvokeRow;

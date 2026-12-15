@@ -166,7 +166,9 @@ export function mergeMessages(current: LocalMessage[], snapshot: LocalMessage[])
     if (local && isInFlight(local) && isInFlight(sm) && (local.events?.length ?? 0) > (sm.events?.length ?? 0)) {
       return { ...sm, events: local.events }
     }
-    return sm
+    // The server writes a reply edge once, atomically with this entry. A stale
+    // snapshot missing the field cannot undo the same entry’s realtime edge.
+    return !sm.replyOrigin && local?.replyOrigin ? { ...sm, replyOrigin: local.replyOrigin } : sm
   })
   /** 多重集匹配：快照中每有一条等价消息只抵消一条 tmp */
   const snapshotCounts = new Map<string, number>()

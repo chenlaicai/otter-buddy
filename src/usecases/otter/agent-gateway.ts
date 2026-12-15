@@ -1,3 +1,4 @@
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { OtterPromptConfig } from "@contract/api/otter";
 
 /** Agent 配置（create 时传入） */
@@ -22,6 +23,7 @@ export type AgentResetChannel = 'normal' | 'handoff';
 export interface SteerSessionOptions {
   /** Only trusted user Steer may end an executing wait, and only in the originating conversation. */
   wakeWaitInConversationId?: string;
+  replyInput?: ReplyInput;
 }
 
 /** Agent 生命周期网关接口（由 frameworks/agent/ 实现） */

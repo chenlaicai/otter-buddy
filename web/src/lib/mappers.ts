@@ -1,3 +1,4 @@
+import type { ReplyOriginDTO } from "@contract/api/entry"
 import type { OtterDTO, ConversationDTO, ConversationListItemDTO, MessageDTO, OtterSessionDTO, LinkedResourceDTO, ParticipantDTO, EntryDTO, FoldedStepDTO } from '@contract/api'
 
 /** 前端本地 Otter 类型（UI 渲染用） */
@@ -86,6 +87,7 @@ export interface LocalAttachment {
 
 /** 前端本地 Message 类型 */
 export interface LocalMessage {
+  replyOrigin?: ReplyOriginDTO
   id: string
   st: 'user' | 'otter' | 'system'
   si: string
@@ -290,6 +292,7 @@ export function mapEntryDTO(dto: EntryDTO): LocalMessage {
     ctxMax: dto.contextTokensMax ?? undefined,
     src: (dto.source ?? undefined) as 'web' | 'feishu' | undefined,
     entryType: dto.entryType,
+    ...(dto.replyOrigin && { replyOrigin: dto.replyOrigin }),
     invokeId: dto.invokeId ?? undefined,
     // 发送者出生色透出（repo join otters 投影；大獭/未回填 null）。
     scolor: dto.senderColor ?? null,

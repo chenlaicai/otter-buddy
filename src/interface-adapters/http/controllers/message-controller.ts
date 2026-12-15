@@ -1,3 +1,4 @@
+import type { Identity } from "../identity-middleware";
 import type { Context } from "hono";
 import type { QueryMessage } from "@usecases/conversation/query-message";
 import type { ManageReadState } from "@usecases/conversation/manage-read-state";
@@ -224,6 +225,7 @@ export class MessageController {
         conversationId,
         senderId: body.senderId,
         body: body.body,
+        authoredByUserId: readWebAuthor(c, source),
         source,
         talkingStonePassedTo: body.talkingStonePassedTo ?? [],
         ...(body.mode && { injectionMode: body.mode }),
@@ -445,4 +447,8 @@ export class MessageController {
     }
   }
 
+}
+
+function readWebAuthor(c: Context, source: string): string | undefined {
+  return source === "web" ? (c.get("identity" as never) as Identity | undefined)?.userId : undefined;
 }

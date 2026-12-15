@@ -1,3 +1,4 @@
+import type { ReplyOriginDTO } from "@contract/api/entry"
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { PanelLeft, PanelRight } from 'lucide-react'
@@ -421,7 +422,8 @@ export default function ConversationPage() {
           /** delta B：无实际变化返回 prev 原引用——React bail out，免全列表重渲染 */
           const changed = result.length !== before.length
             || result.some((m, i) => m.id !== before[i]?.id || m.status !== before[i]?.status
-              || m.content !== before[i]?.content || m.events !== before[i]?.events)
+              || m.content !== before[i]?.content || m.events !== before[i]?.events
+              || m.replyOrigin?.entryId !== before[i]?.replyOrigin?.entryId || m.replyOrigin?.kind !== before[i]?.replyOrigin?.kind)
           if (!changed) return prev
           return { ...prev, [convId]: result }
         })
@@ -597,7 +599,7 @@ export default function ConversationPage() {
          *  气泡不存在则插入 completed 完整气泡（无占位、无 streaming 中间态），存在则填 body 收敛终态。
          * 契约收口：sequenceNum/createdAt 必接（后端已贯通）——seq 是
          *  已读游标与排序数据源，缺席即红点僵死。 */
-        const d = data as { entryId: string; invokeId?: string; otterId?: string; body?: string; otterName?: string; createdAt?: string; sequenceNum?: number; otterType?: string; otterColor?: string | null }
+        const d = data as { replyOrigin?: ReplyOriginDTO; entryId: string; invokeId?: string; otterId?: string; body?: string; otterName?: string; createdAt?: string; sequenceNum?: number; otterType?: string; otterColor?: string | null }
         if (!d.body) return
         const body = d.body
         let added = false
@@ -609,11 +611,11 @@ export default function ConversationPage() {
               // 事件携带出生色（占位/渲染双用）
               scolor: d.otterColor ?? null,
               content: body, status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
-              invokeId: d.invokeId,
+              invokeId: d.invokeId, ...(d.replyOrigin && { replyOrigin: d.replyOrigin }),
             }
             return insertBySeq(list, msg)
           }
-          return list.map(m => m.id === d.entryId ? { ...m, content: d.body ?? m.content, status: 'completed' as const, sn: m.sn || d.otterName || '' } : m)
+          return list.map(m => m.id === d.entryId ? { ...m, content: d.body ?? m.content, status: 'completed' as const, sn: m.sn || d.otterName || '', ...(d.replyOrigin && { replyOrigin: d.replyOrigin }) } : m)
         })
         if (d.otterId) {
           upsertOtterIfAbsent(d.otterId, d.otterName, activeId, { type: d.otterType, color: d.otterColor })
@@ -1050,7 +1052,7 @@ export default function ConversationPage() {
         'entry.speak': (data) => {
           /** 同常驻通道：entry.speak 自包含（entry.start 已退役）——不存在则插入 completed 完整气泡。
            * 契约收口：sequenceNum/createdAt 必接 */
-          const d = data as { entryId: string; invokeId?: string; otterId?: string; body?: string; otterName?: string; createdAt?: string; sequenceNum?: number; otterType?: string; otterColor?: string | null }
+          const d = data as { replyOrigin?: ReplyOriginDTO; entryId: string; invokeId?: string; otterId?: string; body?: string; otterName?: string; createdAt?: string; sequenceNum?: number; otterType?: string; otterColor?: string | null }
           if (!d.body) return
           const body = d.body
           batchUpdateMessages(activeId!, (list) => {
@@ -1059,11 +1061,11 @@ export default function ConversationPage() {
                 id: d.entryId, st: 'otter', si: d.otterId || '', sn: d.otterName,
                 scolor: d.otterColor ?? null,
                 content: body, status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
-                invokeId: d.invokeId,
+                invokeId: d.invokeId, ...(d.replyOrigin && { replyOrigin: d.replyOrigin }),
               }
               return insertBySeq(list, msg)
             }
-            return list.map(m => m.id === d.entryId ? { ...m, content: d.body ?? m.content, status: 'completed' as const, sn: m.sn || d.otterName || '' } : m)
+            return list.map(m => m.id === d.entryId ? { ...m, content: d.body ?? m.content, status: 'completed' as const, sn: m.sn || d.otterName || '', ...(d.replyOrigin && { replyOrigin: d.replyOrigin }) } : m)
           })
           if (d.otterId && activeId) {
             upsertOtterIfAbsent(d.otterId, d.otterName, activeId, { type: d.otterType, color: d.otterColor })
@@ -1337,7 +1339,7 @@ export default function ConversationPage() {
         'entry.speak': (data) => {
           /** 同常驻通道：entry.speak 自包含（entry.start 已退役）——不存在则插入 completed 完整气泡。
            * 契约收口：sequenceNum/createdAt 必接 */
-          const d = data as { entryId: string; invokeId?: string; otterId?: string; body?: string; otterName?: string; createdAt?: string; sequenceNum?: number; otterType?: string; otterColor?: string | null }
+          const d = data as { replyOrigin?: ReplyOriginDTO; entryId: string; invokeId?: string; otterId?: string; body?: string; otterName?: string; createdAt?: string; sequenceNum?: number; otterType?: string; otterColor?: string | null }
           if (!d.body) return
           const body = d.body
           batchUpdateMessages(activeId, (list) => {
@@ -1346,11 +1348,11 @@ export default function ConversationPage() {
                 id: d.entryId, st: 'otter', si: d.otterId || '', sn: d.otterName,
                 scolor: d.otterColor ?? null,
                 content: body, status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
-                invokeId: d.invokeId,
+                invokeId: d.invokeId, ...(d.replyOrigin && { replyOrigin: d.replyOrigin }),
               }
               return insertBySeq(list, msg)
             }
-            return list.map(m => m.id === d.entryId ? { ...m, content: d.body ?? m.content, status: 'completed' as const, sn: m.sn || d.otterName || '' } : m)
+            return list.map(m => m.id === d.entryId ? { ...m, content: d.body ?? m.content, status: 'completed' as const, sn: m.sn || d.otterName || '', ...(d.replyOrigin && { replyOrigin: d.replyOrigin }) } : m)
           })
         },
         // 收尾：entry.complete 事件已退役（后端无发射点；speak 气泡终态由 invoke.end 收敛）

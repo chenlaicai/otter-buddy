@@ -69,6 +69,8 @@ export interface EntryRepository {
   updateEntryInvokeId(entryId: string, invokeId: string): Promise<void>;
 
   // Entry 查询
+  getReplyReaderPage?(conversationId: string, filter: { owner: string } | { target: string }, cursor: number | undefined, limit: number): Promise<Entry[]>;
+  getReplyReaderTargets?(conversationId: string, ids: string[]): Promise<Entry[]>;
   getEntryById(id: string): Promise<Entry | null>;
   /** 仅在指定对话内解析前缀；歧义时不返回任何条目。 */
   getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null>;
