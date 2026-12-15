@@ -39,6 +39,7 @@ it("commits the room assignment before exposing yield and replays only the lost 
     await expect(f.send.createYieldEntry(input)).rejects.toThrow("lost receipt");
     expect(f.db.prepare("SELECT 1 FROM entries WHERE entry_type = 'yield'").get()).toBeUndefined();
     const projected = await f.send.createYieldEntry(input);
+    expect(projected).toMatchObject({ roomHandover: true, invoke: { status: "completed" }, invokeEndEntry: { entryType: "invoke_end" } });
     expect(projected.yieldEntry.metadata?.roomAssignments).toEqual(receipt!.assignments);
     expect((await f.send.createYieldEntry(input)).yieldEntry.id).toBe(projected.yieldEntry.id);
     expect(calls).toBe(3);
@@ -75,7 +76,9 @@ it("keeps user-only room yields on the ordinary terminal path and rejects stale 
     await expect(f.send.createYieldEntry({ conversationId: "room", invokeId: "invoke", otterId: "source", speakEntryId: first.entry.id, yieldTargets: ["target"] }))
       .rejects.toThrow("本轮不能派工");
     expect(accept).not.toHaveBeenCalled();
-    await f.send.createYieldEntry({ conversationId: "room", invokeId: "invoke", otterId: "source", speakEntryId: second.entry.id, yieldTargets: ["user"] });
+    const result = await f.send.createYieldEntry({ conversationId: "room", invokeId: "invoke", otterId: "source", speakEntryId: second.entry.id, yieldTargets: ["user"] });
+    expect(result).toMatchObject({ roomHandover: true, invokeEndEntry: { entryType: "invoke_end" } });
+    expect(f.db.prepare("SELECT id FROM entries WHERE entry_type = 'invoke_end'").all()).toEqual([{ id: result.invokeEndEntry!.id }]);
     expect(accept).not.toHaveBeenCalled();
     expect(f.db.prepare("SELECT status FROM invokes WHERE id = 'invoke'").get()).toEqual({ status: "completed" });
   } finally { f.db.close(); }

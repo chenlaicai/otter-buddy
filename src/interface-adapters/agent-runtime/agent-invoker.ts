@@ -836,11 +836,12 @@ export class AgentInvoker implements AgentTurnPort {
   /** 彻底切换：系统消息唯一落点 = entries（system entry），messages 停写 */
   /** invoke 持久化回调集（createTurnCallbacks 拆分）：直透 send-entry 用例层 */
   private makeInvokePersistenceCallbacks(): Pick<TurnCallbacks,
-    'getInvokeById' | 'updateInvokeStatus'
+    'getInvokeById' | 'updateInvokeStatus' | 'completeYieldedInvoke'
     | 'updateInvokeTokenUsage' | 'updateInvokeModel' | 'createInvokeEndEntry'
   > {
     const sendEntry = this.sendEntry!;
     return {
+      completeYieldedInvoke: (input, name) => sendEntry.completeYieldedInvoke(input, name),
       getInvokeById: async (invokeId: string) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
         if (!invoke) return null;

@@ -2,7 +2,7 @@
  * AgentTurnOrchestrator - 发言轮编排（usecase 层）
  *
  * 彻底切换：turn 生命周期从 messages 行剥离到 invokes 行。
- * - invoke 是行动主体：TurnInput.invokeId 必填；成功检测 = invoke.status 离开 running（yield 工具置 completed）
+ * - invoke 是行动主体：TurnInput.invokeId 必填；普通回合在自然退出时凭已提交的 yield 落成功终态
  * - 状态机操作对象：updateInvokeStatus / createInvokeEndEntry（无 message 态回调）
  * - SSE 只发 entry / invoke 事件（message 类事件已退役）
  * - 重试不再建新 message：同 invoke 内重试（retryMsg 进 userMessageContent）
@@ -110,24 +110,25 @@ export class AgentTurnOrchestrator {
       if (result.tokenUsageDelta === undefined) tokenUsageComplete = false;
       tokenUsageDelta = addTokenUsage(tokenUsageDelta, result.tokenUsageDelta);
       cumulativeToolCallCount += toolCallCount;
-      // invoke 成功检测——yield 工具置 invoke completed（离开 running 即成功）。
-      // 带错尝试不得抢成功：续轮复用同一 invoke 时，首轮 yield 已置 completed，
-      // 本轮报错须走 classifyExit 终态化，不能被旧终态吞掉。
-      const completedResult = err ? undefined : await this.tryCompleteInvoke(
-        currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
-      );
-      if (completedResult) return completedResult;
-
       // Classify exit reason
       const userAbortedSet = new Set<string>();
       if (driver.isUserAborted(currentInput.invokeId)) {
         userAbortedSet.add(currentInput.invokeId);
       }
-      const reason = classifyExit(
+      let reason = classifyExit(
         { messageId: currentInput.invokeId, result, err, toolCallCount },
         userAbortedSet,
         (id) => driver.getInternalAbortReason(id) ?? undefined,
       );
+
+      // 先排除异常、守卫中断和委托排队；只有自然停手才查交棒，不能让先前的路由吞掉错误。
+      if (reason.kind === 'no_yield') {
+        const completedResult = await this.tryCompleteInvoke(
+          currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
+        );
+        if (completedResult) return completedResult;
+        if (driver.isUserAborted(currentInput.invokeId)) reason = { kind: 'user_abort', toolCallCount };
+      }
 
       // user_abort 且 err 通道无底层错误时，查 retry 观测窗——429 backoff 期间
       // abort 的 errorMessage 被 SDK retry 层抹掉，但 auto_retry_start 事件留有原文。
@@ -188,17 +189,7 @@ export class AgentTurnOrchestrator {
     }
   }
 
-  /**
-   * invoke 成功检测（取代 tryCompleteSpeaking 的 messages speaking 判据）。
-   *
-   * 判据：本 run 至少一次 yield——yield 提交即持久化 invoke.status=completed
-   *（invoke 每 run 新建、起始 running，completed ⟺ 本 run 已交棒）。
-   * yield 去终结化后回合由模型停手收尾：末次交棒后的尾随发言不再要求
-   * 再补交棒（旧 hasUnterminatedSpeak 判据会把正确收尾误判成 no_yield 重试）；
-   * 整 run 零 yield 才落 no_yield 提醒/重试。
-   * user abort 时不抢先完成（让 abort 路径收尾）。
-   */
-   
+  /** 末次交棒后的尾随发言无需再交棒。已完成的房间移交不重复写终态。 */
   private async tryCompleteInvoke(
     input: TurnInput,
     result: InvokeResultShape,
@@ -207,8 +198,20 @@ export class AgentTurnOrchestrator {
     tokenUsageDelta: TurnResult["tokenUsageDelta"],
   ): Promise<TurnResult | undefined> {
     const invoke = await ctx.callbacks.getInvokeById(input.invokeId);
-    if (invoke?.status !== "completed") return undefined;
+    if (!invoke || !["running", "completed"].includes(invoke.status)) return undefined;
+    const otter = await ctx.callbacks.getOtterById(input.otterId).catch(() => null);
     if (driver.isUserAborted(input.invokeId)) return undefined;
+    let end;
+    if (invoke.status === "running") {
+      try {
+        end = await ctx.callbacks.completeYieldedInvoke(input, otter?.name ?? input.otterId);
+        if (!end) return undefined;
+      } catch (error) {
+        // 写入失败不等于没交棒。不能因此重跑模型、重派工作或发布假终态。
+        this.warnTerminalWrite(input.invokeId, error);
+        return { invokeId: input.invokeId, duration: Date.now() - ctx.startTime, tokenUsageDelta, tokenUsageComplete: ctx.tokenUsageComplete };
+      }
+    }
 
     try {
       // token usage 落 invoke 行（整 turn 聚合，预算/账本唯一口径）：多 attempt
@@ -228,36 +231,28 @@ export class AgentTurnOrchestrator {
         manualRetry: input.manualRetry,
         startTime: ctx.attemptStartTime,
       }, ctx.callbacks);
-
-      const duration = Date.now() - ctx.startTime;
-      this.logger.info('Agent invocation completed', {
-        otterId: input.otterId,
-        conversationId: input.conversationId,
-        invokeId: input.invokeId,
-        duration,
-        tokenUsage: result.tokenUsage,
-        status: 'success',
-      });
-
-      // 终结工具先发送带条目 ID 的事件；此处仍发统计终态与 turn.complete。
-      // completed 路径补 otter 身份（前端气泡终态收敛时 upsert 占位用）
-      {
-        const otter = await ctx.callbacks.getOtterById(input.otterId);
-        ctx.callbacks.emitInvokeEnd(input.invokeId, "completed", duration, { toolCallCount: ctx.toolCallCount, tokenUsage: result.tokenUsage, otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null });
-      }
-
-      this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
-
-      return {
-        invokeId: input.invokeId,
-        duration,
-        tokenUsage: result.tokenUsage,
-        tokenUsageDelta,
-        tokenUsageComplete: ctx.tokenUsageComplete,
-      };
-    } catch {
-      return undefined;
+    } catch (error) {
+      this.logger.warn('Invoke completed but telemetry failed', { invokeId: input.invokeId, error: String(error) });
     }
+    const duration = Date.now() - ctx.startTime;
+    this.logger.info('Agent invocation completed', { otterId: input.otterId, conversationId: input.conversationId,
+      invokeId: input.invokeId, duration, tokenUsage: result.tokenUsage, status: 'success' });
+    try {
+      ctx.callbacks.emitInvokeEnd(input.invokeId, "completed", duration, this.successStats(ctx.toolCallCount, result.tokenUsage, otter, end));
+    } catch { /* 已提交成功，展示异常不能触发 no_yield 重试。 */ }
+    this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
+    return { invokeId: input.invokeId, duration, tokenUsage: result.tokenUsage, tokenUsageDelta, tokenUsageComplete: ctx.tokenUsageComplete };
+  }
+
+  private successStats(
+    toolCallCount: number, tokenUsage: InvokeResultShape["tokenUsage"],
+    otter: Awaited<ReturnType<TurnCallbacks["getOtterById"]>>,
+    end: Awaited<ReturnType<TurnCallbacks["completeYieldedInvoke"]>> | undefined,
+  ) {
+    return {
+      toolCallCount, tokenUsage, otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null,
+      ...(end && { invokeEndEntryId: end.id, endBody: end.body ?? '' }),
+    };
   }
 
   private async persistCompletedTurnTokenUsage(

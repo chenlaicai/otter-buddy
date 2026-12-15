@@ -746,7 +746,7 @@ export default function ConversationPage() {
           m.invokeId === d.invokeId && isInFlight(m)
             ? { ...m, status: d.status === 'completed' ? 'completed' as const : d.status === 'aborted' ? 'aborted' as const : 'failed' as const, content: m.content || (d.status === 'completed' ? '' : d.status === 'aborted' ? '[中断]' : '[未完成]') }
             : m))
-        /** test17：带真实条目 ID 的 invoke_end（有收件人的 yield 仍由
+        /** test17：带真实条目 ID 的 invoke_end（房间移交仍由
          *  entry.yield 顺带插入）。endBody = invoke_end entry 真实 body（如「[搭档中断]…」），
          *  实时渲染与历史渲染同源同文案 */
         if (d.invokeEndEntryId) {
@@ -770,7 +770,7 @@ export default function ConversationPage() {
             content: '', ts: nowTs(), dur: null,
             entryType: 'yield', invokeId: d.invokeId, yieldTargets: targets,
           })
-          /** yield 与 invoke_end 同批原子创建——entry.yield 顺带 invokeEndEntryId，
+          /** 仅房间移交同批创建 yield 与 invoke_end，顺带 invokeEndEntryId，
            *  此处同插「休息」居中条目（实时可见，刷新后由 entries 历史接口接管真实 body）。 */
           if (d.invokeEndEntryId) {
             next = insertCenteredByTs(next, {
