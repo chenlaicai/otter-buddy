@@ -669,3 +669,35 @@ describe("条件等待的截止回执", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+
+describe("gh pr checks 普通表格的描述与长输出", () => {
+  const ghUntil = { seconds: 25, machine: MACHINE, until: "gh pr checks 1604" };
+
+  it.each([1, 0])("检查描述含 TAB 时，exit %i 仍一次返回未通过及链接", async (exitCode) => {
+    const stdout = "external-check\tfail\t0\thttps://example.invalid/job\tBuild\tfailed\n" + "check\tpass\t1m\thttps://example.invalid/job/2\n";
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, exitCode, stdout));
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(25_000);
+    const text = (await resultPromise).content[0].text;
+    expect(text).toContain("until 条件未通过（第 1 次探测");
+    expect(text).toContain(exitCode === 1 ? "确认 CI 失败" : "可能取消");
+    expect(text).toContain("external-check\tfail\t0\thttps://example.invalid/job");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("合法长 CI 表格仍就绪，成功回执恰为前 2048 字符", async () => {
+    const stdout = Array.from({ length: 70 }, (_, i) => `Build shard ${i}\tpass\t1s\thttps://example.invalid/job/${i}\n`).join("")
+      + "Docs build\tskipping\t0\t\n";
+    expect(stdout.length).toBeGreaterThan(2048);
+    probe.mockImplementation(async (_action, _machine, opts) => {
+      opts.onOutput?.(stdout.slice(0, 701), { stream: "stdout" });
+      opts.onOutput?.(stdout.slice(701, 2048), { stream: "stdout" });
+      return completeProbe(opts, 0, stdout.slice(2048));
+    });
+    const result = await findWait().execute("t1", ghUntil);
+    const text = result.content[0].text;
+    const prefix = "until 条件通过（第 1 次探测，已等待 0 秒）。\n苏醒检查（gh）输出：";
+    expect(text).toContain(prefix);
+    expect(text.slice(text.indexOf(prefix) + prefix.length)).toBe(stdout.slice(0, 2048));
+  });
+});

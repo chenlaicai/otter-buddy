@@ -27,7 +27,7 @@ capability_test: "n/a: 修复由确定性的回执分类测试验证；工具适
 
 - `exit 0` 有可信 `fail/cancel` 立即报未通过，回显相关检查和值得追查的链接，不猜测这次是失败还是取消。只有至少一项 `pass` 且其余均为 `pass/skipping` 才报就绪；全跳过、空、未知、矛盾、格式不符或已知缺失的输出立即报未确认。
 - `exit 1` 仍需可信业务表格与空 stderr 才确认 CI 失败；网络、GraphQL、无检查等继续在原预算内重试。`exit 8` 即使同时见取消仍按待定重试；没有执行回执仍停止，不盲目重试。
-- 用收到的原表格分类，保留第二 TAB 列、行结束与空可选尾列；人类摘要仍限 2048 字符，失败时优先回显相关行，而非表格开头。已有输出省略计数意味着不完整；本调用不设置 `window`，SDK `spill` 另存副本且不裁剪回调数据，本调用也没设置 `spill`。不启用这两条路径，不改变协议或每流 1 MiB 上限。
+- 用收到的原表格分类，保留第二 TAB 列、行结束与空可选尾列；链接之后的描述是可选文本，[上游非 TTY 输出不转义描述中的 TAB](https://github.com/cli/go-gh/blob/v2.13.0/pkg/tableprinter/table.go#L244-L254)，不能把多出的 TAB 当成新状态列；人类摘要仍限 2048 字符，失败时优先回显相关行，而非表格开头。已有输出省略计数意味着不完整；本调用不设置 `window`，SDK `spill` 另存副本且不裁剪回调数据，本调用也没设置 `spill`。不启用这两条路径，不改变协议或每流 1 MiB 上限。
 - 兼容代价：非普通非 TTY 格式、结构异常与全跳过宁可未确认，不能当绿灯。只消费接收端已有的省略提示，不能证明没有发生未标注的整行丢失，或某个 GitHub 必需检查根本未注册。
 
 ## 验收与回滚
@@ -35,7 +35,7 @@ capability_test: "n/a: 修复由确定性的回执分类测试验证；工具适
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | 四个 pass 与一个 guard-macos fail、退出 0 | `npx vitest run tests/interface-adapters/agent-runtime/tools/wait-tool.test.ts -t '四个 pass'` | 基线红于 `not.toContain("until 条件通过")`；修复后同断言绿，原 argv 单次探测，回执未通过且有检查名/链接 |
-| 正常、异常与边界 | `npx vitest run tests/interface-adapters/agent-runtime/tools/wait-tool.test.ts` | CRLF 与空尾列可读；未知、全跳、已知截断不报绿；超过 2 KiB 的失败行仍回显；明确失败、待定、非 CI、超时和无回执各保留原对照 |
+| 正常、异常与边界 | `npx vitest run tests/interface-adapters/agent-runtime/tools/wait-tool.test.ts` | CRLF 与空尾列可读；未知、全跳、已知截断不报绿；超过 2 KiB 的失败行仍回显；合法长 CI 表仍就绪且成功正文仅回显前 2048 字符；描述含 TAB 时一次返回明确失败或可能取消；明确失败、待定、非 CI、超时和无回执各保留原对照 |
 | 普通命令实际流式输出 | `npx vitest run tests/interface-adapters/agent-runtime/tools/wait-tool-real-probe.test.ts` | 普通命令仍按 exit 0 就绪，使用真实连接端执行测试探针，回显保持 2048 字符 |
 
 已过最简检查：复用现有的探针回执、原 argv 和省略计数，标准库字符串解析，不新增依赖或执行路径。仓库关闭模型 Golden Gate；未执行模型 gate 或锚点重放，并非通过。若需回滚，revert 对应修复提交即可，无配置或数据需迁回；回滚会恢复取消项可能误报就绪的行为，改以实际检查状态核对。

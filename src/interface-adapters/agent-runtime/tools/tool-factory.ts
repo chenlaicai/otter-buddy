@@ -981,9 +981,9 @@ type UntilProbe = Awaited<ReturnType<typeof probeUntil>>;
 function parseGhPrCheckRow(line: string) {
   const columns = line.replace(/\r$/, "").split("\t");
   const [name = "", bucket = "", elapsed = "", link = ""] = columns;
-  // Name can contain spaces; URL and description can be empty. Require the
-  // elapsed field to distinguish a check row from arbitrary tabbed text.
-  if (columns.length < 3 || columns.length > 5 || !name.trim() ||
+  // Everything after the URL is a single opaque description: non-TTY gh
+  // writes its embedded tabs verbatim. Validate the fixed prefix for status.
+  if (columns.length < 3 || !name.trim() ||
       !/^(?:0|(?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+)$/.test(elapsed) ||
       !/^(?:pass|pending|skipping|fail|cancel)$/.test(bucket) ||
       columns.some(column => /\p{Cc}/u.test(column))) return undefined;
