@@ -743,7 +743,7 @@ async function verifyActualSteerEntryPoints(factory: PiSessionFactory, input: Pa
     expect(steer).toHaveBeenNthCalledWith(1, "探测外会话权限", expect.anything(), { wakeWait: false });
     expect(steer).toHaveBeenNthCalledWith(2, "探测同会话权限", expect.anything(), { wakeWait: true });
     const result = await factory.admitCommittedYield(input);
-    expect(steer).toHaveBeenNthCalledWith(3, input.text, expect.anything());
+    expect(steer).toHaveBeenNthCalledWith(3, input.text, expect.anything(), { replyInput: input.replyInput });
     return result;
   } finally {
     steer.mockRestore();
@@ -752,6 +752,17 @@ async function verifyActualSteerEntryPoints(factory: PiSessionFactory, input: Pa
 
 function recordOwnerAttribution(targetId: string, yieldEntryId: string | undefined, attributions: Array<string | undefined>) {
   if (targetId === "a") attributions.push(yieldEntryId);
+}
+
+async function checkQueueReplyOrigins(scenario: typeof liveYieldScenarios[number], repo: ReturnType<typeof initRepositories>["entry"], reports: string[], speaks: Awaited<ReturnType<typeof repo.getEntries>>) {
+    if (scenario === "queue") {
+      const source = await repo.getEntries("conv", { entryType: "speak" });
+      for (const report of reports) {
+        const original = source.find(row => row.body === report);
+        const answer = speaks.find(row => row.body === `已处理 ${report}`);
+        expect(answer?.replyOrigin).toEqual({ entryId: original?.id, kind: "handoff" });
+      }
+    }
 }
 
 it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)", async scenario => {
@@ -925,6 +936,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     expect(speaks.map(row => row.body)).toEqual(expect.arrayContaining(seenReports.map(report => `已处理 ${report}`)));
     expect(ownerYields.map(row => row.yieldTargets)).toEqual(expect.arrayContaining(seenReports.map(report => [report === reports[0] ? "c" : "p4"])));
     expect(ownerYields).toHaveLength(seenReports.length);
+    await checkQueueReplyOrigins(scenario, repos.entry, reports, speaks);
     if (scenario.startsWith("throw-")) {
       const sender = db.prepare("SELECT id FROM invokes WHERE otter_id='c' ORDER BY rowid").get() as { id: string };
       const sourceYield = yields.find(row => row.invokeId === sender.id && row.yieldTargets?.includes("a"));

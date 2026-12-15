@@ -1,3 +1,5 @@
+import { DurableReplyEvidence, appendReplyCandidates } from "./durable-reply-evidence";
+import { chooseReplyOrigin, SPEAK_REPLY_ORIGIN, type ReplyInput } from "@usecases/ports/reply-origin";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { WatchHandle } from "@earendil-works/chord/watch";
@@ -29,7 +31,7 @@ import type { RoomSessionAttachment } from "./room-runtime";
 import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 
-export interface DurablePromptOptions { images?: Array<{ type: "image"; data: string; mimeType: string }> }
+export interface DurablePromptOptions { replyInput?: ReplyInput; suppressReplyEvidence?: boolean; images?: Array<{ type: "image"; data: string; mimeType: string }> }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
 
 export interface DurableToolBundle {
@@ -104,6 +106,7 @@ export class DurableSession {
   private readonly otterExtension: ReturnType<typeof defineExtension>;
   private toolSearchExtension?: ReturnType<typeof defineExtension>;
   private currentInvokeId?: string;
+  private readonly replyEvidence = new DurableReplyEvidence();
   private hasBoundInvoke = false;
   private renderedPrompt = "";
   private extraTools: ToolRegistration[] = [];
@@ -147,6 +150,8 @@ export class DurableSession {
               projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[], isHist), isHist);
             }
           }
+          const proof = await this.replyEvidence.capture(this.harness, this.conversation, api, context);
+          if (proof) projected = appendReplyCandidates(projected as typeof messages, proof);
           return projected === messages ? undefined : { messages: projected as typeof messages };
         },
       })],
@@ -271,7 +276,12 @@ export class DurableSession {
         const scope = this.waitSteer;
         return scope ? scope.run(waitSignal => tool.execute(id, args, waitSignal), signal, args.until) : tool.execute(id, args, signal);
       },
-    }));
+    }, tool.name === "speak" ? async (args, api, context) => {
+      const proof = await this.replyEvidence.lookup(this.harness, this.conversation, api, context);
+      const selection = args.replyToEntryId;
+      const origin = chooseReplyOrigin(proof?.inputs ?? [], proof?.allKnown ?? false, selection);
+      return { ...args, [SPEAK_REPLY_ORIGIN]: { origin, unsupportedSelection: selection != null && !origin } };
+    } : undefined));
   }
 
   /** tool_search 检索候选：deferred customTools + deferred MCP extraTools（与 SDK candidates=agent.deferred 对齐）。 */
@@ -388,9 +398,11 @@ export class DurableSession {
     // 异常生命周期（同一边界）：submit/wait/waitForIdle/usage 任一阶段抛错，
     // running 状态与当前工具调用 id 都必须在 finally 清回——残留的 running
     // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
+    this.beginReplyCapture(invokeId, options);
     try {
     const input = this.promptInput(text, options);
     const submission = await this.admitPrompt(input, context);
+    this.replyEvidence.bind(invokeId, submission, options?.replyInput);
     const settled = await submission.wait(context);
     // A final terminate boundary can place queued inputs and start a successor run.
     // Keep the current invoke/abort/tool ownership alive until durable has drained it .
@@ -404,12 +416,17 @@ export class DurableSession {
     this.invocationTokens = this.measureInvocationUsage(before, after);
     if (settled.status === "unanswered") throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
     } finally {
+      this.replyEvidence.end(invokeId);
       waitSteer.clear();
       if (this.waitSteer === waitSteer) this.waitSteer = undefined;
       // 幂等收口：正常路径已在上方清理，异常路径在此兑付；重复清理无副作用。
       this._state = "idle";
       if (scope) scope.currentToolCallId = undefined;
     }
+  }
+
+  private beginReplyCapture(invokeId: string, options?: DurablePromptOptions): void {
+    if (!options?.suppressReplyEvidence && !this.options.room && !this.options.tools.readOnly) this.replyEvidence.begin(invokeId);
   }
 
   private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context) {
@@ -458,14 +475,18 @@ export class DurableSession {
     return { content: [{ type: "text", text }, ...options.images] };
   }
 
-  async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean }): Promise<void> {
+  async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean; replyInput?: ReplyInput }): Promise<void> {
+    const owner = this.currentInvokeId;
     const scope = options?.wakeWait ? this.waitSteer : undefined;
     const admission = await this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context);
     if (scope && scope === this.waitSteer) scope.accepted(admission.id);
+    this.replyEvidence.bind(owner, admission, options?.replyInput);
   }
 
-  async followUp(text: string, context: Context): Promise<"queued"> {
-    await this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context);
+  async followUp(text: string, context: Context, replyInput?: ReplyInput): Promise<"queued"> {
+    const owner = this.currentInvokeId;
+    const admission = await this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context);
+    this.replyEvidence.bind(owner, admission, replyInput);
     return "queued";
   }
 

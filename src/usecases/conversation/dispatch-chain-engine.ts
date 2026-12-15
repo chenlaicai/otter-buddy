@@ -1,3 +1,4 @@
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield, type LiveYieldDisposition, type LiveYieldInput } from "@usecases/ports/yield-routing";
 import { stripHtmlCardsOnly } from "@entities/conversation/message-body-projection";
 import { projectAttachments } from "@entities/conversation/attachment-projection";
@@ -53,6 +54,8 @@ export interface InvokeFnParams {
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
   serialYield?: boolean;
+  replyInput?: ReplyInput;
+  suppressReplyEvidence?: boolean;
   yieldHolderExcluded?: boolean;
 }
 
@@ -112,6 +115,7 @@ interface ChainHop {
   yieldVerificationFailed?: boolean;
   returningFailure?: boolean;
   committedText?: string;
+  replyInput?: ReplyInput;
   serialYield?: boolean;
 }
 
@@ -370,7 +374,7 @@ export class DispatchChainEngine {
     const { otterId, yieldEntryId, yieldMode, committedText } = hop;
     let result: LiveYieldDisposition | undefined;
     try {
-      result = await this.deps.admitCommittedYield!({ conversationId, otterId, yieldEntryId: yieldEntryId!, mode: yieldMode ?? "queue", text: committedText! });
+      result = await this.deps.admitCommittedYield!({ conversationId, otterId, yieldEntryId: yieldEntryId!, mode: yieldMode ?? "queue", text: committedText!, replyInput: hop.replyInput });
     } catch (error) {
       // Port bugs also cannot establish non-admission.
       this.deps.logger.warn("Committed yield admission could not be verified", { conversationId, otterId, yieldEntryId, error: String(error) });
@@ -424,7 +428,7 @@ export class DispatchChainEngine {
     return targets.flatMap<ChainHop>(otterId => {
       if (otterId === hop.otterId) return self.aborted ? [] : [{ ...common, otterId, serialYield: protectedRoute, steerText: self.steerText }];
       if (liveRoute && !source) return [];
-      return [{ ...common, otterId, serialYield: protectedRoute || liveRoute, committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined }];
+      return [{ ...common, otterId, serialYield: protectedRoute || liveRoute, committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined, replyInput: source ? { entryId: source.id, type: "handoff", conversationId: input.conversationId, excerpt: source.body?.slice(0, 96) ?? "" } : undefined }];
     });
   }
 
@@ -552,7 +556,7 @@ export class DispatchChainEngine {
     if (hop.committedText) {
       return input.invokeFn({
         otterId, conversationId, senderId, userMessageContent: hop.committedText, externalProfile,
-        triggerMessageId, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
+        triggerMessageId, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds, serialYield: true, replyInput: hop.replyInput,
       });
     }
     const roster = await this.buildRoster(conversationId, senderId);
@@ -568,7 +572,7 @@ export class DispatchChainEngine {
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
-      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
+      batchMaxSeq: context.batchMaxSeq, suppressReplyEvidence: suppressChainReplyEvidence(input), replyInput: hop.depth === 1 && !externalProfile ? context.replyInput : undefined, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
     });
   }
 
@@ -954,7 +958,7 @@ export class DispatchChainEngine {
    * 消息首部分钟级新鲜时间。本段随 user message 持久化、位于历史末尾，不占缓存前缀。
    * 返回 batchMaxSeq（本批未读最大 seq），启动成功后推进游标。
    * @param excludeMessageIds 恢复侧 steer 去重：已消化的 msg id 从未读注入剔除 */
-  // eslint-disable-next-line max-params, complexity -- excludeMessageIds 参数 + batchMaxSeq 计算
+  // eslint-disable-next-line max-params, complexity, max-statements -- excludeMessageIds 参数 + batchMaxSeq 计算
   async buildMessageWithContext(
     conversationId: string,
     otterId: string,
@@ -963,7 +967,7 @@ export class DispatchChainEngine {
     roster: string,
     excludeMessageIds?: Set<string>,
     triggerMessageId?: string,
-  ): Promise<{ message: string; batchMaxSeq: number }> {
+  ): Promise<{ message: string; batchMaxSeq: number; replyInput?: ReplyInput }> {
     // 闲置小獭预警（增强功能，失败不影响主流程）
     // 必须在早返回路径之前计算，否则无未读消息时预警会被跳过
     const idleWarning = await this.buildIdleOttersWarning(conversationId, otterId).catch(() => null); /* 预警失败不影响主流程 */
@@ -1022,6 +1026,10 @@ export class DispatchChainEngine {
     // 三元式收窄（staticResolver 非 undefined ⟹ resolver 非空，回调内自动收窄）
     const staticResolver = resolver?.configured ? resolver : undefined;
     // 触发消息标签与历史渲染同款规则（resolveUserEntryLabel 不用 names，无需 resolveSenderNames）
+    const origin = unreadAll.find(entry => entry.id === triggerMessageId && entry.entryType === "user" && entry.senderType === "user" && entry.senderId === senderId);
+    const replyInput: ReplyInput | undefined = origin ? {
+      entryId: origin.id, type: "user", conversationId, excerpt: origin.body?.slice(0, 96) ?? "", mixed: filtered.length !== 0,
+    } : undefined;
     const triggerLabel = this.resolveUserEntryLabel(
       { senderName: triggerSenderName }, senderId, senderId, partnerLabel, staticResolver,
     );
@@ -1035,7 +1043,7 @@ export class DispatchChainEngine {
 
     if (filtered.length === 0) {
       const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
-      return { message: result, batchMaxSeq };
+      return { message: result, batchMaxSeq, replyInput };
     }
     const names = await this.resolveSenderNames(filtered);
     // user 消息优先用持久化快照名（飞书群聊多人识别）。
@@ -1053,7 +1061,7 @@ export class DispatchChainEngine {
     // 触发消息带发送者标签（triggerLabel 已在前置段计算）——
     // 原本读批剔除后裸文追加，一问一答流（窗口唯一消息即触发消息）称呼不进海獭视野
     const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n${formatted}\n\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
-    return { message: result, batchMaxSeq };
+    return { message: result, batchMaxSeq, replyInput };
   }
 
   /** 触发消息「新鲜 vs 重放」判定 + 真实 createdAt。
@@ -1136,4 +1144,8 @@ export class DispatchChainEngine {
   // markBatchRead 已删除——游标推进上移到启动成功回调（pi-session-factory）
   // 原方法职责：invoke 完成后推进 lastReadSeq + lastActiveTurnNumber
   // 新语义：prompt 启动成功即推进（推进到启动时读到的最新 seq），启动失败不推进
+}
+
+function suppressChainReplyEvidence(input: ChainInput): boolean {
+  return input.triggerSenderType === "system" || input.ledgerSource === "retry";
 }

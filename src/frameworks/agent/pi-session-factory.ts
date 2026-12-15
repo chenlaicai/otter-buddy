@@ -1,3 +1,5 @@
+import type { DurablePromptOptions } from "./durable-session";
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
 /**
  * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
@@ -285,6 +287,8 @@ export interface InvokeOptions {
   requiredExecutionMachineIds?: string[];
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  replyInput?: ReplyInput;
+  suppressReplyEvidence?: boolean;
   yieldHolderExcluded?: boolean;
   /** 外部 conversation/connector 已审公开配置；绝不回退普通 otter systemPrompt。 */
   externalTaskConfig?: ExternalTaskConfig;
@@ -301,8 +305,10 @@ export interface InvokeOptions {
 }
 
 /** 多模态：把 InvokeOptions 折叠成 SDK PromptOptions（images 缺省返回 undefined，保持纯文本路径行为等价） */
-function buildPromptOptions(options: InvokeOptions | undefined): { images?: Array<{ type: "image"; data: string; mimeType: string }> } | undefined {
-  if (options?.images && options.images.length > 0) return { images: options.images };
+function buildPromptOptions(options: InvokeOptions | undefined): DurablePromptOptions | undefined {
+  if (options?.externalProfile || options?.suppressReplyEvidence) return { images: options.images, suppressReplyEvidence: true };
+  const replyInput = getScopedReplyInput(options?.conversationId, options?.replyInput);
+  if (options?.images?.length || replyInput) return { images: options?.images, replyInput };
   return undefined;
 }
 
@@ -1701,6 +1707,7 @@ export class PiSessionFactory implements AgentGateway {
       abort: () => session.abort(),
       steer: (text, options) => session.steer(text, BACKGROUND_CONTEXT, {
         wakeWait: conversationId !== undefined && options?.wakeWaitInConversationId === conversationId,
+        ...(options?.replyInput ? { replyInput: getScopedReplyInput(conversationId, options.replyInput) } : {}),
       }),
       toolCallCount: 0,
       epoch,
@@ -1950,7 +1957,7 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
-  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text }: LiveYieldInput): Promise<LiveYieldDisposition> {
+  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, replyInput }: LiveYieldInput): Promise<LiveYieldDisposition> {
     const refused = { state: "not-accepted" } as const;
     const holder = this.findCommittedYieldHolder(otterId, conversationId);
     if (!holder) return refused;
@@ -1958,8 +1965,9 @@ export class PiSessionFactory implements AgentGateway {
 
     try {
       // Both SDK methods submit with whenIdle=reject. Unlike the human path, Steer does not wake wait.
-      if (mode === "interrupt") await session.steer(text, BACKGROUND_CONTEXT);
-      else await session.followUp(text, BACKGROUND_CONTEXT);
+      const source = getScopedReplyInput(conversationId, replyInput);
+      if (mode === "interrupt") await session.steer(text, BACKGROUND_CONTEXT, ...(source ? [{ replyInput: source }] as const : []));
+      else await session.followUp(text, BACKGROUND_CONTEXT, ...(source ? [source] as const : []));
     } catch (error) {
       if (error instanceof ConversationIdle) return refused;
       try { this.logger.warn("Committed yield admission unknown", { conversationId, otterId, yieldEntryId, holderInvokeId: invokeId, mode, error: String(error) }); }
@@ -1994,10 +2002,10 @@ export class PiSessionFactory implements AgentGateway {
    * 双路径设计（终审）：本方法从 poolMeta 取池级 session（idle 期队列追加，
    *  SDK 原生排队）；steerSession 走 activeSessions 前缀扫描（invoke 运行期实时
    *  打断）——两条注入路径的 session 取源不同是设计意图，非遗漏 */
-  followUp(otterId: string, text: string): Promise<boolean>;
+  followUp(otterId: string, text: string, options?: { replyInput?: ReplyInput }): Promise<boolean>;
   followUp(otterId: string, text: string, options: { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean>;
-  followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
-    if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text);
+  followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions; replyInput?: ReplyInput }): Promise<boolean> {
+    if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text, options?.replyInput);
     const conversationId = options.delegatedOptions?.conversationId;
     // A formal room assignment must claim its own durable slot; SDK followUp would bypass the ledger.
     if (this.roomRuntime.isRoom(conversationId)) return Promise.resolve(false);
@@ -2059,11 +2067,12 @@ export class PiSessionFactory implements AgentGateway {
       lockTimeout ? '等锁超时，消息已转交当前 session 的 followUp 队列。' : '链式派工已注入持有者队列；持有者异常早退时消息随 session 生命周期处理。');
   }
 
-  private async enqueueUserFollowUp(otterId: string, text: string): Promise<boolean> {
+  private async enqueueUserFollowUp(otterId: string, text: string, replyInput?: ReplyInput): Promise<boolean> {
     const pooled = this.poolMeta.get(otterId);
     if (!pooled || !pooled.session.isStreaming) return false;
     try {
-      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT);
+      const source = getScopedReplyInput(pooled.toolContext.conversationId, replyInput);
+      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, ...(source ? [source] as const : []));
       return disposition === "queued";
     } catch (err) {
       if (!(err instanceof ConversationIdle)) {
@@ -2156,4 +2165,8 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
     promptAssetRoot: config.promptAssetRoot,
     synthesisFallbackAlias: config.synthesisFallbackAlias,
   }, logger);
+}
+
+function getScopedReplyInput(conversationId: string | undefined, input: ReplyInput | undefined): ReplyInput | undefined {
+  return conversationId && input?.conversationId === conversationId ? input : undefined;
 }

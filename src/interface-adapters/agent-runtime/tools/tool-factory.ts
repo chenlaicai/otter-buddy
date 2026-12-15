@@ -1,3 +1,4 @@
+import { SPEAK_REPLY_ORIGIN, type SpeakReplyProof } from "@usecases/ports/reply-origin";
 /* eslint-disable max-lines -- 合并 main 分支 contentType + recruiting createdAfter 后行数增加 */
 import type { MemoryContentType } from "@entities/memory/memory-entry";
 import type { EdgeType } from "@entities/memory/memory-edge";
@@ -105,6 +106,7 @@ const RESTRICTED_YIELD_PARAMETERS = {
   required: ["to"],
 };
 
+// eslint-disable-next-line max-lines-per-function -- write path and tool response share the same completed entry
 function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话标记（invoke 级，来自 session 工厂） */
   const restricted = ctx.externalRestricted === true;
@@ -118,6 +120,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       type: "object",
       properties: {
         body: { type: "string", description: "发言内容（进展/结论，会即时呈现给搭档）" },
+        replyToEntryId: { description: "可选：只能选本次列出的可引用条目 ID；null 不挂引用。" },
         healing: SPEAK_HEALING_PARAM_SCHEMA,
         signal: SPEAK_SIGNAL_PARAM_SCHEMA,
       },
@@ -128,7 +131,6 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
     execute: async (_id: string, params: Record<string, unknown>) => {
       if (!ctx.currentInvokeId) return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法发言。");
 
-      const rawBody = params.body as string;
       // 受限外部会话的 speak 参数面收窄——healing/signal 是内部台账，
       // 落库后会在后续全权档轮次被当提醒回注（跳会话污染），外部档机械拒。
       if (restricted) {
@@ -142,7 +144,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       // 剥离 body 末尾混入的工具调用序列化泄漏（模型在
       // 「speak 后紧跟 yield」时把第二个调用写进本参数）。剥离而非拒绝——正文已完整，
       // 截断保留正文即可正常落账，避免模型重试死循环。
-      const { body: cleanBody, leaked } = stripToolCallSerializationLeak(rawBody);
+      const { body: cleanBody, leaked } = stripToolCallSerializationLeak(params.body as string);
       if (leaked) logger?.warn?.(`[speak] 工具调用序列化泄漏已剥离（invoke=${ctx.currentInvokeId}）`);
       // 受限外部会话禁活类卡——
       // ①它会被 autoRegisterPlayableCards 自动登记进全局产物库并写记忆索引（绕过 send-entry 的外部判断）；
@@ -158,11 +160,13 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       try {
         // 彻底切换：唯一路径——speak entry（entries 表，獭气泡唯一来源）。
         // 旧 speak message（messages 表）路径已删除。
+        const proof = !restricted && (params as { [SPEAK_REPLY_ORIGIN]?: SpeakReplyProof })[SPEAK_REPLY_ORIGIN] || undefined;
         const speakEntry = await ctx.client.conversation.entry.createSpeakEntry({
           conversationId: ctx.conversationId,
           invokeId: ctx.currentInvokeId,
           otterId: ctx.otterId,
           body: cleanBody,
+          ...(proof?.origin && { replyOrigin: proof.origin }),
           // 含 html-card 的条目写入 schemaVersion（保留字段）
           ...(hasCardFences(cleanBody) ? { metadata: { cardSchemaVersion: CARD_SCHEMA_VERSION } } : {}),
         });
@@ -192,12 +196,12 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
         }
 
         return {
-          ...textResponse("[系统控制信号] 已记录发言，继续工作。"),
+          ...textResponse(proof?.unsupportedSelection ? "[系统控制信号] 已记录发言；所选来源未验证，未挂引用。" : "[系统控制信号] 已记录发言，继续工作。"),
           terminate: false,
           /** agent-invoker 检测此标记并发射 entry.start/entry.speak SSE（真实 entryId）。
            * 契约收口：sequenceNum/createdAt 必带——已读游标与排序的数据源，
            *  禁发射点手拼缺失 */
-          details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt },
+          details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt, ...(speakEntry.replyOrigin && { replyOrigin: speakEntry.replyOrigin }) },
         };
       } catch (err) {
         return errorResponse(`[错误] 发言落库失败：${err instanceof Error ? err.message : String(err)}。请重试。`);

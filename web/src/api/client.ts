@@ -975,3 +975,7 @@ export function getActivityDispatch(params?: { conversationId?: string; status?:
 // ── Quota（三家控制台余量统一展示，纯展示不进观测） ──
 
 
+
+export function readReplies<T>(conversationId: string, query: Record<string, string>, signal: AbortSignal): Promise<T> {
+  return request(`/conversations/${encodeURIComponent(conversationId)}/reply-reader?${new URLSearchParams(query)}`, { signal })
+}

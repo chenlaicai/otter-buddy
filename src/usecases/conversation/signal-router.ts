@@ -1,3 +1,4 @@
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 /**
  * 信号路由器（事件驱动终态）。
  *
@@ -129,7 +130,7 @@ export interface SignalRouterSessionFactory {
   /** otter 是否在热池且正在运行 */
   isRunning(otterId: string): boolean;
   /** 向运行中的 session 队列追加 followUp 消息 */
-  followUp(otterId: string, text: string): Promise<boolean>;
+  followUp(otterId: string, text: string, options?: { replyInput?: ReplyInput }): Promise<boolean>;
   /** 向运行中的 session 队列追加 steer（急讯）消息。
    *  方法名 steerSession（对齐 pi-session-factory 实现——原名 steer 与实现不一致，
    *  test14 实测 factory.steer is not a function 崩进程） */
@@ -314,8 +315,9 @@ export class SignalRouter {
     /** （test13 拍板 + followUp 按钮）：默认 steer（插话即时生效，打断
      *  当前生成）；用户显式选 followUp（副按钮「排队」）时排队等当前轮说完再接。
      *  mode 来自 entry.metadata.injectionMode（sendMessage 请求体透传落库） */
+    const replyInput = resolveSignalReplyInput(signal, conversationId, externalLabel);
     if (signal.injectionMode === "followUp") {
-      const followed = await this.deps.factory.followUp(targetId, this.withDocumentBlock(await this.buildSignalText(signal, externalLabel), injection?.documentBlock));
+      const followed = await this.deps.factory.followUp(targetId, this.withDocumentBlock(await this.buildSignalText(signal, externalLabel), injection?.documentBlock), ...(replyInput ? [{ replyInput }] as const : []));
       if (followed) {
         this.deps.logger.info("[signal-router] followUp 注入成功（用户显式排队）", { conversationId, messageId: signal.id, targetId });
         return "followed_up";
@@ -323,7 +325,7 @@ export class SignalRouter {
       this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
       return null;
     }
-    const steered = await this.deps.factory.steerSession(targetId, this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock), steerOptions);
+    const steered = await this.deps.factory.steerSession(targetId, this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock), replyInput ? { ...steerOptions, replyInput } : steerOptions);
     if (steered) {
       this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
       return "steered";
@@ -545,5 +547,11 @@ export class SignalRouter {
     await this.deps.healingRepo.create(event).catch(err => {
       this.deps.logger.warn("SignalRouter healing 落账失败", { error: err instanceof Error ? err.message : String(err) });
     });
+  }
+}
+
+function resolveSignalReplyInput(signal: SignalView, conversationId: string, externalLabel: boolean): ReplyInput | undefined {
+  if (!externalLabel && signal.userConversationId === conversationId) {
+    return { entryId: signal.id, type: "user", conversationId, excerpt: signal.body.slice(0, 96) };
   }
 }

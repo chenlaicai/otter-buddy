@@ -136,6 +136,7 @@ function registerMsgRoutes(app: Hono, c: Controllers): void {
   app.post("/api/otters/:id/retry", (ctx) => c.invoke.retryByOtter(ctx));
   // 彻底切换：entries 时间线唯一渲染数据源（messages 只读端点退役）
   app.get("/api/conversations/:id/entries", (ctx) => c.entry.list(ctx));
+  app.get("/api/conversations/:id/reply-reader", (ctx) => c.entry.replyReader(ctx));
 }
 
 function registerOtterRoutes(app: Hono, c: Controllers): void {
