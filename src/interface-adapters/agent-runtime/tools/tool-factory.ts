@@ -44,6 +44,7 @@ import { stripHtmlCardFences } from "@entities/conversation/message-body-project
 import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
+import { confirmDispatchesClear } from "@usecases/conversation/dispatch-guard";
 import { parseGitHubPrUrl } from "@usecases/conversation/github-pr-identity";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
 import {
@@ -538,6 +539,11 @@ async function publishYieldPresentation(
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
   origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId: string; logger?: Logger },
 ): Promise<string> {
+  // 池命中新轮会复用同一张 Map，迟到回执不能动新轮的票；清票也不能等附属动作。
+  if (result.roomHandover === false && result.invoke.id === origin.invokeId
+    && ctx.currentInvokeId === origin.invokeId && ctx.conversationId === origin.conversationId) {
+    confirmDispatchesClear(ctx, result.yieldEntry.yieldTargets);
+  }
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
   if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
   try { origin.onYieldCommitted?.(result.yieldEntry.id, origin.speakEntryId); } catch (err) { report(err); }
