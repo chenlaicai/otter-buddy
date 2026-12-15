@@ -403,7 +403,7 @@ async function registerMatterOnTaggedYield(
 /** SSE entry.yield 发射（前端时间线 yield 条目依赖此事件；拆出控 createYieldTool 行数） */
 async function emitYieldEvent(
   ctx: ToolContext,
-  yieldResult: { yieldEntry: { id: string }; invokeEndEntry: { id: string } },
+  yieldResult: { yieldEntry: { id: string }; invokeEndEntry?: { id: string } },
   resolvedIds: string[],
 ): Promise<void> {
   const yieldOtter = await ctx.client.otter.getById(ctx.otterId).catch(() => null);
@@ -418,7 +418,7 @@ async function emitYieldEvent(
       otterType: yieldOtter?.type,
       otterColor: yieldOtter?.color ?? null,
       yieldTargets: resolvedIds,
-      invokeEndEntryId: yieldResult.invokeEndEntry.id,
+      ...(yieldResult.invokeEndEntry && { invokeEndEntryId: yieldResult.invokeEndEntry.id }),
     },
   });
 }

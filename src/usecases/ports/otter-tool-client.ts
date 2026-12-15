@@ -76,7 +76,7 @@ export interface OtterToolClient {
         body: string;
         metadata?: Record<string, unknown>;
       }): Promise<{ id: string; entryType: string; body: string; sequenceNum: number; createdAt: string }>;
-      /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录 */
+      /** 提交 yield 与目标；仅房间移交附带 invoke_end */
       createYieldEntry(params: {
         conversationId: string;
         invokeId: string;
@@ -90,7 +90,7 @@ export interface OtterToolClient {
         yieldReason?: string;
       }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<{
         yieldEntry: { id: string; entryType: string; yieldTargets: string[] };
-        invokeEndEntry: { id: string; entryType: string };
+        invokeEndEntry?: { id: string; entryType: string };
         invoke: { id: string; status: string; endedAt: string | null; toolCallCount: number; tokenUsageInput: number | null; tokenUsageOutput: number | null; tokenUsageCacheRead: number | null; tokenUsageCacheWrite: number | null; metadata: Record<string, unknown> | null };
         /** 房间执行权随本次交棒移交——工具层据此保持终结语义（让出发言权的獭不得继续生成） */
         roomHandover: boolean;

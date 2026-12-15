@@ -13,7 +13,8 @@ describe("turn accounting persist", () => {
     let attempts = 0;
     const writes: Array<{ input: number; output: number; cacheRead?: number; cacheWrite?: number }> = [];
     const cb = {
-      getInvokeById: async () => ({ status: attempts >= 2 ? "completed" : "running", toolCallCount: 0 }),
+      completeYieldedInvoke: async () => attempts >= 2 ? { id: "end-1", body: "done" } : null,
+      getInvokeById: async () => ({ status: "running", toolCallCount: 0 }),
       updateInvokeStatus: async () => undefined,
       createInvokeEndEntry: async () => ({ entryId: "end-1", body: "done" }),
       emitInvokeEnd: () => {},

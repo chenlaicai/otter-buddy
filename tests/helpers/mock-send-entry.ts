@@ -109,15 +109,21 @@ export function mockSendEntry(options?: {
       const invoke = store.invokes.get(input.invokeId);
       if (invoke) {
         invoke.talkingStonePassedTo = input.yieldTargets;
-        invoke.status = "completed";
-        invoke.endedAt = now();
         store.tspUpdates.push({ invokeId: input.invokeId, targets: input.yieldTargets });
-        store.statusUpdates.push({ invokeId: input.invokeId, status: "completed" });
       }
       const yieldEntry = makeEntry(input.conversationId, { entryType: "yield", invokeId: input.invokeId, yieldTargets: input.yieldTargets, body: "yield" });
-      const invokeEndEntry = makeEntry(input.conversationId, { entryType: "invoke_end", invokeId: input.invokeId, body: "end" });
-      store.entries.push(yieldEntry, invokeEndEntry);
-      return { yieldEntry, invokeEndEntry, invoke: invoke! };
+      store.entries.push(yieldEntry);
+      return { yieldEntry, invoke: invoke!, roomHandover: false };
+    },
+    completeYieldedInvoke: async ({ invokeId }: { invokeId: string }) => {
+      const invoke = store.invokes.get(invokeId);
+      if (invoke?.status !== "running" || !store.entries.some(e => e.invokeId === invokeId && e.entryType === "yield")) return null;
+      invoke.status = "completed";
+      invoke.endedAt = now();
+      store.statusUpdates.push({ invokeId, status: "completed" });
+      const end = makeEntry(invoke.conversationId, { entryType: "invoke_end", invokeId, body: "end" });
+      store.entries.push(end);
+      return end;
     },
     hasUnterminatedSpeak: async (invokeId: string) => hasUnterminatedSpeak(invokeId),
     createInvokeEndEntry: async (input: Parameters<SendEntry["createInvokeEndEntry"]>[0], returnTargets?: string[]) => {

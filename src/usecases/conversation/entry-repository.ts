@@ -8,14 +8,15 @@ import type {
 } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
 
-export interface SuccessfulInvokeEnd {
-  endEntry: Entry;
+export interface YieldCommit {
+  /** 仅房间交棒同时终结。 */
+  endEntry?: Entry;
   otterId: string;
   speakEntryId: string;
-  yieldEntry?: Entry;
+  yieldEntry: Entry;
 }
 
-export type RoomYieldReservation = SuccessfulInvokeEnd & { key: string; yieldEntry: Entry };
+export type RoomYieldReservation = YieldCommit & { key: string; endEntry: Entry };
 export type RoomYieldFence = RoomYieldReservation & { instruction: string };
 export type RoomAssignmentReceipt = { key: string; taskId: string; entryId: string; target: string };
 export type RoomYieldReceipt = { key: string; assignments: RoomAssignmentReceipt[] };
@@ -53,8 +54,10 @@ export interface EntryRepository {
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
   reserveRoomYield?(input: RoomYieldReservation): Promise<RoomYieldFence | null>;
   projectRoomYield?(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection>;
-  /** 正常终态唯一事务；已复核的发言仍开放时，原子写 invoke 与该次终结条目。 */
-  completeInvokeAtomic(input: SuccessfulInvokeEnd): Promise<{ invoke: Invoke; invokeEndEntry: Entry; yieldEntry?: Entry } | null>;
+  /** 交棒与目标原子提交；仅房间同时写结束条目。 */
+  commitYieldAtomic(input: YieldCommit): Promise<{ invoke: Invoke; invokeEndEntry?: Entry; yieldEntry: Entry } | null>;
+  /** 普通回合自然退出：在同一事务中查交棒、更新 running 并写结束条目。 */
+  completeYieldedInvokeAtomic(end: Entry, otterId: string): Promise<Entry | null>;
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
   endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;
   /** 停止入口最后一次查证；调用者必须同步接着记录取消，不能跨 await。 */

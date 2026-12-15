@@ -21,7 +21,7 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
+import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, YieldCommit } from "./entry-repository";
 import { isRoomInvoke, roomYieldKey } from "@entities/conversation/execution-mode";
 import { assertExternalYieldAllowed } from "./yield-assignment";
 import type { ExactInvokeOwnership, InvokeRepository } from "./invoke-repository";
@@ -117,7 +117,7 @@ export interface SpeakEntryResult {
 /** yield 条目结果 */
 export interface YieldEntryResult {
   yieldEntry: Entry;
-  invokeEndEntry: Entry;
+  invokeEndEntry?: Entry;
   invoke: Invoke;
   /** 房间执行权已随本次交棒移交——yield 须保持终结语义（让出发言权的獭不得继续生成） */
   roomHandover: boolean;
@@ -387,8 +387,7 @@ export class SendEntry {
     });
   }
 
-  /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录（yield 工具调用时）
-   *  彻底切换：yield = invoke 正常完成的唯一信号（成功检测判据） */
+  /** 普通 yield 只交棒，房间 yield 同时移交执行权并终结。 */
   async createYieldEntry(input: CreateYieldEntryInput, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<YieldEntryResult> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (!otter) {
@@ -424,18 +423,15 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
-    const hasRoomTargets = input.yieldTargets.some(target => target !== 'user');
-    // 房间 invoke 的任意交棒（含交回 user）都保持终结语义：执行权随交棒让出，
-    // 让出方不得继续生成（仅房间目标走 reserve/project 事务，交回 user 走普通终态提交）。
     const roomHandover = isRoomInvoke(invoke);
-    const committed = roomHandover && hasRoomTargets
+    const endEntry = roomHandover ? makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now) : undefined;
+    const committed = endEntry && input.yieldTargets.some(target => target !== 'user')
       ? await this.commitRoomYield({ ...input, endEntry, yieldEntry }, signal, isHostAborted)
-      : await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
-    return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke, roomHandover };
+      : await this.commitYield({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
+    return { ...committed, roomHandover };
   }
 
-  private async commitRoomYield(input: SuccessfulInvokeEnd & { yieldEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
+  private async commitRoomYield(input: YieldCommit & { endEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
     const accept = this.aux.acceptRoomYield;
     if (!accept || !this.entryRepo.reserveRoomYield || !this.entryRepo.projectRoomYield) {
       throw new DomainError('房间没有可用的执行所有者；不转回旧派工。', 'validation');
@@ -449,12 +445,17 @@ export class SendEntry {
     return this.entryRepo.projectRoomYield(fence, receipt);
   }
 
-  private async commitSuccessfulEnd(input: SuccessfulInvokeEnd, signal?: AbortSignal, isHostAborted?: () => boolean) {
+  private async commitYield(input: YieldCommit, signal?: AbortSignal, isHostAborted?: () => boolean) {
     // 宿主可先收到取消而 SDK 尚未同步。最后一次查阅已结束；检查后同步进入事务。
-    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未提交本次终结。", "validation");
-    const committed = await this.entryRepo.completeInvokeAtomic(input);
-    if (!committed) throw new DomainError("当前回合不能终结：发言不属于本轮、已更新/结束/中断，或角色不允许。", "validation");
+    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未提交本次交棒。", "validation");
+    const committed = await this.entryRepo.commitYieldAtomic(input);
+    if (!committed) throw new DomainError("当前回合不能交棒：发言不属于本轮、已更新/结束/中断，或角色不允许。", "validation");
     return committed;
+  }
+
+  completeYieldedInvoke(input: Pick<CreateInvokeEndEntryInput, "conversationId" | "invokeId" | "otterId">, otterName: string) {
+    const end = makeInvokeEndEntry({ ...input, status: "completed" }, otterName, new Date().toISOString());
+    return this.entryRepo.completeYieldedInvokeAtomic(end, input.otterId);
   }
 
   hasOpenCompletedContinuation(invokeId: string): boolean {

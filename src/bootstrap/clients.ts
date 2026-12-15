@@ -214,7 +214,7 @@ export function buildOtterToolClient(
           const result = await uc.sendEntry.createYieldEntry(params, signal, isHostAborted);
           return {
             yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [] },
-            invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType },
+            ...(result.invokeEndEntry && { invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType } }),
             invoke: {
               id: result.invoke.id,
               status: result.invoke.status,
