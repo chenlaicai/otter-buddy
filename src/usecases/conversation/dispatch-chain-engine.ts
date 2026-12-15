@@ -106,7 +106,7 @@ interface ChainHop {
   yieldMode?: "interrupt";
   /** interrupt 时派工方填的打断理由（steer 注入文本用） */
   yieldReason?: string;
-  /** 本 hop 的派发方（上游 yield 者）——排队注入文本「谁派的/交还谁」用 */
+  /** 本 hop 的派发方（上游 yield 者）——排队注入文本「谁派的」归因用 */
   fromOtterId?: string;
   committedYield?: boolean;
   yieldVerificationFailed?: boolean;
@@ -471,7 +471,8 @@ export class DispatchChainEngine {
     const safeReason = typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason.replace(/\s*\n+\s*/g, " / ").slice(0, 200) : "";
     const reason = mode === "标急打断" ? `\n打断理由：${safeReason}` : "";
     const from = speak.senderName ?? speak.senderId;
-    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n处理本条后，请 speak 结果，再 yield 交还「${from}」。\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
+    // 只投递归因与原话引用，不注入行为命令——回传被命令"再交还来源"会让收发双方互认对方为新派工方，形成自续环
+    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {
@@ -596,13 +597,13 @@ export class DispatchChainEngine {
     return delegated ? { messageId: '', delegated: true } : null;
   }
 
-  /** 排队注入文本三要素：谁派的、什么事（fullMessage 携带）、消化完交还谁——多队列下放后接收獭靠它逐条交还。 */
+  /** 排队注入文本只做归因：谁派的、什么事（fullMessage 携带）。不注入"消化完交还谁"命令——行为由接收獭按上下文自决，命令式交还会把回传当成新派工形成自续环。 */
   private async buildQueueText(fullMessage: string, dispatcherId?: string): Promise<string> {
     const dispatcher = dispatcherId ? await this.deps.queryOtter.getById(dispatcherId).catch(() => null) : null;
     const name = dispatcher?.name;
     const attribution = name
-      ? `本条由「${name}」排队派发。消化完后：speak 结果，并 yield 交还「${name}」。`
-      : `本条为链上排队派工。消化完后：speak 结果，并 yield 交还派工方。`;
+      ? `本条由「${name}」排队派发。`
+      : `本条为链上排队派工。`;
     return `## 链式派工（排队消化）\n${attribution}\n\n${fullMessage}`;
   }
 

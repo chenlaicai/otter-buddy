@@ -2013,7 +2013,7 @@ export class PiSessionFactory implements AgentGateway {
     const pooled = this.poolMeta.get(poolKey);
     if (!pooled || !pooled.session.isStreaming) return false;
     if (!this.canDelegateInput(pooled.toolContext, options.delegatedOptions)) return false;
-    // 队列多点：同獭可挂多条排队委托（不再限 1）——SDK 原生队列 FIFO 消化，路由完整性由「逐条消化、逐条 yield 交还」承担。
+    // 队列多点：同獭可挂多条排队委托（不再限 1）——SDK 原生队列 FIFO 消化；注入文本只带派工方归因，消化后是否交还由接收獭按上下文自决。
     // in-flight 标记语义降为「本 session 有排队委托」：清理闸仍由原 prompt settle（= 队列 drain 完成）统一触发。
     pooled.delegatedFollowUpInFlight = pooled.delegatedFollowUpInFlight ?? randomUUID();
     pooled.delegatedOwnerEpoch = pooled.delegatedOwnerEpoch ?? pooled.epoch;

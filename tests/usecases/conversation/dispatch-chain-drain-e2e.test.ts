@@ -133,9 +133,9 @@ describe("F20261027cnsv 原案 e2e：委托 drain 借道持有者原链 S", () =
       await chainT;
       expect(followUpQueue).toHaveLength(1);
       expect(followUpQueue[0]).toContain("## 链式派工（排队消化）\n");
-      // 排队注入文本带归因三要素：谁派的 / 消化完交还谁（什么事由 fullMessage 携带）
+      // 排队注入文本只做归因：谁派的（什么事由 fullMessage 携带）；不注「交还谁」命令——命令式交还把回传当成新派工，形成自续环
       expect(followUpQueue[0]).toContain("本条由「A」排队派发");
-      expect(followUpQueue[0]).toContain("yield 交还「A」");
+      expect(followUpQueue[0]).not.toContain("yield 交还");
       expect(factory.isRunning("b")).toBe(true);
       expect(await repos.invoke.getInvokes("conv", { otterId: "b" })).toHaveLength(1);
     } finally {
