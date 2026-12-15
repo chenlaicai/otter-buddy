@@ -1031,7 +1031,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const bootEpoch = Date.now();
     const keyedHandoff = handoffWriteFence && new KeyedHandoffRegistration(db, handoffWriteFence,
       otterId => agentGateway.invalidateKeyedHandoffSession(otterId));
+    const settleUnauthorized = keyedHandoff && (async (otterId: string, claim: { key: string; token: string }) => {
+      if (!keyedHandoff.needsUnauthorizedSettlement(claim)) return false;
+      const release = await agentGateway.acquireSessionLock(otterId);
+      let settled = false;
+      try {
+        settled = await keyedHandoff.settleUnauthorized(claim, new Date().toISOString());
+        return settled;
+      } finally {
+        release();
+        if (settled) wakeAcceptedSignals();
+      }
+    });
     if (keyedHandoff) agentInvoker.attachWatermarkHandoffAdmission({
+      settleUnauthorized,
       admit: input => admitNewWatermarks ? keyedHandoff.admitWatermark(input, bootEpoch) : Promise.resolve(null),
       restore: claim => keyedHandoff.restoreWatermark(claim),
     });
@@ -1059,6 +1072,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       },
       exactWatermark: keyedHandoff && {
         ownsKey: key => keyedHandoff.hasWatermark(key),
+        settleUnauthorized,
         invoke: (params, claim) => agentInvoker.invokeConversation({ ...params, exactHandoffClaim: claim }),
       },
       conversationRepo: repos.conversation,
@@ -1076,10 +1090,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       remoteActions: remoteActionRegistry,
       machinePool: () => machinePoolSnapshot(() => connectorRepo.listDeviceOnlineStatus()),
     });
-    if (handoffSignals) agentInvoker.attachHandoffSignalWake(() => {
+    const wakeAcceptedSignals = () => {
       logger.debug("Waking accepted handoff signals");
       void resumeService.resume({ handoffReady: true });
-    });
+    };
+    if (handoffSignals) agentInvoker.attachHandoffSignalWake(wakeAcceptedSignals);
     connectorGateway.onDeviceOnline((deviceId) => {
       void resumeService.resume({ deviceOnline: deviceId }).catch((err) => {
         logger.error("Resume after connector online failed", err instanceof Error ? err : new Error(String(err)), { deviceId });

@@ -178,7 +178,7 @@ import { CircuitBreakSupport } from "./circuit-break-support";
 import type { TurnInput, TurnResult, AttemptDriver, TurnCallbacks, InvokeResultShape, CircuitBreakInfo, FirstDumbInfo, ContentFilterInfo, HealingEventInput } from "@usecases/conversation/agent-turn-orchestrator/types";
 import type { ModelInfo, ModelPoolLike } from "@usecases/ports/model-pool-like";
 import { buildContentFilterRetryMsg, buildContentFilterTerminalMsg } from "@usecases/conversation/agent-turn-orchestrator/content-filter-error";
-import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
+import { ExactWatermarkPermissionDenied, type InvokeRepository } from "@usecases/conversation/invoke-repository";
 import type { AgentTurnPort, AgentTurnResult, InvokeConversationParams } from "@usecases/ports/agent-turn-port";
 import type { AgentDispatchService } from "@usecases/conversation/agent-dispatch-service";
 import { externalTokenBudgetExceeded, shanghaiDayRange } from "@usecases/conversation/external-token-budget";
@@ -210,6 +210,7 @@ export interface AcceptedWatermarkHandoff {
 
 export interface WatermarkHandoffAdmission {
   admit(input: { conversationId: string; otterId: string; triggerEntryId: string }): Promise<AcceptedWatermarkHandoff | null>;
+  settleUnauthorized?(otterId: string, claim: { key: string; token: string }): Promise<boolean>;
   restore?(claim: { key: string; token: string }): AcceptedWatermarkHandoff;
 }
 
@@ -519,7 +520,10 @@ export class AgentInvoker implements AgentTurnPort {
       try {
         await this.unifiedHandoff(otterId, conversationId, { accepted, trigger: '水位', synthesizePast: HANDOFF_SYNTHESIZE_PAST_DEFAULT });
       } catch (err) {
-        if (accepted) throw err;
+        if (accepted) {
+          await this.watermarkAdmission?.settleUnauthorized?.(otterId, accepted.ownership);
+          throw err;
+        }
         // 水位路径交接失败也计入熔断（锁冲突
         // （SessionLockConflictError——交接窗口内本獭 invoke 撞车，属正常互斥非合成失败）不计入，
         // 否则一次普通并发就会累积熔断计数。语义：锁冲突不该算「交接失败」。
@@ -621,6 +625,9 @@ export class AgentInvoker implements AgentTurnPort {
         ...(roomRoute ? { executionMode: ROOM_EXECUTION_MODE, roomEpoch: roomRoute.epoch } : {}),
         ...(assignedRoomKey ? { roomAssignmentKey: assignedRoomKey } : {}),
       },
+    }).catch(error => {
+      if (error instanceof ExactWatermarkPermissionDenied) this.onHandoffSignalsReady?.();
+      throw error;
     });
     const currentInvokeId = invoke.id;
     const publish = params.onYieldCommitted;

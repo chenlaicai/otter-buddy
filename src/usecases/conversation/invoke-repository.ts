@@ -25,6 +25,8 @@ export interface FailRunningInvokesGuard {
 
 /** Repository rejected a not-yet-entered @ because another generation owns the target. */
 export class ExactSignalReservationConflict extends Error {}
+/** Permission rejection is returned only after the owned watermark has been closed. */
+export class ExactWatermarkPermissionDenied extends Error {}
 
 export interface ExactInvokeOwnership {
   key: string;

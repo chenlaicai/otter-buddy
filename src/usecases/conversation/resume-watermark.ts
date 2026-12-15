@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { Entry } from "@entities/conversation/entry";
 import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
 import type { Logger } from "@usecases/ports/logger";
-import type { ConversationRepository } from "./conversation-repository";
 import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
 import type { EntryRepository } from "./entry-repository";
 import type { InvokeRepository } from "./invoke-repository";
@@ -10,11 +9,11 @@ import type { ResumePendingRepository } from "./resume-pending-repository";
 
 export interface ExactWatermarkDispatcher {
   ownsKey(key: string): boolean;
+  settleUnauthorized?(otterId: string, claim: { key: string; token: string }): Promise<boolean>;
   invoke(params: Parameters<InvokeFn>[0], claim: { key: string; token: string }): ReturnType<InvokeFn>;
 }
 
 interface Dependencies {
-  conversationRepo: ConversationRepository;
   entryRepo: EntryRepository;
   invokeRepo: InvokeRepository;
   resumePendingRepo: ResumePendingRepository;
@@ -56,16 +55,33 @@ export async function resumeWatermark(deps: Dependencies, exact: ExactWatermarkD
   const entry = await getSelfYield(deps, item);
   if (!entry) return "skipped";
   const speech = await getSourceSpeech(deps, entry, item.otterId);
-  const participant = await deps.conversationRepo.getParticipant(item.conversationId, item.otterId);
-  if (!speech || participant?.status !== "active") return "skipped";
+  if (!speech) return "skipped";
   const token = randomUUID();
   if (await claim(token) !== "claimed") return "skipped";
-  await dispatchOriginalYield(deps, exact, item, { entry, speech, token });
-  // Registration is the only successful settlement. Never append or infer from a newer invoke.
-  const row = await deps.resumePendingRepo.getByInvokeId(item.invokeId);
-  if (row?.status === "done" && row.recoveryInvokeId) return "done";
+  const address = { key: item.invokeId, token };
+  if (await exact.settleUnauthorized?.(item.otterId, address)) return "skipped";
+  try {
+    await dispatchOriginalYield(deps, exact, item, { entry, speech, token });
+  } finally {
+    await settleStillOwned(deps.resumePendingRepo, exact, item, token);
+  }
+  const outcome = await terminalOutcome(deps.resumePendingRepo, item.invokeId);
+  if (outcome) return outcome;
   deps.logger.warn("Exact watermark dispatch did not register an invoke", { key: item.invokeId, otterId: item.otterId });
   return "failed";
+}
+
+async function terminalOutcome(repo: ResumePendingRepository, key: string): Promise<"done" | "skipped" | undefined> {
+  const row = await repo.getByInvokeId(key);
+  if (row?.status === "done" && row.recoveryInvokeId) return "done";
+  if (row?.status === "failed" && !row.recoveryInvokeId) return "skipped";
+}
+
+async function settleStillOwned(repo: ResumePendingRepository, exact: ExactWatermarkDispatcher, item: WorkAddress, token: string) {
+  const current = await repo.getByInvokeId(item.invokeId);
+  if (current?.status === "pending" && current.claimToken === token) {
+    await exact.settleUnauthorized?.(item.otterId, { key: item.invokeId, token });
+  }
 }
 
 async function dispatchOriginalYield(deps: Dependencies, exact: ExactWatermarkDispatcher, item: WorkAddress,

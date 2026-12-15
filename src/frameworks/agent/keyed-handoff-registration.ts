@@ -10,7 +10,8 @@ import { realpathSync } from 'node:fs';
 import { exactResumeKey } from '@entities/conversation/exact-resume-key';
 import { SqliteResumePendingRepository } from '../db/conversation/sqlite-resume-pending-repository';
 import type { HandoffWriteFence } from './handoff-write-fence';
-import { applyKeyedGenerationReset, type ResetIdentity } from './keyed-generation-reset';
+import { canDispatchExact, readyHandoffSignals } from "../db/conversation/sqlite-exact-permission";
+import { applyKeyedGenerationReset, findKeyedGenerationReset, type ResetIdentity } from './keyed-generation-reset';
 
 interface Admission {
   conversationId: string;
@@ -78,7 +79,8 @@ export class KeyedHandoffRegistration {
       this.owned(key, token);
       this.db.prepare(`UPDATE prototype_keyed_handoffs SET admission_json=json_set(admission_json,'$.summary',?)
         WHERE work_key=? AND receipt IS NULL`).run(archive, key);
-      await this.register(key, token, clock().toISOString());
+      await this.register(key, token, clock().toISOString(), undefined,
+        () => canDispatchExact(this.db, admission.conversationId, admission.otterId));
       const registered = await new SqliteOtterRepository(this.db).getSessionById(admission.target);
       if (!registered) throw Error('Missing registered target');
       return registered;
@@ -114,39 +116,79 @@ export class KeyedHandoffRegistration {
   }
 
   /** The hub invoker holds the factory freeze lock before entering this method. */
-  async register(key: string, claimToken: string, now: string, afterReset?: () => void): Promise<number> {
+  async register(key: string, claimToken: string, now: string, afterReset?: () => void, canReset?: () => boolean): Promise<number> {
     const { admission } = this.owned(key, claimToken);
     const { file, source, target } = admission;
     return this.fence.withReservedGeneration(file, { key, source, target },
-      () => this.registerOwned(key, claimToken, now, afterReset));
+      () => this.registerOwned(key, claimToken, now, { afterReset, canReset }));
   }
 
-  private async registerOwned(key: string, claimToken: string, now: string, afterReset?: () => void): Promise<number> {
+  private async registerOwned(key: string, claimToken: string, now: string, options: { afterReset?: () => void; canReset?: () => boolean }): Promise<number> {
     const { admission, receipt } = this.owned(key, claimToken);
     if (receipt !== null) {
-      const target = this.db.prepare(`SELECT 1 FROM otter_sessions WHERE id=? AND otter_id=?
-        AND status='active' AND previous_session_id=?`).get(admission.target, admission.otterId, admission.source);
-      if (!target) throw Error('Committed handoff target is no longer current');
+      this.assertRegisteredTarget(admission);
       return receipt;
     }
-    const identity: ResetIdentity = { key, source: admission.source, target: admission.target, conversation: admission.piConversation };
     this.assertSource(admission);
     this.invalidateSession?.(admission.otterId);
-    const resetEntry = await applyKeyedGenerationReset(admission.file, identity);
-    afterReset?.();
+    const resetEntry = await applyKeyedGenerationReset(admission.file, this.resetIdentity(key, admission), options.canReset);
+    options.afterReset?.();
     this.db.transaction(() => {
       const current = this.owned(key, claimToken);
       if (current.receipt !== null || current.admission.target !== admission.target) throw Error('Handoff already advanced');
-      this.assertSource(admission);
-      const archived = this.db.prepare(`UPDATE otter_sessions SET status='restarted', archived_at=?
-        WHERE id=? AND otter_id=? AND status='active'`).run(now, admission.source, admission.otterId);
-      if (archived.changes !== 1) throw Error('Handoff lost source generation');
-      this.db.prepare(`INSERT INTO otter_sessions (id, otter_id, status, previous_session_id, started_at, summary, model_alias)
-        SELECT ?,otter_id,'active',id,?,?,model_alias FROM otter_sessions WHERE id=?`)
-        .run(admission.target, now, admission.summary, admission.source);
-      this.db.prepare('UPDATE prototype_keyed_handoffs SET receipt=? WHERE work_key=?').run(resetEntry, key);
+      this.commitGeneration(key, admission, resetEntry, now);
     }).immediate();
     return resetEntry;
+  }
+
+  private resetIdentity(key: string, a: Admission): ResetIdentity {
+    return { key, source: a.source, target: a.target, conversation: a.piConversation };
+  }
+
+  needsUnauthorizedSettlement({ key, token }: { key: string; token: string }): boolean {
+    const { admission } = this.owned(key, token);
+    return !canDispatchExact(this.db, admission.conversationId, admission.otterId);
+  }
+
+  /** No synthesis or fresh Pi reset: cancel or finish bookkeeping for the exact committed reset. */
+  async settleUnauthorized({ key, token }: { key: string; token: string }, now: string): Promise<boolean> {
+    const { admission } = this.owned(key, token);
+    const allowed = () => canDispatchExact(this.db, admission.conversationId, admission.otterId);
+    if (allowed()) return false;
+    const { file, source, target } = admission;
+    return this.fence.withReservedGeneration(file, { key, source, target }, async () => {
+      const { receipt } = this.owned(key, token);
+      const reset = receipt ?? await findKeyedGenerationReset(file, this.resetIdentity(key, admission));
+      return this.db.transaction(() => {
+        this.owned(key, token);
+        if (allowed()) return false;
+        if (receipt === null && reset !== null) this.commitGeneration(key, admission, reset, now);
+        else if (reset === null) this.assertSource(admission);
+        else this.assertRegisteredTarget(admission);
+        this.db.prepare(`UPDATE restart_pending_resumes SET status='failed', settled_at=? WHERE invoke_id=?`).run(now, key);
+        this.db.prepare('DELETE FROM prototype_handoff_reservations WHERE work_key=?').run(key);
+        readyHandoffSignals(this.db, key);
+        return true;
+      }).immediate();
+    });
+  }
+
+  private assertRegisteredTarget(a: Admission): void {
+    const target = this.db.prepare(`SELECT 1 FROM otter_sessions s JOIN agent_sessions p ON p.otter_id=s.otter_id
+      WHERE s.id=? AND s.otter_id=? AND s.status='active' AND s.previous_session_id=? AND p.pi_session_id=?`)
+      .get(a.target, a.otterId, a.source, a.piSession);
+    if (!target) throw Error('Committed handoff target is no longer current');
+  }
+
+  private commitGeneration(key: string, admission: Admission, resetEntry: number, now: string): void {
+    this.assertSource(admission);
+    const archived = this.db.prepare(`UPDATE otter_sessions SET status='restarted', archived_at=?
+      WHERE id=? AND otter_id=? AND status='active'`).run(now, admission.source, admission.otterId);
+    if (archived.changes !== 1) throw Error('Handoff lost source generation');
+    this.db.prepare(`INSERT INTO otter_sessions (id, otter_id, status, previous_session_id, started_at, summary, model_alias)
+      SELECT ?,otter_id,'active',id,?,?,model_alias FROM otter_sessions WHERE id=?`)
+      .run(admission.target, now, admission.summary, admission.source);
+    this.db.prepare('UPDATE prototype_keyed_handoffs SET receipt=? WHERE work_key=?').run(resetEntry, key);
   }
 
   private owned(key: string, token: string): { admission: Admission; receipt: number | null } {

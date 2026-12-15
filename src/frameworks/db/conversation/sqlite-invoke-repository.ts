@@ -7,7 +7,8 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import { ExactSignalReservationConflict } from "@usecases/conversation/invoke-repository";
+import { canDispatchExact, readyHandoffSignals } from "./sqlite-exact-permission";
+import { ExactSignalReservationConflict, ExactWatermarkPermissionDenied } from "@usecases/conversation/invoke-repository";
 import type {
   InvokeRepository,
   GetInvokesOptions,
@@ -122,7 +123,11 @@ export class SqliteInvokeRepository implements InvokeRepository {
     const trigger = invoke.triggerEntryId;
     if (!trigger || ownership.key !== exactResumeKey(invoke.conversationId, invoke.otterId, trigger)
       || invoke.status !== 'running') throw new Error('Invoke does not match exact recovery work');
-    this.db.transaction(() => {
+    const denied = this.db.transaction(() => {
+      if (ownership.generationId && !canDispatchExact(this.db, invoke.conversationId, invoke.otterId)) {
+        this.rejectRegisteredWatermark(invoke, ownership, trigger);
+        return true;
+      }
       if (!ownership.generationId && hasHandoffSignals(this.db)) this.assertHandoffSignalDispatch(invoke, ownership.key);
       const updated = this.db.prepare(`UPDATE restart_pending_resumes
         SET recovery_invoke_id = ?, status = 'done', settled_at = ?
@@ -137,7 +142,18 @@ export class SqliteInvokeRepository implements InvokeRepository {
       this.insertInvoke(ownership.generationId
         ? { ...invoke, metadata: { ...invoke.metadata, exactWatermarkKey: ownership.key } }
         : { ...invoke, metadata: { ...invoke.metadata, exactSignalKey: ownership.key } });
+      return false;
     }).immediate();
+    if (denied) throw new ExactWatermarkPermissionDenied('Watermark target no longer authorized');
+  }
+
+  private rejectRegisteredWatermark(invoke: Invoke, ownership: ExactInvokeOwnership, trigger: string): void {
+    const closed = this.db.prepare(`UPDATE restart_pending_resumes SET status='failed', settled_at=?
+      WHERE invoke_id=? AND status='pending' AND claim_token=? AND recovery_invoke_id IS NULL
+        AND conversation_id=? AND otter_id=? AND trigger_entry_id=?`)
+      .run(invoke.startedAt, ownership.key, ownership.token, invoke.conversationId, invoke.otterId, trigger);
+    if (closed.changes !== 1) throw Error('Exact watermark no longer owned by claimant');
+    this.releaseRegisteredHandoff(invoke, ownership);
   }
 
   async failExactInvokeStart(invokeId: string, ownership: ExactInvokeOwnership, failedAt: string): Promise<void> {
@@ -163,11 +179,9 @@ export class SqliteInvokeRepository implements InvokeRepository {
   private assertHandoffSignalDispatch(invoke: Invoke, key: string): void {
     const registered = this.db.prepare('SELECT 1 FROM prototype_handoff_signals WHERE work_key=?').get(key);
     if (!registered) throw Error('Missing exact handoff signal');
-    const allowed = this.db.prepare(`SELECT 1 FROM conversation_participants p JOIN conversations c ON c.id=p.conversation_id
-      JOIN otters o ON o.id=p.otter_id WHERE p.conversation_id=? AND p.otter_id=? AND p.status='active' AND o.status='active'
-        AND c.kind<>'external' AND c.status='active' AND NOT EXISTS
-          (SELECT 1 FROM conversation_runtime_routes WHERE conversation_id=c.id)`).get(invoke.conversationId, invoke.otterId);
-    if (!allowed) throw Error('Exact signal cannot dispatch to a target outside its admission permissions');
+    if (!canDispatchExact(this.db, invoke.conversationId, invoke.otterId)) {
+      throw Error('Exact signal cannot dispatch to a target outside its admission permissions');
+    }
     const invalid = this.db.prepare(`SELECT 1 FROM prototype_handoff_signals m WHERE m.work_key=? AND m.ready=0
       UNION SELECT 1 FROM prototype_handoff_reservations r JOIN prototype_keyed_handoffs h ON h.work_key=r.work_key
       WHERE json_extract(h.admission_json,'$.otterId')=?`).get(key, invoke.otterId);
@@ -183,7 +197,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
         WHERE h.work_key=r.work_key AND h.receipt IS NOT NULL AND s.status='active' AND s.otter_id=?
       )`).run(ownership.key, ownership.generationId, invoke.otterId);
     if (released.changes !== 1) throw Error('Exact handoff target is not registered or no longer active');
-    if (hasHandoffSignals(this.db)) this.db.prepare('UPDATE prototype_handoff_signals SET ready=1 WHERE handoff_key=?').run(ownership.key);
+    readyHandoffSignals(this.db, ownership.key);
   }
 
   private insertInvoke(invoke: Invoke): void {

@@ -6,6 +6,7 @@ import { initRepositories } from '../../src/bootstrap/repositories';
 import { postInitDatabase } from '../../src/bootstrap/database';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import { ManageSession } from '@usecases/otter/manage-session';
+import { SqliteHandoffSignals } from "@frameworks/db/conversation/sqlite-handoff-signals";
 import { HandoffWriteBlocked, HandoffWriteFence } from '@frameworks/agent/handoff-write-fence';
 import { KeyedHandoffRegistration } from '@frameworks/agent/keyed-handoff-registration';
 import { exactResumeKey } from '@entities/conversation/exact-resume-key';
@@ -145,6 +146,11 @@ test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode.starts
   }
   const fence = new HandoffWriteFence(db);
   const gate = new KeyedHandoffRegistration(db, fence);
+  if (mode === 'committed-pi') {
+    const register = gate.register.bind(gate);
+    gate.register = (key, token, now, _afterReset, canReset) => register(key, token, now,
+      () => halt('keyed Pi reset committed before application registration'), canReset);
+  }
   invoker.attachWatermarkHandoffAdmission({ admit: input => gate.admitWatermark(input,1) });
   (invoker as any).handoffState.setLastCtxTokens('otter',85000);
   const run = () => invoker.invokeConversation({conversationId:'conv',otterId:'otter',senderId:'otter',
@@ -491,5 +497,84 @@ test.skipIf(mode !== 'review-start-write')('an invoke_start storage failure wake
     expect(state.invokes).toContainEqual(expect.objectContaining({ id:'prior', tool_call_count:3 }));
     expect(booted.faux.state.callCount).toBe(3);
     record(mode, { pid:process.pid, first, failed, state, modelCalls:booted.faux.state.callCount });
+  } finally { await app?.dispose(); vi.unstubAllEnvs(); }
+});
+
+test.skipIf(mode !== 'review-watermark-permission')('exact watermark must recheck target authorization at invoke admission', async () => {
+  let app: BuiltApp | undefined;
+  const seen: unknown[] = [];
+  try {
+    const booted = await bootRealApp([(context: Parameters<FauxResponseFactory>[0]) => { seen.push(context.messages.at(-1)); return fauxAssistantMessage('probe'); }]);
+    app=booted.app;
+    const key=exactResumeKey('conv','otter',triggerId(app.db));
+    const repo=app.repos.invoke;
+    const create=repo.createExactRecoveryInvoke!.bind(repo);
+    let withdrew=false;
+    repo.createExactRecoveryInvoke=async (invoke, ownership)=>{
+      if(ownership.key===key) {
+        const change=app!.db.prepare("UPDATE conversation_participants SET status='left' WHERE conversation_id='conv' AND otter_id='otter' AND status='active'").run();
+        withdrew=change.changes===1;
+      }
+      return create(invoke,ownership);
+    };
+    await expect.poll(()=>withdrew,{timeout:8_000}).toBe(true);
+    await new Promise(r=>setTimeout(r,1_000));
+    const row=await app.repos.resumePending.getByInvokeId(key);
+    record(mode,{withdrew,row,modelCalls:booted.faux.state.callCount,seen});
+    expect(row).toMatchObject({ status:'failed', recoveryInvokeId:null });
+    expect(booted.faux.state.callCount).toBe(0);
+    expect(snapshot(app.db).invokes).toEqual([expect.objectContaining({id:'prior',tool_call_count:3})]);
+    expect(snapshot(app.db).entries).not.toContainEqual(expect.objectContaining({entry_type:'invoke_start'}));
+    expect(app.db.prepare('SELECT * FROM prototype_handoff_reservations').all()).toEqual([]);
+  } finally {await app?.dispose();vi.unstubAllEnvs();}
+});
+
+
+test.skipIf(mode !== 'review-revoked-before-start')('revoked watermark closes by exact receipt and does not drop a valid Web target', async () => {
+  const crash = JSON.parse(fs.readFileSync(`${base}/crash.json`, 'utf8'));
+  const db = new Database(dbFile, {fileMustExist:true});
+  const key = exactResumeKey('conv', 'otter', triggerId(db));
+  const now = new Date().toISOString();
+  db.exec(`INSERT INTO conversations(id,title) VALUES ('independent','independent');
+    INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES ('other-participant','independent','otter');`);
+  db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,sender_type,sender_id,body,yield_targets,source,status,created_at)
+    VALUES ('other-trigger','independent',1,'user','user','partner','original mention work','["otter"]','web','completed',?)`).run(now);
+  const survivor = exactResumeKey('independent','otter','other-trigger');
+  db.prepare(`INSERT INTO restart_pending_resumes(invoke_id,conversation_id,otter_id,trigger_entry_id,status,created_at)
+    VALUES (?,'independent','otter','other-trigger','pending',?)`).run(survivor,now);
+  new SqliteHandoffSignals(db);
+  db.prepare('INSERT INTO prototype_handoff_signals(work_key,handoff_key) VALUES (?,?)').run(survivor,key);
+  db.prepare("UPDATE conversation_participants SET status='left' WHERE id='participant'").run();
+  db.close();
+  let app: BuiltApp | undefined;
+  const modelSnapshots: Array<ReturnType<typeof snapshot>> = [];
+  const response: FauxResponseFactory = context => {
+    expect(JSON.stringify(context.messages.at(-1))).toContain('original mention work');
+    modelSnapshots.push(snapshot(app!.db));
+    return fauxAssistantMessage(fauxToolCall('speak', { body: 'independent processed' }, { id: 'independent-speak' }), { stopReason: 'toolUse' });
+  };
+  try {
+    const booted = await bootRealApp([response,
+      fauxAssistantMessage(fauxToolCall('yield', { to: ['user'] }, { id:'independent-yield' }), { stopReason:'toolUse' }), fauxAssistantMessage('done')]);
+    app = booted.app;
+    await expect.poll(() => modelSnapshots.length, {timeout:8_000}).toBe(1);
+    const revoked = await app.repos.resumePending.getByInvokeId(key);
+    expect(revoked).toMatchObject({ status:'failed', recoveryInvokeId:null });
+    const allowed = await app.repos.resumePending.getByInvokeId(survivor);
+    expect(allowed).toMatchObject({ status:'done', triggerEntryId:'other-trigger' });
+    await expect.poll(async () => (await app!.repos.invoke.getInvokeById(allowed!.recoveryInvokeId!))?.status).toBe('completed');
+    const final = snapshot(app.db);
+    expect(final.invokes).toHaveLength(2);
+    expect(final.invokes).toContainEqual(expect.objectContaining({id:'prior',tool_call_count:3}));
+    expect(final.invokes).not.toContainEqual(expect.objectContaining({ trigger_entry_id:revoked!.triggerEntryId }));
+    expect(final.sessions).toContainEqual(expect.objectContaining({status:'active', id:crash.mode === 'committed-pi' ? crash.reservation.target_generation : crash.reservation.source_generation }));
+    expect(piSnapshot(app.db).resets).toEqual(crash.pi.resets);
+    expect(app.db.prepare('SELECT * FROM prototype_handoff_reservations').all()).toEqual([]);
+    const receipt = app.db.prepare('SELECT receipt FROM prototype_keyed_handoffs WHERE work_key=?').get(key) as {receipt:number|null};
+    expect(receipt.receipt !== null).toBe(crash.mode === 'committed-pi');
+    record(mode, { crashMode:crash.mode, revoked, allowed, firstCalls:modelSnapshots.length, final, receipt, warnings:logger.captured.warns });
+  } catch (error) {
+    record(`${mode}-failure`, { state:app && snapshot(app.db), events:logger.captured });
+    throw error;
   } finally { await app?.dispose(); vi.unstubAllEnvs(); }
 });
