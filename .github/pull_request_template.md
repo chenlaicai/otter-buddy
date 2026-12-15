@@ -49,7 +49,7 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 - [ ] Manual verification completed
 - [ ] **证据分层已标注**（改系统状态的交付必须）：机器锚点与 agent 陈述（标未复验）分开列，无混排冒充已验证
 - [ ] **Intent 块存在**（新特性文档必须）：frontmatter 含 problem + expected_effect + verify_by
-- [ ] **Golden Gate 已执行或合规豁免**（软代码改动必须）：非豁免类型给 results.jsonl 记录及 fail 处置；static_only / human_judge 写明豁免类型与理由，不得虚勾已跑
+- [ ] **Golden Gate 状态**：先读取仓库策略；关闭时在本节单独写 `Golden Gate: disabled by repository policy`（未执行，不是通过），不跑锚点重放。开启时遵循软代码规则：非豁免类型给 results.jsonl 记录及 fail 处置；static_only / human_judge 写明豁免类型与理由，不得虚勾已跑
 
 ### 失败用例证据（bugfix）
 

@@ -52,7 +52,7 @@ category: technique
    | 变更标识一致性 | 特性编号在 commit/PR/文档间一致？（详见 `references/review-dimensions.md` B4）。**Modification-Class 一致性（每轮必查，含 delta 轮——“不重开范围”不豁免本条）**：声明值 vs 实际 diff，机制判定**唯一真相源 = troubleshooting skill 机制识别检查点七项清单**（新配置字段/枚举/开关、新状态生命周期、新定时任务/后台进程、新信号类型/消息格式、新持久化存储、新决策分支（结果被记住并后续影响行为，纯运行时临时分支不算）、新跨模块调用路径）。声明非 `mechanism-addition` 但 diff 命中清单任一项且作者未在交付物留「为何不是净新增机制」论证（目标仓规则要求特性文档时为文档内，否则为 PR 描述/对话汇报；一句话即可，见 troubleshooting skill）= 严重发现；声明 `mechanism-addition` 但交付物「设计取舍」段无四问答案 = 严重发现；声明值词表外（五值之外的自造值）= 严重发现（机械闸见 .githooks/commit-msg 词表校验，检视为语义一致性兜底） |
    | 撞车检查（B5） | 是否有其他 open PR 引用同一 issue 或重叠文件域？`gh pr list --state open` 后比对 Closes/Fixes 引用与 files 列表；命中 = **提醒级发现**（写入报告即可，不进严重项、不升级仲裁、不影响处置决策）——搭档 2026-10-27 定调：在途 PR 冲突只做提醒，不影响 PR 实现；特性开发只看当前最新 main，不思考别的 PR 在干吗；后合入方 rebase 重验是唯一规则 |
    | Intent 块存在性（B6，全部特性文档） | 特性文档 frontmatter 是否有 intent 块？**intent 块缺失 = 严重发现**（2026-11-03 起声明域为全部 change_type，硬/软代码均必填） |)
-   | Golden Gate 记录（B7，软代码改动） | 本次变更涉及 prompt/skill/协议层时，results.jsonl 是否有该 PR 的执行记录？**记录缺失 = 严重发现**；记录存在但有 fail 行未处置 = 严重发现（fail 行悬置会让止损线条件永久失明）。**豁免核验**：verify_by.type 为 static_only/human_judge 时生产方可豁免跑 gate，但 PR Verification 节必须有豁免声明（「Golden Gate: n/a（verify_by=…，无场景可跑）」）——无记录且无豁免声明 = 严重发现 |
+   | Golden Gate 记录（B7，软代码改动） | 先核受审提交的 `config/golden-gate.json`。关闭则记 `disabled / 未执行`，不追 Golden 或锚点重放，独立审视照旧；非法不计通过。开启时，软代码改动的 results.jsonl 是否有该 PR 的执行记录？**记录缺失 = 严重发现**；记录存在但有 fail 行未处置 = 严重发现（fail 行悬置会让止损线条件永久失明）。**豁免核验**：verify_by.type 为 static_only/human_judge 时生产方可豁免跑 gate，但 PR Verification 节必须有豁免声明（「Golden Gate: n/a（verify_by=…，无场景可跑）」）——无记录且无豁免声明 = 严重发现 |
    | Prompt 体积预算（B8，2026-09-17） | diff 触及 `prompts/scheduled/*.md` 且净增 >500B？若是，作者须在 PR 描述申报等量出清或净增理由（写入闸：`npm run lint:prompt-size`，超预算 CI 直接红）。**未申报的净增 = 严重发现**（体积失控事故实证：6 PR 连续合入无人拦截，根因是检查维度缺失） |
    | 证据包核验（B9，改系统状态的交付） | PR body 含 Rollback 段与证据分层声明？（机械闸：check-pr-evidence）**证据分层缺失 = 严重发现**；更深一层：机器锚点与 agent 陈述（标未复验）分开列、无混排冒充已验证？agent 陈述冒充机器锚点 = 严重发现；抽样点开 1-2 个机器锚点复验真实性，锚点失效/伪造 = 严重发现。修复类 PR 缺 Verification「失败用例证据」子块且无豁免理由 = 严重发现；**判别力三查**：修复前确实因目标 bug 失败 / 用例未被改弱 / 断言真有判别力；抽样复跑 1-2 条复现步骤（环境自包含优先，重环境降级为步骤与 diff 一致性核对并显式记录）。纯 docs/ 交付豁免 |
    | 注释编号禁绝（B10） | 跑 `check-pr-anchor-discipline`，并按 `references/review-dimensions.md` 核对变更注释能否脱离开发记录理解；检查结果和语境分别留证，查实历史编号引用即列严重发现，改完复核 |
@@ -64,7 +64,7 @@ category: technique
 
    > **B2 文档完整性按目标仓规则判定**：目标仓书面规则要求特性文档时，无论变更类型（代码/prompt/skill/doc），缺失即为严重发现，不可降级为「可接受」或「完整」；正确做法是在审视报告"严重发现"节建 B2 条目并处置为"本 PR 补充特性文档"。目标仓无文档规则时，不新增文档、不构成发现，结论承载在 PR 描述/对话汇报。
 
-   > **B6/B7 检查范围**：B6（intent 块存在性）适用全部特性文档（声明域=全部 change_type，硬/软代码均必填）；B7（Golden Gate 记录）仍仅软代码改动必须。检视獭不重复跑 gate（生产方职责），只核验记录存在性 + fail 已处置。
+   > **B6/B7 检查范围**：B6（intent 块存在性）适用全部特性文档（声明域=全部 change_type，硬/软代码均必填）；B7 在仓库开启时仅软代码必查；关闭记未执行。检视獭不重复跑 gate（生产方职责），只核验记录存在性 + fail 已处置。
 
    > **B8 体积预算（2026-09-17）**：diff 触及 prompts/scheduled/*.md 时必查：跑 `npm run lint:prompt-size`，超预算（或触警告线但 PR 未申报增量纪律处置）→ 严重发现。防线前移到 PR 合入前，取代「DB 写入时静默降级」的末端哑防线。
 
@@ -153,7 +153,7 @@ category: technique
    | B4. 变更标识一致性 | 一致/缺失/不一致 | 特性编号 + 来源 |
    | B5. 撞车检查 | 无发现/有撞车 | gh pr list --state open 比对结果 |
    | B6. Intent 块 | 通过/缺失 | intent.problem / verify_by 存在性 |
-   | B7. Golden Gate 记录 | 有记录/豁免/缺失 | results 记录行或豁免声明 |
+   | B7. Golden Gate 记录 | 停用（未执行）/记录/豁免/缺失 | 提交策略与 Verification；开启时查记录/豁免 |
    | B8. 体积预算 | 通过/超预算/不适用 | lint:prompt-size 输出 |
    | B9. 证据包核验 | 通过/缺失/冒充 | Rollback 段+分层声明存在性 + 抽样锚点复验结果 |
    | B10. 注释编号禁绝 | 通过/命中/未核 | 脚本输出；变更注释的语境证据（或无变更依据） |
@@ -217,7 +217,7 @@ category: technique
 | B4. 变更标识一致性 | 一致/缺失/不一致 | 特性编号 + 来源 |
 | B5. 撞车检查 | 无发现/有撞车 | gh pr list --state open 比对结果 |
 | B6. Intent 块 | 通过/缺失 | intent.problem / verify_by 存在性 |
-| B7. Golden Gate 记录 | 有记录/豁免/缺失 | results 记录行或豁免声明 |
+| B7. Golden Gate 记录 | 停用（未执行）/记录/豁免/缺失 | 提交策略与 Verification；开启时查记录/豁免 |
 | B8. 体积预算 | 通过/超预算/不适用 | lint:prompt-size 输出 |
 | B9. 证据包核验 | 通过/缺失/冒充 | Rollback+分层声明 + 抽样锚点复验 |
 | B10. 注释编号禁绝 | 通过/命中/未核 | 脚本输出；变更注释的语境证据（或无变更依据） |
@@ -274,7 +274,7 @@ category: technique
 | B4. 变更标识一致性 | 一致/缺失/不一致 | 特性编号 + 来源 |
 | B5. 撞车检查 | 无发现/有撞车 | gh pr list --state open 比对结果 |
 | B6. Intent 块 | 通过/缺失 | intent.problem / verify_by 存在性 |
-| B7. Golden Gate 记录 | 有记录/豁免/缺失 | results 记录行或豁免声明 |
+| B7. Golden Gate 记录 | 停用（未执行）/记录/豁免/缺失 | 提交策略与 Verification；开启时查记录/豁免 |
 | B8. 体积预算 | 通过/超预算/不适用 | lint:prompt-size 输出 |
 | B9. 证据包核验 | 通过/缺失/冒充 | Rollback+分层声明 + 抽样锚点复验 |
 | B10. 注释编号禁绝 | 通过/命中/未核 | 脚本输出；变更注释的语境证据（或无变更依据） |
@@ -325,7 +325,7 @@ category: technique
 | B4. 变更标识一致性 | 基础 | |
 | B5. 撞车检查 | 基础 | |
 | B6. Intent 块 | 基础 | |
-| B7. Golden Gate 记录 | 基础 | |
+| B7. Golden Gate 记录 | 基础 | 停用记未执行；开启查记录/豁免 |
 | B8. 体积预算 | 基础 | |
 | B9. 证据包核验 | 基础 | |
 | B10. 注释编号禁绝 | 基础 | |

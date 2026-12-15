@@ -92,6 +92,6 @@ issue 必含案发现场（证据真实、含锚点）与影响。**立案两问
 **验证断言/关闭标准必填**：每个 issue body 含「验证断言」段（问题还在判据；可证伪含数据源/检查方式/到期+30天，regression-verify 到期回查）；每个 issue body 含「关闭标准」段（可验证，搭档拍板）断言写不出=问题不清重写；关闭标准写不出=不该存在（并入/转文档）；纯决策/容器型断言段首行标 `暂不验证：<原因>` 回查跳过，全路径适用。
 **候选池**：观察/评估类发现不立案，进日报末尾「候选池」段（细则见 9:30 任务）。
 ## 止损线检查（P0-c）
-每日查评测止损线（`cd <主仓> && node scripts/lint-intent.mjs`）：①新增 intent 率 <80%；②golden-results 从未执行；③≥5 PR 场景 passed 全 true。触发 → 开 issue（owner=大獭）
+`node scripts/lint-intent.mjs`：新增 intent 率 <80% → 开 issue（owner=大獭）。用 `node scripts/golden-gate-policy.mjs`：disabled 记未执行，非法报错；均不追 Golden。
 
-**golden 执行对账+豁免**：近 24h 合入软代码 PR（`gh pr list --state merged` 筛 modules 含 prompts//.pi/）× golden-results.jsonl——缺记录/fail 悬置/pending 超 72h → 开 issue（owner=大獭）；先读特性文档 `intent.verify_by.type`——∈ {static_only, human_judge} 判豁免并标注「豁免：#<PR> (<type>)」，capability_test/golden_replay 应落账，缺声明照判缺记录
+enabled 才核 Golden 止损（从未执行／≥5 PR 场景 passed 全 true）及近 24h 已合软代码 PR（`gh pr list --state merged` 按 modules 筛 prompts//.pi/）。止损或缺记录、fail 悬置、pending >72h → 开 issue（owner=大獭）。对照 `golden-results.jsonl` 与 `intent.verify_by.type`：static_only/human_judge 标「豁免：#<PR> (<type>)」；capability_test/golden_replay 应落账，无声明算缺记录。
