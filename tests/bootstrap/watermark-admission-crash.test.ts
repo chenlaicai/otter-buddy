@@ -457,3 +457,39 @@ test.skipIf(!['review-admission-race','review-permission-race'].includes(mode))(
     record(mode, { pid:process.pid, row, first, modelCalls: booted.faux.state.callCount });
   } finally { await app?.dispose(); vi.unstubAllEnvs(); }
 });
+
+
+test.skipIf(mode !== 'review-start-write')('an invoke_start storage failure wakes the already released Web mention without reboot', async () => {
+  const ingress = JSON.parse(fs.readFileSync(`${base}/web-mention-at-ingress.json`, 'utf8'));
+  const first: Array<{ kind: string; view: ReturnType<typeof snapshot> }> = [];
+  let app: BuiltApp | undefined;
+  try {
+    const booted = await bootRealApp(fakeMentionResponses(() => app!, first, ['mention']));
+    app = booted.app;
+    const db = app.db;
+    const trigger = triggerId(db);
+    const key = exactResumeKey('conv', 'otter', trigger);
+    db.function('fixture_fail_released_start', (invokeId: string) => {
+      record('start-rejected', { invokeId, pid:process.pid, modelCalls:booted.faux.state.callCount });
+      return 1;
+    });
+    db.exec(`CREATE TEMP TRIGGER fail_watermark_start BEFORE INSERT ON entries
+      WHEN NEW.entry_type='invoke_start' AND EXISTS (SELECT 1 FROM invokes WHERE id=NEW.invoke_id
+        AND json_extract(metadata,'$.exactWatermarkKey') IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM prototype_handoff_reservations)
+      AND EXISTS (SELECT 1 FROM prototype_handoff_signals WHERE ready=1)
+      BEGIN SELECT CASE WHEN fixture_fail_released_start(NEW.invoke_id) THEN RAISE(ABORT,'fixture invoke_start storage failure') END; END;`);
+    await expect.poll(() => first.length, { timeout: 8_000 }).toBe(1);
+    const failed = JSON.parse(fs.readFileSync(`${base}/start-rejected.json`, 'utf8'));
+    expect(failed).toMatchObject({ pid:process.pid, modelCalls:0 });
+    expect(await app.repos.invoke.getInvokeById(failed.invokeId)).toMatchObject({ status:'failed' });
+    expect(await app.repos.resumePending.getByInvokeId(key)).toMatchObject({ status:'failed', recoveryInvokeId:failed.invokeId });
+    const mention = await app.repos.resumePending.getByInvokeId(exactResumeKey('conv','otter',ingress.id));
+    await expect.poll(async () => (await app!.repos.invoke.getInvokeById(mention!.recoveryInvokeId!))?.status).toBe('completed');
+    const state = snapshot(db);
+    expect(state.entries).not.toContainEqual(expect.objectContaining({ entry_type:'invoke_start', invoke_id:failed.invokeId }));
+    expect(state.invokes).toContainEqual(expect.objectContaining({ id:'prior', tool_call_count:3 }));
+    expect(booted.faux.state.callCount).toBe(3);
+    record(mode, { pid:process.pid, first, failed, state, modelCalls:booted.faux.state.callCount });
+  } finally { await app?.dispose(); vi.unstubAllEnvs(); }
+});

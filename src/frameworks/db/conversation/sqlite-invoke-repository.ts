@@ -140,6 +140,19 @@ export class SqliteInvokeRepository implements InvokeRepository {
     }).immediate();
   }
 
+  async failExactInvokeStart(invokeId: string, ownership: ExactInvokeOwnership, failedAt: string): Promise<void> {
+    this.db.transaction(() => {
+      const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=? WHERE id=? AND status='running'
+        AND json_extract(metadata,'$.exactSdkEntry') IS NULL
+        AND COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey'))=?`)
+        .run(failedAt, invokeId, ownership.key);
+      const settled = this.db.prepare(`UPDATE restart_pending_resumes SET status='failed', settled_at=?
+        WHERE invoke_id=? AND status='done' AND recovery_invoke_id=? AND claim_token=?`)
+        .run(failedAt, ownership.key, invokeId, ownership.token);
+      if (failed.changes !== 1 || settled.changes !== 1) throw Error('Exact invoke start ownership changed before failure settlement');
+    }).immediate();
+  }
+
   /** After this boundary the SDK may have accepted work: do not replay the original input blindly. */
   markExactSdkEntry(invokeId: string): void {
     const marked = this.db.prepare(`UPDATE invokes SET metadata=json_set(metadata,'$.exactSdkEntry',1)

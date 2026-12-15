@@ -55,6 +55,7 @@ export interface CreateInvokeInput {
   otterId: string;
   triggerEntryId?: string;
   exactOwnership?: ExactInvokeOwnership;
+  onExactStartFailed?: () => void;
   /** 创建即携带的 metadata（traceId/trigger 证据——工作账本归属的数据底座）。
    *  可选：旧调用点不传时行为不变（metadata=null，与现状等价）。 */
   metadata?: Record<string, unknown> | null;
@@ -261,7 +262,6 @@ export class SendEntry {
     return { ...(base ?? {}), injectionMode: input.injectionMode };
   }
 
-  /** 创建 invoke 记录 + invoke_start 条目（invoke 生命周期唯一入口） */
   async createInvoke(input: CreateInvokeInput): Promise<InvokeResult> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (!otter) {
@@ -281,16 +281,13 @@ export class SendEntry {
       toolCallCount: 0,
       tokenUsageInput: null, tokenUsageOutput: null, tokenUsageCacheRead: null, tokenUsageCacheWrite: null,
       ctxWindowUsed: null,
-      /** 进程归属标记——重启后非本 pid 的 running 被判孤儿清理 */
       pid: process.pid, metadata,
     };
-
-    if (input.exactOwnership) {
-      if (!this.invokeRepo.createExactRecoveryInvoke) throw Error('Exact invoke registration unavailable');
-      await this.invokeRepo.createExactRecoveryInvoke(invoke, input.exactOwnership);
+    const exact = input.exactOwnership;
+    if (exact) {
+      if (!this.invokeRepo.createExactRecoveryInvoke || !this.invokeRepo.failExactInvokeStart) throw Error('Exact invoke registration unavailable');
+      await this.invokeRepo.createExactRecoveryInvoke(invoke, exact);
     } else await this.invokeRepo.createInvoke(invoke);
-
-    // 创建 invoke_start 条目
     const invokeStartEntry: Entry = {
       id: crypto.randomUUID(),
       conversationId: input.conversationId,
@@ -311,13 +308,19 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const createdEntry = await this.entryRepo.createEntryAtomic(invokeStartEntry);
-
-    this.logger.info('Invoke created', {
-      invokeId: invoke.id,
-      otterId: input.otterId,
-      conversationId: input.conversationId,
+    const createdEntry = await this.entryRepo.createEntryAtomic(invokeStartEntry).catch(async (error: unknown) => {
+      if (!exact) throw error;
+      try {
+        await this.invokeRepo.failExactInvokeStart!(invoke.id, exact, new Date().toISOString());
+      } catch (settlementError) {
+        throw new AggregateError([error, settlementError], 'Could not settle an exact invoke whose start entry failed', { cause: settlementError });
+      } finally {
+        input.onExactStartFailed?.();
+      }
+      throw error;
     });
+
+    this.logger.info('Invoke created', { invokeId: invoke.id, otterId: input.otterId, conversationId: input.conversationId });
 
     return { invoke, invokeStartEntry: createdEntry };
   }

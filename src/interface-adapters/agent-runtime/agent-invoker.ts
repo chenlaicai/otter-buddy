@@ -611,6 +611,7 @@ export class AgentInvoker implements AgentTurnPort {
       otterId,
       triggerEntryId: exactHandoff?.triggerEntryId ?? triggerMessageId,
       exactOwnership: exactHandoff?.ownership ?? signalClaim,
+      onExactStartFailed: exactHandoff ? this.onHandoffSignalsReady : undefined,
       metadata: {
         ...buildInvokeCreationMetadata(params.assignmentRole),
         ...(params.yieldEntryId && { yieldEntryId: params.yieldEntryId }),

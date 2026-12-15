@@ -38,6 +38,7 @@ export interface InvokeRepository {
   createInvoke(invoke: Invoke): Promise<void>;
   createExactRecoveryInvoke?(invoke: Invoke, ownership: ExactInvokeOwnership): Promise<void>;
   markExactSdkEntry?(invokeId: string): void;
+  failExactInvokeStart?(invokeId: string, ownership: ExactInvokeOwnership, failedAt: string): Promise<void>;
   updateInvokeStatus(
     invokeId: string,
     status: InvokeStatus,
