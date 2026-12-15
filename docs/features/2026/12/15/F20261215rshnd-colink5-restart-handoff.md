@@ -67,3 +67,11 @@ intent:
 | 已写进度未换世 / 已换世未登记 invoke | `bash drafts/20261215-colink5-watermark-dispatch.sh`（对话工作区） | 真实 SIGKILL 后，由新进程 `buildApp` 各派一个新 invoke 并到达一次假模型首调；首调的事务快照中原工作已 `done` 并绑定这条 running invoke；fake `speak`、`yield` 和收尾均在这一轮 |
 | 无关 invoke / 再次启动 | 同一脚本插入更新的同触发无关 invoke，再冷重启 | 无关 invoke 不结算；二次启动无新 invoke、无模型调用、旧轮工具计数仍为 3，原预定 active 世代和 Pi reset 数量不变 |
 | 负向对照 | 脚本对进度窗口关闭 exact 消费 | 首调等待断言失败（0 而不是 1），不是替换模型或模拟消费者构造出来的通过 |
+
+### 恢复的新轮在提交 Pi 输入前再次停机
+
+仅对隔离水位精确轮，登记时在 invoke 元数据绑定原工作键；紧贴 `DurableSession.admitPrompt`、在调用 Pi submit 之前标记可能已投递。一旦启动发现旧轮仍 `running` 且没有这个标记，单事务把旧轮置 `failed`，核对仍是同一预定 active 世代和 Pi 绑定，重置原工作项为 `pending` 并恢复保留，不追加传统子队列。发生冲突则归为失败，既不覆盖新保留，也不猜新世。重领保留此前尝试次数。
+
+对话工作区 `bash drafts/20261215-colink5-watermark-reenter.sh`：真实进程在恢复轮登记后、调用 Pi submit 前二次 SIGKILL；再次冷启动按同原键续到一次假模型首调，再冷启动零次；旧轮工具计数不变。应用标记与 Pi submit 是两次写，**标记后到 Pi 接收／模型首调之间的其他断点未证明**；标记不是 Pi 接纳凭据，已有标记的轮仍按原中断规则处理。未动生产默认开关。
+
+真实 Web 接纳红例（`REPRO_MODE=web-mention-probe`）：在同獭保留存在时发 `@`，`SendEntry` 提交完成时 entry 已在库且目标正确，但精确工作项还不存在，首调为零。尚未实现 `@` 接纳、release 同事务 ready 和 commit 后唤醒；不能用记日志、只告知重试或把所有普通热态 `@` 强制改成新轮替代。

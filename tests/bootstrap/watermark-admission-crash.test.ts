@@ -56,7 +56,7 @@ function piSnapshot(db: Database.Database) {
   } finally {pi.close();}
 }
 
-test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch'))('watermark admission persists the exact handoff before invoke', async () => {
+test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode === 'web-mention-probe')('watermark admission persists the exact handoff before invoke', async () => {
   const db = mode === 'boot' ? new Database(dbFile,{fileMustExist:true}) : createTestDb(dbFile);
   db.pragma('journal_mode = WAL'); db.pragma('synchronous = FULL');
   const repos = initRepositories(db, logger);
@@ -200,15 +200,52 @@ async function insertUnrelatedInvoke(): Promise<void> {
   } finally { db.close(); }
 }
 
+function stopBeforeSdk(app: () => BuiltApp, calls: () => number, debug: typeof logger.debug): void {
+  logger.debug = (message, meta) => {
+    if (message !== 'Submitting exact input to durable conversation') return debug(message, meta);
+    expect(calls()).toBe(0);
+    const id = meta?.invokeId as string;
+    const db = app().db;
+    const invoke = db.prepare("SELECT status,metadata FROM invokes WHERE id=?").get(id) as { status: string; metadata: string };
+    expect(invoke.status).toBe('running');
+    expect(JSON.parse(invoke.metadata)).not.toHaveProperty('exactSdkEntry');
+    const state = snapshot(db);
+    expect(state.queue).toEqual([expect.objectContaining({ status: 'done', recovery_invoke_id: id })]);
+    record('unentered', { id, pid: process.pid, modelCalls: 0, state });
+    process.kill(process.pid, 'SIGKILL');
+  };
+}
+
+async function assertFirstDispatch(app: BuiltApp, key: string, trigger: string, unentered: { id: string; pid: number } | undefined, first: unknown) {
+  const row = await app.repos.resumePending.getByInvokeId(key);
+  expect(row).toMatchObject({ status: 'done', attempts: unentered ? 3 : 2, triggerEntryId: trigger });
+  expect(row?.recoveryInvokeId).toBeTruthy();
+  expect(row?.recoveryInvokeId).not.toBe('unrelated');
+  if (unentered) {
+    expect(unentered.pid).not.toBe(process.pid);
+    expect(row?.recoveryInvokeId).not.toBe(unentered.id);
+    expect((await app.repos.invoke.getInvokeById(unentered.id))?.status).toBe('failed');
+  }
+  const beforeFirstCall = first as ReturnType<typeof snapshot>;
+  expect(beforeFirstCall.queue).toEqual([expect.objectContaining({ status: 'done', recovery_invoke_id: row?.recoveryInvokeId })]);
+  expect(beforeFirstCall.invokes).toContainEqual(expect.objectContaining({ id: row?.recoveryInvokeId, status: 'running', trigger_entry_id: trigger }));
+  await expect.poll(async () => (await app.repos.invoke.getInvokeById(row!.recoveryInvokeId!))?.status, { timeout: 5_000 }).toBe('completed');
+}
+
 test.skipIf(!mode?.endsWith('-dispatch'))('actual startup resumes the reserved watermark once, at the faux model', async () => {
   const repeat = mode === 'repeat-dispatch';
   const crash = JSON.parse(fs.readFileSync(`${base}/crash.json`, 'utf8'));
   expect(crash.pid).not.toBe(process.pid);
   expect(crash.modelCalls).toEqual([]);
   const originalRun = repeat ? JSON.parse(fs.readFileSync(`${base}/first-dispatch.json`, 'utf8')) : null;
-  if (!repeat) await insertUnrelatedInvoke();
+  const reenter = mode === 'reenter-dispatch';
+  if (!repeat && !reenter) await insertUnrelatedInvoke();
+  let unentered: { id: string; pid: number } | undefined;
+  if (reenter) unentered = JSON.parse(fs.readFileSync(`${base}/unentered.json`, 'utf8'));
   const snapshots: unknown[] = [];
   let app: BuiltApp | undefined;
+  const debug = logger.debug.bind(logger);
+  if (mode === 'kill-before-sdk-dispatch') stopBeforeSdk(() => app!, () => snapshots.length, debug);
   const response: FauxResponseFactory = context => {
     expect(JSON.stringify(context.messages.at(-1))).toContain('original fixture work');
     snapshots.push(snapshot(app!.db));
@@ -223,14 +260,7 @@ test.skipIf(!mode?.endsWith('-dispatch'))('actual startup resumes the reserved w
     const key = exactResumeKey('conv', 'otter', trigger);
     if (!repeat) {
       await expect.poll(() => snapshots.length, { timeout: 8_000 }).toBe(1);
-      const row = await app.repos.resumePending.getByInvokeId(key);
-      expect(row).toMatchObject({ status: 'done', attempts: 2, triggerEntryId: trigger });
-      expect(row?.recoveryInvokeId).toBeTruthy();
-      expect(row?.recoveryInvokeId).not.toBe('unrelated');
-      const beforeFirstCall = snapshots[0] as ReturnType<typeof snapshot>;
-      expect(beforeFirstCall.queue).toEqual([expect.objectContaining({ status: 'done', recovery_invoke_id: row?.recoveryInvokeId })]);
-      expect(beforeFirstCall.invokes).toContainEqual(expect.objectContaining({ id: row?.recoveryInvokeId, status: 'running', trigger_entry_id: trigger }));
-      await expect.poll(async () => (await app!.repos.invoke.getInvokeById(row!.recoveryInvokeId!))?.status, { timeout: 5_000 }).toBe('completed');
+      await assertFirstDispatch(app, key, trigger, unentered, snapshots[0]);
     } else {
       // Wait beyond the real startup consumer's dispatch delay, without shortening its path.
       expect(process.pid).not.toBe(originalRun.pid);
@@ -245,17 +275,46 @@ test.skipIf(!mode?.endsWith('-dispatch'))('actual startup resumes the reserved w
     expect(final.sessions).toContainEqual(expect.objectContaining({ id: reservedTarget, status: 'active' }));
     expect(snapshots).toHaveLength(repeat ? 0 : 1);
     expect(booted.faux.state.callCount).toBe(repeat ? 0 : 3);
-    expect(final.invokes).toHaveLength(3);
+    expect(final.invokes).toHaveLength(reenter || originalRun?.final.invokes.length === 4 ? 4 : 3);
     expect(final.queue).toHaveLength(1);
     expect(final.invokes).toContainEqual(expect.objectContaining({ id: 'prior', status: 'completed', tool_call_count: 3 }));
     expect((piSnapshot(app.db).resets as unknown[])).toHaveLength(2);
     expect(app.db.prepare('SELECT count(*) n FROM prototype_handoff_reservations').get()).toEqual({ n: 0 });
-    record(mode, { pid: process.pid, modelCalls: booted.faux.state.callCount, atFirstModel: snapshots[0], final, events: logger.captured });
+    record(reenter ? 'first-dispatch' : mode, { pid: process.pid, modelCalls: booted.faux.state.callCount, atFirstModel: snapshots[0], final, events: logger.captured });
   } catch (error) {
     record(`${mode}-failure`, { final: app && snapshot(app.db), events: logger.captured });
     throw error;
   } finally {
+    logger.debug = debug;
     await app?.dispose();
+    vi.unstubAllEnvs();
+  }
+});
+
+
+test.skipIf(mode !== 'web-mention-probe')('reports whether real Web ingress durably admits the reserved target before routing', async () => {
+  const { app, faux } = await bootRealApp([]);
+  const info = logger.info.bind(logger);
+  logger.info = (message, meta) => {
+    if (message !== 'User entry sent') return info(message, meta);
+    const id = meta?.entryId as string;
+    const state = snapshot(app.db);
+    const row = app.db.prepare('SELECT * FROM entries WHERE id=?').get(id);
+    const reservation = app.db.prepare('SELECT * FROM prototype_handoff_reservations').get();
+    const candidate = state.queue.find(q => (q as { invoke_id: string }).invoke_id === exactResumeKey('conv', 'otter', id));
+    record('web-mention-at-ingress', { id, pid: process.pid, row, reservation, candidate: candidate ?? null, modelCalls: faux.state.callCount });
+    expect(candidate, 'Web user entry must commit its reserved target before routing').toBeDefined();
+    process.kill(process.pid, 'SIGKILL');
+  };
+  try {
+    const response = await app.app.request('/api/conversations/conv/messages', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Otter-User-Id': 'user', 'X-Otter-User-Role': 'user' },
+      body: JSON.stringify({ senderId: 'user', body: '@Fixture original mention work', talkingStonePassedTo: ['otter'] }),
+    });
+    expect(response.status, await response.text()).toBe(200);
+  } finally {
+    logger.info = info;
+    await app.dispose();
     vi.unstubAllEnvs();
   }
 });

@@ -29,7 +29,10 @@ import type { RoomSessionAttachment } from "./room-runtime";
 import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 
-export interface DurablePromptOptions { images?: Array<{ type: "image"; data: string; mimeType: string }> }
+export interface DurablePromptOptions {
+  images?: Array<{ type: "image"; data: string; mimeType: string }>;
+  beforeSubmit?: () => void;
+}
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
 
 export interface DurableToolBundle {
@@ -399,7 +402,7 @@ export class DurableSession {
     // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
     try {
     const input = this.promptInput(text, options);
-    const submission = await this.admitPrompt(input, context);
+    const submission = await this.admitPrompt(input, context, options);
     const settled = await submission.wait(context);
     // A final terminate boundary can place queued inputs and start a successor run.
     // Keep the current invoke/abort/tool ownership alive until durable has drained it .
@@ -421,7 +424,11 @@ export class DurableSession {
     }
   }
 
-  private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context) {
+  private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context, options?: DurablePromptOptions) {
+    if (options?.beforeSubmit) {
+      this.options.logger.debug("Submitting exact input to durable conversation", { invokeId: this.currentInvokeId });
+      options.beforeSubmit();
+    }
     return this.roomAttachment && this.options.roomAssignmentKey
       ? this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
       : this.conversation.submit({ type: "input", content: input as never, whenBusy: "reject" }, context);

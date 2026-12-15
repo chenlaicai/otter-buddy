@@ -34,6 +34,7 @@ export interface InvokeRepository {
   // Invoke 生命周期
   createInvoke(invoke: Invoke): Promise<void>;
   createExactRecoveryInvoke?(invoke: Invoke, ownership: ExactInvokeOwnership): Promise<void>;
+  markExactSdkEntry?(invokeId: string): void;
   updateInvokeStatus(
     invokeId: string,
     status: InvokeStatus,
@@ -101,6 +102,8 @@ export interface InvokeRepository {
       triggerEntryId: string | null;
       /** 恢复安全档判据；restricted 不得进入普通自动恢复。 */
       metadata: Record<string, unknown> | null;
+      /** Already reconciled against its original exact key; do not create a legacy child. */
+      exactRecovery?: "reopened" | "blocked";
     }>
   >;
 

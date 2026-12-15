@@ -76,6 +76,28 @@ function rowToInvokeEvent(row: InvokeEventRow): InvokeEvent {
   };
 }
 
+/** Inside the same transaction as marking the dead invoke failed. An exact item
+ * gets a new owner, keeping its attempts; the legacy scanner must not queue a child. */
+function reopenUnenteredExact(db: Database.Database, key: string, invokeId: string, failedAt: string): "reopened" | "blocked" {
+  const reserved = db.prepare(`INSERT OR IGNORE INTO prototype_handoff_reservations(file,work_key,source_generation,target_generation)
+    SELECT json_extract(h.admission_json,'$.file'),h.work_key,s.previous_session_id,s.id
+    FROM prototype_keyed_handoffs h
+    JOIN restart_pending_resumes q ON q.invoke_id=h.work_key AND q.status='done' AND q.recovery_invoke_id=?
+    JOIN otter_sessions s ON s.id=json_extract(h.admission_json,'$.target') AND s.status='active' AND s.otter_id=q.otter_id
+      AND s.previous_session_id=json_extract(h.admission_json,'$.source')
+    JOIN agent_sessions p ON p.otter_id=q.otter_id AND p.pi_session_id=json_extract(h.admission_json,'$.piSession')
+    WHERE h.work_key=? AND h.receipt IS NOT NULL`).run(invokeId, key);
+  if (reserved.changes !== 1) {
+    // Do not replace a different reservation, and never ask legacy recovery to guess a target generation.
+    db.prepare(`UPDATE restart_pending_resumes SET status='failed',settled_at=?
+      WHERE invoke_id=? AND status='done' AND recovery_invoke_id=?`).run(failedAt, key, invokeId);
+    return "blocked";
+  }
+  db.prepare(`UPDATE restart_pending_resumes SET status='pending',settled_at=NULL,recovery_invoke_id=NULL
+    WHERE invoke_id=? AND recovery_invoke_id=?`).run(key, invokeId);
+  return "reopened";
+}
+
 export class SqliteInvokeRepository implements InvokeRepository {
   constructor(private readonly db: Database.Database) {}
 
@@ -99,8 +121,17 @@ export class SqliteInvokeRepository implements InvokeRepository {
       else if (this.db.prepare("SELECT 1 FROM entries WHERE id=? AND entry_type='yield'").get(trigger)) {
         throw Error('Exact yield dispatch requires its registered generation');
       }
-      this.insertInvoke(invoke);
+      this.insertInvoke(ownership.generationId
+        ? { ...invoke, metadata: { ...invoke.metadata, exactWatermarkKey: ownership.key } }
+        : invoke);
     }).immediate();
+  }
+
+  /** After this boundary the SDK may have accepted work: do not replay the original input blindly. */
+  markExactSdkEntry(invokeId: string): void {
+    const marked = this.db.prepare(`UPDATE invokes SET metadata=json_set(metadata,'$.exactSdkEntry',1)
+      WHERE id=? AND status='running' AND json_extract(metadata,'$.exactWatermarkKey') IS NOT NULL`).run(invokeId);
+    if (marked.changes !== 1) throw Error('Exact invoke no longer owns SDK entry');
   }
 
   private releaseRegisteredHandoff(invoke: Invoke, ownership: ExactInvokeOwnership): void {
@@ -288,6 +319,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
       otterId: string;
       triggerEntryId: string | null;
       metadata: Record<string, unknown> | null;
+      exactRecovery?: "reopened" | "blocked";
     }>
   > {
     // 判据拼装（OR 关系，见 FailRunningInvokesGuard）：清理 = 非本 pid（NULL 亦属旧世界——列引入前存量）
@@ -299,14 +331,13 @@ export class SqliteInvokeRepository implements InvokeRepository {
       where += " AND (pid IS NULL OR pid != ? OR started_at < ?)";
       params.push(guard.excludePid, guard.beforeTs);
     }
-    const rows = this.db.prepare(
-      `UPDATE invokes SET status = 'failed', ended_at = ? ${where} RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata`,
-    ).all(failedAt, ...params) as Array<{
+    const rows = this.failRunningAndRestoreUnenteredExact(failedAt, where, params) as Array<{
       id: string;
       conversation_id: string;
       otter_id: string;
       trigger_entry_id: string | null;
       metadata: string | null;
+      exactRecovery?: "reopened" | "blocked";
     }>;
     return rows.map(row => ({
       id: row.id,
@@ -314,7 +345,20 @@ export class SqliteInvokeRepository implements InvokeRepository {
       otterId: row.otter_id,
       triggerEntryId: row.trigger_entry_id,
       metadata: row.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : null,
+      ...(row.exactRecovery && { exactRecovery: row.exactRecovery }),
     }));
+  }
+
+  private failRunningAndRestoreUnenteredExact(failedAt: string, where: string, params: unknown[]): unknown[] {
+    return this.db.transaction(() => {
+      const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=? ${where}
+        RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata,
+          CASE WHEN json_extract(metadata,'$.exactSdkEntry') IS NULL THEN json_extract(metadata,'$.exactWatermarkKey') END AS unentered_key`)
+        .all(failedAt, ...params) as Array<{ id: string; unentered_key: string | null }>;
+      return failed.map(row => row.unentered_key === null ? row : {
+        ...row, exactRecovery: reopenUnenteredExact(this.db, row.unentered_key, row.id, failedAt),
+      });
+    }).immediate();
   }
 
   async appendInvokeEvent(event: InvokeEvent): Promise<void> {

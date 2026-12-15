@@ -279,6 +279,7 @@ export interface InvokeOptions {
   batchMaxSeq?: number;
   /** 当前 invoke ID（invoke 级上下文，由 agent-invoker 注入） */
   currentInvokeId?: string;
+  beforeDurableSubmit?: () => void;
   /** 受限外部会话：受限工具、独立 Session 与工作区 MCP，禁止普通池和其他工具面。 */
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
@@ -301,8 +302,10 @@ export interface InvokeOptions {
 }
 
 /** 多模态：把 InvokeOptions 折叠成 SDK PromptOptions（images 缺省返回 undefined，保持纯文本路径行为等价） */
-function buildPromptOptions(options: InvokeOptions | undefined): { images?: Array<{ type: "image"; data: string; mimeType: string }> } | undefined {
-  if (options?.images && options.images.length > 0) return { images: options.images };
+function buildPromptOptions(options: InvokeOptions | undefined): DurablePromptOptions | undefined {
+  const images = options?.images?.length ? options.images : undefined;
+  const beforeSubmit = options?.beforeDurableSubmit;
+  if (images || beforeSubmit) return { images, beforeSubmit };
   return undefined;
 }
 
@@ -356,7 +359,7 @@ export interface AgentSessionFactoryConfig {
 
 /** Durable 1.6.1 是唯一执行 runtime；ResourceLoader 仅用于只读 profile/MCP。 */
 
-import type { DurableSession, DurableSessionOptions } from "./durable-session";
+import type { DurablePromptOptions, DurableSession, DurableSessionOptions } from "./durable-session";
 import { DurableSession as DurableAgentSession } from "./durable-session";
 import { DurableEventStream } from "./durable-event-stream";
 import { getModelSource, withModelOverride } from "./durable-model-runtime";
