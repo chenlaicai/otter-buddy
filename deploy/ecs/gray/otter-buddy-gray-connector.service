@@ -23,7 +23,8 @@ MemoryHigh=320M
 MemoryMax=384M
 MemorySwapMax=0
 CPUQuota=50%
-TasksMax=64
+# 保持受管时代既有 tasks 余量；本次只改变资源组归属，不缩减并发任务能力。
+TasksMax=128
 ReadWritePaths=/var/lib/otter-buddy-gray/data
 NoNewPrivileges=true
 PrivateTmp=true

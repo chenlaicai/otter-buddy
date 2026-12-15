@@ -28,7 +28,7 @@ describe("灰度执行器隔离部署资产", () => {
 
   it("执行器与 Hub 使用各自独立的内存、CPU 和 tasks 预算", () => {
     expect(directives(HUB_UNIT)).toEqual(expect.arrayContaining(["MemoryHigh=440M", "MemoryMax=650M", "MemorySwapMax=320M", "CPUQuota=100%", "TasksMax=128"]));
-    expect(directives(CONNECTOR_UNIT)).toEqual(expect.arrayContaining(["MemoryHigh=320M", "MemoryMax=384M", "MemorySwapMax=0", "CPUQuota=50%", "TasksMax=64", "KillMode=control-group"]));
+    expect(directives(CONNECTOR_UNIT)).toEqual(expect.arrayContaining(["MemoryHigh=320M", "MemoryMax=384M", "MemorySwapMax=0", "CPUQuota=50%", "TasksMax=128", "KillMode=control-group"]));
   });
 
   it("切换入口只预检/渲染/安装/切换，不复制构建传输发布管线", () => {
@@ -39,6 +39,15 @@ describe("灰度执行器隔离部署资产", () => {
     expect(SWITCH_SOURCE).toContain('[ "$CURRENT_MODE" = managed ] || [ "$CURRENT_MODE" = external ]');
     expect(SWITCH_SOURCE).toContain('if [ -n "$MANAGED_PID" ]');
     expect(SWITCH_SOURCE).toContain("/run/systemd/system.control/$unit.d");
+    expect(SWITCH_SOURCE).toContain('RUNNING_HUB_MODE=$(tr');
+    expect(SWITCH_SOURCE).toContain('[ "$RUNNING_HUB_MODE" = external ]');
+    expect(SWITCH_SOURCE).toContain('HUB_CONNECTOR_CHILDREN=0');
+    expect(SWITCH_SOURCE).toContain('[ "$HUB_CONNECTOR_CHILDREN" = 0 ]');
+    expect(SWITCH_SOURCE).toContain('connector_running || fail');
+    expect(SWITCH_SOURCE).toContain('RUNNING_CONNECTOR_HOME=$(tr');
+    expect(SWITCH_SOURCE).toContain('UNIT_BACKUP_DIR=$(mktemp -d');
+    expect(SWITCH_SOURCE).toContain('-p FragmentPath --value');
+    expect(SWITCH_SOURCE).toContain('trap - EXIT');
   });
 
   it("shell 与 Node 入口语法有效，缺参数在任何副作用前退出", () => {

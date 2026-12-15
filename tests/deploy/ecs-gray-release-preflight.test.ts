@@ -115,10 +115,15 @@ describe("灰度 release 与身份预检", () => {
     expect(verifyReleasePreflight({ ...fixture.options, requireOnline: true }).online).toBe(true);
   });
 
-  it("产物内容变化使摘要不符，不能进入切换", async () => {
+  it("完整 dist 树任一产物变化都使摘要不符，不能只核对入口薄壳", async () => {
     fixture = await makeFixture();
     writeFileSync(path.join(fixture.options.releaseRoot, "dist/src/connector/main.js"), "export const connector = 2;\n");
     expect(() => verifyReleasePreflight(fixture!.options)).toThrow("release 产物摘要不符");
+
+    const originalDigest = computeReleaseDigest(fixture.options.releaseRoot);
+    writeFileSync(path.join(fixture.options.releaseRoot, "dist/src/shared-runtime.js"), "export const shared = 1;\n");
+    expect(computeReleaseDigest(fixture.options.releaseRoot)).not.toBe(originalDigest);
+    expect(() => verifyReleasePreflight({ ...fixture!.options, expectedDigest: originalDigest })).toThrow("release 产物摘要不符");
   });
 
   it("设备 ID、设备名或凭据不属于同一既有身份时拒绝，不自动换身份", async () => {

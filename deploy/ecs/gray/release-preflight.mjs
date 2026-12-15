@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, URL } from "node:url";
 
-const ARTIFACT_FILES = [
-  "dist/src/main.js",
-  "dist/src/connector/main.js",
-  "package.json",
-  "package-lock.json",
-];
+const REQUIRED_ENTRY_FILES = ["dist/src/main.js", "dist/src/connector/main.js"];
+const RELEASE_METADATA_FILES = ["package.json", "package-lock.json"];
 
 function requireAbsoluteDirectory(value, label) {
   if (!value || !path.isAbsolute(value)) throw new Error(`${label} 必须是绝对路径`);
@@ -28,11 +24,38 @@ function requireRegularFile(value, label) {
   return stat;
 }
 
-/** 同一 release 的摘要同时绑定相对代码路径和内容，避免只比较 basename 或时间戳。 */
+function listDistFiles(root) {
+  const distRoot = requireAbsoluteDirectory(path.join(root, "dist"), "release dist");
+  const files = [];
+  const visit = (directory) => {
+    const entries = readdirSync(directory, { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const absolute = path.join(directory, entry.name);
+      const stat = lstatSync(absolute);
+      if (stat.isSymbolicLink()) throw new Error(`release dist 不得含符号链接：${absolute}`);
+      if (stat.isDirectory()) {
+        visit(absolute);
+      } else if (stat.isFile()) {
+        files.push(path.relative(distRoot, absolute).split(path.sep).join("/"));
+      } else {
+        throw new Error(`release dist 只接受普通文件和目录：${absolute}`);
+      }
+    }
+  };
+  visit(distRoot);
+  return files.sort().map(relative => `dist/${relative}`);
+}
+
+/** 摘要绑定完整 dist 代码树与依赖清单的相对路径和内容，而非只绑两个入口薄壳。 */
 export function computeReleaseDigest(releaseRoot) {
   const root = requireAbsoluteDirectory(releaseRoot, "release root");
+  const artifactFiles = [...listDistFiles(root), ...RELEASE_METADATA_FILES];
+  for (const required of REQUIRED_ENTRY_FILES) {
+    if (!artifactFiles.includes(required)) throw new Error(`release 缺少入口产物：${required}`);
+  }
   const hash = createHash("sha256");
-  for (const relative of ARTIFACT_FILES) {
+  for (const relative of artifactFiles) {
     const file = path.join(root, relative);
     requireRegularFile(file, `release 产物 ${relative}`);
     const real = realpathSync(file);

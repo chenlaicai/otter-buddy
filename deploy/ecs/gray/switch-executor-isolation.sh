@@ -26,7 +26,8 @@ cleanup() {
   if [ "$SWITCH_STARTED" = 1 ] && [ "$SWITCH_SUCCEEDED" != 1 ]; then
     echo "SWITCH_INCOMPLETE: 已进入安装/重启阶段但未满足全部就绪判据；不要把它当作切换成功。按迁移记录执行批准的回滚。" >&2
   fi
-  return "$rc"
+  trap - EXIT
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -39,13 +40,13 @@ usage() {
     --expected-digest <构建批次记录的sha256> \
     --expected-device-id <既有设备ID> \
     [--expected-device-name hub-<hostname>] \
-    [--migration-record <已填写差异解释与回滚的记录文件>] [--apply]
+    --migration-record <已填写差异解释与回滚的记录文件> [--apply]
 
 只计算当前 release 摘要（用于与构建批次记录对照）：
   /opt/node24/bin/node deploy/ecs/gray/release-preflight.mjs \
     --release-root /opt/otter-buddy-gray/releases/<40位commit> --print-digest
 
-apply 前置：以 root 运行；迁移记录已存在、非空且非符号链接；所有持久和 /run unit drop-in
+check/apply 均须以 root 运行并带迁移记录；记录须已存在、非空且非符号链接；所有持久和 /run unit drop-in
 已由操作者核对、记录并移出生效路径。本脚本不擅自删除 drop-in，也不自动配对或改身份。
 USAGE
   exit 2
@@ -181,6 +182,20 @@ if [ "$APPLY" != 1 ]; then
   exit 0
 fi
 
+# 覆盖前保留机内原 unit 与内容摘要，回滚不依赖操作者凭记忆重建。
+UNIT_BACKUP_DIR=$(mktemp -d /var/lib/otter-buddy-gray/executor-isolation-backup.XXXXXX)
+chmod 0700 "$UNIT_BACKUP_DIR"
+: > "$UNIT_BACKUP_DIR/SHA256SUMS"
+for unit in "$HUB_UNIT" "$CONNECTOR_UNIT"; do
+  UNIT_SOURCE=$(systemctl show "$unit" -p FragmentPath --value)
+  if [ -n "$UNIT_SOURCE" ]; then
+    [ -f "$UNIT_SOURCE" ] && [ ! -L "$UNIT_SOURCE" ] || fail "$unit 的 FragmentPath 不是非符号链接普通文件：$UNIT_SOURCE"
+    cp -p -- "$UNIT_SOURCE" "$UNIT_BACKUP_DIR/$unit"
+    sha256sum "$UNIT_BACKUP_DIR/$unit" >> "$UNIT_BACKUP_DIR/SHA256SUMS"
+  fi
+done
+echo "UNIT_BACKUP_DIR=$UNIT_BACKUP_DIR"
+
 SWITCH_STARTED=1
 install -m 0644 "$RENDERED_DIR/$HUB_UNIT" "$UNIT_DIR/$HUB_UNIT"
 install -m 0644 "$RENDERED_DIR/$CONNECTOR_UNIT" "$UNIT_DIR/$CONNECTOR_UNIT"
@@ -193,6 +208,30 @@ for _ in $(seq 1 45); do
   sleep 2
 done
 curl -fsS -m 2 "$HUB_URL/api/ping" >/dev/null || fail "Hub 在外部模式重启后未通过 /api/ping；不启动执行器"
+
+# systemctl 配置与设备在线都可能与真实进程分叉；成功判据必须读新进程本身。
+NEW_HUB_PID=$(systemctl show "$HUB_UNIT" -p MainPID --value)
+[[ "$NEW_HUB_PID" =~ ^[1-9][0-9]*$ ]] || fail "重启后 Hub MainPID 无效：$NEW_HUB_PID"
+[ "$(systemctl show "$HUB_UNIT" -p ActiveState --value)" = active ] || fail "重启后 Hub unit 不是 active"
+[ "$(systemctl show "$HUB_UNIT" -p SubState --value)" = running ] || fail "重启后 Hub unit 不是 running"
+RUNNING_HUB_MODE=$(tr '\0' '\n' < "/proc/$NEW_HUB_PID/environ" | sed -n 's/^OTTER_HUB_CONNECTOR_MODE=//p')
+[ "$RUNNING_HUB_MODE" = external ] || fail "运行中 Hub 实际模式不是 external；EnvironmentFile 可能覆盖了模板"
+mapfile -d '' -t NEW_HUB_ARGV < "/proc/$NEW_HUB_PID/cmdline"
+[ "${#NEW_HUB_ARGV[@]}" = 4 ] \
+  && [ "${NEW_HUB_ARGV[0]}" = "$NODE_BIN" ] \
+  && [ "${NEW_HUB_ARGV[1]}" = "$RELEASE_ROOT/dist/src/main.js" ] \
+  && [ "${NEW_HUB_ARGV[2]}" = --config ] \
+  && [ "${NEW_HUB_ARGV[3]}" = "$CONFIG_PATH" ] || fail "运行中 Hub argv 与目标 release/配置不符"
+[ "$(readlink "/proc/$NEW_HUB_PID/cwd")" = "$RELEASE_ROOT" ] || fail "运行中 Hub cwd 与目标 release 不符"
+HUB_CONNECTOR_CHILDREN=0
+for child_pid in $(cat "/proc/$NEW_HUB_PID/task/$NEW_HUB_PID/children"); do
+  [ -r "/proc/$child_pid/cmdline" ] || continue
+  mapfile -d '' -t CHILD_ARGV < "/proc/$child_pid/cmdline"
+  if [[ "${CHILD_ARGV[1]:-}" == */dist/src/connector/main.js ]]; then
+    HUB_CONNECTOR_CHILDREN=$((HUB_CONNECTOR_CHILDREN + 1))
+  fi
+done
+[ "$HUB_CONNECTOR_CHILDREN" = 0 ] || fail "Hub 仍直接持有 $HUB_CONNECTOR_CHILDREN 个 connector 子进程，隔离未生效"
 
 if [ -n "$MANAGED_PID" ]; then
   for _ in $(seq 1 50); do
@@ -213,8 +252,16 @@ if [ -n "$MANAGED_PID" ]; then
 fi
 
 systemctl restart "$CONNECTOR_UNIT"
+connector_running() {
+  local pid
+  [ "$(systemctl show "$CONNECTOR_UNIT" -p ActiveState --value)" = active ] \
+    && [ "$(systemctl show "$CONNECTOR_UNIT" -p SubState --value)" = running ] \
+    && pid=$(systemctl show "$CONNECTOR_UNIT" -p MainPID --value) \
+    && [[ "$pid" =~ ^[1-9][0-9]*$ ]] \
+    && [ -d "/proc/$pid" ]
+}
 for _ in $(seq 1 45); do
-  if ONLINE_JSON=$("$NODE_BIN" "$SCRIPT_DIR/release-preflight.mjs" \
+  if connector_running && ONLINE_JSON=$("$NODE_BIN" "$SCRIPT_DIR/release-preflight.mjs" \
     --release-root "$RELEASE_ROOT" --expected-digest "$EXPECTED_DIGEST" \
     --expected-device-id "$EXPECTED_DEVICE_ID" --expected-device-name "$EXPECTED_DEVICE_NAME" \
     --expected-uid "$EXPECTED_UID" --expected-gid "$EXPECTED_GID" \
@@ -226,9 +273,21 @@ done
 [ -n "${ONLINE_JSON:-}" ] || fail "同一设备 ID 未在线或身份/台账复核失败；HTTP 200 不等于执行器就绪"
 systemctl enable "$HUB_UNIT" "$CONNECTOR_UNIT" >/dev/null
 
-NEW_HUB_PID=$(systemctl show "$HUB_UNIT" -p MainPID --value)
+connector_running || fail "connector unit 未稳定在 active/running，不能把设备在线当作外部执行器就绪"
 NEW_CONNECTOR_PID=$(systemctl show "$CONNECTOR_UNIT" -p MainPID --value)
+[[ "$NEW_CONNECTOR_PID" =~ ^[1-9][0-9]*$ ]] || fail "connector MainPID 无效：$NEW_CONNECTOR_PID"
 [ "$NEW_HUB_PID" != "$NEW_CONNECTOR_PID" ] || fail "Hub 与 connector MainPID 异常相同"
+mapfile -d '' -t NEW_CONNECTOR_ARGV < "/proc/$NEW_CONNECTOR_PID/cmdline"
+[ "${#NEW_CONNECTOR_ARGV[@]}" = 6 ] \
+  && [ "${NEW_CONNECTOR_ARGV[0]}" = "$NODE_BIN" ] \
+  && [ "${NEW_CONNECTOR_ARGV[1]}" = "$RELEASE_ROOT/dist/src/connector/main.js" ] \
+  && [ "${NEW_CONNECTOR_ARGV[2]}" = --hub ] \
+  && [ "${NEW_CONNECTOR_ARGV[3]}" = "$HUB_URL" ] \
+  && [ "${NEW_CONNECTOR_ARGV[4]}" = --workspace-root ] \
+  && [ "${NEW_CONNECTOR_ARGV[5]}" = "$DATA_DIR" ] || fail "在线设备的 connector 进程 argv 与外部 unit/release 不符"
+[ "$(readlink "/proc/$NEW_CONNECTOR_PID/cwd")" = "$RELEASE_ROOT" ] || fail "connector cwd 与目标 release 不符"
+RUNNING_CONNECTOR_HOME=$(tr '\0' '\n' < "/proc/$NEW_CONNECTOR_PID/environ" | sed -n 's/^HOME=//p')
+[ "$RUNNING_CONNECTOR_HOME" = "$CONNECTOR_HOME" ] || fail "connector 实际 HOME 与既有身份目录不符"
 grep -F "/system.slice/$HUB_UNIT" "/proc/$NEW_HUB_PID/cgroup" >/dev/null
 grep -F "/system.slice/$CONNECTOR_UNIT" "/proc/$NEW_CONNECTOR_PID/cgroup" >/dev/null
 
@@ -244,10 +303,10 @@ check_property "$HUB_UNIT" TasksMax 128
 check_property "$CONNECTOR_UNIT" MemoryHigh $((320 * 1024 * 1024))
 check_property "$CONNECTOR_UNIT" MemoryMax $((384 * 1024 * 1024))
 check_property "$CONNECTOR_UNIT" MemorySwapMax 0
-check_property "$CONNECTOR_UNIT" TasksMax 64
+check_property "$CONNECTOR_UNIT" TasksMax 128
 check_property "$HUB_UNIT" CPUQuotaPerSecUSec 1s
 check_property "$CONNECTOR_UNIT" CPUQuotaPerSecUSec 500ms
 
 SWITCH_SUCCEEDED=1
 printf '%s\n' "$ONLINE_JSON"
-echo "SWITCH_OK: 同一设备在线，两个 PID 分属独立 cgroup，有效内存/CPU/tasks 限额已核对"
+echo "SWITCH_OK: 运行中 Hub 确为 external 且无 connector 子进程；外部 unit active/running，目标 release 的 connector 进程与同一设备在线；独立 cgroup 和有效限额已核对。旧 unit 备份：$UNIT_BACKUP_DIR"
