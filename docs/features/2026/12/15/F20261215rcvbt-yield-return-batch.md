@@ -1,10 +1,10 @@
 ---
-id: F20261214rcvbt
+id: F20261215rcvbt
 title: 同链交棒按接收会话状态走 Steer 或 FollowUp
 summary: 普通链把发给同链忙碌接收者的交棒拦在投递分支之前。恢复既有契约：已提交交棒到达时，忙碌接收方按发出者选择走 Steer 或 FollowUp；空闲接收方直接启动，不按时间凑批。已实现并完成本地行为验证，待独立代码审视。
 doc_type: feature
 change_type: fix
-created_at: 2026-12-14
+created_at: 2026-12-15
 tags: [conversation, yield, dispatch-chain, steer, followUp]
 modules: [src/usecases/conversation/dispatch-chain-engine.ts, src/frameworks/agent/pi-session-factory.ts, src/bootstrap/platforms.ts, src/interface-adapters/agent-runtime/tools/tool-factory.ts]
 from: [F20261203yldfx, F20261208yldmg, F20261210ymode]
@@ -14,6 +14,8 @@ intent:
   verify_by:
     type: behavior_check
 ---
+
+> 定稿编号追溯：`F20261214rcvbt` → `F20261215rcvbt`，仍为 PR #2198。
 
 ## 背景与已查根因
 
