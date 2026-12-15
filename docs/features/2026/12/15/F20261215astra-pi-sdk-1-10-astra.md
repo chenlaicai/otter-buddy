@@ -38,7 +38,7 @@ intent:
 - 根依赖：`chord` / `pi-ai` / `pi-coding-agent` / `pi-durable` / `pi-mcp` 1.7.0 → 1.10.0。
 - overrides：`pi-agent-core` / `pi-codemode` / `pi-mcp` / `pi-tui` / `chord` 同步 1.10.0。
 - connector：`pi-durable` / `chord` pin 同步 1.10.0，保持 hub 与设备侧同版。
-- 其他依赖升级不重复实现：PR #2166 已提供全绿的 1.8.0 基线、其他依赖升级和 Windows 探针修正；本 PR 暂时以该分支为 base，只承载 1.10.0/Astra 增量及新增兼容修复。#2166 合入后本 PR 回到 main 交付。
+- 其他依赖升级不重复实现：PR #2166 已提供全绿的 1.8.0 基线、其他依赖升级和 Windows 探针修正，本 PR 合并该基线。由于 #2166 落后当前 main，直接改 base 会把 main 的新变化误算进本 PR，因此保持 base=main；#2166 合入后，本 PR diff 自然只剩 1.10.0/Astra 增量及新增兼容修复。
 - 不修改既有模型 alias、默认模型或 OAuth 凭证。
 
 ## 不兼容与适配
@@ -59,7 +59,7 @@ intent:
 - 定向测试：`remote-execution-env` + `file-action-executor` 21/21 通过；跨线 `not_directory` 映射有断言。成功路径的 `machine.run` 参数 spy 虽能提高假成功判别力，但违反本仓禁止绑定调用参数的 lint，保留返回值/跨线错误与静态全链审查，不引入该测试。
 - 旧库回归：`durable-slice-source` + `room-runtime` + `room-dispatch-integration` 13/13 通过；v2 用例同时走历史投影与 `readColdInventory`，并校验原库 SHA-256、schema_version=2 不变。
 - 模型注册：经 `openaiCodexProvider()` + `createModels().setProvider()` 注册后，`getModel("openai-codex", "gpt-6.3-astra")` 返回 GPT-6.3 Astra，272K context、128K output、text/image。
-- 全量测试：首轮 595/597 文件、7768 个测试通过，仅浏览器可执行文件未安装导致 2 文件/4 用例失败；安装 Playwright Chromium 后复跑这 2 文件共 12/12 通过。最终 CI 另行验证。
+- 全量测试：首轮 595/597 文件、7768 个测试通过，仅浏览器可执行文件未安装导致 2 文件/4 用例失败；安装 Playwright Chromium 后复跑这 2 文件共 12/12 通过。合并基线与旧库修复后的最新本机全量为 597 文件、7780 通过、1 skipped。最终 CI 另行验证。
 - `npm run smoke:boot`：通过，全新库与存量库双形态均通过。
 - `npm run lint:intent` / `npm run lint:docs`：通过，仅存量警告。
 
