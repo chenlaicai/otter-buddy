@@ -16,6 +16,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MattersPanel, type MatterRouteFn } from './MattersPanel'
+import { MessageList } from './MessageList'
 import type { MatterDTO } from '../../api/client'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
@@ -86,7 +87,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('MattersPanel P2 板上裁决（F20261006mlp2 回执代执行通道 B）', () => {
+describe('MattersPanel 板上裁决（回执代执行）', () => {
   it('WAITING_PARTNER 条目渲染 批准/打回/否决 按钮组', async () => {
     mockFetchAll(
       [matter({ id: 'aaaa1111-0000-4000-8000-000000000001', title: '配色拍板', state: 'WAITING_PARTNER', ownerOtterId: 'owner-1' })],
@@ -249,3 +250,132 @@ describe('MattersPanel P2 板上裁决（F20261006mlp2 回执代执行通道 B�
     expect(container.querySelector('[data-testid="matter-brief"]')).toBeNull()
   })
 })
+
+describe('交棒记录与搭档动作,各自依事实显示', () => {
+  it('已读取空板时，多条普通交棒不显示成要求回复', async () => {
+    mockFetchAll([], [])
+    renderYieldAndPanel()
+    await flush()
+    expect(container.textContent).toContain('大獭 · 交棒记录：搭档')
+    expect(container.textContent).toContain('小獭 · 交棒记录：搭档')
+    expect(container.textContent).toContain('交棒记录不代表需要回复')
+    expect(container.querySelector('[data-testid="matter-badge"]')).toBeNull()
+  })
+
+  it('普通交棒不能盖掉真实裁决或确认；确认只向 owner 发 CLOSED 意图', async () => {
+    const confirm = matter({ id: 'done0001-0000', ownerOtterId: 'owner-1', title: '请选择先做哪条路线',
+      state: 'DONE_PENDING_CONFIRM', waitingFor: '请重新选择旧路线', resolution: '只做的一次本地验证已交付' })
+    const decision = matter({ id: 'todo0001-0000', title: '是否批准下一条独立任务', state: 'WAITING_PARTNER', waitingFor: '核对拟投入范围' })
+    mockFetchAll([confirm, decision], [confirm, decision])
+    const route = vi.fn(async () => {})
+    renderYieldAndPanel(route)
+    await flush()
+    expect(container.querySelector('[data-testid="matter-badge"]')?.textContent).toBe('2')
+    const [dec, close] = container.querySelectorAll('[data-testid="matter-item"]')
+    expect(dec.textContent).toContain('核对拟投入范围')
+    expect(dec.textContent).toContain('在待办板裁决')
+    expect(close.textContent).toContain('原事项：请选择先做哪条路线')
+    expect(close.textContent).not.toContain('请重新选择旧路线')
+    expect(close.textContent).toContain('交付结果：只做的一次本地验证已交付')
+    expect(close.textContent).toContain('只收尾，不批准继续执行')
+    const [btn] = close.querySelectorAll('[data-testid="matter-actions-dpc"] button')
+    click(btn)
+    await flush()
+    const [body, recipient] = route.mock.calls[0] as unknown as [string, string]
+    expect(recipient).toBe('owner-1')
+    expect(body).toContain('matter="M-done0001" to="CLOSED" on_behalf_of="partner"')
+    expect(body).not.toContain('to="WAITING_OTTER"')
+    expect(body).toContain('不授权续做、另派任务')
+    expect(container.querySelector('[data-testid="matter-badge"]')?.textContent).toBe('2') // 等真状态，不乐观闭环
+  })
+
+  it('读取中不把空数组判成无需操作；读取失败也不声称为空', async () => {
+    let fail!: (reason: Error) => void
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((_resolve, reject) => { fail = reject })))
+    renderYieldAndPanel()
+    expect(container.querySelector('[aria-label="正在读取待办"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="matter-empty"]')).toBeNull()
+    fail(new Error('synthetic offline'))
+    await flush()
+    expect(container.textContent).toContain('没能核实最新待办')
+    expect(container.querySelector('[data-testid="matter-empty"]')).toBeNull()
+  })
+
+  it('快切会话隔离旧快照，旧请求迟到不可盖掉新会话', async () => {
+    const open = new Map<string, Array<(response: Response) => void>>()
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const key = String(input).includes('/c2/') ? 'c2' : 'c1'
+      return new Promise<Response>(resolve => open.set(key, [...(open.get(key) ?? []), resolve]))
+    }))
+    const finish = async (key: string, title: string) => {
+      const pending = open.get(key) ?? []
+      expect(pending).toHaveLength(2)
+      open.delete(key)
+      for (const resolve of pending) resolve({ ok: true, json: async () => [matter({ id: `${key}000000-0000`, conversationId: key, title, state: 'WAITING_PARTNER' })] } as Response)
+      await flush()
+    }
+    renderPanel()
+    act(() => root.render(<MattersPanel conversationId="c2" />))
+    expect(container.querySelector('[data-testid="matter-empty"]')).toBeNull()
+    expect(container.querySelector('[data-testid="matter-item"]')).toBeNull()
+    await finish('c2', '第二会话待办')
+    await finish('c1', '迟到的第一会话待办')
+    expect(container.textContent).toContain('第二会话待办')
+    expect(container.textContent).not.toContain('迟到的第一会话待办')
+  })
+
+  it('已展示的旧会话待办在切会话后立即隐藏，新会话未读时不判空', async () => {
+    const old = matter({ id: 'old-item', title: '原会话已读待办', state: 'WAITING_PARTNER' })
+    mockFetchAll([old], [old])
+    renderPanel()
+    await flush()
+    expect(container.textContent).toContain(old.title)
+
+    const fetchNew = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', fetchNew)
+    act(() => root.render(<MattersPanel conversationId="c2" />))
+    expect(fetchNew).toHaveBeenCalledTimes(2)
+    expect(container.textContent).not.toContain(old.title)
+    expect(container.querySelector('[data-testid="matter-badge"]')).toBeNull()
+    expect(container.querySelector('[data-testid="matter-empty"]')).toBeNull()
+    expect(container.querySelector('[aria-label="正在读取待办"]')).not.toBeNull()
+  })
+
+  it('同会话轮询失败保留旧快照，仍可向原负责人送出正确的确认回执', async () => {
+    vi.useFakeTimers()
+    try {
+      const cached = matter({ id: 'cached01-0000', title: '原事项', state: 'DONE_PENDING_CONFIRM', ownerOtterId: 'cached-owner', resolution: '本地验证已交付' })
+      mockFetchAll([cached], [cached])
+      const route = vi.fn()
+      await act(async () => renderPanel(route))
+      expect(container.textContent).toContain(cached.resolution)
+
+      const failed = vi.fn().mockRejectedValue(new Error('synthetic refresh failure'))
+      vi.stubGlobal('fetch', failed)
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+      expect(failed).toHaveBeenCalledTimes(2)
+      expect(container.textContent).toContain('没能核实最新待办')
+      expect(container.textContent).toContain(cached.resolution)
+      expect(container.querySelector('[data-testid="matter-badge"]')?.textContent).toBe('1')
+      const confirm = container.querySelector('[data-testid="matter-actions-dpc"] button') as HTMLButtonElement
+      expect(confirm.disabled).toBe(false)
+      await act(async () => click(confirm))
+      expect(route).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('matter="M-cached01" to="CLOSED"'), 'cached-owner')
+      expect(container.querySelector('[data-testid="matter-badge"]')?.textContent).toBe('1')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+function renderYieldAndPanel(onRoute?: MatterRouteFn) {
+  const messages = ['大獭', '小獭'].map((sn, i) => ({
+    id: `yield-${i}`, st: 'otter' as const, sn, si: `otter-${i}`, content: '→ 交给 user',
+    ts: '2026-12-15T00:00:00Z', status: 'completed' as const, dur: null, entryType: 'yield' as const, yieldTargets: ['user'],
+  }))
+  act(() => root.render(<>
+    <MessageList messages={messages} state="normal" onStopStream={() => {}} onRetryMessage={() => {}}
+      onRetry={() => {}} onGoToSettings={() => {}} otters={[]} conversationId="c1" pinRef={{ current: true }} />
+    <MattersPanel conversationId="c1" onRouteToOtter={onRoute} />
+  </>))
+}

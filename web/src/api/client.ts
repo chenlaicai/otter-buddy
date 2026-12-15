@@ -1,3 +1,5 @@
+import type { MatterDTO } from '@contract/web/matter-actions'
+export type { MatterDTO } from '@contract/web/matter-actions'
 import type {
   ConversationDTO,
   ConversationListItemDTO,
@@ -457,29 +459,6 @@ export interface ScheduledTaskExecutionDTO {
 
 export function listScheduledTasks(conversationId: string): Promise<ScheduledTaskDTO[]> {
   return request(`/conversations/${conversationId}/scheduled-tasks`)
-}
-
-/** 待办板 matter（matters 表 open 清单，只读） */
-export interface MatterDTO {
-  id: string
-  conversationId: string
-  title: string
-  originMessageId: string | null
-  ownerOtterId: string | null
-  level: 'L1' | 'L2' | null
-  closureKind: 'fact' | 'decision' | null
-  /** 载体声明——「这件事靠谁/什么触发」一眼可见；null=无载体祖父债 */
-  carrierKind: 'scheduled_task' | 'issue' | 'partner_board' | null
-  carrierRef: string | null
-  state: string
-  waitingOn: string | null
-  waitingFor: string | null
-  payload: string | null
-  resolution: string | null
-  resolvedBy: string | null
-  createdAt: string
-  updatedAt: string
-  closedAt: string | null
 }
 
 /** 只读 + 近期闭环区——列出对话 matters（默认 open；includeClosed 含终态） */

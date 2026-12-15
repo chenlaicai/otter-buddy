@@ -164,7 +164,7 @@ export function isCenteredEntry(m: LocalMessage): boolean {
 }
 
 /** invoke 边界/yield/system 条目文案（entry.body 为空时按约定文案渲染）。
- *  yield 带来源獭名（senderName）：「大獭 → 交给 user」——多獭并发时能区分是谁交的棒 */
+ *  yield 带来源獭名（senderName）：「大獭 · 交棒记录：搭档」——多獭并发时能区分是谁交的棒 */
 export function centeredEntryText(m: LocalMessage): string {
   const t = deriveEntryType(m)
   const name = m.sn || m.si || '獭'
@@ -174,7 +174,13 @@ export function centeredEntryText(m: LocalMessage): string {
   switch (t) {
     case 'invoke_start': return `🦦 ${name}开始行动～`
     case 'invoke_end': return `🦦 ${name}先休息一下～`
-    case 'yield': return `${name} → 交给 ` + (m.yieldTargets?.length ? m.yieldTargets.join('、') : '…')
+    case 'yield': {
+      const targets = m.yieldTargets ?? []
+      if (targets.includes('user')) {
+        return `${name} · 交棒记录：${targets.map(t => t === 'user' ? '搭档' : t).join('、')}`
+      }
+      return `${name} → 交给 ${targets.length ? targets.join('、') : '…'}`
+    }
     default: return m.content || ''
   }
 }
