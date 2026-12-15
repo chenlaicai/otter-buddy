@@ -23,6 +23,8 @@ export interface SyncOptions {
   /** canonical rootDir（服务主仓绝对路径）：归档判定仅在此视角下启用。
    * 见 execute 内注释（归档-复活振荡案发）。 */
   canonicalRootDir?: string;
+  /** 可选：只同步根目录下指定的一篇文档。不做需要完整目录视角的对账或归档。 */
+  filePath?: string;
 }
 
 export interface SyncResult {
@@ -69,6 +71,18 @@ function computeBodyHash(cleanedBody: string): string | null {
   return createHash("sha256").update(`${CHUNKING_VERSION}|${cleanedBody}`).digest("hex").slice(0, 16);
 }
 
+function parseTargetFilePath(filePath: string): { segments: string[]; type: "feature" | "research" } {
+  const segments = filePath.split("/");
+  const [top, kind] = segments;
+  if (top !== "docs" || (kind !== "features" && kind !== "research")
+    || segments.length < 3 || !filePath.endsWith(".md")
+    || filePath.includes("\\") || filePath.includes(":") || filePath.includes("\0")
+    || segments.some(part => part === "" || part === "." || part === "..")) {
+    throw new Error("file_path 必须是相对于扫描根目录、位于 docs/features/ 或 docs/research/ 下的 .md 文件路径");
+  }
+  return { segments, type: kind === "features" ? "feature" : "research" };
+}
+
 export class SyncDocuments {
   constructor(
     private readonly fs: FileSystemGateway,
@@ -93,21 +107,28 @@ export class SyncDocuments {
      * mismatch → 全量 reindex 重灌 ~6200 embedding 任务 → 向量级联删白算，队列不收敛。
      * 归档语义 =「文档从仓库删除」，只有主仓视角有资格判定。不传 canonicalRootDir
      * 时保持旧行为（归档启用，兼容存量调用方与测试）。 */
-    const canonicalRootDir = options?.canonicalRootDir;
-    const archiveEnabled = !canonicalRootDir || path.resolve(canonicalRootDir) === path.resolve(rootDir);
+    const { canonicalRootDir, filePath } = options ?? {};
+    const archiveEnabled = filePath === undefined
+      && (!canonicalRootDir || path.resolve(canonicalRootDir) === path.resolve(rootDir));
 
     this.logger.info('Document sync started', {
       action: 'sync_start',
       rootDir,
+      filePath,
       canonicalRootDir: canonicalRootDir ?? rootDir,
       archiveEnabled,
     });
 
-    await this.syncDirectory(rootDir, "docs/features", "feature", result);
-    await this.syncDirectory(rootDir, "docs/research", "research", result);
-    /** 正向对账在归档前，避免归档操作干扰 gap 判定 */
-    await this.reconcileSync(rootDir, result);
-    await this.archiveDeletedDocuments(rootDir, result, archiveEnabled);
+    if (filePath === undefined) {
+      await this.syncDirectory(rootDir, "docs/features", "feature", result);
+      await this.syncDirectory(rootDir, "docs/research", "research", result);
+      /** 正向对账在归档前，避免归档操作干扰 gap 判定 */
+      await this.reconcileSync(rootDir, result);
+      await this.archiveDeletedDocuments(rootDir, result, archiveEnabled);
+    } else {
+      // 单篇调用没有完整目录视角，即使根目录是主仓，也不能对其他文档下对账或归档结论。
+      await this.syncTarget(rootDir, filePath, result);
+    }
 
     const duration = Date.now() - startTime;
     this.logger.info('Document sync completed', {
@@ -133,6 +154,27 @@ export class SyncDocuments {
     }
 
     return result;
+  }
+
+  private async syncTarget(rootDir: string, filePath: string, result: SyncResult): Promise<void> {
+    let file = filePath;
+    try {
+      const { segments, type } = parseTargetFilePath(filePath);
+      // 只查沿途目录条目；不递归读取无关文档，也不把符号链接当成普通目录或文档。
+      let parent = rootDir;
+      for (const [index, name] of segments.entries()) {
+        const entry = (await this.fs.readDir(parent)).find(item => item.name === name);
+        const last = index === segments.length - 1;
+        if (!entry || (last ? !entry.isFile() : !entry.isDirectory())) {
+          throw new Error("目标不存在或不是普通 Markdown 文件（不接受符号链接）");
+        }
+        parent = path.join(parent, name);
+      }
+      file = parent;
+      await this.syncFile(rootDir, file, type, result);
+    } catch (error) {
+      result.errors.push({ file, error: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   private async syncDirectory(
