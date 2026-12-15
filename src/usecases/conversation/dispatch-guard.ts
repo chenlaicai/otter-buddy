@@ -14,8 +14,8 @@ import type { ToolContext } from "@usecases/ports/agent-tools";
  * 若本轮创建的小獭仍有未获行动权的、且本次未提醒过，返回提醒文案（调用方以 terminate=false 返回）。
  * 返回 null 表示无需提醒，可正常提交 speak。
  *
- * 票据清除不在此函数做——移到 startSpeaking 成功后（confirmDispatchesClear）。
- * 若按"意图"提前清除，startSpeaking 失败（如 db locked）会泄漏票据：大獭重试 speak(user) 不再被提醒。
+ * 此函数不清票。普通 yield 提交后，由工具按已提交条目的目标调用 confirmDispatchesClear。
+ * 不能按请求意图提前清票：提交失败时，未派工目标仍应触发提醒。
  *
  * 同批调用限制：SDK 默认并行执行同批工具。create_otter 与 speak 同批调用时，
  * create_otter 的 pendingDispatches.set() 可能晚于 speak 的检查执行——只可靠
@@ -46,10 +46,10 @@ export function checkPendingDispatches(
 }
 
 /**
- * startSpeaking 提交成功后确认清除已派工票据（按"提交成功"清，非按"意图"清）
+ * 普通 yield 提交成功且仍属同一对话、同一 invoke 时，由工具确认清票；不代表接收方已开工。
  *
  * @param ctx ToolContext（包含 pendingDispatches）
- * @param resolvedIds 已解析的 ID 列表
+ * @param resolvedIds 已提交交棒条目的目标 ID（yieldEntry.yieldTargets），不是请求目标
  */
 export function confirmDispatchesClear(ctx: ToolContext, resolvedIds: string[]): void {
   const pending = ctx.pendingDispatches;
