@@ -212,6 +212,13 @@ export class RemoteExecutionEnv implements ExecutionEnv, RemoteHandleOwner {
     });
   }
 
+  async flushDir(target: string, context: Context): Promise<Result<void, FileError>> {
+    return this.fileCall(target, context, async deviceTarget => {
+      const input: FilePathInput = { conversationId: this.conversationId, path: deviceTarget, ...this.attribution() };
+      await this.machine.run({ type: "file.flushDir", input });
+    });
+  }
+
   async renameFile(sourcePath: string, destinationPath: string, context: Context): Promise<Result<void, FileError>> {
     return this.fileCall(sourcePath, context, async () => {
       const root = await this.deviceWorkspace();

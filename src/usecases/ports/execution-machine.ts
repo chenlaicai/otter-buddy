@@ -67,6 +67,7 @@ export interface ExecutionActionMap {
   "file.createTempDir": { input: FileTempDirInput; result: string };
   "file.createTempFile": { input: FileTempFileInput; result: string };
   "file.flush": { input: FilePathInput; result: void };
+  "file.flushDir": { input: FilePathInput; result: void };
   // ── 读器句柄资源协议（协议 v2；句柄是 connector 进程内资源） ──
   "file.openReader": { input: FileOpenReaderInput; result: { handle: string; info: FileInfo } };
   "file.readerRead": { input: FileReaderReadInput; result: string }; // base64
