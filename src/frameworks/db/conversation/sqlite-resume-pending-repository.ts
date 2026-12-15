@@ -1,3 +1,4 @@
+import { exactResumeKey } from "@entities/conversation/exact-resume-key";
 import type Database from "better-sqlite3";
 import type {
   PendingResume,
@@ -41,6 +42,19 @@ function rowToPendingResume(row: PendingResumeRow): PendingResume {
 export class SqliteResumePendingRepository implements ResumePendingRepository {
   constructor(private readonly db: Database.Database) {}
 
+  /** Synchronous so ingress can include this in the same transaction as the entry. */
+  enqueueExact(input: { conversationId: string; otterId: string; triggerEntryId: string }, now: string): string {
+    const key = exactResumeKey(input.conversationId, input.otterId, input.triggerEntryId);
+    const entry = this.db.prepare(`SELECT 1 FROM entries WHERE id = ? AND conversation_id = ?
+      AND status = 'completed' AND entry_type IN ('user', 'yield')`).get(input.triggerEntryId, input.conversationId);
+    if (!entry) throw new Error('Exact recovery needs a committed trigger in its conversation');
+    this.db.prepare(`INSERT INTO restart_pending_resumes
+      (invoke_id, conversation_id, otter_id, trigger_entry_id, created_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(invoke_id) DO NOTHING`)
+      .run(key, input.conversationId, input.otterId, input.triggerEntryId, now);
+    return key;
+  }
+
   async getPendingResumes(): Promise<PendingResume[]> {
     const rows = this.db.prepare(
       "SELECT * FROM restart_pending_resumes WHERE status = 'pending' ORDER BY created_at ASC",
@@ -68,6 +82,15 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
       + "AND (claim_token IS NULL OR boot_epoch IS NULL OR boot_epoch != ?)",
     ).run(claim.token, claim.bootEpoch, claim.pid, invokeId, SqliteResumePendingRepository.MAX_RESUME_ATTEMPTS, claim.bootEpoch);
     return result.changes > 0;
+  }
+
+  async finishUnenteredSignalClaim(key: string, token: string, outcome: "retry" | "failed"): Promise<boolean> {
+    const clause = outcome === "retry"
+      ? "claim_token=NULL, boot_epoch=NULL, claim_pid=NULL, attempts=MAX(0,attempts-1)"
+      : "status='failed', settled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+    const result = this.db.prepare(`UPDATE restart_pending_resumes SET ${clause}
+      WHERE invoke_id=? AND status='pending' AND claim_token=? AND recovery_invoke_id IS NULL`).run(key, token);
+    return result.changes === 1;
   }
 
   async appendRecoveryInvoke(invokeId: string, recoveryInvokeId: string): Promise<void> {

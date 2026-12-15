@@ -18,6 +18,8 @@ export interface ResumePendingRepository {
    *  重认领前由服务层做旧持有者 pid liveness 预检——仍存活则不抢）。
    *  只在恢复入口调用一次（attempts 语义 = 跨重启恢复次数，进程内 429 退避不重认领） */
   claimPendingResume(invokeId: string, claim: { token: string; bootEpoch: number; pid: number }): Promise<boolean>;
+  /** Finish a pre-entry exact claim; CAS must require this token and no recovery invoke. */
+  finishUnenteredSignalClaim?(key: string, token: string, outcome: "retry" | "failed"): Promise<boolean>;
   /** （改追加式）：追加本恢复轮点火的 invoke id
    *  到审计链（多次恢复全历史不丢；逗号分隔，attempts 上限钳住链长）；best-effort */
   appendRecoveryInvoke(invokeId: string, recoveryInvokeId: string): Promise<void>;

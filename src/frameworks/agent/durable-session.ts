@@ -1,7 +1,7 @@
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { WatchHandle } from "@earendil-works/chord/watch";
-import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, UserInput } from "@earendil-works/pi-durable";
 import {
   Harness, GenerationTask, InboxDoc, LiveDoc, ToolTask, UsageDoc, createRegistry,
   defineExtension, hook, section, type AgentChange, type Conversation, type ConversationView,
@@ -29,7 +29,10 @@ import type { RoomSessionAttachment } from "./room-runtime";
 import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 
-export interface DurablePromptOptions { images?: Array<{ type: "image"; data: string; mimeType: string }> }
+export interface DurablePromptOptions {
+  images?: Array<{ type: "image"; data: string; mimeType: string }>;
+  beforeSubmit?: () => void;
+}
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
 
 export interface DurableToolBundle {
@@ -39,7 +42,10 @@ export interface DurableToolBundle {
   toolExposure?: Record<string, "direct" | "deferred">;
 }
 
+import type { HandoffWriteFence } from "./handoff-write-fence";
+
 export interface DurableSessionOptions {
+  handoffWriteFence?: HandoffWriteFence;
   otterId: string;
   file: string;
   models: Models;
@@ -168,11 +174,17 @@ export class DurableSession {
   }
 
   static async open(options: DurableSessionOptions): Promise<DurableSession> {
+    const fence = options.room ? undefined : options.handoffWriteFence;
+    if (fence) return fence.write(options.file, () => this.openUnchecked(options));
+    return this.openUnchecked(options);
+  }
+
+  private static async openUnchecked(options: DurableSessionOptions): Promise<DurableSession> {
     const session = new DurableSession(options);
     await session.ensureDir();
     if (!options.room) {
       const storage = await openNodeSqliteStorage(options.file);
-      session.harness = await Harness.open(storage, buildDurableHarnessOptions({
+      session.harness = await Harness.open(options.handoffWriteFence?.wrap(options.file, storage) ?? storage, buildDurableHarnessOptions({
         models: options.models, model: options.model, cwd: options.cwd,
         registry: session.registry, onCwd: cwd => { session.lastEnvCwd = cwd; },
       }), options.context);
@@ -390,7 +402,7 @@ export class DurableSession {
     // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
     try {
     const input = this.promptInput(text, options);
-    const submission = await this.admitPrompt(input, context);
+    const submission = await this.admitPrompt(input, context, options);
     const settled = await submission.wait(context);
     // A final terminate boundary can place queued inputs and start a successor run.
     // Keep the current invoke/abort/tool ownership alive until durable has drained it .
@@ -412,13 +424,17 @@ export class DurableSession {
     }
   }
 
-  private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context) {
+  private async admitPrompt(input: UserInput, context: Context, options?: DurablePromptOptions) {
+    if (options?.beforeSubmit) {
+      this.options.logger.debug("Submitting exact input to durable conversation", { invokeId: this.currentInvokeId });
+      options.beforeSubmit();
+    }
     return this.roomAttachment && this.options.roomAssignmentKey
       ? this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
-      : this.conversation.submit({ type: "input", content: input as never, whenBusy: "reject" }, context);
+      : this.conversation.submit({ type: "input", content: input, whenBusy: "reject" }, context);
   }
 
-  private async reacquireRoomSubmission(key: string, input: string | { content: Array<Record<string, unknown>> }, context: Context) {
+  private async reacquireRoomSubmission(key: string, input: UserInput, context: Context) {
     const submissionId = await this.roomAttachment!.claim(key, input, context);
     const submission = await this.harness.submission(submissionId, context);
     if (!submission) throw new Error(`Room claim has no submission: ${key}`);
@@ -453,19 +469,24 @@ export class DurableSession {
     return invocationTokens;
   }
 
-  private promptInput(text: string, options?: DurablePromptOptions): string | { content: Array<Record<string, unknown>> } {
+  private promptInput(text: string, options?: DurablePromptOptions): UserInput {
     if (!options?.images?.length) return text;
-    return { content: [{ type: "text", text }, ...options.images] };
+    return [{ type: "text", text }, ...options.images];
+  }
+
+  private writeInBinding<T>(run: () => Promise<T>): Promise<T> {
+    const fence = this.options.room ? undefined : this.options.handoffWriteFence;
+    return fence ? fence.write(this.options.file, run) : run();
   }
 
   async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean }): Promise<void> {
     const scope = options?.wakeWait ? this.waitSteer : undefined;
-    const admission = await this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context);
+    const admission = await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context));
     if (scope && scope === this.waitSteer) scope.accepted(admission.id);
   }
 
   async followUp(text: string, context: Context): Promise<"queued"> {
-    await this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context);
+    await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context));
     return "queued";
   }
 
@@ -520,7 +541,7 @@ export class DurableSession {
     if (this.isStreaming) {
       throw new Error(`durable generation reset refused while running (otter=${this.options.otterId})`);
     }
-    await this.conversation.reset(undefined, context);
+    await this.writeInBinding(() => this.conversation.reset(undefined, context));
     const page = await this.conversation.entries({ order: "descending" }, 1, undefined, context);
     const newest = page.items[0];
     if (!newest || newest.kind !== "pi.reset" || newest.head == null) {

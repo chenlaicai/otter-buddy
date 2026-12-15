@@ -39,6 +39,7 @@ export interface CreateEntryOptions {
 }
 
 export interface EntryRepository {
+  attachHandoffSignalAdmission?(admit: (entry: Entry) => void): void;
   // Entry 生命周期
   createEntry(entry: Entry, options?: CreateEntryOptions): Promise<void>;
   createEntries(entries: Entry[]): Promise<void>;

@@ -1,3 +1,4 @@
+import { exactResumeKey } from "@entities/conversation/exact-resume-key";
 import type Database from "better-sqlite3";
 import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
 import type {
@@ -6,10 +7,12 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
+import { canDispatchExact, readyHandoffSignals } from "./sqlite-exact-permission";
+import { ExactSignalReservationConflict, ExactWatermarkPermissionDenied } from "@usecases/conversation/invoke-repository";
 import type {
   InvokeRepository,
   GetInvokesOptions,
-  FailRunningInvokesGuard,
+  FailRunningInvokesGuard, ExactInvokeOwnership,
 } from "@usecases/conversation/invoke-repository";
 
 /** Invoke 表行类型 */
@@ -75,10 +78,129 @@ function rowToInvokeEvent(row: InvokeEventRow): InvokeEvent {
   };
 }
 
+function hasHandoffSignals(db: Database.Database): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prototype_handoff_signals'").get();
+}
+
+/** Inside the same transaction as marking the dead invoke failed. An exact item
+ * gets a new owner, keeping its attempts; the legacy scanner must not queue a child. */
+function reopenUnenteredExact(db: Database.Database, key: string, invokeId: string, failedAt: string): "reopened" | "blocked" {
+  if (hasHandoffSignals(db)) {
+    const mention = db.prepare(`UPDATE restart_pending_resumes SET status='pending',settled_at=NULL,recovery_invoke_id=NULL
+      WHERE invoke_id=? AND status='done' AND recovery_invoke_id=?
+        AND EXISTS (SELECT 1 FROM prototype_handoff_signals WHERE work_key=?)`).run(key, invokeId, key);
+    if (mention.changes === 1) return "reopened";
+  }
+  const reserved = db.prepare(`INSERT OR IGNORE INTO prototype_handoff_reservations(file,work_key,source_generation,target_generation)
+    SELECT json_extract(h.admission_json,'$.file'),h.work_key,s.previous_session_id,s.id
+    FROM prototype_keyed_handoffs h
+    JOIN restart_pending_resumes q ON q.invoke_id=h.work_key AND q.status='done' AND q.recovery_invoke_id=?
+    JOIN otter_sessions s ON s.id=json_extract(h.admission_json,'$.target') AND s.status='active' AND s.otter_id=q.otter_id
+      AND s.previous_session_id=json_extract(h.admission_json,'$.source')
+    JOIN agent_sessions p ON p.otter_id=q.otter_id AND p.pi_session_id=json_extract(h.admission_json,'$.piSession')
+    WHERE h.work_key=? AND h.receipt IS NOT NULL`).run(invokeId, key);
+  if (reserved.changes !== 1) {
+    // Do not replace a different reservation, and never ask legacy recovery to guess a target generation.
+    db.prepare(`UPDATE restart_pending_resumes SET status='failed',settled_at=?
+      WHERE invoke_id=? AND status='done' AND recovery_invoke_id=?`).run(failedAt, key, invokeId);
+    return "blocked";
+  }
+  if (hasHandoffSignals(db)) db.prepare('UPDATE prototype_handoff_signals SET ready=0 WHERE handoff_key=?').run(key);
+  db.prepare(`UPDATE restart_pending_resumes SET status='pending',settled_at=NULL,recovery_invoke_id=NULL
+    WHERE invoke_id=? AND recovery_invoke_id=?`).run(key, invokeId);
+  return "reopened";
+}
+
 export class SqliteInvokeRepository implements InvokeRepository {
   constructor(private readonly db: Database.Database) {}
 
   async createInvoke(invoke: Invoke): Promise<void> {
+    this.insertInvoke(invoke);
+  }
+
+  /** Claim check and real invoke registration are one SQLite transaction. */
+  async createExactRecoveryInvoke(invoke: Invoke, ownership: ExactInvokeOwnership): Promise<void> {
+    const trigger = invoke.triggerEntryId;
+    if (!trigger || ownership.key !== exactResumeKey(invoke.conversationId, invoke.otterId, trigger)
+      || invoke.status !== 'running') throw new Error('Invoke does not match exact recovery work');
+    const denied = this.db.transaction(() => {
+      if (ownership.generationId && !canDispatchExact(this.db, invoke.conversationId, invoke.otterId)) {
+        this.rejectRegisteredWatermark(invoke, ownership, trigger);
+        return true;
+      }
+      if (!ownership.generationId && hasHandoffSignals(this.db)) this.assertHandoffSignalDispatch(invoke, ownership.key);
+      const updated = this.db.prepare(`UPDATE restart_pending_resumes
+        SET recovery_invoke_id = ?, status = 'done', settled_at = ?
+        WHERE invoke_id = ? AND status = 'pending' AND claim_token = ?
+          AND conversation_id = ? AND otter_id = ? AND trigger_entry_id = ? AND recovery_invoke_id IS NULL`)
+        .run(invoke.id, invoke.startedAt, ownership.key, ownership.token, invoke.conversationId, invoke.otterId, trigger);
+      if (updated.changes !== 1) throw new Error('Exact recovery owner lost or already dispatched');
+      if (ownership.generationId) this.releaseRegisteredHandoff(invoke, ownership);
+      else if (this.db.prepare("SELECT 1 FROM entries WHERE id=? AND entry_type='yield'").get(trigger)) {
+        throw Error('Exact yield dispatch requires its registered generation');
+      }
+      this.insertInvoke(ownership.generationId
+        ? { ...invoke, metadata: { ...invoke.metadata, exactWatermarkKey: ownership.key } }
+        : { ...invoke, metadata: { ...invoke.metadata, exactSignalKey: ownership.key } });
+      return false;
+    }).immediate();
+    if (denied) throw new ExactWatermarkPermissionDenied('Watermark target no longer authorized');
+  }
+
+  private rejectRegisteredWatermark(invoke: Invoke, ownership: ExactInvokeOwnership, trigger: string): void {
+    const closed = this.db.prepare(`UPDATE restart_pending_resumes SET status='failed', settled_at=?
+      WHERE invoke_id=? AND status='pending' AND claim_token=? AND recovery_invoke_id IS NULL
+        AND conversation_id=? AND otter_id=? AND trigger_entry_id=?`)
+      .run(invoke.startedAt, ownership.key, ownership.token, invoke.conversationId, invoke.otterId, trigger);
+    if (closed.changes !== 1) throw Error('Exact watermark no longer owned by claimant');
+    this.releaseRegisteredHandoff(invoke, ownership);
+  }
+
+  async failExactInvokeStart(invokeId: string, ownership: ExactInvokeOwnership, failedAt: string): Promise<void> {
+    this.db.transaction(() => {
+      const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=? WHERE id=? AND status='running'
+        AND json_extract(metadata,'$.exactSdkEntry') IS NULL
+        AND COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey'))=?`)
+        .run(failedAt, invokeId, ownership.key);
+      const settled = this.db.prepare(`UPDATE restart_pending_resumes SET status='failed', settled_at=?
+        WHERE invoke_id=? AND status='done' AND recovery_invoke_id=? AND claim_token=?`)
+        .run(failedAt, ownership.key, invokeId, ownership.token);
+      if (failed.changes !== 1 || settled.changes !== 1) throw Error('Exact invoke start ownership changed before failure settlement');
+    }).immediate();
+  }
+
+  /** After this boundary the SDK may have accepted work: do not replay the original input blindly. */
+  markExactSdkEntry(invokeId: string): void {
+    const marked = this.db.prepare(`UPDATE invokes SET metadata=json_set(metadata,'$.exactSdkEntry',1)
+      WHERE id=? AND status='running' AND COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey')) IS NOT NULL`).run(invokeId);
+    if (marked.changes !== 1) throw Error('Exact invoke no longer owns SDK entry');
+  }
+
+  private assertHandoffSignalDispatch(invoke: Invoke, key: string): void {
+    const registered = this.db.prepare('SELECT 1 FROM prototype_handoff_signals WHERE work_key=?').get(key);
+    if (!registered) throw Error('Missing exact handoff signal');
+    if (!canDispatchExact(this.db, invoke.conversationId, invoke.otterId)) {
+      throw Error('Exact signal cannot dispatch to a target outside its admission permissions');
+    }
+    const invalid = this.db.prepare(`SELECT 1 FROM prototype_handoff_signals m WHERE m.work_key=? AND m.ready=0
+      UNION SELECT 1 FROM prototype_handoff_reservations r JOIN prototype_keyed_handoffs h ON h.work_key=r.work_key
+      WHERE json_extract(h.admission_json,'$.otterId')=?`).get(key, invoke.otterId);
+    if (invalid) throw new ExactSignalReservationConflict('Exact signal target still has a handoff reservation');
+  }
+
+  private releaseRegisteredHandoff(invoke: Invoke, ownership: ExactInvokeOwnership): void {
+    const released = this.db.prepare(`DELETE FROM prototype_handoff_reservations AS r
+      WHERE r.work_key=? AND r.target_generation=? AND EXISTS (
+        SELECT 1 FROM prototype_keyed_handoffs h
+        JOIN otter_sessions s ON s.id=r.target_generation AND s.previous_session_id=r.source_generation
+        JOIN agent_sessions p ON p.otter_id=s.otter_id AND p.pi_session_id=json_extract(h.admission_json,'$.piSession')
+        WHERE h.work_key=r.work_key AND h.receipt IS NOT NULL AND s.status='active' AND s.otter_id=?
+      )`).run(ownership.key, ownership.generationId, invoke.otterId);
+    if (released.changes !== 1) throw Error('Exact handoff target is not registered or no longer active');
+    readyHandoffSignals(this.db, ownership.key);
+  }
+
+  private insertInvoke(invoke: Invoke): void {
     this.db.prepare(`
       INSERT INTO invokes (
         id, conversation_id, otter_id, status, trigger_entry_id,
@@ -252,6 +374,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
       otterId: string;
       triggerEntryId: string | null;
       metadata: Record<string, unknown> | null;
+      exactRecovery?: "reopened" | "blocked";
     }>
   > {
     // 判据拼装（OR 关系，见 FailRunningInvokesGuard）：清理 = 非本 pid（NULL 亦属旧世界——列引入前存量）
@@ -263,14 +386,13 @@ export class SqliteInvokeRepository implements InvokeRepository {
       where += " AND (pid IS NULL OR pid != ? OR started_at < ?)";
       params.push(guard.excludePid, guard.beforeTs);
     }
-    const rows = this.db.prepare(
-      `UPDATE invokes SET status = 'failed', ended_at = ? ${where} RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata`,
-    ).all(failedAt, ...params) as Array<{
+    const rows = this.failRunningAndRestoreUnenteredExact(failedAt, where, params) as Array<{
       id: string;
       conversation_id: string;
       otter_id: string;
       trigger_entry_id: string | null;
       metadata: string | null;
+      exactRecovery?: "reopened" | "blocked";
     }>;
     return rows.map(row => ({
       id: row.id,
@@ -278,7 +400,21 @@ export class SqliteInvokeRepository implements InvokeRepository {
       otterId: row.otter_id,
       triggerEntryId: row.trigger_entry_id,
       metadata: row.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : null,
+      ...(row.exactRecovery && { exactRecovery: row.exactRecovery }),
     }));
+  }
+
+  private failRunningAndRestoreUnenteredExact(failedAt: string, where: string, params: unknown[]): unknown[] {
+    return this.db.transaction(() => {
+      const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=? ${where}
+        RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata,
+          CASE WHEN json_extract(metadata,'$.exactSdkEntry') IS NULL
+            THEN COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey')) END AS unentered_key`)
+        .all(failedAt, ...params) as Array<{ id: string; unentered_key: string | null }>;
+      return failed.map(row => row.unentered_key === null ? row : {
+        ...row, exactRecovery: reopenUnenteredExact(this.db, row.unentered_key, row.id, failedAt),
+      });
+    }).immediate();
   }
 
   async appendInvokeEvent(event: InvokeEvent): Promise<void> {

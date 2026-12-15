@@ -48,6 +48,7 @@ function makeDeps(overrides?: {
   entryRepo?: Partial<EntryRepository>;
   factory?: Partial<SignalRouterSessionFactory>;
   conversationRepo?: Partial<ConversationRepository>;
+  handoffOwnsTarget?: (conversationId: string, otterId: string, entryId: string) => boolean;
   settingsRepo?: { get: (key: string) => Promise<string | null> };
 }) {
   const entryUpdates: Array<{ entryId: string; metadata: EntryMetadata }> = [];
@@ -87,6 +88,7 @@ function makeDeps(overrides?: {
   };
   const router = new SignalRouter({
     conversationRepo, entryRepo, queryOtter, dispatchChainEngine, invokeFn, logger, factory,
+    handoffOwnsTarget: overrides?.handoffOwnsTarget,
     ...(overrides?.settingsRepo
       ? { settingsRepo: { get: overrides.settingsRepo.get, set: async () => {} } as never }
       : {}),
@@ -391,4 +393,20 @@ describe("SignalRouter wait wake intent", () => {
     await router.routeDirectSignal("conv-1", "entry-u1", "otter-big");
     expect(steerSession).toHaveBeenCalledExactlyOnceWith("otter-big", expect.any(String), undefined);
   });
+});
+
+it.each(["steer", "followUp"] as const)("durably owned target is skipped without changing the other target's %s", async injectionMode => {
+  const entry = createEntry({ yieldTargets: ["reserved", "other"], metadata: { injectionMode } });
+  const inbox: Record<string, string> = {};
+  const steerSession = async (target: string) => { inbox[target] = "steer"; return true; };
+  const followUp = async (target: string) => { inbox[target] = "followUp"; return true; };
+  const { router, chainCalls } = makeDeps({
+    entryRepo: { getEntryById: vi.fn(async () => entry) },
+    handoffOwnsTarget: (conversation, otter, id) => conversation === entry.conversationId && otter === "reserved" && id === entry.id,
+    factory: { isRunning: () => true, steerSession, followUp },
+  });
+  const result = await router.routeSignals(entry.conversationId, { triggerMessageId: entry.id });
+  expect(result.map(r => r.action)).toEqual(["deferred_handoff", injectionMode === "steer" ? "steered" : "followed_up"]);
+  expect(inbox).toEqual({ other: injectionMode });
+  expect(chainCalls).toHaveLength(0);
 });

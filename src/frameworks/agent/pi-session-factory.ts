@@ -279,6 +279,7 @@ export interface InvokeOptions {
   batchMaxSeq?: number;
   /** 当前 invoke ID（invoke 级上下文，由 agent-invoker 注入） */
   currentInvokeId?: string;
+  beforeDurableSubmit?: () => void;
   /** 受限外部会话：受限工具、独立 Session 与工作区 MCP，禁止普通池和其他工具面。 */
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
@@ -301,14 +302,17 @@ export interface InvokeOptions {
 }
 
 /** 多模态：把 InvokeOptions 折叠成 SDK PromptOptions（images 缺省返回 undefined，保持纯文本路径行为等价） */
-function buildPromptOptions(options: InvokeOptions | undefined): { images?: Array<{ type: "image"; data: string; mimeType: string }> } | undefined {
-  if (options?.images && options.images.length > 0) return { images: options.images };
+function buildPromptOptions(options: InvokeOptions | undefined): DurablePromptOptions | undefined {
+  const images = options?.images?.length ? options.images : undefined;
+  const beforeSubmit = options?.beforeDurableSubmit;
+  if (images || beforeSubmit) return { images, beforeSubmit };
   return undefined;
 }
 
 /** initAgentSessionFactory 配置 */
 export interface AgentSessionFactoryConfig {
   db: Database.Database;
+  handoffWriteFence?: HandoffWriteFence;
   sessionDir?: string;
   otterToolClient: OtterToolClient | null;
   /** pi-ai Model 对象（由 models-factory 创建，为 modelPool 的默认模型） */
@@ -355,7 +359,7 @@ export interface AgentSessionFactoryConfig {
 
 /** Durable 1.6.1 是唯一执行 runtime；ResourceLoader 仅用于只读 profile/MCP。 */
 
-import type { DurableSession, DurableSessionOptions } from "./durable-session";
+import type { DurablePromptOptions, DurableSession, DurableSessionOptions } from "./durable-session";
 import { DurableSession as DurableAgentSession } from "./durable-session";
 import { DurableEventStream } from "./durable-event-stream";
 import { getModelSource, withModelOverride } from "./durable-model-runtime";
@@ -372,6 +376,8 @@ import type { RoomAssignmentReceipt, RoomYieldFence, RoomYieldReceipt } from "@u
 export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
   return batchMaxSeq > 0;
 }
+
+import type { HandoffWriteFence } from './handoff-write-fence';
 
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;
@@ -413,6 +419,7 @@ export class PiSessionFactory implements AgentGateway {
     private readonly cfg: {
       db: Database.Database;
       sessionDir: string;
+      handoffWriteFence?: HandoffWriteFence;
       otterToolClient: OtterToolClient | null;
       model: Model<Api>;
       modelPool?: ModelPool;
@@ -711,6 +718,9 @@ export class PiSessionFactory implements AgentGateway {
       }
       this.logger.warn('[handoff-swap] resetForHandoff not implemented, degrading to normal reset (lock path)', { otterId });
     }
+    if (this.cfg.handoffWriteFence?.holdsGeneration(this.durableFile(otterId))) {
+      return this._resetInternal(otterId, context);
+    }
     const release = await this.lockManager.acquire(`session:${otterId}`);
     try {
       await this._resetInternal(otterId, context);
@@ -739,9 +749,48 @@ export class PiSessionFactory implements AgentGateway {
     await this._resetInternal(otterId, context);
   }
 
-  private async _resetInternal(otterId: string, context?: AgentContext): Promise<void> {
-    const roomKeys = [...this.poolMeta.keys()].filter(key => key.startsWith('room:') && this.poolMeta.get(key)?.otterId === otterId);
+  /** Keyed reset edits the durable file directly. Drop any cached pre-reset handle
+   * while the caller holds both the session lock and the generation fence. */
+  invalidateKeyedHandoffSession(otterId: string): void {
+    if (!this.holdsGenerationWrite(otterId)) throw Error('Keyed handoff requires generation ownership');
+    this.assertNotRunningForReset(otterId);
+    this.pool.markStale(otterId);
+    this.poolMeta.delete(otterId);
+  }
+
+  holdsGenerationWrite(otterId: string): boolean {
+    return this.cfg.handoffWriteFence?.holdsGeneration(this.durableFile(otterId)) ?? false;
+  }
+
+  async withGenerationWrite<T>(otterId: string, write: () => Promise<T>, resetChannel?: 'normal' | 'handoff'): Promise<T> {
+    const fence = this.cfg.handoffWriteFence;
+    if (!fence) return write();
+    const file = this.durableFile(otterId);
+    if (!resetChannel) return fence.generation(file, write);
+    if (fence.holdsGeneration(file)) throw new Error('Generation reset requires the Pi session lock first');
+    // Unified handoff already owns this same lock; ordinary restart must acquire it first.
+    const release = resetChannel === 'normal' ? await this.lockManager.acquire(`session:${otterId}`) : undefined;
+    try {
+      return await fence.generation(file, async () => {
+        this.assertNotRunningForReset(otterId);
+        return write();
+      });
+    } finally { release?.(); }
+  }
+
+  private assertNotRunningForReset(otterId: string): void {
     if (this.isRunning(otterId)) throw new Error(`generation reset refused while session running (otter=${otterId})`);
+  }
+
+  private async _resetInternal(otterId: string, context?: AgentContext): Promise<void> {
+    const fence = this.cfg.handoffWriteFence;
+    return fence ? fence.generation(this.durableFile(otterId), () => this._resetWithOwnership(otterId, context))
+      : this._resetWithOwnership(otterId, context);
+  }
+
+  private async _resetWithOwnership(otterId: string, context?: AgentContext): Promise<void> {
+    const roomKeys = [...this.poolMeta.keys()].filter(key => key.startsWith('room:') && this.poolMeta.get(key)?.otterId === otterId);
+    this.assertNotRunningForReset(otterId);
     for (const key of roomKeys) {
       this.pool.markStale(key);
       this.poolMeta.delete(key);
@@ -811,6 +860,7 @@ export class PiSessionFactory implements AgentGateway {
     const session = await DurableAgentSession.open({
       otterId,
       file: this.durableFile(otterId),
+      handoffWriteFence: this.cfg.handoffWriteFence,
       models: getModelSource(this.cfg.modelPool),
       model: resolvedModel,
       ...(resolvedThinkingLevel ? { thinkingLevel: resolvedThinkingLevel } : {}),
@@ -1848,6 +1898,7 @@ export class PiSessionFactory implements AgentGateway {
     const session = await DurableAgentSession.open({
       otterId,
       file: sessionFile,
+      handoffWriteFence: !room && !external ? this.cfg.handoffWriteFence : undefined,
       models: getModelSource(this.cfg.modelPool),
       model: resolvedModel,
       thinkingLevel: this.cfg.modelPool?.getThinkingLevel(resolvedAlias),
@@ -2134,6 +2185,7 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
   return new PiSessionFactory({
     db: config.db,
     sessionDir: config.sessionDir ?? "./data/sessions",
+    handoffWriteFence: config.handoffWriteFence,
     otterToolClient: config.otterToolClient,
     model: config.model,
     modelPool: config.modelPool,

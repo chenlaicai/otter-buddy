@@ -28,6 +28,10 @@ export interface SteerSessionOptions {
 export interface AgentGateway {
   create(otterId: string, config: AgentConfig): Promise<void>;
   destroy(otterId: string): Promise<void>;
+  /** Hold ordinary generation-write ownership across the app row and durable writes. */
+  withGenerationWrite?<T>(otterId: string, write: () => Promise<T>, resetChannel?: AgentResetChannel): Promise<T>;
+  /** If an exclusive owner exists, it must never adopt an unexplained generation. */
+  holdsGenerationWrite?(otterId: string): boolean;
   reset(otterId: string, context?: AgentContext, channel?: AgentResetChannel): Promise<void>;
   /** 交接换世隔离通道——reset 的锁旁路变体。Precondition：调用方已持交接冻结锁
    *  （acquireSessionLock）。Why：交接换世复用 invoke 池复用锁路径 = 一把锁双目的 + 不可重入

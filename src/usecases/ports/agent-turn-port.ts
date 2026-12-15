@@ -46,6 +46,9 @@ export interface InvokeConversationParams {
   assignmentRole?: "reviewer";
   onYieldCommitted?: PublishCommittedYield;
   yieldEntryId?: string;
+  /** Internal exact queue claim. Only the first resumed hop carries it. */
+  exactHandoffClaim?: { key: string; token: string };
+  exactSignalClaim?: { key: string; token: string };
   /** 冷开从 Pi 权威记录带出的派工键；仅在业务 yield 尚未投影时使用。 */
   roomAssignmentKey?: string;
   requiredExecutionMachineIds?: string[];

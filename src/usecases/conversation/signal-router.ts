@@ -122,6 +122,7 @@ export type RouteAction =
   | "steered"
   | "skipped_no_target"
   | "skipped_inactive"
+  | "deferred_handoff"
   | "retry_invoked";
 
 /** PiSessionFactory 窄接口（信号路由只需要这三个方法） */
@@ -161,6 +162,7 @@ export class SignalRouter {
       factory: SignalRouterSessionFactory;
       /** 附件注入载荷重建（可选——未装配时带附件信号降级纯文本，与装配前行为等价） */
       attachmentInjection?: AttachmentInjectionService;
+      handoffOwnsTarget?: (conversationId: string, otterId: string, entryId: string) => boolean;
     },
   ) {}
 
@@ -236,7 +238,8 @@ export class SignalRouter {
     const wake = msg.userConversationId === conversationId ? { wakeWaitInConversationId: conversationId } : undefined;
     for (const targetId of targets) {
       if (otterIdFilter && targetId !== otterIdFilter) continue;
-      results.push({ signal: msg, action: await this.routeSignalForTarget(conversationId, targetId, msg, wake) });
+      const action = await this.routeSignalForTarget(conversationId, targetId, msg, wake);
+      results.push({ signal: msg, action });
     }
     // 销账：注入成功（followed_up/steered）的信号打 consumed 标记，防重燃
     for (const r of results) {
@@ -277,14 +280,21 @@ export class SignalRouter {
     // 附件注入载荷重建（每目标一次——消费点各异：热池注入只取文档块，invoke 取图+块）。
     const injection = await this.rebuildInjection(signal);
 
+    if (this.handoffOwnsSignalTarget(conversationId, targetId, signal)) return "deferred_handoff";
+
     // 2. 目标是否在热池且运行中
     if (!externalProfile && this.deps.factory.isRunning(targetId)) {
       const hotAction = await this.tryHotPoolInjection(signal, { conversationId, targetId, externalLabel, injection, steerOptions });
       if (hotAction) return hotAction;
     }
 
+    if (this.handoffOwnsSignalTarget(conversationId, targetId, signal)) return "deferred_handoff";
     // 3. 空闲/不在池 → invokeFn 点火
     return this.invokeTarget(conversationId, targetId, signal, externalProfile, injection);
+  }
+
+  private handoffOwnsSignalTarget(conversationId: string, otterId: string, signal: SignalView): boolean {
+    return signal.userConversationId === conversationId && !!this.deps.handoffOwnsTarget?.(conversationId, otterId, signal.id);
   }
 
   /**
@@ -470,6 +480,18 @@ export class SignalRouter {
     return documentBlock ? `${text}\n\n${documentBlock}` : text;
   }
 
+  /** Only the existing recovery consumer may dispatch an already-accepted target. */
+  async dispatchHandoffSignal(conversationId: string, otterId: string, id: string, invoke: InvokeFn): Promise<void> {
+    const signal = await this.loadSignalView(id);
+    if (!signal || signal.userConversationId !== conversationId || signal.status !== "completed"
+      || !signal.talkingStonePassedTo?.includes(otterId)) throw Error("Invalid persisted handoff signal target");
+    const profile = signal.externalProfile
+      ?? await resolveExternalConversationProfile(this.deps.conversationRepo, conversationId, this.deps.logger);
+    const injection = await this.rebuildInjection(signal);
+    const input = await this.buildTargetInput(conversationId, otterId, signal, { profile, injection, invoke, serial: true });
+    await this.deps.dispatchChainEngine.executeChain(input);
+  }
+
   /**
    * 点火一次 invoke（链引擎承载）。
    * fire-and-forget：入口不被 invoke 时长阻塞。
@@ -481,29 +503,11 @@ export class SignalRouter {
     externalProfile: "restricted" | undefined = signal.externalProfile,
     injection?: InjectionPayload,
   ): Promise<"invoked"> {
-    const userMessageContent = this.withDocumentBlock(
-      await this.buildSignalText(signal, externalProfile === "restricted"),
-      injection?.documentBlock,
-    );
+    const input = await this.buildTargetInput(conversationId, otterId, signal, { profile: externalProfile, injection, invoke: this.deps.invokeFn });
     // fire-and-forget
     void (async () => {
       try {
-        await this.deps.dispatchChainEngine.executeChain({
-          conversationId,
-          userMessageContent,
-          senderId: signal.senderId,
-          ...(externalProfile && { externalProfile }),
-          ...(injection?.images && injection.images.length > 0 ? { images: injection.images } : {}),
-          initialTargets: [otterId],
-          invokeFn: (params) => this.deps.invokeFn(params),
-          triggerMessageId: signal.id,
-          // 信号触发消息来源透传——安全词扫描闸只放行 user 信号，
-          // system 合成消息/scheduler 锚点不进扫描。注意 11:57 二次复现实际走的是 dispatch()
-          // 直连链（首哑告警，见 agent-invoker），非本路径——两条路径均已按来源封闸。
-          triggerSenderType: signal.senderType as SenderType,
-          triggerSequenceNum: signal.sequenceNum,
-          triggerSenderName: signal.senderName,
-        });
+        await this.deps.dispatchChainEngine.executeChain(input);
       } catch (err) {
         this.deps.logger.error("SignalRouter invoke 失败", err instanceof Error ? err : new Error(String(err)), {
           conversationId, otterId,
@@ -516,6 +520,30 @@ export class SignalRouter {
       }
     })();
     return "invoked";
+  }
+
+  private async buildTargetInput(conversationId: string, otterId: string, signal: SignalView, options: {
+    profile?: "restricted"; injection?: InjectionPayload; invoke: InvokeFn; serial?: boolean;
+  }): Promise<Parameters<DispatchChainEngine["executeChain"]>[0]> {
+    const { profile, injection, invoke, serial } = options;
+    const userMessageContent = this.withDocumentBlock(await this.buildSignalText(signal, profile === "restricted"), injection?.documentBlock);
+    return {
+      conversationId,
+      userMessageContent,
+      senderId: signal.senderId,
+      ...(profile && { externalProfile: profile }),
+      ...(injection?.images && injection.images.length > 0 ? { images: injection.images } : {}),
+      initialTargets: [otterId],
+      invokeFn: invoke,
+      initialSerialYield: serial,
+      triggerMessageId: signal.id,
+      // 信号触发消息来源透传——安全词扫描闸只放行 user 信号，
+      // system 合成消息/scheduler 锚点不进扫描。注意 11:57 二次复现实际走的是 dispatch()
+      // 直连链（首哑告警，见 agent-invoker），非本路径——两条路径均已按来源封闸。
+      triggerSenderType: signal.senderType as SenderType,
+      triggerSequenceNum: signal.sequenceNum,
+      triggerSenderName: signal.senderName,
+    };
   }
 
   private async recordHealing(input: {

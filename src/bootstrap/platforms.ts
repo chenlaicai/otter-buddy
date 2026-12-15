@@ -11,6 +11,7 @@ import type { ModelPool } from "@frameworks/llm/model-pool";
 import { initAgentSessionFactory } from "@frameworks/agent/pi-session-factory";
 // createManageHealingEventsTool 改为仅 tool-factory 内注册，此处不再 import
 import type { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
+import type { HandoffWriteFence } from "@frameworks/agent/handoff-write-fence";
 import type { OtterConfigProvider } from "@usecases/ports/otter-config-provider";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
 import type { OtterContextWindowProvider } from "@usecases/ports/otter-context-window-provider";
@@ -135,6 +136,7 @@ export async function createAgentGateway(options: {
   modelPool: ModelPool;
   db: Database.Database;
   logger: Logger;
+  handoffWriteFence?: HandoffWriteFence;
   /** pi session 文件目录（默认 ./data/sessions，测试指向临时目录） */
   sessionDir?: string;
   /** Otter 身份文案目录（默认 ./prompts/identity） */
@@ -159,6 +161,7 @@ export async function createAgentGateway(options: {
   // OtterToolClient 循环依赖：先注入空占位，initUseCases 后通过 resolveOtterToolClient 注入真实实例
   const agentGateway = await initAgentSessionFactory({
     model, modelPool, db,
+    handoffWriteFence: options.handoffWriteFence,
     executionMachines: options.executionMachines,
     machinePool: options.machinePool,
     otterToolClient: null,

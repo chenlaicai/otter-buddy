@@ -103,6 +103,8 @@ export interface InvokeOptions {
   batchMaxSeq?: number;
   /** 当前 invoke ID（invoke 级上下文，由 agent-invoker 注入） */
   currentInvokeId?: string;
+  /** Internal exact recovery: called before Pi may accept the input, not at app registration. */
+  beforeDurableSubmit?: () => void;
   /** 受限外部会话：受限工具、独立 Session 与工作区 MCP，禁止普通池和其他工具面。 */
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
