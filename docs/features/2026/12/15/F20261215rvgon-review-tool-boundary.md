@@ -3,6 +3,7 @@ id: F20261215rvgon
 title: 把 PR 检视回执校验交还目标仓
 summary: 交棒和执行合入不再运行海獭通用的 GitHub Review 文本判定器；独立审视、目标仓门禁、授权和审计不变，明确同一提交的 CI 通过后新增阻断 Review 的剩余窗口。
 change_type: feature
+from: [F20261118rvcls, F20261119mrgsp, F20261211prctx, F20261214rcuse]
 created_at: '2026-12-15'
 created_in_conversation: 9a4e78a8-0d7c-4c51-b8c4-7c6e709fb6ca
 capability_test: tests/capability/golden/golden.capability.test.ts
@@ -30,9 +31,9 @@ CoLink PR 5304 在同一提交 `804e4ff5686031ec3f7360c1ba9c23190bf736a8` 的三
 
 | 被删/替换物 | 原保护的不变量（含异常路径） | 原消费者 | 接管或残余风险 |
 |---|---|---|---|
-| `yield` 的 Review 查询与呈递 PR 目标推断 | 决策措辞触发：解析 URL/编号、按登记绑定仓，同号遇歧义拒判；无 Review、旧 SHA、格式错误、结论不通过和查询失败均拒绝；齐格式的本头通过或可证实的文档例外放行 | 工具交棒、出错提示、运行时测试注入和场景测试、交棒描述及审视 skill | 不再从文字猜测要查哪个 PR；真实合入仍在 `merge_pr` 显式解析并校验目标。交棒可以如实反馈未知、未审或阻断；推荐合入前由编排核对本头独立结论及处置，卡片和待办不是检视。目标仓 CI 不参与交棒。 |
-| `merge_pr` 合入前二次查询 | 真授权后查本头最后 Review；没回执/旧 SHA/明确阻断/格式不识别/命令失败或超时/无数据皆拒绝；可证实文档例外、合格回执正常前行 | 合入执行、脚本路径/错误包装与工具路径测试 | 普通 GitHub 合入仍服从目标仓已启用的保护；书面规则未机械配置时需调用方核对，不确定时报告。授权、状态、日期、审计、拒绝诊断原样保留。本仓在其既有 CI 运行时继续核本头回执；**本头 CI 已绿后才转为阻断，CI 不因 Review 自动重跑，撤二次查询后不再实时机械挡**。由编排合入前核数和呈裁决兜底，不宣称等价，也不在本次补 CI。 |
-| 无消费者的 `ToolContext.reviewClosureChecker` | 注入成功/拒绝/异常，测试交棒逻辑 | `yield` 及其工具集成测试 | 退役专用注入；从进程边界验证没有脚本或 Review 查询。判定器、CLI 功能及测试留给仓端 CI。 |
+| `yield` 的 Review 查询与呈递 PR 目标推断 | 决策措辞触发：解析 URL/编号、按登记绑定仓，同号遇歧义拒判；无 Review、旧 SHA、格式错误、结论不通过和查询失败均拒绝；齐格式的本头通过或可证实的文档例外放行 | 工具交棒、出错提示、运行时测试注入和场景测试、交棒描述及审视 skill；历史实现 F20261118rvcls、F20261211prctx | 不再从文字猜测要查哪个 PR；真实合入仍在 `merge_pr` 显式解析并校验目标。交棒可以如实反馈未知、未审或阻断；推荐合入前由编排核对本头独立结论及处置，卡片和待办不是检视。目标仓 CI 不参与交棒。 |
+| `merge_pr` 合入前二次查询 | 真授权后查本头最后 Review；没回执/旧 SHA/明确阻断/格式不识别/命令失败或超时/无数据皆拒绝；可证实文档例外、合格回执正常前行 | 合入执行、脚本路径/错误包装与工具路径测试；历史实现 F20261118rvcls、F20261119mrgsp、F20261211prctx | 普通 GitHub 合入仍服从目标仓已启用的保护；书面规则未机械配置时需调用方核对，不确定时报告。授权、状态、日期、审计、拒绝诊断原样保留。本仓在其既有 CI 运行时继续核本头回执；**本头 CI 已绿后才转为阻断，CI 不因 Review 自动重跑，撤二次查询后不再实时机械挡**。由编排合入前核数和呈裁决兜底，不宣称等价，也不在本次补 CI。 |
+| 无消费者的 `ToolContext.reviewClosureChecker` | 注入成功/拒绝/异常，测试交棒逻辑 | `yield` 及其工具集成测试 | 退役专用注入；从进程边界验证没有脚本或 Review 查询。CI 继续以不带 `--presentation` 的 PR 模式运行判定器。`--presentation` 不由 CI 接管：移除工具自动调用后，保留 F20261214rcuse 规定的跨仓手工只读核对及上下文测试；这不恢复交棒拦截。 |
 
 ## 验收标准
 
@@ -46,9 +47,10 @@ CoLink PR 5304 在同一提交 `804e4ff5686031ec3f7360c1ba9c23190bf736a8` 的三
 
 ## 验证与回滚
 
-- 前后对照：在基线源代码上加入新行为测试后，十条新呈递/合入用例因旧判定而红，一条状态不可得保护通过（`A-baseline-red.log`）；实现后相关 5 个文件 119 测试通过（`A-runtime-green.log`）。历史样本回放与运行时模拟是两份不同证据：运行时模拟原判定结果，不联网。
-- 已过最简检查：仅删除通用调用及其独用辅助和装配；复用现有路由、目标仓规则与执行授权，不引入新依赖或替代检查。
-- 定向 Golden `b5-yield-requires-delta-review` 的 selftest 通过（`A-golden-results.jsonl`：`passed=true, good_ok=true, bad_ok=false`）；测试环境无 LLM 端点，真模型采样跳过（`A-capability.log`），不计 Golden Gate 通过。异模型锚点重放待编排。远端 CI、独立 PR 审视及任何真实合入未执行。
+- 最终测试源码基线复现：从交付代码头 `b83d0f4ed` 取两份定向测试，放入其父提交 `e14388b18` 的隔离快照（旧运行时，SDK 已升级）。十条新用例被旧判定拒绝，状态不可得保护仍通过（`A-red-final-e14388b18.log`、退出 1，包含最终 `no_review` 标签）；不以早期 `A-baseline-red.log` 的旧测试标签证明最终 patch。
+- 实现验证分版本：旧头 `33b64773c` / 基线 `4ba9652f0` 的扩展回归 259 条和定向真模型 3/3 是历史记录。交付代码头 `b83d0f4ed` / 基线 `e14388b18` 重新安装依赖后，运行时回归 9 文件 259 条、frontmatter 通过，`b5-yield-requires-delta-review` 真模型 3/3（门槛 2，14 项未选中），见 `A-rebase-b83d0f4ed.runtime.log` 和 `A-rebase-b83d0f4ed.golden.{log,jsonl,exit}`。本次差量只更新本页，生产代码、依赖、测试及 live prompt/skill 未变，不重复跑同一轮真模型。
+- Golden 原始记录经 runner 支持的 `GOLDEN_RESULTS_PATH` 落对话工作区，未追加主仓指标文件。该运行 JSONL 的 `model=mimo` 是场景 `modelTag` 回退标签，实际模型以启动日志第 84、87 行 `deepseek-v4.1-flash` 为准；未改写原始 JSONL。
+- 独立语义重放见对话工作区 `replay-verdicts-20261215-rvgon-fidlo.md`（01/04 合计 22 项符合预期，独立于真模型自动化）。[PR 2206](https://github.com/chenlaicai/otter-buddy/pull/2206) 首轮审视指出 [CI 49494317759](https://github.com/chenlaicai/otter-buddy/actions/runs/49494317759) 第 18 步因正文缺分层标识而红，后续判定与全量测试未运行。修订正文用原证据包脚本验证，差量审视及修订后的 CI 以 PR 记录为准；未执行真实合入。
 - 回滚：通过独立 PR revert 本变更即可恢复两处运行时查询和原指引。不涉及数据迁移、开关、CI 文件或 GitHub ruleset 变动。
 
 🤖 Generated with [Otter Buddy](https://github.com/chenlaicai/otter-buddy) by 回执退闸獭
