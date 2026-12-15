@@ -51,6 +51,22 @@ intent:
 6. **其他 breaking 面**：`codemode.reachesTools`、Windows shell 配置、SessionManager 新会话目录、Chord 插件/页面构建均有变化。本仓生产代码未引用相关扩展点；`SessionManager.open` 用于打开既有会话，不依赖新会话落目录变化。Windows 不再靠推导：#2166 修正孙进程 argv[2] 与按 PID 识别孙进程的探针，并以该基线的 Windows CI 为证据，本 PR 新 HEAD 仍需重跑。
 7. **Modification-Class**：`file.flushDir` 是新增跨模块、可线上分发的调用路径，符合 mechanism-addition，不再以 narrow-fix 概括。它是 SDK 必需接口的适配，但适配方式仍按新增机制审视。
 
+## 机制预算（mechanism-addition）
+
+### A. `file.flushDir` 跨线动作
+
+- **谁需要**：1.8.0 起 SDK 将 `FileSystem.flushDir` 设为必需接口；使用远程 `RemoteExecutionEnv` 的 hub/connector 全链需要目录 fsync，而不是仅让本地类型检查通过。
+- **失败后果**：设备侧 fsync 失败会显式返回 FileError；旧 connector 不认识动作会失败，不能假装目录已持久化。部署不同步会阻断依赖该语义的文件完成路径。
+- **后续如何维护**：action map、dispatcher、executor 与 RemoteExecutionEnv 必须同面修改；connector 与 hub 同版发布，保留成功回环和跨线 `not_directory` 测试，SDK 升级时复核 FileSystem 契约。
+- **何时退役**：仅当上游取消该必需接口，或以覆盖同等语义的原生远程 ExecutionEnv 替代整条动作链，并确认所有 hub/connector 已升级后，才能成组移除；不能单边删白名单或静默 no-op。
+
+### B. Durable 只读临时副本
+
+- **谁需要**：历史切片和 `readColdInventory` 的调用方需要读取既有 Durable 库；旧 v2 库在新 SDK 下必须迁移才可解析，但原库冷开必须保持物理只读。
+- **失败后果**：临时目录不可写、容量不足、备份或迁移失败会让本次读取失败；启动恢复扫描可跳过该房、历史合成可能缺原料，但源库不被改写。正常 close、源文件缺失、SDK 迁移失败均回收副本；进程崩溃/断电无法执行 close，可能留下 `/tmp/otter-durable-readonly-*`，当前依赖 OS 临时目录清理，没有新增 janitor。
+- **后续如何维护**：`openExistingDurableStorageReadOnly` 持有副本生命周期，返回 Storage 后由调用方 `finally close`；v2、WAL、异常清理是升级必跑回归。每次读取都会复制全库，连当前 v3 也不例外，临时盘需求约为源库与未 checkpoint WAL 的一致性快照加迁移开销，并随并发读取成倍增长。当前以 I/O/容量换统一且正确的 SDK 读取语义，不保留「v3 直接读、v2 复制」双路径；若生产测量显示容量不可接受，应另立受管缓存/只读快照方案，而不是绕过迁移。
+- **何时退役**：只有 SDK 提供官方、无需写迁移的只读旧 schema 入口，或系统彻底取消 Durable 冷读/历史切片消费面，才能移除副本路径；「所有库已升 v3」本身不足以退役，因为后续 schema 仍可能前进。退役前需证明原库只读和异常清理有等价保障。
+
 ## 验证
 
 - `npx tsc --noEmit` 与 `npx tsc -p tsconfig.connector.json --noEmit`：通过。
