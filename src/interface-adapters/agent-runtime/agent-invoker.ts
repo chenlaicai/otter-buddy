@@ -575,6 +575,7 @@ export class AgentInvoker implements AgentTurnPort {
     });
     const currentInvokeId = invoke.id;
     const publish = params.onYieldCommitted;
+    const yieldHolderExcluded = !!params.assignmentRole || params.yieldHolderExcluded;
     const resolvedOtterName = resolveSpeakerName("otter", otterId, otter?.name) ?? otterId;
     // SSE: invoke.start（triggerEntryId = invoke_start entry id——时间线居中条目与 invoke 关联）
     // otter 实体在手则透传出生色（闭包透传，零额外查询；otter 为 null（已解散等）时缺省，前端展示回退）
@@ -589,8 +590,8 @@ export class AgentInvoker implements AgentTurnPort {
       let pendingSelfRestart: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined;
 
       // 创建 AttemptDriver 和 TurnCallbacks
-      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds,
-        onYieldCommitted: publish && ((entryId) => publish(entryId, currentInvokeId)), roomAssignmentKey: assignedRoomKey,
+      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, serialYield: params.serialYield, yieldHolderExcluded,
+        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), roomAssignmentKey: assignedRoomKey,
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
@@ -681,7 +682,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; serialYield?: boolean; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -701,6 +702,8 @@ export class AgentInvoker implements AgentTurnPort {
           currentInvokeId: opts.currentInvokeId,
           externalProfile: opts.externalProfile,
           requiredExecutionMachineIds: opts.requiredExecutionMachineIds,
+          serialYield: opts.serialYield,
+          yieldHolderExcluded: opts.yieldHolderExcluded,
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
           roomAssignmentKey: opts.roomAssignmentKey,

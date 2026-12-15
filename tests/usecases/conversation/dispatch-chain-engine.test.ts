@@ -184,6 +184,64 @@ describe("executeChain nextTargets 路由（#474: 熔断重启后 yield 交棒�
   });
 });
 
+it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender", "wrong-anchor", "lookup-fault", "room-without-markers", "serial-rejection"] as const)("空闲接收者只使用已提交交棒的严格发言锚 (%s)", async scope => {
+  const m = makeMocks();
+  let started!: () => void;
+  const recipientStarted = new Promise<void>(resolve => { started = resolve; });
+  const seed = { id: "yield-1", entryType: "yield", status: "completed", conversationId: "conv-1", invokeId: "source", yieldTargets: ["owner"], sequenceNum: 3, metadata: { yieldSpeakEntryId: "speak-1" } };
+  const speech = {
+    id: "speak-1", entryType: "speak", status: "completed", senderType: "otter", senderName: "发出者",
+    senderId: scope === "foreign-sender" ? "other-worker" : "worker", sequenceNum: 2,
+    conversationId: scope === "foreign-conversation" ? "other" : "conv-1", invokeId: scope === "foreign-invoke" ? "another-invoke" : "source",
+    body: "本条报告", attachments: [{ kind: "image", originalName: "来自原发言.png" }],
+  };
+  m.getInvokeById.mockResolvedValue({ id: "source", conversationId: "conv-1", otterId: "worker", status: "completed", talkingStonePassedTo: null, endedAt: null });
+  vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => {
+    if (id === seed.id) return seed as never;
+    if (scope === "lookup-fault") throw new Error("speech read failed");
+    return speech as never;
+  });
+  const notice = vi.fn(async () => undefined);
+  const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
+  const messages: string[] = [];
+  await new DispatchChainEngine({ ...m, admitCommittedYield: admit, isRoom: () => scope === "room-without-markers", systemEntryRepo: { createSystemEntry: notice } }).executeChain({
+    conversationId: "conv-1", userMessageContent: "原轮的独立任务", senderId: "user", initialTargets: ["worker"],
+    invokeFn: async params => {
+      if (params.otterId === "worker") {
+        params.onYieldCommitted(seed.id, "source", scope === "wrong-anchor" ? "wrong-entry" : speech.id);
+        // An idle owner must start without waiting for the sender to settle.
+        if (scope === "valid") await recipientStarted;
+      } else {
+        if (scope === "serial-rejection") throw new Error("lock unavailable");
+        messages.push(params.userMessageContent);
+        started();
+      }
+      return { messageId: params.otterId };
+    },
+  });
+  if (scope === "room-without-markers") {
+    expect(admit).not.toHaveBeenCalled();
+    expect(messages[0]).not.toContain("## 链式交棒");
+    expect(messages[0]).toContain("原轮的独立任务");
+    return;
+  }
+  if (scope === "serial-rejection") {
+    expect(admit).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledExactlyOnceWith({ conversationId: "conv-1", body: expect.stringContaining("接收运行未能正常接续") });
+    return;
+  }
+  if (scope !== "valid") {
+    expect(admit).not.toHaveBeenCalled();
+    expect(messages).toEqual([]);
+    expect(notice).toHaveBeenCalledExactlyOnceWith({ conversationId: "conv-1", body: expect.stringContaining("未能校验对应发言") });
+    return;
+  }
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toContain("本条报告");
+  expect(messages[0]).toContain("来自原发言.png");
+  expect(messages[0]).not.toContain("原轮的独立任务");
+});
+
 describe("executeChain 同目标 pending 合并：普通回执合并，派工与失败回传独立", () => {
   it("目标忙碌期间的多次同目标回执合并为一次补点，归因取最新", async () => {
     const m = makeMocks();
@@ -208,6 +266,28 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
     // 修复后：忙碌期间的同目标唤醒合并为一次补点，归因刷新为最新已提交 yield 条目
     expect(calls.map(c => c.otterId)).toEqual(["owner-otter", "otter-worker", "owner-otter"]);
     expect(calls[2]!.yieldEntryId).toBe(published[2]);
+  });
+
+  it("房间内忙碌接收者保留两份独立回执归因，即使交棒通知没有可选标记", async () => {
+    const m = makeMocks();
+    const attributions: Array<string | undefined> = [];
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
+    await new DispatchChainEngine({ ...m, isRoom: () => true, admitCommittedYield: admit }).executeChain({
+      conversationId: "conv-1", userMessageContent: "房间原任务", senderId: "owner-otter", initialTargets: ["owner-otter", "otter-worker"],
+      invokeFn: async params => {
+        if (params.otterId === "owner-otter") { attributions.push(params.yieldEntryId); await blocked; }
+        else {
+          m.commits.publish(params, "room-worker-first", ["owner-otter"]);
+          m.commits.publish(params, "room-worker-second", ["owner-otter"]);
+          release();
+        }
+        return { messageId: "room-result" };
+      },
+    });
+    expect(admit).not.toHaveBeenCalled();
+    expect(attributions).toEqual([undefined, "yield-fixture-1", "yield-fixture-2"]);
   });
 
   it("带派工角色的 yield 与普通回执各自独立入队，互不合并", async () => {

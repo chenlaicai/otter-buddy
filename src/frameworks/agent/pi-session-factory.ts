@@ -1,3 +1,4 @@
+import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
 /**
  * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
  *
@@ -282,6 +283,9 @@ export interface InvokeOptions {
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
+  serialYield?: boolean;
+  yieldHolderExcluded?: boolean;
   /** 外部 conversation/connector 已审公开配置；绝不回退普通 otter systemPrompt。 */
   externalTaskConfig?: ExternalTaskConfig;
   /** SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
@@ -374,7 +378,7 @@ export class PiSessionFactory implements AgentGateway {
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
   // 匹配时执行（stale steal 后旧 invoke 苏醒不得删新 invoke 的条目）。epoch 缺失 = 铸造点
   // 未执行（真 bug），set 侧拒绝注册 + warn（fail-loud）。
-  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string }>();
+  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; yieldHolderExcluded?: boolean }>();
   private readonly circuitBreakerConfig: CircuitBreakerConfig;
   private readonly lockManager: SimpleLockManager;
   private readonly roomRuntime: RoomRuntimeManager;
@@ -1105,7 +1109,7 @@ export class PiSessionFactory implements AgentGateway {
       await this.recordLockDegradation(otterId, options, 'handoff', false, '交接冻结窗口超时，拒绝向即将换世的旧 session 注入。');
       throw new Error('目标海獭正在交接，消息未能送达，请稍后重试');
     }
-    const queued = await this.followUp(otterId, message, { delegated: true, reason: 'lock-timeout', delegatedOptions: options });
+    const queued = !options?.serialYield && await this.followUp(otterId, message, { delegated: true, reason: 'lock-timeout', delegatedOptions: options });
     if (queued) {
       this.logger.info('Lock timeout delegated (queued)', { otterId, queued: true });
       return { text: '', queued: true };
@@ -1293,7 +1297,7 @@ export class PiSessionFactory implements AgentGateway {
         await this._resetSessionCwd(existing.session, options?.conversationId ?? "");
         existing.session.updateOptions({ currentInvokeId: options?.currentInvokeId });
         this._transferPoolOwnership(existing, otterId);
-        this._registerActiveSession(sessionKey, existing.session, options?.conversationId, otterId);
+        this._registerActiveSession(sessionKey, existing.session, options, otterId);
         return { session: existing.session, sessionKey, toolContext: existing.toolContext, turnText, isPooled: true, createdNew: false };
       }
     }
@@ -1686,7 +1690,8 @@ export class PiSessionFactory implements AgentGateway {
    *  有意取舍：拒绝注册意味着该 invoke 运行期 abort/steer 入口缺失（行为不同于
    *  旧代码的无条件 set）——「双轨并存 = 根因复制」的优先级高于降级面完全等价
    * （方案），降级发生 = epoch 关键路径失效信号，不允许静默。 */
-  private _registerActiveSession(sessionKey: string, session: DurableSession, conversationId: string | undefined, otterId: string): void {
+  private _registerActiveSession(sessionKey: string, session: DurableSession, options: InvokeOptions | undefined, otterId: string): void {
+    const conversationId = options?.conversationId;
     const epoch = invokeEpochStorage.getStore();
     if (!epoch) {
       this._warnEpochMissing('active-sessions-register', sessionKey);
@@ -1701,6 +1706,7 @@ export class PiSessionFactory implements AgentGateway {
       epoch,
       otterId,
       conversationId,
+      yieldHolderExcluded: options?.yieldHolderExcluded || options?.requiredExecutionMachineIds !== undefined,
     });
   }
 
@@ -1862,7 +1868,7 @@ export class PiSessionFactory implements AgentGateway {
 
     const poolKey = this.poolKey(otterId, options?.conversationId);
     const sessionKey = options?.messageId ? `${poolKey}:${options.messageId}` : poolKey;
-    this._registerActiveSession(sessionKey, session, options?.conversationId, otterId);
+    this._registerActiveSession(sessionKey, session, options, otterId);
 
     return { session, sessionKey, toolContext };
   }
@@ -1941,6 +1947,46 @@ export class PiSessionFactory implements AgentGateway {
     }
     return [...this.activeSessions.entries()].some(([key, entry]) =>
       (entry.otterId ?? key) === otterId || key === otterId || key.startsWith(`${otterId}:`));
+  }
+
+  /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
+  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text }: LiveYieldInput): Promise<LiveYieldDisposition> {
+    const refused = { state: "not-accepted" } as const;
+    const holder = this.findCommittedYieldHolder(otterId, conversationId);
+    if (!holder) return refused;
+    const { session, invokeId } = holder;
+
+    try {
+      // Both SDK methods submit with whenIdle=reject. Unlike the human path, Steer does not wake wait.
+      if (mode === "interrupt") await session.steer(text, BACKGROUND_CONTEXT);
+      else await session.followUp(text, BACKGROUND_CONTEXT);
+    } catch (error) {
+      if (error instanceof ConversationIdle) return refused;
+      try { this.logger.warn("Committed yield admission unknown", { conversationId, otterId, yieldEntryId, holderInvokeId: invokeId, mode, error: String(error) }); }
+      catch { /* Preserve the actual holder anchor if diagnostics fail. */ }
+      return { state: "unknown", holderInvokeId: invokeId };
+    }
+
+    // Scope the bookkeeping to the original invoke; it cannot reverse admission.
+    try {
+      this.logger.info("Committed yield admitted", { conversationId, otterId, yieldEntryId, holderInvokeId: invokeId, mode });
+      void this.recordLockDegradation(otterId, { currentInvokeId: invokeId, conversationId }, "chain-delegated", true,
+        "已提交交棒被 SDK 接纳；不代表接收者已读或已处理。").catch(() => {});
+    } catch { /* Observability cannot change admission. */ }
+    return { state: "accepted", holderInvokeId: invokeId };
+  }
+
+  private findCommittedYieldHolder(otterId: string, conversationId: string): { session: DurableSession; invokeId: string } | undefined {
+    if (this.roomRuntime.isRoom(conversationId)) return;
+    const key = this.poolKey(otterId, conversationId);
+    const lock = `session:${key}`;
+    const holder = this.poolMeta.get(key);
+    if (!holder?.epoch || this.lockManager.isHandoffMode(lock) || !this.lockManager.isHeldBy(lock, holder.epoch)) return;
+    const invokeId = holder.register.currentInvokeId;
+    if (!invokeId) return;
+    const active = this.activeSessions.get(`${key}:${invokeId}`);
+    if (active?.epoch !== holder.epoch || active.conversationId !== conversationId || active.yieldHolderExcluded) return;
+    return { session: holder.session, invokeId };
   }
 
   /** 合流：向运行中的 session 队列追加 followUp 消息。

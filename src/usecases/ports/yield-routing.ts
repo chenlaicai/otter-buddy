@@ -1,8 +1,21 @@
 /** In-process publication. The chain reads the committed row, never tool arguments. */
-export type YieldCommitted = (entryId: string) => void;
+export type YieldCommitted = (entryId: string, speakEntryId?: string) => void;
 
 /** The adapter binds the actual invoke (including replacement invokes) to this hop. */
-export type PublishCommittedYield = (entryId: string, invokeId: string) => void;
+export type PublishCommittedYield = (entryId: string, invokeId: string, speakEntryId?: string) => void;
+
+/** Scoped admission of a committed handoff, not evidence that the model read it. */
+export interface LiveYieldInput {
+  conversationId: string;
+  otterId: string;
+  yieldEntryId: string;
+  mode: "queue" | "interrupt";
+  text: string;
+}
+
+export type LiveYieldDisposition =
+  | { state: "not-accepted" }
+  | { state: "accepted" | "unknown"; holderInvokeId: string };
 
 /** Only the orchestrator's explicit terminal return-to-trigger branches produce this. */
 export interface FailureReturn {

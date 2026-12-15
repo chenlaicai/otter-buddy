@@ -129,7 +129,9 @@ export class SqliteEntryRepository implements EntryRepository {
       const invoke = claimSuccessfulInvokeEnd(this.db, input);
       if (!invoke) return null;
       const { yieldEntry, endEntry } = input;
-      if (yieldEntry) this.insertWithSequence(yieldEntry);
+      if (yieldEntry) this.insertWithSequence({
+        ...yieldEntry, metadata: { ...yieldEntry.metadata, yieldSpeakEntryId: input.speakEntryId },
+      });
       this.insertWithSequence(endEntry);
       const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");
       return {
@@ -207,6 +209,17 @@ export class SqliteEntryRepository implements EntryRepository {
     await this.attachAttachments([entry]);
     await attachSenderIdentity(this.db, [entry]);
     return entry;
+  }
+
+  async getLegacyYieldSpeech(conversationId: string, invokeId: string, yieldSequence: number): Promise<Entry | null> {
+    // The old commit predicate required the referenced speak to be the latest speak/end
+    // boundary in this invoke. Do not cross an end marker or consult another invoke.
+    const candidate = this.db.prepare(`
+      SELECT id, entry_type FROM entries
+      WHERE conversation_id = ? AND invoke_id = ? AND sequence_num < ? AND entry_type IN ('speak', 'invoke_end')
+      ORDER BY sequence_num DESC LIMIT 1
+    `).get(conversationId, invokeId, yieldSequence) as { id: string; entry_type: string } | undefined;
+    return candidate?.entry_type === 'speak' ? this.getEntryById(candidate.id) : null;
   }
 
   async getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null> {

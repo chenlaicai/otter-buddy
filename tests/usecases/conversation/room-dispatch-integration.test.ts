@@ -105,8 +105,11 @@ it("dispatches a real room chain through independent otter sessions and one room
     undefined, undefined, undefined, undefined, undefined, repos.conversation, undefined, undefined,
     undefined, undefined, undefined, sendEntry, repos.invoke,
   );
+  const admittedInRoom = vi.fn(async () => ({ state: "not-accepted" } as const));
   const engine = new DispatchChainEngine({
     conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
+    isRoom: conversationId => factory.getExecutionRoute(conversationId) !== undefined,
+    admitCommittedYield: admittedInRoom,
     selfYieldEntryRepo: repos.entry, isRunning: (id, conversationId) => factory.isRunning(id, conversationId),
     followUp: (id, text, options) => factory.followUp(id, text, { ...options, delegated: true as const }),
   });
@@ -122,6 +125,7 @@ it("dispatches a real room chain through independent otter sessions and one room
     expect(speaks.map(entry => entry.body)).toEqual([
       "请小獭核验这项生产派工", "核验完成，回交大獭", "收到核验结果，本轮收尾",
     ]);
+    expect(admittedInRoom).not.toHaveBeenCalled();
     expect(progressCalls.filter(call => call.error)).toEqual([]);
     expect(progressCalls).toHaveLength(2);
     expect(bigProvider.state.callCount).toBe(4);
