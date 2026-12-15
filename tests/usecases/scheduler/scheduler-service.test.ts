@@ -5512,3 +5512,142 @@ describe('F20261104ssfde：定时任务触发 SSE 广播透出 senderName（前�
     expect(sysEvt!.data.senderName).toBe('scheduler:每日问候');
   });
 });
+/** 第一阶段：换轨路径按本次链真实结束证据释放占用。
+ *  12/06 原形：锚点后头两条都是系统通知，真实完成落在窗口之后。
+ *  router mock 第四参数是「链证据接收器」——只有修复后 scheduler 才会传，基线上恒 undefined。 */
+describe('F20261214schte：换轨路径按本次链真实结束证据释放占用（#2130）', () => {
+  type ChainOutcomeShape = { delegated?: boolean; invocationFailed?: boolean };
+  type OnChainStarted = (chain: Promise<ChainOutcomeShape>) => void;
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(res => { resolve = res; });
+    return { promise, resolve };
+  }
+
+  function makeFixture(passChain: (onStarted?: OnChainStarted) => void) {
+    const taskRepo = createMockTaskRepo();
+    const convRepo = createMockConvRepo();
+    const sendEntry = createMockSendEntry();
+    const entryRepo = createMockEntryRepo();
+    const agentInvoke = createMockAgentInvoke();
+    taskRepo._store.set('task-1', makeTask());
+    convRepo._addConversation('conv-1', { status: 'active' });
+    // 锚点 entry 必须在 entryRepo 里：createMockSendEntry 只返回 id，不落库。
+    entryRepo._addEntry({
+      id: 'entry-1', entryType: 'system', yieldTargets: ['otter-1'],
+      senderName: 'scheduler:每日问候',
+    });
+    const routeDirectSignal = vi.fn(async (
+      _conversationId: string, _messageId: string, _otterId: string,
+      onStarted?: OnChainStarted,
+    ) => { passChain(onStarted); return 'invoked'; });
+    const service = new SchedulerService({
+      taskRepo: taskRepo as unknown as ScheduledTaskRepository,
+      convRepo: convRepo as unknown as ConversationRepository,
+      sendEntry: sendEntry as unknown as SendEntry,
+      entryRepo: entryRepo as unknown as EntryRepository,
+      agentInvokePort: agentInvoke as unknown as AgentTurnPort,
+      cronParser: createMockCronParser(new Date('2025-06-15T09:00:00.000Z')) as unknown as CronParser,
+      logger: mockLogger,
+      signalRouter: { routeDirectSignal } as never,
+    });
+    const exec = () => [...taskRepo._executions.values()][0] as Record<string, unknown> | undefined;
+    // 基线路径会一直等满放弃窗口；不 await 挂住的 trigger，避免测试超时，异常由 catch 吞掉。
+    const start = () => { void service.trigger('task-1').catch(() => undefined); };
+    return { taskRepo, sendEntry, entryRepo, routeDirectSignal, service, exec, start };
+  }
+
+  /** 锚点后头两条系统通知（原样本），真实完成落在窗口之后。 */
+  function seedOriginalShape(entryRepo: ReturnType<typeof createMockEntryRepo>) {
+    entryRepo._addEntry({ id: 'notify-1', entryType: 'system', body: '[系统] 定时任务已触发' });
+    entryRepo._addEntry({ id: 'notify-2', entryType: 'system', body: '[系统] 浏览器无订阅者' });
+    entryRepo._addEntry({ id: 'invoke-end-1', entryType: 'invoke_end', senderId: 'otter-1', invokeId: 'inv-1' });
+  }
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('原形：系统通知在前、真实完成在后 → 拿到链结束证据后 30 秒内释放，且不再投递', async () => {
+    const f = makeFixture(onStarted => onStarted?.(Promise.resolve({})));
+    seedOriginalShape(f.entryRepo);
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status, '真实完成后应即时释放占用').toBe('completed');
+    expect(f.routeDirectSignal.mock.calls).toHaveLength(1);
+    expect(f.sendEntry._getEntryCount()).toBe(1);
+  });
+
+  it('只有进度发言不能早释：链仍 pending 时，窗口里出现目标产出也不记完成', async () => {
+    const chain = deferred<ChainOutcomeShape>();
+    const f = makeFixture(onStarted => onStarted?.(chain.promise));
+    f.entryRepo._addEntry({ id: 'notify-1', entryType: 'system', body: '[系统] 定时任务已触发' });
+    f.entryRepo._addEntry({ id: 'progress-1', entryType: 'speak', senderId: 'otter-1', body: '正在分析…' });
+    f.entryRepo._addEntry({ id: 'invoke-end-1', entryType: 'invoke_end', senderId: 'otter-1', invokeId: 'inv-1' });
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status, '链未收尾，进度发言不等于完成').not.toBe('completed');
+  });
+
+  it('已交接多跳/重试未完不早释：invoke_end 已落但链仍 pending，不记完成', async () => {
+    const chain = deferred<ChainOutcomeShape>();
+    const f = makeFixture(onStarted => onStarted?.(chain.promise));
+    seedOriginalShape(f.entryRepo);
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status, '链仍在交接/重试，不得按邻近条目提前释放').not.toBe('completed');
+  });
+
+  it('实际失败不假绿：链收尾但锚点后有 failed invoke_end → failed 且计败', async () => {
+    const f = makeFixture(onStarted => onStarted?.(Promise.resolve({})));
+    seedOriginalShape(f.entryRepo);
+    f.entryRepo._addEntry({
+      id: 'invoke-end-failed', entryType: 'invoke_end', senderId: 'otter-1', invokeId: 'inv-1',
+      metadata: { invokeStatus: 'failed' },
+    });
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status).toBe('failed');
+    expect(f.taskRepo._getFailureCount()).toBe(1);
+  });
+
+  it('已中止不与成功混写：点火链吞错（结果未确认）→ skipped 且不计熔断', async () => {
+    const f = makeFixture(onStarted => onStarted?.(Promise.resolve({ invocationFailed: true })));
+    seedOriginalShape(f.entryRepo);
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status).toBe('skipped');
+    expect(f.taskRepo._getFailureCount()).toBe(0);
+  });
+
+  it('忙转交（delegated）不伪造终态：链 settle 但 hop 在队列继续 → 不记完成', async () => {
+    const f = makeFixture(onStarted => onStarted?.(Promise.resolve({ delegated: true })));
+    seedOriginalShape(f.entryRepo);
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status).toBe('skipped');
+    expect(f.taskRepo._getFailureCount()).toBe(0);
+  });
+
+  it('热注入/未绑定不伪造终态：拿不到链证据就保守等待，不记完成也不再投', async () => {
+    const f = makeFixture(() => { /* 不交链证据：followed_up/steered 形态 */ });
+    seedOriginalShape(f.entryRepo);
+    f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.exec()?.status, '无本次链证据不得提前释放').not.toBe('completed');
+    expect(f.routeDirectSignal.mock.calls).toHaveLength(1);
+  });
+
+  it('重启保护：链证据随进程消失，启动对账按 invoke_end 回补 completed，不重跑链', async () => {
+    const f = makeFixture(() => {});
+    f.taskRepo._executions.set('exec-restart', {
+      id: 'exec-restart', taskId: 'task-1', triggeredAt: '2026-12-06T00:00:00.000Z',
+      completedAt: null, status: 'running', errorMessage: null, messageId: 'entry-1',
+    });
+    f.entryRepo._addEntry({ id: 'is-1', entryType: 'invoke_start', invokeId: 'inv-1', senderId: 'otter-1' });
+    f.entryRepo._addEntry({ id: 'ie-1', entryType: 'invoke_end', invokeId: 'inv-1', senderId: 'otter-1' });
+    await f.service.start();
+    expect(f.taskRepo._executions.get('exec-restart')?.status).toBe('completed');
+    expect(f.routeDirectSignal.mock.calls).toHaveLength(0);
+  });
+});

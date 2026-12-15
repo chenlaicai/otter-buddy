@@ -22,7 +22,7 @@ import type { EntryRepository } from "./entry-repository";
 import type { ConversationRepository } from "./conversation-repository";
 import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
-import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
+import type { DispatchChainEngine, InvokeFn, ChainOutcome } from "./dispatch-chain-engine";
 import type { AttachmentInjectionService, InjectionPayload } from "./attachment-injection-service";
 import type { Logger } from "@usecases/ports/logger";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
@@ -124,6 +124,11 @@ export type RouteAction =
   | "skipped_inactive"
   | "retry_invoked";
 
+/** 换轨点火交回 scheduler 的本次链结束证据（进程内，不落库）。
+ *  invocationFailed：点火链自身出错且已被路由器吞掉——只记 healing，沿用「未确认停止等待」分账。 */
+export type ChainEvidence = ChainOutcome & { invocationFailed?: boolean };
+export type ChainStartedHook = (chain: Promise<ChainEvidence>) => void;
+
 /** PiSessionFactory 窄接口（信号路由只需要这三个方法） */
 export interface SignalRouterSessionFactory {
   /** otter 是否在热池且正在运行 */
@@ -172,13 +177,13 @@ export class SignalRouter {
    *
    * @throws DirectChainGatedError 消息缺失/目标不可路由
    */
-  async routeDirectSignal(conversationId: string, messageId: string, otterId: string): Promise<"invoked"> {
+  async routeDirectSignal(conversationId: string, messageId: string, otterId: string, onChainStarted?: ChainStartedHook): Promise<"invoked"> {
     const signal = await this.loadSignalView(messageId);
     if (!signal) {
       this.deps.logger.warn("[signal-router] 直投信号消息缺失", { conversationId, messageId });
       throw new DirectChainGatedError("skipped_no_signal");
     }
-    const action = await this.routeSignalForTarget(conversationId, otterId, signal);
+    const action = await this.routeSignalForTarget(conversationId, otterId, signal, undefined, onChainStarted);
     switch (action) {
       case "invoked":
       case "followed_up":
@@ -260,6 +265,7 @@ export class SignalRouter {
     targetId: string,
     signal: SignalView,
     steerOptions?: SteerSessionOptions,
+    onChainStarted?: ChainStartedHook,
   ): Promise<RouteAction> {
     // 1. dissolved/inactive 目标过滤
     const otter = await this.deps.queryOtter.getById(targetId).catch(() => null);
@@ -284,7 +290,7 @@ export class SignalRouter {
     }
 
     // 3. 空闲/不在池 → invokeFn 点火
-    return this.invokeTarget(conversationId, targetId, signal, externalProfile, injection);
+    return this.invokeTarget(conversationId, targetId, signal, { externalProfile, injection, onChainStarted });
   }
 
   /**
@@ -344,7 +350,7 @@ export class SignalRouter {
     _retryAttachmentIds?: string[],
   ): Promise<"retry_invoked"> {
     const injection = await this.rebuildInjection(signal);
-    await this.invokeTarget(conversationId, targetOtterId, signal, signal.externalProfile, injection);
+    await this.invokeTarget(conversationId, targetOtterId, signal, { externalProfile: signal.externalProfile, injection });
     return "retry_invoked";
   }
 
@@ -478,17 +484,19 @@ export class SignalRouter {
     conversationId: string,
     otterId: string,
     signal: SignalView,
-    externalProfile: "restricted" | undefined = signal.externalProfile,
-    injection?: InjectionPayload,
+    options: { externalProfile?: "restricted"; injection?: InjectionPayload; onChainStarted?: ChainStartedHook } = {},
   ): Promise<"invoked"> {
+    const { injection, onChainStarted } = options;
+    const externalProfile = options.externalProfile ?? signal.externalProfile;
     const userMessageContent = this.withDocumentBlock(
       await this.buildSignalText(signal, externalProfile === "restricted"),
       injection?.documentBlock,
     );
-    // fire-and-forget
-    void (async () => {
+    // fire-and-forget：点火不被 invoke 时长阻塞，但把链结束证据交给直投调用方（scheduler 换轨路径）观察。
+    // 吞错不 reject：信号消费失败只记 healing，由调用方按既有「未确认停止等待」分账，不接进 3 连败熔断。
+    const chain = (async (): Promise<ChainEvidence> => {
       try {
-        await this.deps.dispatchChainEngine.executeChain({
+        return await this.deps.dispatchChainEngine.executeChain({
           conversationId,
           userMessageContent,
           senderId: signal.senderId,
@@ -513,8 +521,10 @@ export class SignalRouter {
           errorType: "other", severity: "high",
           description: `信号消费失败：${err instanceof Error ? err.message : String(err)}`,
         });
+        return { invocationFailed: true };
       }
     })();
+    onChainStarted?.(chain);
     return "invoked";
   }
 
