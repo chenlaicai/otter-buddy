@@ -320,6 +320,7 @@ jobs:
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           if [ "$mode" = disabled ]; then
             echo 'Golden Gate: disabled by repository policy (not run)'
+            printf '%s\n' 'Golden Gate: disabled by repository policy (not run)' >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'Golden Gate: enabled by repository policy'
           fi

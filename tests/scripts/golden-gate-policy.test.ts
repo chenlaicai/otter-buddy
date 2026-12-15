@@ -82,3 +82,21 @@ it("gates every expensive Golden CI step, while leaving ordinary jobs untouched"
   for (const step of steps.slice(2)) expect(step.if).toBe("steps.golden_policy.outputs.mode == 'enabled'");
   for (const name of ["check", "e2e"]) expect(JSON.stringify(workflow.jobs[name])).not.toContain("golden_policy");
 });
+
+
+it("writes a GitHub summary only when disabled, using the actual workflow step", () => withRepo(dir => {
+  const workflow = parse(readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8"));
+  const command = workflow.jobs["golden-selftest"].steps.find((step: {id?:string}) => step.id === "golden_policy").run;
+  mkdirSync(join(dir, "config"));
+  mkdirSync(join(dir, "scripts"));
+  writeFileSync(join(dir, "scripts/golden-gate-policy.mjs"), readFileSync(policy));
+  const summary = join(dir, "summary");
+  for (const enabled of [true, false]) {
+    writeFileSync(summary, "");
+    writeFileSync(join(dir, "config/golden-gate.json"), JSON.stringify({ enabled }));
+    const result = spawnSync("bash", ["-e", "-c", command], { cwd: dir, encoding: "utf8",
+      env: { ...process.env, GITHUB_OUTPUT: join(dir, "output"), GITHUB_STEP_SUMMARY: summary } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(summary, "utf8")).toBe(enabled ? "" : `${GOLDEN_DISABLED_STATUS} (not run)\n`);
+  }
+}));
