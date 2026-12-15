@@ -578,3 +578,52 @@ test.skipIf(mode !== 'review-revoked-before-start')('revoked watermark closes by
     throw error;
   } finally { await app?.dispose(); vi.unstubAllEnvs(); }
 });
+
+test.skipIf(mode !== 'review-watermark-reauthorization')('claim must not be stranded when a permission denial is followed by a grant', async () => {
+  const { KeyedHandoffRegistration } = await import('../../src/frameworks/agent/keyed-handoff-registration');
+  const register=KeyedHandoffRegistration.prototype.register;
+  let app: BuiltApp | undefined;
+  let denied=false;
+  const set=(status: string)=>app!.db.prepare("UPDATE conversation_participants SET status=? WHERE conversation_id='conv' AND otter_id='otter'").run(status);
+  const hook=vi.spyOn(KeyedHandoffRegistration.prototype,'register').mockImplementation(async function(this: InstanceType<typeof KeyedHandoffRegistration>, k,t,n,after,canReset){
+    return register.call(this,k,t,n,after,()=>{
+      set('left');
+      try {const allowed=canReset!(); denied=!allowed; return allowed;}
+      finally {set('active');}
+    });
+  });
+  try {
+    const crash = JSON.parse(fs.readFileSync(`${base}/crash.json`, 'utf8'));
+    const ingress = JSON.parse(fs.readFileSync(`${base}/web-mention-at-ingress.json`, 'utf8'));
+    const first: Array<{ kind: string; view: ReturnType<typeof snapshot> }> = [];
+    let newMentionFirst = 0;
+    const newResponse: FauxResponseFactory = context => {
+      expect(JSON.stringify(context.messages.at(-1))).toContain('new after rejoin');
+      newMentionFirst += 1;
+      return fauxAssistantMessage(fauxToolCall('speak', { body: 'new response' }, { id:'new-speak' }), { stopReason:'toolUse' });
+    };
+    const booted = await bootRealApp([...fakeMentionResponses(() => app!, first, ['mention']), newResponse,
+      fauxAssistantMessage(fauxToolCall('yield', { to:['user'] }, {id:'new-yield'}), {stopReason:'toolUse'}), fauxAssistantMessage('done')]);
+    app = booted.app;
+    const trigger = triggerId(app.db);
+    const key = exactResumeKey('conv','otter',trigger);
+    await expect.poll(() => denied, {timeout:8_000}).toBe(true);
+    await expect.poll(async () => (await app!.repos.resumePending.getByInvokeId(key))?.status, {timeout:4_000}).toBe('failed');
+    await expect.poll(() => first.length, {timeout:5_000}).toBe(1);
+    const queued = await app.repos.resumePending.getByInvokeId(exactResumeKey('conv','otter',ingress.id));
+    await expect.poll(async () => (await app!.repos.invoke.getInvokeById(queued!.recoveryInvokeId!))?.status).toBe('completed');
+    expect((await app.repos.resumePending.getByInvokeId(key))?.recoveryInvokeId).toBeNull();
+    const response = await sendMention(app, {body:'@Fixture new after rejoin'});
+    expect(response.status).toBe(200);
+    await response.text();
+    await expect.poll(() => newMentionFirst, {timeout:5_000}).toBe(1);
+    const final = snapshot(app.db);
+    expect(final.invokes).toHaveLength(3);
+    expect(final.invokes).not.toContainEqual(expect.objectContaining({trigger_entry_id:trigger}));
+    expect(final.invokes).toContainEqual(expect.objectContaining({id:'prior',tool_call_count:3}));
+    expect(final.sessions).toContainEqual(expect.objectContaining({id:crash.reservation.source_generation,status:'active'}));
+    expect(piSnapshot(app.db).resets).toEqual(crash.pi.resets);
+    expect(app.db.prepare('SELECT count(*) AS n FROM prototype_handoff_reservations').get()).toEqual({n:0});
+    record(mode, {denied, pid:process.pid, old: await app.repos.resumePending.getByInvokeId(key), queued, queuedFirst:first.length, newFirst:newMentionFirst, final});
+  } finally {hook.mockRestore();await app?.dispose();vi.unstubAllEnvs();}
+});

@@ -10,8 +10,9 @@ import { realpathSync } from 'node:fs';
 import { exactResumeKey } from '@entities/conversation/exact-resume-key';
 import { SqliteResumePendingRepository } from '../db/conversation/sqlite-resume-pending-repository';
 import type { HandoffWriteFence } from './handoff-write-fence';
+import { ExactWatermarkPermissionDenied } from '@usecases/conversation/invoke-repository';
 import { canDispatchExact, readyHandoffSignals } from "../db/conversation/sqlite-exact-permission";
-import { applyKeyedGenerationReset, findKeyedGenerationReset, type ResetIdentity } from './keyed-generation-reset';
+import { applyKeyedGenerationReset, findKeyedGenerationReset, KeyedResetPermissionLost, type ResetIdentity } from './keyed-generation-reset';
 
 interface Admission {
   conversationId: string;
@@ -131,7 +132,8 @@ export class KeyedHandoffRegistration {
     }
     this.assertSource(admission);
     this.invalidateSession?.(admission.otterId);
-    const resetEntry = await applyKeyedGenerationReset(admission.file, this.resetIdentity(key, admission), options.canReset);
+    const resetEntry = await applyKeyedGenerationReset(admission.file, this.resetIdentity(key, admission), options.canReset)
+      .catch(error => this.cancelRejectedReset(key, claimToken, now, error));
     options.afterReset?.();
     this.db.transaction(() => {
       const current = this.owned(key, claimToken);
@@ -139,6 +141,26 @@ export class KeyedHandoffRegistration {
       this.commitGeneration(key, admission, resetEntry, now);
     }).immediate();
     return resetEntry;
+  }
+
+  private cancelRejectedReset(key: string, token: string, now: string, error: unknown): never {
+    if (!(error instanceof KeyedResetPermissionLost)) throw error;
+    // The Pi transaction rejected this key before admission. A later grant is for future work.
+    this.db.transaction(() => {
+      const { admission, receipt } = this.owned(key, token);
+      if (receipt !== null) throw Error('Permission rejection unexpectedly has a reset receipt');
+      this.assertSource(admission);
+      this.closeOwnedWatermark(key, token, now);
+    }).immediate();
+    throw new ExactWatermarkPermissionDenied('Watermark reset rejected and original claim closed', { cause: error });
+  }
+
+  private closeOwnedWatermark(key: string, token: string, now: string): void {
+    const queue = this.db.prepare(`UPDATE restart_pending_resumes SET status='failed',settled_at=?
+      WHERE invoke_id=? AND status='pending' AND claim_token=? AND recovery_invoke_id IS NULL`).run(now, key, token);
+    const reservation = this.db.prepare('DELETE FROM prototype_handoff_reservations WHERE work_key=?').run(key);
+    if (queue.changes !== 1 || reservation.changes !== 1) throw Error('Watermark cancellation lost its exact claim');
+    readyHandoffSignals(this.db, key);
   }
 
   private resetIdentity(key: string, a: Admission): ResetIdentity {
@@ -165,9 +187,7 @@ export class KeyedHandoffRegistration {
         if (receipt === null && reset !== null) this.commitGeneration(key, admission, reset, now);
         else if (reset === null) this.assertSource(admission);
         else this.assertRegisteredTarget(admission);
-        this.db.prepare(`UPDATE restart_pending_resumes SET status='failed', settled_at=? WHERE invoke_id=?`).run(now, key);
-        this.db.prepare('DELETE FROM prototype_handoff_reservations WHERE work_key=?').run(key);
-        readyHandoffSignals(this.db, key);
+        this.closeOwnedWatermark(key, token, now);
         return true;
       }).immediate();
     });

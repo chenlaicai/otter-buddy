@@ -518,10 +518,10 @@ export class AgentInvoker implements AgentTurnPort {
       });
       const accepted = await this.admitWatermarkHandoff(params);
       try {
-        await this.unifiedHandoff(otterId, conversationId, { accepted, trigger: '水位', synthesizePast: HANDOFF_SYNTHESIZE_PAST_DEFAULT });
+        await this.runWatermarkHandoff(otterId, conversationId, accepted, '水位');
       } catch (err) {
         if (accepted) {
-          await this.watermarkAdmission?.settleUnauthorized?.(otterId, accepted.ownership);
+          if (!(err instanceof ExactWatermarkPermissionDenied)) await this.watermarkAdmission?.settleUnauthorized?.(otterId, accepted.ownership);
           throw err;
         }
         // 水位路径交接失败也计入熔断（锁冲突
@@ -724,9 +724,21 @@ export class AgentInvoker implements AgentTurnPort {
       throw new DomainError('Exact recovery does not match the original watermark self-yield', 'conflict');
     }
     if (!handoff.registered) {
-      await this.unifiedHandoff(otterId, conversationId, { accepted: handoff, trigger: '恢复', synthesizePast: false });
+      await this.runWatermarkHandoff(otterId, conversationId, handoff, '恢复');
     }
     return handoff;
+  }
+
+  private async runWatermarkHandoff(otterId: string, conversationId: string, accepted: AcceptedWatermarkHandoff | null, trigger: '水位' | '恢复') {
+    try {
+      return await this.unifiedHandoff(otterId, conversationId, {
+        accepted, trigger, synthesizePast: trigger === '水位' && HANDOFF_SYNTHESIZE_PAST_DEFAULT,
+      });
+    } catch (error) {
+      // unifiedHandoff has already released the session lock. Do not recheck a later grant.
+      if (error instanceof ExactWatermarkPermissionDenied) this.onHandoffSignalsReady?.();
+      throw error;
+    }
   }
 
   private createPresentationEmitter(conversationId: string, onSSEEvent?: (event: SSEEvent) => void): (event: SSEEvent) => void {
