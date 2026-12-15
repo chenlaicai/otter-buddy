@@ -17,6 +17,9 @@ import { HandoffWriteBlocked, HandoffWriteFence } from '@frameworks/agent/handof
 import { PiSessionFactory } from '@frameworks/agent/pi-session-factory';
 import { SqliteOtterRepository } from '@frameworks/db/otter/sqlite-otter-repository';
 import { SqliteOtterConfigProvider } from '@frameworks/db/otter/sqlite-otter-config-provider';
+import { KeyedHandoffRegistration } from '@frameworks/agent/keyed-handoff-registration';
+import { SqliteResumePendingRepository } from '@frameworks/db/conversation/sqlite-resume-pending-repository';
+import { exactResumeKey } from '@entities/conversation/exact-resume-key';
 import { ManageSession } from '@usecases/otter/manage-session';
 
 vi.mock('@frameworks/config', () => ({ getConfig: () => ({ circuitBreaker: {} }) }));
@@ -254,5 +257,59 @@ describe('prototype: Pi writer ownership', () => {
       if (process.env.HANDOFF_FENCE_REQUIRE_RECEIPT === '1') expect(count).toEqual({count:1});
       else expect(count).toEqual({count:2});
     } finally { persisted.close(); }
+  });
+});
+
+describe('prototype: keyed registration after durable reset', () => {
+
+  it('recovers a reserved keyed registration from the Pi-committed crash boundary', async () => {
+    const f = fixture();
+    const now = new Date().toISOString();
+    const phase = process.env.HANDOFF_FENCE_CRASH_PHASE;
+    const fence = new HandoffWriteFence(f.db);
+    const repo = new SqliteOtterRepository(f.db);
+    const manage = new ManageSession(repo, f.factory(f.db,fence), {getIdsByOtterId:async()=>[]} as never, {} as never, log);
+    const adapter = new KeyedHandoffRegistration(f.db,fence);
+    const queue = new SqliteResumePendingRepository(f.db);
+    const key=exactResumeKey('room','otter','yield');
+    const assertResetCount=(expected:number)=>{
+      const pi=new Database(f.file,{readonly:true,fileMustExist:true});
+      try {expect(pi.prepare(`SELECT COUNT(*) AS count FROM entries WHERE json_extract(record,'$.kind')='pi.reset'`).get()).toEqual({count:expected});}
+      finally {pi.close();}
+    };
+    if (phase !== 'boot') {
+      const seed = await f.openSession(); await seed.close(ctx);
+      await f.factory(f.db).create('otter',{systemPrompt:'fixture'});
+      const source = await manage.createSession('otter');
+      f.db.prepare("INSERT INTO conversations (id,title,status,created_at,updated_at) VALUES ('room','Fixture','active',?,?)").run(now,now);
+      f.db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,sender_type,sender_id,yield_targets,status,created_at)
+        VALUES ('yield','room',1,'yield','otter','otter','["otter"]','completed',?)`).run(now);
+      const binding=f.db.prepare("SELECT pi_session_id FROM agent_sessions WHERE otter_id='otter'").get() as {pi_session_id:string};
+      const harness=await Harness.open(await openNodeSqliteStorage(f.file),{models,registry:createRegistry()},ctx);
+      const piConversation=(await harness.root(ctx)).id; await harness.close(ctx);
+      expect(await adapter.admit({conversationId:'room',otterId:'otter',triggerEntryId:'yield',source:source.id,target:'predetermined',
+        file:f.file,piSession:binding.pi_session_id,piConversation,summary:'fixture-archive'},now)).toBe(true);
+      expect(await queue.claimPendingResume(key,{token:'first',pid:process.pid,bootEpoch:1})).toBe(true);
+      await expect(adapter.register(key,'first',now,()=>{
+        assertResetCount(1);
+        if (phase==='seed') {writeFileSync(join(f.dir,'killed'),String(process.pid));process.kill(process.pid,'SIGKILL');}
+        throw Error('fixture: app registration did not commit');
+      })).rejects.toThrow('app registration did not commit');
+    } else {
+      expect(process.pid).not.toBe(Number(readFileSync(join(f.dir,'killed'),'utf8')));
+    }
+    const source=await repo.getActiveSession('otter');
+    expect(source?.id).toBeTruthy();
+    assertResetCount(1);
+    // Use the repository's real conditional claim; the crashed epoch has been superseded.
+    expect(await queue.claimPendingResume(key,{token:'replacement',pid:process.pid,bootEpoch:2})).toBe(true);
+    await expect(adapter.register(key,'first',now)).rejects.toThrow('No exact handoff');
+    await expect(adapter.register(exactResumeKey('room','otter','other-yield'),'replacement',now)).rejects.toThrow('No exact handoff');
+    await expect(manage.restartSession('otter','unrelated')).rejects.toBeInstanceOf(HandoffWriteBlocked);
+    expect(await repo.getActiveSession('otter')).toMatchObject({id:source!.id});
+    const receipt=await adapter.register(key,'replacement',now);
+    expect(await adapter.register(key,'replacement',now)).toBe(receipt);
+    expect(await repo.getActiveSession('otter')).toMatchObject({id:'predetermined',previousSessionId:source!.id});
+    assertResetCount(1);
   });
 });

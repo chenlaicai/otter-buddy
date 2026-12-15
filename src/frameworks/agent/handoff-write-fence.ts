@@ -81,6 +81,20 @@ export class HandoffWriteFence {
     if (this.holdsGeneration(file)) return run();
     const state = this.state(file);
     if (state.exclusive || state.writers || state.inspection || this.reserved(file)) throw new HandoffWriteBlocked();
+    return this.takeExclusive(file, state, run);
+  }
+
+  async withReservedGeneration<T>(path: string, expected: Reservation, run: () => Promise<T>): Promise<T> {
+    const file = realpathSync(path);
+    const state = this.state(file);
+    const matches = this.db.prepare(`SELECT 1 FROM prototype_handoff_reservations
+      WHERE file=? AND work_key=? AND source_generation=? AND target_generation=?`)
+      .get(file, expected.key, expected.source, expected.target);
+    if (!matches || state.writers || state.exclusive || state.inspection) throw new HandoffWriteBlocked();
+    return this.takeExclusive(file, state, run);
+  }
+
+  private async takeExclusive<T>(file: string, state: InFlight, run: () => Promise<T>): Promise<T> {
     state.exclusive = true;
     const ticket = { file, live: true, exclusive: true };
     try { return await this.ownership.run(ticket, run); } finally {
@@ -111,7 +125,7 @@ export class HandoffWriteFence {
     try { return await run(); } finally { state.writers--; }
   }
 
-  async tryReserve(path: string, reservation: Reservation, afterIdle?: () => Promise<void>): Promise<boolean> {
+  async tryReserve(path: string, reservation: Reservation, afterIdle?: () => Promise<void>, onReserved?: () => void): Promise<boolean> {
     const file = realpathSync(path);
     const state = this.state(file);
     // Do not interfere with an active writer or wait while holding its hot-entry path.
@@ -121,9 +135,13 @@ export class HandoffWriteFence {
     try {
       if (!await this.idle(file)) return false;
       await afterIdle?.();
-      return this.db.prepare(`INSERT OR IGNORE INTO prototype_handoff_reservations
+      return this.db.transaction(() => {
+        const inserted = this.db.prepare(`INSERT OR IGNORE INTO prototype_handoff_reservations
         (file, work_key, source_generation, target_generation) VALUES (?, ?, ?, ?)`)
         .run(file, reservation.key, reservation.source, reservation.target).changes === 1;
+        if (inserted) onReserved?.();
+        return inserted;
+      }).immediate();
     } finally {
       state.inspection = undefined;
       done();

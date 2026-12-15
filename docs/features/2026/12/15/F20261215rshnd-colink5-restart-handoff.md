@@ -34,3 +34,9 @@ intent:
 在 Pi session 锁之后取得单一应用世代票，区分普通 SDK 写计数。同键嵌套 reset 沿用已有票；正常调用或既有 handoff 不能倒序等待。竞争的补建遇到排他票立即拒绝；切换发现未解释的新行时不再采用旧的认领逻辑。`isRunning` 拒绝前移到两个层均已握有所有权时，早于第一次应用写入。隔离验证见 `handoff-write-fence.test.ts`：两个预审反例、Pi 锁在前的并发屏障、错绑定以及正常重启使用真实入口和临时双库。
 
 **未关闭**：旧 reset 还没有按工作键落盘的提交凭据。真实 Pi 提交后模拟应用插入失败，再走旧重试，仍可追加第二条 reset。`HANDOFF_FENCE_REQUIRE_RECEIPT=1 ./node_modules/.bin/vitest run tests/frameworks/agent/handoff-write-fence.test.ts -t 'known gap'` 是预期红；不能把这版当作通用 reset 错误原子化，也不能因预审两个窄复现转绿而装配此入口。恢复队列 WIP 已独立封存，本 delta 不改变队列。
+
+## 有键交接：隔离注册已实证，整链未装配
+
+旧手动重启不承诺按相同参数去重。本轮只承诺隔离层的明确自交棒身份：事务保留精确来源和预定新世，同时写入同一个恢复表；校验 Pi 文件、ledger 和 conversation ID 后，用现有 `commit/admit` 提交、重读不进入模型的 keyed reset 回执。应用 source 直到 Pi 提交后才归档；应用事务内复核 claim 和 source/target，登记预定 active 和回执。另一个请求键、过期认领和无键旧重启不能借用保留。
+
+`tests/frameworks/agent/handoff-write-fence.test.ts` 的 `reserved keyed registration` 及工作区 `drafts/20261215-colink5-keyed-registration.sh`：真实 Pi 提交后、应用事务前 SIGKILL，新进程拿同一工作键补登记预定目标，Pi reset 仍一条。exact SQLite 接纳、真实 invoke 与 claim 绑定也有事务回滚/重复对照。测试未使真实 invoker 使用这些接口：现有消费者仍不处理 exact 项；未接冻结锁到实际 keyed 路径、保留释放与 `@` 唤醒，四个停机点尚无首调或旧工具计数。不应装配或部署此局部实现。

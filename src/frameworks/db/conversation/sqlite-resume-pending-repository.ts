@@ -1,3 +1,4 @@
+import { exactResumeKey } from "@entities/conversation/exact-resume-key";
 import type Database from "better-sqlite3";
 import type {
   PendingResume,
@@ -40,6 +41,19 @@ function rowToPendingResume(row: PendingResumeRow): PendingResume {
 /** restart_pending_resumes 表 sqlite 实现（invoke 模型重建版） */
 export class SqliteResumePendingRepository implements ResumePendingRepository {
   constructor(private readonly db: Database.Database) {}
+
+  /** Synchronous so ingress can include this in the same transaction as the entry. */
+  enqueueExact(input: { conversationId: string; otterId: string; triggerEntryId: string }, now: string): string {
+    const key = exactResumeKey(input.conversationId, input.otterId, input.triggerEntryId);
+    const entry = this.db.prepare(`SELECT 1 FROM entries WHERE id = ? AND conversation_id = ?
+      AND status = 'completed' AND entry_type IN ('user', 'yield')`).get(input.triggerEntryId, input.conversationId);
+    if (!entry) throw new Error('Exact recovery needs a committed trigger in its conversation');
+    this.db.prepare(`INSERT INTO restart_pending_resumes
+      (invoke_id, conversation_id, otter_id, trigger_entry_id, created_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT(invoke_id) DO NOTHING`)
+      .run(key, input.conversationId, input.otterId, input.triggerEntryId, now);
+    return key;
+  }
 
   async getPendingResumes(): Promise<PendingResume[]> {
     const rows = this.db.prepare(

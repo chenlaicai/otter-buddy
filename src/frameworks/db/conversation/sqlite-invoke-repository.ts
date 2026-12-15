@@ -1,3 +1,4 @@
+import { exactResumeKey } from "@entities/conversation/exact-resume-key";
 import type Database from "better-sqlite3";
 import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
 import type {
@@ -79,6 +80,26 @@ export class SqliteInvokeRepository implements InvokeRepository {
   constructor(private readonly db: Database.Database) {}
 
   async createInvoke(invoke: Invoke): Promise<void> {
+    this.insertInvoke(invoke);
+  }
+
+  /** Claim check and real invoke registration are one SQLite transaction. */
+  async createExactRecoveryInvoke(invoke: Invoke, ownership: { key: string; token: string }): Promise<void> {
+    const trigger = invoke.triggerEntryId;
+    if (!trigger || ownership.key !== exactResumeKey(invoke.conversationId, invoke.otterId, trigger)
+      || invoke.status !== 'running') throw new Error('Invoke does not match exact recovery work');
+    this.db.transaction(() => {
+      const updated = this.db.prepare(`UPDATE restart_pending_resumes
+        SET recovery_invoke_id = ?
+        WHERE invoke_id = ? AND status = 'pending' AND claim_token = ?
+          AND conversation_id = ? AND otter_id = ? AND trigger_entry_id = ? AND recovery_invoke_id IS NULL`)
+        .run(invoke.id, ownership.key, ownership.token, invoke.conversationId, invoke.otterId, trigger);
+      if (updated.changes !== 1) throw new Error('Exact recovery owner lost or already dispatched');
+      this.insertInvoke(invoke);
+    }).immediate();
+  }
+
+  private insertInvoke(invoke: Invoke): void {
     this.db.prepare(`
       INSERT INTO invokes (
         id, conversation_id, otter_id, status, trigger_entry_id,

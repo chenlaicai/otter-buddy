@@ -1,3 +1,4 @@
+import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
 import type { EntryRepository } from "./entry-repository";
 import type { InvokeRepository } from "./invoke-repository";
@@ -189,6 +190,9 @@ export class ResumeInterruptedService {
    * 持有者终态收口用 settleResumeHeld（token 校验）。
    */
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
+    // Until exact admission/dispatch is assembled, leave such work intact.
+    // The legacy path may infer success from an unrelated invoke.
+    if (isExactResumeKey(item.invokeId)) return "skipped";
     const claimToken = randomUUID();
     const routingDeps = {
       invokeRepo: this.deps.invokeRepo,
