@@ -86,9 +86,9 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     expect(logger.captured.infos).not.toContain("发言链 hop 已投递（delegated）");
   });
 
-  it("多委托放开（队列多点）：同一忙碌獭可挂多条排队委托，注入文本各带派工方归因与交还指引", async () => {
+  it("多委托放开（队列多点）：同一忙碌獭可挂多条排队委托，注入文本各带派工方归因、不含交还命令", async () => {
     // 单飞行闸退役：otter-1 与 otter-3 先后派工给忙碌的 otter-2，两条都真实 queued，
-    // 不再拒绝第二条；路由完整性由「逐条消化、逐条 yield 交还」承担（注入文本指引）。
+    // 不再拒绝第二条；注入文本只携带派工方归因——命令式「yield 交还」会把回传当成新派工形成自续环。
     const followUpCalls: string[] = [];
     const { engine, commits } = makeEngine({
       isRunning: id => id === "otter-2",
@@ -102,8 +102,10 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
     expect(followUpCalls).toHaveLength(2);
     expect(followUpCalls[0]).toContain("## 链式派工（排队消化）");
-    expect(followUpCalls[0]).toContain("交还「小獭-otter-1」");
-    expect(followUpCalls[1]).toContain("交还「小獭-otter-3」");
+    expect(followUpCalls[0]).toContain("本条由「小獭-otter-1」排队派发");
+    expect(followUpCalls[1]).toContain("本条由「小獭-otter-3」排队派发");
+    expect(followUpCalls[0]).not.toContain("yield 交还");
+    expect(followUpCalls[1]).not.toContain("yield 交还");
   });
 
   it("多委托放开：排队委托无系统拒绝通知（通知路径随闸退役）", async () => {

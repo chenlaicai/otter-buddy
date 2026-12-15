@@ -918,6 +918,8 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     for (const [i, report] of seenReports.entries()) {
       expect(received[i]).toContain(report);
       expect(received[i]).not.toContain(reports.find(candidate => candidate !== report));
+      // 投递文本只带归因与原话引用，不含「speak 结果再 yield 交还」命令——命令式交还把回传当成新派工，形成自续环
+      expect(received[i]).not.toContain("yield 交还");
     }
     if (scenario === "interrupt") expect(received[0]).toContain("打断理由：先看甲的阻塞");
     const ownerYields = yields.filter(row => invokes.some(invoke => row.invokeId === invoke.id) && (expectedOwnerStarts(scenario) === 1 || row.invokeId !== invokes[0].id));
