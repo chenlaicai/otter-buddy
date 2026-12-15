@@ -12,7 +12,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import { bindRoomSession } from "./room-session-binding";
 import { markColdTask, readColdInventory } from "./room-cold-open";
 import {
-  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, claimRoomAssignment, recordRoomProgress,
+  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, claimRoomAssignmentWithProof, recordRoomProgress,
   settleRoomAssignment, type PermissionCheck, type RoomAssignment, type RoomResult,
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
@@ -23,8 +23,9 @@ type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; cl
 export interface RoomSessionAttachment {
   readonly harness: OpenHarness;
   readonly conversation: Conversation;
+  readonly replyScope: { appConversationId: string; isCurrent: PermissionCheck };
   accept(assignment: Omit<RoomAssignment, "from">, context: Context): Promise<unknown>;
-  claim(key: string, content: unknown, context: Context): Promise<SubmissionId>;
+  claim(key: string, content: unknown, context: Context): Promise<{ submissionId: SubmissionId; fresh: boolean }>;
   settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context): Promise<RoomResult | undefined>;
   progress(key: string, text: string, context: Context): Promise<void>;
   release(): Promise<void>;
@@ -74,9 +75,17 @@ export class RoomRuntimeManager {
         otterId: input.otterId, generation: input.generation,
       }, input.agent, input.context);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
+      const epoch = this.route(input.conversationId)?.epoch;
+      let released = false;
       return {
         harness: entry.harness,
         conversation,
+        replyScope: {
+          appConversationId: input.conversationId,
+          isCurrent: () => !released && !entry.closing && epoch !== undefined
+            && this.route(input.conversationId)?.epoch === epoch && current()
+            && !!this.db.prepare("SELECT 1 FROM conversations WHERE id = ? AND kind = 'normal'").get(input.conversationId),
+        },
         accept: (assignment, context) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
           return entry.harness.commit(tx => acceptRoomAssignment(tx, root.id, {
@@ -84,7 +93,10 @@ export class RoomRuntimeManager {
           }), context);
         }),
         claim: (key, content, context) => this.#run(entry,
-          async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, current, content), context)).submissionId),
+          async () => {
+            const proof = await entry.harness.commit(tx => claimRoomAssignmentWithProof(tx, conversation, key, current, content), context);
+            return { submissionId: proof.attempt.submissionId, fresh: proof.fresh };
+          }),
         settle: (key, projection, context) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
           return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, current, projection), context);
@@ -93,7 +105,7 @@ export class RoomRuntimeManager {
           const root = await entry.harness.root(context);
           await entry.harness.commit(tx => recordRoomProgress(tx, root.id, key, text, current), context);
         }),
-        release: () => this.#release(file, entry),
+        release: () => { released = true; return this.#release(file, entry); },
       };
     } catch (error) {
       await this.#release(file, entry);

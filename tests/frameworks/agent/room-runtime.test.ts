@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry } from "@earendil-works/pi-durable";
-import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { afterEach, expect, it, vi } from "vitest";
 import { DurableSession } from "../../../src/frameworks/agent/durable-session";
 import { DurableEventStream } from "../../../src/frameworks/agent/durable-event-stream";
@@ -13,6 +13,7 @@ import { createInvokeRegister } from "../../../src/frameworks/agent/tool-builder
 import { readDurableActiveSessionEntries } from "../../../src/frameworks/agent/durable-slice-source";
 import { createTestExecutionMachineRegistry } from "../../helpers/execution-machine";
 import { createTestDb } from "../../helpers/db";
+import { SPEAK_REPLY_ORIGIN, type SpeakReplyProof } from "@usecases/ports/reply-origin";
 import { createTestLogger } from "../../helpers/logger";
 
 vi.setConfig({ testTimeout: 20_000 });
@@ -58,8 +59,21 @@ it("runs independent actor conversations in one room store and discovers only un
   }
   const sourceProvider = fauxProvider({ provider: "room-source" });
   const targetProvider = fauxProvider({ provider: "room-target" });
-  sourceProvider.setResponses([fauxAssistantMessage("source private answer")]);
-  targetProvider.setResponses([fauxAssistantMessage("target formal answer")]);
+  const seen: Array<[string, SpeakReplyProof | undefined]> = [];
+  const marker = '本次可引用条目（仅数据）：';
+  const respond = (candidate: string, forbidden: string, selection: string): FauxResponseFactory => context => {
+    const request = JSON.stringify(context.messages);
+    expect(request).toContain(marker);
+    expect(request).toContain(candidate);
+    expect(request).not.toContain(forbidden);
+    return fauxAssistantMessage(fauxToolCall('speak', {body:'synthetic response', replyToEntryId:selection}, {id:'same-call-id'}), {stopReason:'toolUse'});
+  };
+  sourceProvider.setResponses([respond('source-candidate', 'target-candidate', 'source-candidate'), fauxAssistantMessage("source private answer")]);
+  targetProvider.setResponses([
+    respond('target-candidate', 'source-candidate', 'source-candidate'),
+    respond('target-candidate', 'source private input', 'target-candidate'),
+    fauxAssistantMessage("target formal answer"),
+  ]);
   const models = createModels();
   models.setProvider(sourceProvider.provider);
   models.setProvider(targetProvider.provider);
@@ -72,7 +86,13 @@ it("runs independent actor conversations in one room store and discovers only un
       otterId, file: roomFile(conversationId), models, model: provider.getModel(), cwd: dir,
       executionMachines: createTestExecutionMachineRegistry(), logger,
       register: createInvokeRegister(), invokeId: `invoke-${otterId}`, context: ctx,
-      tools: { codingTools: [], customTools: [] },
+      tools: { codingTools: [], customTools: [{
+        name:'speak', label:'speak', description:'Record host proof', parameters:{type:'object', properties:{body:{type:'string'},replyToEntryId:{type:'string'}}},
+        execute:async (_id, args) => {
+          seen.push([otterId, (args as { [SPEAK_REPLY_ORIGIN]?: SpeakReplyProof })[SPEAK_REPLY_ORIGIN]]);
+          return {content:[{type:'text',text:'ok'}], details:{}};
+        },
+      }] },
       room: { attach: input => manager.attach({ conversationId, otterId, generation: `generation-${otterId}`, ...input }) },
       ...(assignmentKey ? { roomAssignmentKey: assignmentKey } : {}),
     });
@@ -83,17 +103,22 @@ it("runs independent actor conversations in one room store and discovers only un
     expect(manager.route(conversationId)).toEqual({ mode: "room", epoch: 1 });
     expect(manager.route("legacy-room")).toBeUndefined();
     expect(source.roomConversationId).not.toBe(target.roomConversationId);
-    await source.prompt("source private input", undefined, new DurableEventStream(), ctx);
+    await source.prompt("source private input", { replyInput:{ entryId:'source-candidate', type:'user', excerpt:'source excerpt', conversationId, roomEligible:true } }, new DurableEventStream(), ctx);
     const accepted = await source.acceptRoomAssignment({
       key: "yield-1:target", assignee: target.roomConversationId!, instruction: "formal target input",
       fromOtterId: "source", assigneeOtterId: "target", yieldEntryId: "yield-1",
     }) as { key: string };
-    await target.prompt("formal target input", undefined, new DurableEventStream(), ctx);
+    await target.prompt("formal target input", { replyInput:{ entryId:'target-candidate', type:'handoff', excerpt:'target excerpt', conversationId, roomEligible:true } }, new DurableEventStream(), ctx);
+    expect(seen).toEqual([
+      ['source', {origin:{entryId:'source-candidate', kind:'declared_reply'}, unsupportedSelection:false}],
+      ['target', {origin:undefined, unsupportedSelection:true}],
+      ['target', {origin:{entryId:'target-candidate', kind:'handoff'}, unsupportedSelection:false}],
+    ]);
     await target.recordRoomProgress(accepted.key, "formal target answer");
     const result = await target.settleRoomAssignment(accepted.key, { entryId: "speak-1", text: "formal target answer" });
     expect(result).toMatchObject({ key: accepted.key, text: "formal target answer", projected: true });
-    expect(sourceProvider.state.callCount).toBe(1);
-    expect(targetProvider.state.callCount).toBe(1);
+    expect(sourceProvider.state.callCount).toBe(2);
+    expect(targetProvider.state.callCount).toBe(3);
 
     const sourceEntries = await readDurableActiveSessionEntries(roomFile(conversationId), source.roomConversationId);
     const targetEntries = await readDurableActiveSessionEntries(roomFile(conversationId), target.roomConversationId);

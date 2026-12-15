@@ -1,4 +1,4 @@
-import { DurableReplyEvidence, appendReplyCandidates } from "./durable-reply-evidence";
+import { DurableReplyEvidence, appendReplyCandidates, roomReplySourceGate } from "./durable-reply-evidence";
 import { chooseReplyOrigin, SPEAK_REPLY_ORIGIN, type ReplyInput } from "@usecases/ports/reply-origin";
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -400,9 +400,7 @@ export class DurableSession {
     // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
     this.beginReplyCapture(invokeId, options);
     try {
-    const input = this.promptInput(text, options);
-    const submission = await this.admitPrompt(input, context);
-    this.replyEvidence.bind(invokeId, submission, options?.replyInput);
+    const submission = await this.admitPrompt(this.promptInput(text, options), context, invokeId, options?.replyInput);
     const settled = await submission.wait(context);
     // A final terminate boundary can place queued inputs and start a successor run.
     // Keep the current invoke/abort/tool ownership alive until durable has drained it .
@@ -426,20 +424,26 @@ export class DurableSession {
   }
 
   private beginReplyCapture(invokeId: string, options?: DurablePromptOptions): void {
-    if (!options?.suppressReplyEvidence && !this.options.room && !this.options.tools.readOnly) this.replyEvidence.begin(invokeId);
+    if (options?.suppressReplyEvidence || this.options.tools.readOnly) return;
+    if (!this.options.room) { this.replyEvidence.begin(invokeId); return; }
+    const attachment = this.roomAttachment;
+    if (attachment) this.replyEvidence.begin(invokeId, roomReplySourceGate(attachment.replyScope,
+      () => this.currentInvokeId === invokeId && this.conversation === attachment.conversation));
   }
 
-  private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context) {
-    return this.roomAttachment && this.options.roomAssignmentKey
-      ? this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
-      : this.conversation.submit({ type: "input", content: input as never, whenBusy: "reject" }, context);
+  private async admitPrompt(input: ReturnType<DurableSession["promptInput"]>, context: Context, owner: string, source?: ReplyInput) {
+    const result = this.roomAttachment && this.options.roomAssignmentKey
+      ? await this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
+      : { submission: await this.conversation.submit({ type: "input", content: input as never, whenBusy: "reject" }, context), fresh: true };
+    if (result.fresh) this.replyEvidence.bind(owner, result.submission, source);
+    return result.submission;
   }
 
   private async reacquireRoomSubmission(key: string, input: string | { content: Array<Record<string, unknown>> }, context: Context) {
-    const submissionId = await this.roomAttachment!.claim(key, input, context);
+    const { submissionId, fresh } = await this.roomAttachment!.claim(key, input, context);
     const submission = await this.harness.submission(submissionId, context);
     if (!submission) throw new Error(`Room claim has no submission: ${key}`);
-    return submission;
+    return { submission, fresh };
   }
 
   async acceptRoomAssignment(assignment: Omit<RoomAssignment, "from">, context: Context = BACKGROUND_CONTEXT) {

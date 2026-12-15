@@ -78,6 +78,12 @@ describe('insertBySeq（M5：按服务端 sequence 插入）', () => {
 })
 
 describe('mergeMessages', () => {
+  it('does not erase an immutable realtime reply edge with a stale snapshot of the same entry', () => {
+    const live = msg({ id: 'a', status: 'completed', replyOrigin: {entryId: 'source', kind: 'declared_reply'} })
+    const stale = msg({ id: 'a', status: 'completed' })
+    expect(mergeMessages([live], [stale])[0].replyOrigin).toEqual(live.replyOrigin)
+    expect(mergeMessages([live], [{ ...stale, id: 'different' }])[0].replyOrigin).toBeUndefined()
+  })
   it('过期快照不回退本地已终态的消息（M1）', () => {
     const current = [msg({ id: 'a', status: 'completed', content: '本地已完成' })]
     const snapshot = [msg({ id: 'a', status: 'streaming', content: '' })]

@@ -41,7 +41,7 @@ it("dispatches a real room chain through independent otter sessions and one room
   db.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES ('conv','room',1)").run();
   for (const [id, name, type] of [["big", "大獭", "big"], ["small", "小獭", "small"]] as const) {
     db.prepare("INSERT INTO otters(id,name,type,status,created_at) VALUES (?,?,?,'active',?)").run(id, name, type, now);
-    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id,status,created_at) VALUES (?, 'conv', ?, 'active', ?)").run(`p-${id}`, id, now);
+    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id,status,created_at,last_read_seq) VALUES (?, 'conv', ?, 'active', ?, 0)").run(`p-${id}`, id, now);
     db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,'active',?)").run(`generation-${id}`, id, now);
   }
   const bigProvider = fauxProvider({ provider: "production-big" });
@@ -53,7 +53,14 @@ it("dispatches a real room chain through independent otter sessions and one room
     fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-yield-2" }), { stopReason: "toolUse" }),
   ]);
   smallProvider.setResponses([
-    fauxAssistantMessage(fauxToolCall("speak", { body: "核验完成，回交大獭" }, { id: "small-speak-1" }), { stopReason: "toolUse" }),
+    async context => {
+      const source = (await repos.entry.getEntries("conv", { entryType: "speak" })).find(entry => entry.body === "请小獭核验这项生产派工");
+      expect(source).toBeDefined();
+      const messages = JSON.stringify(context.messages);
+      expect(messages).toContain("本次可引用条目（仅数据）：");
+      expect(messages).toContain(source!.id);
+      return fauxAssistantMessage(fauxToolCall("speak", { body: "核验完成，回交大獭", replyToEntryId: source!.id }, { id: "small-speak-1" }), { stopReason: "toolUse" });
+    },
     fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "small-yield-1" }), { stopReason: "toolUse" }),
   ]);
   const models = createModels();
@@ -125,6 +132,7 @@ it("dispatches a real room chain through independent otter sessions and one room
     expect(speaks.map(entry => entry.body)).toEqual([
       "请小獭核验这项生产派工", "核验完成，回交大獭", "收到核验结果，本轮收尾",
     ]);
+    expect(speaks[1].replyOrigin).toEqual({ entryId: speaks[0].id, kind: "handoff" });
     expect(admittedInRoom).not.toHaveBeenCalled();
     expect(progressCalls.filter(call => call.error)).toEqual([]);
     expect(progressCalls).toHaveLength(2);
@@ -177,7 +185,10 @@ it("dispatches a real room chain through independent otter sessions and one room
     await factory.close();
 
     smallProvider.setResponses([
-      fauxAssistantMessage(fauxToolCall("speak", { body: "重启后完成原核验，回交大獭" }, { id: "small-recovery-speak" }), { stopReason: "toolUse" }),
+      context => {
+        expect(JSON.stringify(context.messages)).not.toContain("本次可引用条目（仅数据）：");
+        return fauxAssistantMessage(fauxToolCall("speak", { body: "重启后完成原核验，回交大獭", replyToEntryId: interruptedSpeak.entry.id }, { id: "small-recovery-speak" }), { stopReason: "toolUse" });
+      },
       fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "small-recovery-yield" }), { stopReason: "toolUse" }),
     ]);
     bigProvider.setResponses([
@@ -215,8 +226,9 @@ it("dispatches a real room chain through independent otter sessions and one room
     const recoveryEnds = db.prepare("SELECT body FROM entries WHERE entry_type = 'invoke_end' ORDER BY sequence_num DESC LIMIT 2").all();
     expect(failedRecovery, JSON.stringify(recoveryEnds)).toEqual([]);
     const recoveredSpeaks = (await repos.entry.getEntries("conv", { entryType: "speak" }))
-      .sort((a, b) => a.sequenceNum - b.sequenceNum).map(entry => entry.body);
-    expect(recoveredSpeaks.slice(-2)).toEqual(["重启后完成原核验，回交大獭", "原任务已恢复并收尾"]);
+      .sort((a, b) => a.sequenceNum - b.sequenceNum);
+    expect(recoveredSpeaks.at(-2)?.replyOrigin).toBeUndefined();
+    expect(recoveredSpeaks.slice(-2).map(entry => entry.body)).toEqual(["重启后完成原核验，回交大獭", "原任务已恢复并收尾"]);
     // The injected crash intentionally leaves the source invocation unfinished; recovery must not fake its completion.
     expect(db.prepare("SELECT id FROM invokes WHERE status != 'completed'").all()).toEqual([{ id: interrupted.invoke.id }]);
   } finally {

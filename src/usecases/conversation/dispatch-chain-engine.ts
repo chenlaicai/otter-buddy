@@ -196,7 +196,7 @@ export class DispatchChainEngine {
       /** 梯度护栏：healing 事件仓库（可选——不注入时 healing 留痕降级为纯日志）。 */
       healingRepo?: HealingEventRepository;
       /** 生产装配必注入：未读上下文及已提交交棒的校验来源。 */
-      entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & { createdAt?: string | null }) | null>; getLegacyYieldSpeech?(conversationId: string, invokeId: string, yieldSequence: number): Promise<CommittedYieldRow | null> };
+      entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; source?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & { createdAt?: string | null }) | null>; getLegacyYieldSpeech?(conversationId: string, invokeId: string, yieldSequence: number): Promise<CommittedYieldRow | null> };
       invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; conversationId?: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null> };
       /** 专用决定性记录读取：透明条目不消耗有限证据窗口；旧适配器降级通用读取。 */
       selfYieldEntryRepo?: {
@@ -416,6 +416,7 @@ export class DispatchChainEngine {
     const protectedRoute = roomLedgerYield || this.isProtectedAssignment(input, entry);
     const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute && targets.some(id => id !== hop.otterId);
     const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry) : undefined;
+    const roomSource = await this.readRoomReplySource(input, event, entry, roomLedgerYield);
     const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
       : { aborted: false };
@@ -428,8 +429,19 @@ export class DispatchChainEngine {
     return targets.flatMap<ChainHop>(otterId => {
       if (otterId === hop.otterId) return self.aborted ? [] : [{ ...common, otterId, serialYield: protectedRoute, steerText: self.steerText }];
       if (liveRoute && !source) return [];
-      return [{ ...common, otterId, serialYield: protectedRoute || liveRoute, committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined, replyInput: source ? { entryId: source.id, type: "handoff", conversationId: input.conversationId, excerpt: source.body?.slice(0, 96) ?? "" } : undefined }];
+      return [{ ...common, otterId, serialYield: protectedRoute || liveRoute, committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined, replyInput: source ? { entryId: source.id, type: "handoff", conversationId: input.conversationId, excerpt: source.body?.slice(0, 96) ?? "" } : roomSource }];
     });
+  }
+
+  private async readRoomReplySource(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow, roomLedgerYield: boolean): Promise<ReplyInput | undefined> {
+    if (!roomLedgerYield || this.isProtectedAssignment(input, entry) || suppressChainReplyEvidence(input) || typeof entry.metadata?.yieldSpeakEntryId !== "string") return;
+    try {
+      const speak = await this.getCanonicalYieldSpeech(input.conversationId, event.invokeId, entry);
+      if (!speak?.body || (event.speakEntryId ?? speak.id) !== speak.id
+        || !this.matchesYieldSpeech(speak, event, entry, input.conversationId)) return;
+      // Unlike live delivery, the room payload can also carry the original trigger and unread history.
+      return { entryId: speak.id, type: "handoff", conversationId: input.conversationId, excerpt: speak.body.slice(0, 96), mixed: true, roomEligible: true };
+    } catch { return undefined; } // Optional metadata must not change room routing or settlement.
   }
 
   private isProtectedAssignment(input: ChainInput, entry: CommittedYieldRow): boolean {
@@ -562,7 +574,7 @@ export class DispatchChainEngine {
     const roster = await this.buildRoster(conversationId, senderId);
     const excludeIds = new Set(hop.depth === 1 ? input.excludeMessageIds : undefined);
     if (triggerMessageId) excludeIds.add(triggerMessageId);
-    const context = await this.buildMessageWithContext(conversationId, otterId, userMessageContent, senderId, roster, excludeIds.size > 0 ? excludeIds : undefined, triggerMessageId);
+    const context = await this.buildMessageWithContext(conversationId, otterId, userMessageContent, senderId, roster, excludeIds.size > 0 ? excludeIds : undefined, triggerMessageId, hop.roomLedgerYield ? hop.replyInput : undefined);
     let fullMessage = context.message;
     if (steerText) fullMessage = `${steerText}\n\n${fullMessage}`;
     if (reminder) fullMessage += `\n\n${reminder}`;
@@ -572,7 +584,7 @@ export class DispatchChainEngine {
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
-      batchMaxSeq: context.batchMaxSeq, suppressReplyEvidence: suppressChainReplyEvidence(input), replyInput: hop.depth === 1 && !externalProfile ? context.replyInput : undefined, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
+      batchMaxSeq: context.batchMaxSeq, suppressReplyEvidence: suppressChainReplyEvidence(input), replyInput: replyInputForHop(input, hop, context.replyInput), triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
     });
   }
 
@@ -967,6 +979,7 @@ export class DispatchChainEngine {
     roster: string,
     excludeMessageIds?: Set<string>,
     triggerMessageId?: string,
+    roomHandoff?: ReplyInput,
   ): Promise<{ message: string; batchMaxSeq: number; replyInput?: ReplyInput }> {
     // 闲置小獭预警（增强功能，失败不影响主流程）
     // 必须在早返回路径之前计算，否则无未读消息时预警会被跳过
@@ -1027,8 +1040,8 @@ export class DispatchChainEngine {
     const staticResolver = resolver?.configured ? resolver : undefined;
     // 触发消息标签与历史渲染同款规则（resolveUserEntryLabel 不用 names，无需 resolveSenderNames）
     const origin = unreadAll.find(entry => entry.id === triggerMessageId && entry.entryType === "user" && entry.senderType === "user" && entry.senderId === senderId);
-    const replyInput: ReplyInput | undefined = origin ? {
-      entryId: origin.id, type: "user", conversationId, excerpt: origin.body?.slice(0, 96) ?? "", mixed: filtered.length !== 0,
+    const replyInput: ReplyInput | undefined = roomHandoff ? verifiedRoomHandoff(roomHandoff, filtered) : origin ? {
+      entryId: origin.id, type: "user", conversationId, excerpt: origin.body?.slice(0, 96) ?? "", mixed: filtered.length !== 0, roomEligible: origin.source === "web",
     } : undefined;
     const triggerLabel = this.resolveUserEntryLabel(
       { senderName: triggerSenderName }, senderId, senderId, partnerLabel, staticResolver,
@@ -1147,5 +1160,13 @@ export class DispatchChainEngine {
 }
 
 function suppressChainReplyEvidence(input: ChainInput): boolean {
-  return input.triggerSenderType === "system" || input.ledgerSource === "retry";
+  return input.triggerSenderType === "system" || input.ledgerSource === "retry" || input.initialRoomAssignmentKey !== undefined;
+}
+
+function replyInputForHop(input: ChainInput, hop: ChainHop, source?: ReplyInput) {
+  return !input.externalProfile && (hop.depth === 1 || hop.roomLedgerYield) ? source : undefined;
+}
+
+function verifiedRoomHandoff(source: ReplyInput, rendered: ReadonlyArray<{id:string;source?:string|null}>) {
+  return rendered.some(entry => entry.id === source.entryId && entry.source !== "external") ? source : undefined;
 }

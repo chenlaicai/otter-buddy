@@ -30,6 +30,8 @@ modules: [src/frameworks/agent/durable-reply-evidence.ts, src/usecases/conversat
 - 会话结束即清理有界绑定。新归因元数据既不参与 SDK 接纳、排队、恢复、取消或 ack，也不当作授权。若在发送模型请求时还没有绑定，晚到绑定不追写旧调用。原话预览只作文本，卡片和附件只显示占位。
 - SQLite 持久边无副本。写边时复核同会话、已完成、早于当前消息及合法类型；恢复旧数据不回填未知关系。读取继承会话业务鉴权，反查受会话与目标约束。我的发言用服务端认证身份，历史 Web 消息只有匿名发送标记时不能归为某人，不用昵称或请求参数推断；因此该入口初始可能为空。外部通道不传播引用。
 
+普通新 Web 对话默认使用 room，共用存储而不共用模型子会话。room 只在宿主仍证明同一普通对话、在场成员及活跃代际、room epoch、绑定子会话和 invoke 一致时取证；旧路沿用原证据链。房间交棒认本次已提交的发言锚点且该条实际进入接收方本次提交；混合房间上下文需要显式选。正式派工只对本次新提交绑定，上一次派工的重领/冷恢复不补证据。外部、专用、已过期的执行不提供 room 候选；缺证时原正文和投递照常。
+
 ## 取舍与机制
 
 - 不为 UI 建独立线程或第二个调度系统；只新增一条可空关系与有界 reader。已过最简检查：沿用 SDK 公开挂钩、SQLite 条目、原 SSE 及读取端口；前端用原聊天容器与原生 `dialog`，不引入依赖。
@@ -38,8 +40,10 @@ modules: [src/frameworks/agent/durable-reply-evidence.ts, src/usecases/conversat
 
 ## 验证入口
 
+- `tests/capability/reply-origin-web.capability.test.ts`：普通 Web POST 的默认 room、旧路对照、受限档；本地录音端点检验请求、工具、SQLite/API/SSE。`tests/frameworks/agent/room-runtime.test.ts` / `tests/usecases/conversation/room-dispatch-integration.test.ts`：共享 room 内的 actor、复用 call ID、正式交棒和冷恢复。
 - `tests/frameworks/agent/durable-reply-evidence.test.ts`：真实 SQLite / SDK，A 已生成，后到 C 和两个同文不同 ID 的 FollowUp；取消输入无 placement；A 不被挪给晚输入，旧 A 不能被新一棒引用，晚绑定不补挂。
 - `tests/usecases/conversation/dispatch-committed-yield-e2e.test.ts`：原有接纳、拒绝、故障、串行、显式机器和醒 wait 回归；现在还验原接收 invoke 的两条不同回报各自和对应的交棒源 speak 建边。
 - `tests/api/reply-reader.test.ts`：跨会话拒绝、guest 拒绝、两页“我的发言”、缺身份历史不冒认、坏边不挡正文、存量列迁移和纯文本读取。
+- Web 同一条实时边不会被缺字段的旧历史快照擦掉；批查有界为 40，缺摘要时仍可单独查看原话。
 - 浏览器验收：`bash scripts/e2e-server.sh run reply-reader.spec.ts`，用合成数据验证宽窄屏引用、屏外原话、回看后恢复焦点和时间线位置。
 - 真实模型的明确引用质量与异体锚点重放属单独验收项。确定性 faux 模型证明取证链和写入，不替代真实模型质量评判；无模型配置时 Golden 采样被跳过不算通过。

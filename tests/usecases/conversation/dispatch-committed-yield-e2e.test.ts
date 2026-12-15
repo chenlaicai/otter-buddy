@@ -754,15 +754,20 @@ function recordOwnerAttribution(targetId: string, yieldEntryId: string | undefin
   if (targetId === "a") attributions.push(yieldEntryId);
 }
 
-async function checkQueueReplyOrigins(scenario: typeof liveYieldScenarios[number], repo: ReturnType<typeof initRepositories>["entry"], reports: string[], speaks: Awaited<ReturnType<typeof repo.getEntries>>) {
-    if (scenario === "queue") {
-      const source = await repo.getEntries("conv", { entryType: "speak" });
-      for (const report of reports) {
-        const original = source.find(row => row.body === report);
-        const answer = speaks.find(row => row.body === `已处理 ${report}`);
-        expect(answer?.replyOrigin).toEqual({ entryId: original?.id, kind: "handoff" });
-      }
+async function checkConsumedReplyOrigins(scenario: typeof liveYieldScenarios[number], repo: ReturnType<typeof initRepositories>["entry"], reports: string[], speaks: Awaited<ReturnType<typeof repo.getEntries>>, selected: Map<string, string>) {
+  if (scenario !== "queue" && scenario !== "interrupt") return;
+  const source = await repo.getEntries("conv", { entryType: "speak" });
+  for (const report of reports) {
+    const original = source.find(row => row.body === report);
+    const answer = speaks.find(row => row.body === `已处理 ${report}`);
+    expect(answer).toBeDefined();
+    if (scenario === "interrupt" && !selected.has(report)) {
+      expect(answer?.replyOrigin).toBeUndefined();
+    } else {
+      expect(answer?.replyOrigin).toEqual({ entryId: original?.id, kind: "handoff" });
     }
+  }
+  if (scenario === "interrupt") expect(selected.size).toBeGreaterThan(0);
 }
 
 it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)", async scenario => {
@@ -780,6 +785,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
   const machine = "test-node";
   const reports = ["回执-甲-原始内容", "回执-乙-原始内容"];
   const received: string[] = [];
+  const selected = new Map<string, string>();
   const owner = fauxProvider({ provider: "live-yield-owner" });
   const first = fauxProvider({ provider: "live-yield-first" });
   const second = fauxProvider({ provider: "live-yield-second" });
@@ -807,7 +813,15 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
           received.push(input);
           const index = input.includes(reports[1]) ? 1 : 0;
           to = scenario === "explicit-machine" ? "user" : index === 0 ? "C" : "P4";
-          return tool("speak", { body: `已处理 ${reports[index]}` }, `owner-speak-${i}`);
+          const marker = "本次可引用条目（仅数据）：";
+          const userBlocks = context.messages.flatMap(message => message.role !== "user" ? []
+            : typeof message.content === "string" ? [message.content] : message.content.flatMap(block => block.type === "text" ? [block.text] : []));
+          const offer = userBlocks.find(text => text.includes(marker))?.split(marker)[1];
+          const match = scenario === "interrupt" && offer ? (JSON.parse(offer) as Array<{entryId:string;excerpt:string}>)
+            .find(item => item.excerpt === reports[index]) : undefined;
+          if (match) selected.set(reports[index], match.entryId);
+          const selection: Parameters<typeof fauxToolCall>[1] = scenario === "interrupt" ? { replyToEntryId: match?.entryId ?? null } : {};
+          return tool("speak", { body: `已处理 ${reports[index]}`, ...selection }, `owner-speak-${i}`);
         },
         () => tool("yield", { to: [to] }, `owner-handback-${i}`),
         fauxAssistantMessage("本条回执处理完毕"),
@@ -936,7 +950,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     expect(speaks.map(row => row.body)).toEqual(expect.arrayContaining(seenReports.map(report => `已处理 ${report}`)));
     expect(ownerYields.map(row => row.yieldTargets)).toEqual(expect.arrayContaining(seenReports.map(report => [report === reports[0] ? "c" : "p4"])));
     expect(ownerYields).toHaveLength(seenReports.length);
-    await checkQueueReplyOrigins(scenario, repos.entry, reports, speaks);
+    await checkConsumedReplyOrigins(scenario, repos.entry, reports, speaks, selected);
     if (scenario.startsWith("throw-")) {
       const sender = db.prepare("SELECT id FROM invokes WHERE otter_id='c' ORDER BY rowid").get() as { id: string };
       const sourceYield = yields.find(row => row.invokeId === sender.id && row.yieldTargets?.includes("a"));

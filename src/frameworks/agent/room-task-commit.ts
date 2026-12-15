@@ -83,6 +83,16 @@ export async function claimRoomAssignment(
   current?: PermissionCheck,
   content?: unknown,
 ): Promise<FormalAttempt> {
+  return (await claimRoomAssignmentWithProof(tx, target, key, current, content)).attempt;
+}
+
+export async function claimRoomAssignmentWithProof(
+  tx: Tx,
+  target: Conversation,
+  key: string,
+  current?: PermissionCheck,
+  content?: unknown,
+): Promise<{ attempt: FormalAttempt; fresh: boolean }> {
   const state = await tx.doc(RoomWorkflows, key, null);
   if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
   const requestId = `otter.formal:${key}`;
@@ -91,7 +101,7 @@ export async function claimRoomAssignment(
     assertCurrent(current);
     const submission = await tx.submission(state.attempt.submissionId);
     if (submission?.conversationId !== target.id || submission.requestId !== requestId) throw new Error("Formal claim is missing its submission");
-    return { ...state.attempt };
+    return { attempt: { ...state.attempt }, fresh: false };
   }
   const slot = await tx.doc(RoomFormalSlot, target.id);
   // SDK reject mode sees active Runs, not a residual inbox on its own.
@@ -105,7 +115,7 @@ export async function claimRoomAssignment(
   const submissionId = await target.admit(tx, { type: "input", content: (content ?? state.accepted.instruction) as never, whenBusy: "reject", requestId });
   state.attempt = { key, submissionId };
   slot.key = key;
-  return { key, submissionId };
+  return { attempt: { key, submissionId }, fresh: true };
 }
 
 async function hasNaturalAnswer(tx: Tx, conversationId: ConversationId, answer: EntryId): Promise<boolean> {

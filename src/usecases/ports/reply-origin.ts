@@ -3,7 +3,7 @@ import type { ReplyOriginDTO } from "@contract/api/entry";
 export type ReplyOrigin = ReplyOriginDTO;
 
 /** Host-verified identity; never take this structure from tool arguments. */
-export type ReplyInput = { entryId: string; type: "user" | "handoff"; excerpt: string; conversationId: string; mixed?: boolean };
+export type ReplyInput = { entryId: string; type: "user" | "handoff"; excerpt: string; conversationId: string; mixed?: boolean; roomEligible?: boolean };
 
 export function chooseReplyOrigin(inputs: readonly ReplyInput[], allKnown: boolean, selection: unknown): ReplyOrigin | undefined {
   if (selection !== undefined) {
