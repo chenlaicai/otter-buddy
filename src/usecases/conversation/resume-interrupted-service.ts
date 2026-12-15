@@ -1,3 +1,4 @@
+import { resumeExactSignal, SerializeExactSignal, type ExactSignalDispatcher } from "./resume-handoff-signal";
 import { resumeWatermark, type ExactWatermarkDispatcher } from "./resume-watermark";
 import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
@@ -28,6 +29,7 @@ interface ResumeQueueItem {
 interface ResumeTrigger {
   /** connector 完成上线后的定向重查；缺省为进程重启恢复。 */
   deviceOnline?: string;
+  handoffReady?: true;
 }
 
 /**
@@ -62,6 +64,7 @@ export class ResumeInterruptedService {
   private readonly bootEpoch: number;
   /** 原机等待告警按恢复项与机器集去重；离线轮询不重复刷 healing。 */
   private readonly reportedMachineWaits = new Set<string>();
+  private readonly serializeExactSignal = new SerializeExactSignal();
 
   constructor(
     private readonly deps: {
@@ -74,6 +77,7 @@ export class ResumeInterruptedService {
       invokeFn: InvokeFn;
       /** Restrict exact consumption to the watermark work assembled by this hub. */
       exactWatermark?: ExactWatermarkDispatcher;
+      exactSignal?: ExactSignalDispatcher;
       /** 失败/跳过的用户可见系统消息写入（装配处闭包 uc.sendEntry.createSystemEntry） */
       sendSystemEntry: (conversationId: string, body: string) => Promise<void>;
       /** （移植）：healing 台账写入（服务重启事件落账） */
@@ -102,17 +106,10 @@ export class ResumeInterruptedService {
   /** 入口：延迟后逐条恢复。fire-and-forget 调用（不阻塞服务就绪）。
    * 只恢复队列里的中断 invoke——不再做任何历史信号扫描。 */
   async resume(trigger?: ResumeTrigger): Promise<void> {
-    const delay = this.deps.delayMs ?? ResumeInterruptedService.RESUME_DELAY_MS;
+    const delay = trigger?.handoffReady ? 0 : (this.deps.delayMs ?? ResumeInterruptedService.RESUME_DELAY_MS);
     await new Promise(resolve => setTimeout(resolve, delay));
     try {
-      const pending = await this.deps.resumePendingRepo.getPendingResumes();
-      if (pending.length === 0) return;
-      this.deps.logger.info(trigger?.deviceOnline ? "Rechecking interrupted invokes after device online" : "Resuming interrupted invokes after restart", {
-        count: pending.length,
-        deviceId: trigger?.deviceOnline,
-      });
-      // 设备上线重查不是新的服务重启，不重复写重启事件。
-      if (!trigger?.deviceOnline) await this.recordRestartHealingEvent(pending.length);
+      const pending = await this.loadResumeBatch(trigger);
 
       // 三点裁决②：全并行恢复——同会话多 running 说明中断前就是并发
       // （生产实证：同会话同秒不同獭 running 真实存在）；串行是 messages 时代防 seq
@@ -133,6 +130,20 @@ export class ResumeInterruptedService {
     } catch (err) {
       this.deps.logger.error("Resume interrupted invokes failed", err instanceof Error ? err : new Error(String(err)));
     }
+  }
+
+  private async loadResumeBatch(trigger?: ResumeTrigger): Promise<ResumeQueueItem[]> {
+    const pending = await this.deps.resumePendingRepo.getPendingResumes();
+    if (trigger?.handoffReady) return pending.filter(row => this.deps.exactSignal?.ready(row.invokeId));
+    if (pending.length === 0) return pending;
+    this.deps.logger.info(trigger?.deviceOnline ? "Rechecking interrupted invokes after device online" : "Resuming interrupted invokes after restart", {
+      count: pending.length,
+      deviceId: trigger?.deviceOnline,
+    });
+    // 设备上线重查不是新的服务重启，不重复写重启事件。
+    if (!trigger?.deviceOnline) await this.recordRestartHealingEvent(pending.length);
+
+    return pending;
   }
 
   /** （移植）：服务重启事件落 healing 台账（try/catch non-fatal） */
@@ -194,7 +205,9 @@ export class ResumeInterruptedService {
    */
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (isExactResumeKey(item.invokeId)) {
-      if (trigger?.deviceOnline || !this.deps.exactWatermark) return "skipped";
+      if (trigger?.deviceOnline) return "skipped";
+      if (this.deps.exactSignal?.ready(item.invokeId)) return this.serializeExactSignal.run(item.otterId, () => resumeExactSignal(this.deps, item, token => this.claimForResume(item, token)));
+      if (!this.deps.exactWatermark) return "skipped";
       return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
     }
     const claimToken = randomUUID();

@@ -56,7 +56,7 @@ function piSnapshot(db: Database.Database) {
   } finally {pi.close();}
 }
 
-test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode === 'web-mention-probe')('watermark admission persists the exact handoff before invoke', async () => {
+test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode.startsWith('web-mention-'))('watermark admission persists the exact handoff before invoke', async () => {
   const db = mode === 'boot' ? new Database(dbFile,{fileMustExist:true}) : createTestDb(dbFile);
   db.pragma('journal_mode = WAL'); db.pragma('synchronous = FULL');
   const repos = initRepositories(db, logger);
@@ -169,7 +169,7 @@ test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode === 'w
 function fixtureConfig() {
   const configPath = `${base}/config.yaml`;
   fs.writeFileSync(configPath, ['llm:', '  models:', '    - alias: faux', '      provider: openai',
-    '      model: faux-model', '      handoffThresholdTokens: 40000', 'database:', `  path: ${dbFile}`, 'server:', '  port: 0'].join('\n'));
+    '      model: faux-model', '      handoffThresholdTokens: 40000', 'database:', `  path: ${dbFile}`, 'server:', '  port: 0', 'attachments:', `  storageRoot: ${base}/attachments`].join('\n'));
   return { config: loadConfig(logger, configPath), configPath };
 }
 
@@ -177,6 +177,7 @@ async function bootRealApp(responses: Parameters<typeof initFauxModels>[0]): Pro
   vi.stubEnv('OTTER_EMBEDDING', 'off');
   const { config, configPath } = fixtureConfig();
   const { model, models, faux } = await initFauxModels(responses);
+
   const modelPool = new ModelPool(config.llm.default, new Map(config.llm.models.map(entry => [entry.alias, { config: entry, model }])));
   registerModelSource(modelPool, models);
   const app = await buildApp({ config, configPath, models: { model, modelPool }, logger, dataDir: `${base}/data`,
@@ -292,6 +293,25 @@ test.skipIf(!mode?.endsWith('-dispatch'))('actual startup resumes the reserved w
 });
 
 
+const webHeaders = { 'X-Otter-User-Id': 'user', 'X-Otter-User-Role': 'user' };
+async function uploadMentionImage(app: BuiltApp): Promise<string> {
+  const { default: sharp } = await import('sharp');
+  const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: '#2266aa' } }).png().toBuffer();
+  const data = new FormData();
+  data.append('files', new File([new Uint8Array(png)], 'mention.png', { type: 'image/png' }));
+  const response = await app.app.request('/api/conversations/conv/attachments', { method: 'POST', headers: webHeaders, body: data });
+  const payload = await response.json() as { attachments: Array<{ id: string }> };
+  expect(response.status, JSON.stringify(payload)).toBe(201);
+  return payload.attachments[0].id;
+}
+
+function sendMention(app: BuiltApp, body: Record<string, unknown>, headers: Record<string, string> = webHeaders) {
+  return app.app.request('/api/conversations/conv/messages', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ senderId: 'user', body: '@Fixture original mention work', talkingStonePassedTo: ['otter'], ...body }),
+  });
+}
+
 test.skipIf(mode !== 'web-mention-probe')('reports whether real Web ingress durably admits the reserved target before routing', async () => {
   const { app, faux } = await bootRealApp([]);
   const info = logger.info.bind(logger);
@@ -304,17 +324,84 @@ test.skipIf(mode !== 'web-mention-probe')('reports whether real Web ingress dura
     const candidate = state.queue.find(q => (q as { invoke_id: string }).invoke_id === exactResumeKey('conv', 'otter', id));
     record('web-mention-at-ingress', { id, pid: process.pid, row, reservation, candidate: candidate ?? null, modelCalls: faux.state.callCount });
     expect(candidate, 'Web user entry must commit its reserved target before routing').toBeDefined();
+    expect(app.db.prepare('SELECT ready FROM prototype_handoff_signals WHERE work_key=?').get(exactResumeKey('conv','otter', id))).toEqual({ ready: 0 });
+    expect(app.db.prepare('SELECT count(*) AS n FROM entry_attachments WHERE entry_id=?').get(id)).toEqual({n:1});
+    expect(row).toMatchObject({sender_type:'user', sender_id:'user'});
     process.kill(process.pid, 'SIGKILL');
   };
   try {
-    const response = await app.app.request('/api/conversations/conv/messages', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Otter-User-Id': 'user', 'X-Otter-User-Role': 'user' },
-      body: JSON.stringify({ senderId: 'user', body: '@Fixture original mention work', talkingStonePassedTo: ['otter'] }),
-    });
+    const denied = await sendMention(app, {}, {});
+    expect(denied.status).toBe(401);
+    const image = await uploadMentionImage(app);
+    const invalid = await sendMention(app, { attachmentIds: ['wrong-attachment'] });
+    expect(invalid.status).toBe(400);
+    const response = await sendMention(app, { attachmentIds: [image] });
     expect(response.status, await response.text()).toBe(200);
   } finally {
     logger.info = info;
     await app.dispose();
+    vi.unstubAllEnvs();
+  }
+});
+
+
+function fakeMentionResponses(app: () => BuiltApp, first: Array<{ kind: string; view: ReturnType<typeof snapshot> }>, kinds: string[]) {
+  return kinds.flatMap(kind => [
+    ((context) => {
+      const prompt = JSON.stringify(context.messages.at(-1));
+      expect(prompt).toContain(kind === 'mention' ? 'original mention work' : 'original fixture work');
+      if (kind === 'mention') {
+        const message = context.messages.at(-1);
+        expect(message?.content).toContainEqual(expect.objectContaining({ type: 'image', mimeType: 'image/png', data: expect.any(String) }));
+      }
+      first.push({ kind, view: snapshot(app().db) });
+      return fauxAssistantMessage(fauxToolCall('speak', { body: `${kind} processed` }, { id: `${kind}-speak` }), { stopReason: 'toolUse' });
+    }) satisfies FauxResponseFactory,
+    fauxAssistantMessage(fauxToolCall('yield', { to: ['user'] }, { id: `${kind}-yield` }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage(`${kind} done`),
+  ]);
+}
+
+test.skipIf(!['web-mention-boot','web-mention-release','web-mention-after-release','web-mention-repeat'].includes(mode))('exact Web mention follows the original watermark and only its own target', async () => {
+  const ingress = JSON.parse(fs.readFileSync(`${base}/web-mention-at-ingress.json`, 'utf8'));
+  const mentionKey = exactResumeKey('conv','otter', ingress.id);
+  const first: Array<{ kind: string; view: ReturnType<typeof snapshot> }> = [];
+  const kinds = mode === 'web-mention-repeat' ? [] : mode === 'web-mention-after-release' ? ['mention']
+    : mode === 'web-mention-release' ? ['watermark'] : ['watermark','mention'];
+  let app: BuiltApp | undefined;
+  const debug = logger.debug.bind(logger);
+  if (mode === 'web-mention-release') logger.debug = (message, meta) => {
+    if (message !== 'Waking accepted handoff signals') return debug(message, meta);
+    expect(first.map(call => call.kind)).toEqual(['watermark']);
+    expect(app!.db.prepare('SELECT ready FROM prototype_handoff_signals WHERE work_key=?').get(mentionKey)).toEqual({ ready: 1 });
+    expect(app!.db.prepare('SELECT * FROM prototype_handoff_reservations').all()).toEqual([]);
+    expect(snapshot(app!.db).invokes).not.toContainEqual(expect.objectContaining({trigger_entry_id: ingress.id}));
+    record('web-release', { pid: process.pid, mentionKey, first, state: snapshot(app!.db) });
+    process.kill(process.pid, 'SIGKILL');
+  };
+  try {
+    const booted = await bootRealApp(fakeMentionResponses(() => app!, first, kinds));
+    app = booted.app;
+    if (mode === 'web-mention-repeat') await new Promise(resolve => setTimeout(resolve, 3_500));
+    else {
+      await expect.poll(() => first.length, { timeout: 8_000 }).toBe(kinds.length);
+      const active = await app.repos.resumePending.getByInvokeId(mentionKey);
+      expect(active).toMatchObject({ status: 'done', attempts: 1, triggerEntryId: ingress.id, otterId: 'otter', conversationId: 'conv' });
+      await expect.poll(async () => (await app!.repos.invoke.getInvokeById(active!.recoveryInvokeId!))?.status, { timeout: 5_000 }).toBe('completed');
+    }
+    const final = snapshot(app.db);
+    expect(first.map(call => call.kind)).toEqual(kinds);
+    expect(booted.faux.state.callCount).toBe(kinds.length * 3);
+    expect(final.invokes.filter(row => (row as { trigger_entry_id: string }).trigger_entry_id === ingress.id)).toHaveLength(1);
+    expect(final.invokes).toContainEqual(expect.objectContaining({ id:'prior', tool_call_count:3 }));
+    expect(final.queue).toHaveLength(2);
+    record(mode, { pid: process.pid, first, final, modelCalls: booted.faux.state.callCount });
+  } catch (error) {
+    record(`${mode}-failure`, { state: app && snapshot(app.db), first, events: logger.captured });
+    throw error;
+  } finally {
+    logger.debug = debug;
+    await app?.dispose();
     vi.unstubAllEnvs();
   }
 });

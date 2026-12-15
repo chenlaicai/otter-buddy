@@ -39,7 +39,13 @@ async function attachSenderIdentity(db: Database.Database, entries: Entry[]): Pr
 }
 
 export class SqliteEntryRepository implements EntryRepository {
+  private admitHandoffSignal?: (entry: Entry) => void;
+
   constructor(private readonly db: Database.Database) {}
+
+  attachHandoffSignalAdmission(admit: (entry: Entry) => void): void {
+    this.admitHandoffSignal = admit;
+  }
 
   async createEntry(entry: Entry, options?: CreateEntryOptions): Promise<void> {
     const insert = this.db.prepare(`
@@ -112,7 +118,10 @@ export class SqliteEntryRepository implements EntryRepository {
   }
 
   async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
-    this.db.transaction(() => this.insertWithSequence(entry, options))();
+    this.db.transaction(() => {
+      this.insertWithSequence(entry, options);
+      this.admitHandoffSignal?.(entry);
+    })();
     return (await this.getEntryById(entry.id)) ?? entry;
   }
 

@@ -23,6 +23,7 @@ import { auditMemoryVec } from "@frameworks/db/memory/memory-vec-hygiene";
 import { createDurableUsageSource } from "@frameworks/agent/durable-health-usage-source";
 import type { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
 import { HandoffWriteFence } from "@frameworks/agent/handoff-write-fence";
+import { SqliteHandoffSignals } from "@frameworks/db/conversation/sqlite-handoff-signals";
 import { KeyedHandoffRegistration } from "@frameworks/agent/keyed-handoff-registration";
 import type { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
 import type { SchedulerService } from "@usecases/scheduler/scheduler-service";
@@ -562,7 +563,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     storageRoot: config.attachments?.storageRoot ?? "./data/attachments",
     logger,
   });
+  const handoffSignals = handoffWriteFence && new SqliteHandoffSignals(db);
+  if (handoffSignals) {
+    if (!repos.entry.attachHandoffSignalAdmission) throw Error("Exact Web admission requires transactional entry storage");
+    repos.entry.attachHandoffSignalAdmission(entry => handoffSignals.admit(entry));
+  }
   const signalRouter = new SignalRouter({
+    handoffOwnsTarget: handoffSignals && ((room, otter, entry) => handoffSignals.ownOrAdmitAtRoute(room, otter, entry)),
     conversationRepo: repos.conversation,
     entryRepo: repos.entry,
     queryOtter: uc.queryOtter,
@@ -1029,6 +1036,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     });
     const resumeService = new ResumeInterruptedService({
       bootEpoch: keyedHandoff ? bootEpoch : undefined,
+      exactSignal: handoffSignals && {
+        ready: key => handoffSignals.ready(key),
+        dispatch: (item, token) => {
+          if (!item.triggerEntryId) throw Error("Exact handoff signal has no trigger");
+          let first = true;
+          return signalRouter.dispatchHandoffSignal(item.conversationId, item.otterId, item.triggerEntryId, params => {
+            const claim = first ? { key: item.invokeId, token } : undefined;
+            first = false;
+            return agentInvoker.invokeConversation({ ...params, exactSignalClaim: claim });
+          });
+        },
+      },
       exactWatermark: keyedHandoff && {
         ownsKey: key => keyedHandoff.hasWatermark(key),
         invoke: (params, claim) => agentInvoker.invokeConversation({ ...params, exactHandoffClaim: claim }),
@@ -1047,6 +1066,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // 恢复路由与摘要共用 central registry；原机在线状态与工具 gate 同源。
       remoteActions: remoteActionRegistry,
       machinePool: () => machinePoolSnapshot(() => connectorRepo.listDeviceOnlineStatus()),
+    });
+    if (handoffSignals) agentInvoker.attachHandoffSignalWake(() => {
+      logger.debug("Waking accepted handoff signals");
+      void resumeService.resume({ handoffReady: true });
     });
     connectorGateway.onDeviceOnline((deviceId) => {
       void resumeService.resume({ deviceOnline: deviceId }).catch((err) => {

@@ -317,6 +317,10 @@ export class AgentInvoker implements AgentTurnPort {
     this.agentDispatchService = service;
   }
 
+  private onHandoffSignalsReady?: () => void;
+
+  attachHandoffSignalWake(wake: () => void): void { this.onHandoffSignalsReady = wake; }
+
   private watermarkAdmission?: WatermarkHandoffAdmission;
 
   /** Assembled with the existing restart consumer and a shared boot epoch. */
@@ -499,11 +503,13 @@ export class AgentInvoker implements AgentTurnPort {
      * U1 验证 overflow 判定独立于 reserve）。
      */
     let exactHandoff: AcceptedWatermarkHandoff | null = null;
+    const signalClaim = params.exactSignalClaim;
+    if (signalClaim) params = { ...params, exactSignalClaim: undefined, serialYield: true };
     if (params.exactHandoffClaim) {
       exactHandoff = await this.prepareClaimedWatermark(params, params.exactHandoffClaim, externalProfile);
       // The claim belongs to this registration, not to any later explicit restart/retry.
       params = { ...params, exactHandoffClaim: undefined };
-    } else if (!externalProfile && this.shouldTriggerWatermarkHandoff(otterId)) {
+    } else if (!signalClaim && !externalProfile && this.shouldTriggerWatermarkHandoff(otterId)) {
       this.logger.info('[handoff] watermark exceeded at invoke boundary, starting unified handoff', {
         otterId, conversationId,
         lastCtxTokens: this.handoffState.getLastCtxTokens(otterId),
@@ -604,7 +610,7 @@ export class AgentInvoker implements AgentTurnPort {
       conversationId,
       otterId,
       triggerEntryId: exactHandoff?.triggerEntryId ?? triggerMessageId,
-      exactOwnership: exactHandoff?.ownership,
+      exactOwnership: exactHandoff?.ownership ?? signalClaim,
       metadata: {
         ...buildInvokeCreationMetadata(params.assignmentRole),
         ...(params.yieldEntryId && { yieldEntryId: params.yieldEntryId }),
@@ -624,10 +630,10 @@ export class AgentInvoker implements AgentTurnPort {
     emitEvent({ event: "invoke.start", data: { invokeId: invoke.id, otterId, otterName: resolvedOtterName, conversationId, startedAt: invoke.startedAt, triggerEntryId: invokeStartEntry.id, otterType: otter?.type, otterColor: otter?.color ?? null } });
     this.logger.info('Invoke created', { invokeId: invoke.id, otterId, conversationId });
 
-    const markExactSdkEntry = exactHandoff ? () => this.invokeRepo?.markExactSdkEntry?.(currentInvokeId) : undefined;
+    const markExactSdkEntry = (exactHandoff || signalClaim) ? () => this.invokeRepo?.markExactSdkEntry?.(currentInvokeId) : undefined;
 
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
-    return runWithTrace({ messageId: currentInvokeId }, async () => {
+    const turn = runWithTrace({ messageId: currentInvokeId }, async () => {
       let previousRestart: Pick<AgentTurnResult, "tokenUsageDelta" | "tokenUsageComplete"> = { tokenUsageComplete: true };
       // 用闭包捕获自重启信号（orchestrator 不透传未知字段）
       // 扩展 modelAlias 字段——配额耗尽时应急切模型
@@ -697,6 +703,8 @@ export class AgentInvoker implements AgentTurnPort {
       // 内层不得提前把 previousRestartDelta 加到返回值，否则每层都会重复计前段。
       return { ...turnResult, messageId: turnResult.invokeId };
     });
+    const wake = exactHandoff && this.onHandoffSignalsReady;
+    return wake ? turn.finally(wake) : turn;
   }
 
   private async prepareClaimedWatermark(params: InvokeConversationParams, claim: NonNullable<InvokeConversationParams['exactHandoffClaim']>, profile?: 'restricted'): Promise<AcceptedWatermarkHandoff> {

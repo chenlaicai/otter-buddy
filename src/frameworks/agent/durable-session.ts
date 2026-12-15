@@ -1,7 +1,7 @@
 import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { WatchHandle } from "@earendil-works/chord/watch";
-import type { ConversationId, EntryId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, UserInput } from "@earendil-works/pi-durable";
 import {
   Harness, GenerationTask, InboxDoc, LiveDoc, ToolTask, UsageDoc, createRegistry,
   defineExtension, hook, section, type AgentChange, type Conversation, type ConversationView,
@@ -424,17 +424,17 @@ export class DurableSession {
     }
   }
 
-  private async admitPrompt(input: string | { content: Array<Record<string, unknown>> }, context: Context, options?: DurablePromptOptions) {
+  private async admitPrompt(input: UserInput, context: Context, options?: DurablePromptOptions) {
     if (options?.beforeSubmit) {
       this.options.logger.debug("Submitting exact input to durable conversation", { invokeId: this.currentInvokeId });
       options.beforeSubmit();
     }
     return this.roomAttachment && this.options.roomAssignmentKey
       ? this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
-      : this.conversation.submit({ type: "input", content: input as never, whenBusy: "reject" }, context);
+      : this.conversation.submit({ type: "input", content: input, whenBusy: "reject" }, context);
   }
 
-  private async reacquireRoomSubmission(key: string, input: string | { content: Array<Record<string, unknown>> }, context: Context) {
+  private async reacquireRoomSubmission(key: string, input: UserInput, context: Context) {
     const submissionId = await this.roomAttachment!.claim(key, input, context);
     const submission = await this.harness.submission(submissionId, context);
     if (!submission) throw new Error(`Room claim has no submission: ${key}`);
@@ -469,9 +469,9 @@ export class DurableSession {
     return invocationTokens;
   }
 
-  private promptInput(text: string, options?: DurablePromptOptions): string | { content: Array<Record<string, unknown>> } {
+  private promptInput(text: string, options?: DurablePromptOptions): UserInput {
     if (!options?.images?.length) return text;
-    return { content: [{ type: "text", text }, ...options.images] };
+    return [{ type: "text", text }, ...options.images];
   }
 
   private writeInBinding<T>(run: () => Promise<T>): Promise<T> {
