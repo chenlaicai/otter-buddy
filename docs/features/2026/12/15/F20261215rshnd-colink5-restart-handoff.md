@@ -1,7 +1,7 @@
 ---
 id: F20261215rshnd
-title: 水位交接的应用世代写入保护（隔离原型）
-summary: 在隔离原型中，旧重启与补建世代在修改应用库前取得与 Pi 写入共用的所有权。未接入生产启动和恢复队列。
+title: 水位自交棒与 Web 提及的停机续派（隔离验证）
+summary: 水位自交棒与交接受阻的 Web @ 按原键持久入队，经现有恢复消费者派发。默认不接纳新交接；关停仍排空已有工作。
 doc_type: feature
 change_type: fix
 created_at: 2026-12-15
@@ -15,7 +15,19 @@ intent:
     type: behavior_check
 ---
 
-## 隔离验证结果
+## 当前结论与关停／回滚
+
+已接入 `buildApp` 的隔离路径，生产没有启用。原两个水位停机点、两个受阻 Web `@` 停机点，以及已登记恢复轮但尚未提交 Pi 输入的停机点，均已隔离复跑。**未验证**「可能进入 SDK 的标记已写但 Pi 尚未接收」及「Pi 已接收、模型尚未首调」；不承诺模型层恰好一次，不覆盖飞书／微信直连或 room/外部对话。
+
+`enableExactWatermarkRecovery=false` 只停止新水位原键的接纳。启动发现仍有持久保留或 Web 待派项，会继续装配世代写门、原消费者、以及受在途保留阻挡的 Web 目标接纳。临时保留拒绝入场时，只用本轮 token 归还尚未绑定 invoke 的项；若保留仍在，由其释放唤醒，否则同进程让原消费者再次认领。权限失效或已入场均不重派。
+
+**关开关不是回退到旧版本。** 先关闭新接纳，保留支持排空的版本运行；只有确认保留表无行、`restart_pending_resumes` 无 pending 精确键、相关 invoke 无 running，且 failed/exhausted 项已人工核对后，才允许回退。用 `prototype_handoff_reservations.work_key`、Web 侧记录的 work key 和队列 `recovery_invoke_id` 追溯，不通过删除保留来制造「排空」。若未排空，保持新版并处理阻塞；旧版本无法接管该账本。
+
+复跑（对话工作区）：`bash drafts/20261215-colink5-drain-regression.sh`（关停三窗、同 boot 临时保留、权限负控），`bash drafts/20261215-colink5-web-mention-dispatch.sh`（Web 两窗），`bash drafts/20261215-colink5-watermark-reenter.sh`（Pi 输入提交前再次停机）。
+
+## 历史阶段记录（不代表当前能力）
+
+### 最初的世代写门原型
 
 基线 `4ba9652f0` 上的原型只在 Pi 适配器保护写入时，旧重启收到拒绝，但源世已标记 `restarted`，active 变空。现在 `ManageSession` 在第一次应用写入之前通过生命周期网关持有同一文件所有权；Pi reset 与后续新世登记沿用此次持有，不另做独立预检查。补建走相同的 `createSession` 入口。`DurableSession` 保留写前和热注入检查；后台提交若已经入场，则计入在途，直到 SDK commit 结束。所有权只在单中枢进程内有效，跨重启以应用库已提交的保留阻止其他入口。
 
@@ -23,7 +35,7 @@ intent:
 - `./node_modules/.bin/vitest run tests/frameworks/agent/{handoff-write-fence,durable-handoff-reset}.test.ts`：13 项通过，独立 SIGKILL 用例在默认执行跳过；无保留的正常对照在归档到 reset 的窗口仍持有票，随后确切写入一条 reset、新世链接源世。
 - 对话工作区 `drafts/20261215-colink5-fence-prototype.sh` 使用临时双库和 `SIGKILL` 单跑保留重启，再跑其余原型测试。
 
-## 边界与后续
+### 当时的边界（历史）
 
 原型没有接入 app 装配，也没有恢复者、原交棒绑定或 @ 入队；原两条续跑红测尚未转绿，消息已提交未路由、释放已提交未唤醒都尚未验证。不要将适配器拒绝用于已经接纳但未持久待派的用户动作。后续仍需按原裁决在消息和准确派发入场处建立事务边界，复用一个消费器，不从现有旧轮 `done` 或其他较新 invoke 推断本工作已恢复。无生产迁移、SDK 升级或新模型请求。
 
@@ -66,7 +78,7 @@ intent:
 |---|---|---|
 | 已写进度未换世 / 已换世未登记 invoke | `bash drafts/20261215-colink5-watermark-dispatch.sh`（对话工作区） | 真实 SIGKILL 后，由新进程 `buildApp` 各派一个新 invoke 并到达一次假模型首调；首调的事务快照中原工作已 `done` 并绑定这条 running invoke；fake `speak`、`yield` 和收尾均在这一轮 |
 | 无关 invoke / 再次启动 | 同一脚本插入更新的同触发无关 invoke，再冷重启 | 无关 invoke 不结算；二次启动无新 invoke、无模型调用、旧轮工具计数仍为 3，原预定 active 世代和 Pi reset 数量不变 |
-| 负向对照 | 脚本对进度窗口关闭 exact 消费 | 首调等待断言失败（0 而不是 1），不是替换模型或模拟消费者构造出来的通过 |
+| 历史负向对照 | 使用旧的、关停不消费的隔离实现 | 首调等待断言失败（0 而不是 1）；现版关停必须排空，改用顶部 drain 脚本验证 |
 
 ### 恢复的新轮在提交 Pi 输入前再次停机
 

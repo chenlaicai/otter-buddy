@@ -3,6 +3,14 @@ import type { Entry } from "@entities/conversation/entry";
 import { exactResumeKey } from "@entities/conversation/exact-resume-key";
 import { SqliteResumePendingRepository } from "./sqlite-resume-pending-repository";
 
+/** Read post-reconcile: unfinished exact work or any reservation needs its original protections. */
+export function hasAcceptedHandoffWork(db: Database.Database): boolean {
+  const hasTable = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  if (hasTable("prototype_handoff_reservations") && db.prepare("SELECT 1 FROM prototype_handoff_reservations LIMIT 1").get()) return true;
+  return hasTable("prototype_handoff_signals") && !!db.prepare(`SELECT 1 FROM prototype_handoff_signals s
+    JOIN restart_pending_resumes q ON q.invoke_id=s.work_key WHERE q.status='pending' LIMIT 1`).get();
+}
+
 /** Sidecar of the existing recovery queue: no second claims or dispatch state. */
 export class SqliteHandoffSignals {
   constructor(private readonly db: Database.Database) {

@@ -23,6 +23,9 @@ export interface FailRunningInvokesGuard {
   beforeTs: string;
 }
 
+/** Repository rejected a not-yet-entered @ because another generation owns the target. */
+export class ExactSignalReservationConflict extends Error {}
+
 export interface ExactInvokeOwnership {
   key: string;
   token: string;

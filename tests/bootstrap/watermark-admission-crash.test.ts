@@ -6,7 +6,7 @@ import { initRepositories } from '../../src/bootstrap/repositories';
 import { postInitDatabase } from '../../src/bootstrap/database';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import { ManageSession } from '@usecases/otter/manage-session';
-import { HandoffWriteFence } from '@frameworks/agent/handoff-write-fence';
+import { HandoffWriteBlocked, HandoffWriteFence } from '@frameworks/agent/handoff-write-fence';
 import { KeyedHandoffRegistration } from '@frameworks/agent/keyed-handoff-registration';
 import { exactResumeKey } from '@entities/conversation/exact-resume-key';
 import { AgentInvoker } from '@interface-adapters/agent-runtime/agent-invoker';
@@ -56,7 +56,7 @@ function piSnapshot(db: Database.Database) {
   } finally {pi.close();}
 }
 
-test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode.startsWith('web-mention-'))('watermark admission persists the exact handoff before invoke', async () => {
+test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode.startsWith('web-mention-') || mode.startsWith('review-'))('watermark admission persists the exact handoff before invoke', async () => {
   const db = mode === 'boot' ? new Database(dbFile,{fileMustExist:true}) : createTestDb(dbFile);
   db.pragma('journal_mode = WAL'); db.pragma('synchronous = FULL');
   const repos = initRepositories(db, logger);
@@ -183,7 +183,7 @@ async function bootRealApp(responses: Parameters<typeof initFauxModels>[0]): Pro
   const app = await buildApp({ config, configPath, models: { model, modelPool }, logger, dataDir: `${base}/data`,
     sessionDir: `${base}/session-files`, rootDir: base, startScheduler: false, startRhiWorker: false,
     startResume: true, syncAuth: false, enableDelayedReconcile: false, staticRoot: false,
-    enableExactWatermarkRecovery: process.env.REPRO_LEGACY_ONLY !== '1' });
+    enableExactWatermarkRecovery: process.env.REPRO_DISABLE_NEW !== '1' });
   return { app, faux: faux as FauxProviderHandle };
 }
 
@@ -330,6 +330,11 @@ test.skipIf(mode !== 'web-mention-probe')('reports whether real Web ingress dura
     process.kill(process.pid, 'SIGKILL');
   };
   try {
+    if (process.env.REPRO_DISABLE_NEW === '1') {
+      const before = { sessions: snapshot(app.db).sessions, pi: piSnapshot(app.db) };
+      await expect(app.usecases.manageSession.restartSession('otter', 'unrelated restart during drain')).rejects.toBeInstanceOf(HandoffWriteBlocked);
+      expect({ sessions: snapshot(app.db).sessions, pi: piSnapshot(app.db) }).toEqual(before);
+    }
     const denied = await sendMention(app, {}, {});
     expect(denied.status).toBe(401);
     const image = await uploadMentionImage(app);
@@ -404,4 +409,51 @@ test.skipIf(!['web-mention-boot','web-mention-release','web-mention-after-releas
     await app?.dispose();
     vi.unstubAllEnvs();
   }
+});
+
+
+test.skipIf(!['review-admission-race','review-permission-race'].includes(mode))('only a transient pre-admission reservation returns its claim in the same boot', async () => {
+  const ingress = JSON.parse(fs.readFileSync(`${base}/web-mention-at-ingress.json`, 'utf8'));
+  const key = exactResumeKey('conv','otter',ingress.id);
+  const first: Array<{ kind: string; view: ReturnType<typeof snapshot> }> = [];
+  const permissionRace = mode === 'review-permission-race';
+  let app: BuiltApp | undefined;
+  try {
+    const booted = await bootRealApp(fakeMentionResponses(() => app!, first, permissionRace ? [] : ['mention']));
+    app = booted.app;
+    const db = app.db;
+    const create = app.repos.invoke.createExactRecoveryInvoke!.bind(app.repos.invoke);
+    let rejected = false;
+    app.repos.invoke.createExactRecoveryInvoke = async (invoke, claim) => {
+      if (rejected || claim.key !== key) return create(invoke, claim);
+      const state = db.prepare('SELECT work_key,admission_json FROM prototype_keyed_handoffs LIMIT 1').get() as {work_key:string;admission_json:string};
+      const a = JSON.parse(state.admission_json);
+      if (permissionRace) db.prepare("UPDATE conversation_participants SET status='left' WHERE conversation_id='conv' AND otter_id='otter'").run();
+      else db.prepare('INSERT INTO prototype_handoff_reservations VALUES (?,?,?,?)').run(a.file,state.work_key,a.source,a.target);
+      try { await create(invoke, claim); }
+      catch (error) {
+        rejected = true;
+        record('first-rejection', { pid: process.pid, cause: String(error), row: await app!.repos.resumePending.getByInvokeId(key), modelCalls: booted.faux.state.callCount });
+        throw error;
+      } finally {
+        if (!permissionRace) db.prepare('DELETE FROM prototype_handoff_reservations WHERE work_key=?').run(state.work_key);
+      }
+    };
+    const terminal = permissionRace ? 'failed' : 'done';
+    await expect.poll(async () => (await app!.repos.resumePending.getByInvokeId(key))?.status, { timeout: 8_000 }).toBe(terminal);
+    if (permissionRace) {
+      db.prepare("UPDATE conversation_participants SET status='active' WHERE conversation_id='conv' AND otter_id='otter'").run();
+      await new Promise(resolve => setTimeout(resolve, 400));
+    } else {
+      const row = await app.repos.resumePending.getByInvokeId(key);
+      await expect.poll(async () => (await app!.repos.invoke.getInvokeById(row!.recoveryInvokeId!))?.status).toBe('completed');
+    }
+    expect(rejected).toBe(true);
+    const row = await app.repos.resumePending.getByInvokeId(key);
+    expect(row).toMatchObject({ status: terminal, attempts:1 });
+    expect(first).toHaveLength(permissionRace ? 0 : 1);
+    expect(booted.faux.state.callCount).toBe(permissionRace ? 0 : 3);
+    expect(snapshot(db).invokes).toContainEqual(expect.objectContaining({ id:'prior', tool_call_count:3 }));
+    record(mode, { pid:process.pid, row, first, modelCalls: booted.faux.state.callCount });
+  } finally { await app?.dispose(); vi.unstubAllEnvs(); }
 });

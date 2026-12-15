@@ -206,7 +206,7 @@ export class ResumeInterruptedService {
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (isExactResumeKey(item.invokeId)) {
       if (trigger?.deviceOnline) return "skipped";
-      if (this.deps.exactSignal?.ready(item.invokeId)) return this.serializeExactSignal.run(item.otterId, () => resumeExactSignal(this.deps, item, token => this.claimForResume(item, token)));
+      if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
       if (!this.deps.exactWatermark) return "skipped";
       return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
     }
@@ -240,6 +240,15 @@ export class ResumeInterruptedService {
       }
       return "failed";
     }
+  }
+
+  private async resumeSignalWithRecheck(item: ResumeQueueItem): Promise<"done" | "skipped" | "failed"> {
+    const result = await this.serializeExactSignal.run(item.otterId, () => resumeExactSignal(this.deps, item, token => this.claimForResume(item, token)));
+    if (result !== "retry") return result;
+    // If still blocked, the winning handoff's commit/wake owns the next attempt.
+    // If release beat the failed claimant, re-enter the same consumer now, after returning ownership.
+    if (this.deps.exactSignal?.ready(item.invokeId)) void this.resume({ handoffReady: true });
+    return "skipped";
   }
 
   /** 持有校验 settle：行被他人接管时 changes=0 不覆盖（交接管者

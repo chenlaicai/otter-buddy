@@ -53,4 +53,21 @@ describe('exact recovery admission transaction', () => {
       expect(await f.invokes.getInvokeById('duplicate')).toBeNull();
     } finally { f.db.close(); }
   });
+  it('returns only the current unentered claim without charging another boot attempt', async () => {
+    const f = checkFixture();
+    try {
+      f.insertTrigger();
+      const key = f.queue.enqueueExact(address, now);
+      expect(await f.queue.claimPendingResume(key, { token:'owner', bootEpoch:1, pid:10 })).toBe(true);
+      expect(await f.queue.finishUnenteredSignalClaim(key, 'stale', 'retry')).toBe(false);
+      expect(await f.queue.getByInvokeId(key)).toMatchObject({ claimToken:'owner', attempts:1 });
+      expect(await f.queue.finishUnenteredSignalClaim(key, 'owner', 'retry')).toBe(true);
+      expect(await f.queue.getByInvokeId(key)).toMatchObject({ claimToken:null, attempts:0 });
+      expect(await f.queue.claimPendingResume(key, { token:'next', bootEpoch:1, pid:10 })).toBe(true);
+      await f.invokes.createExactRecoveryInvoke(f.invoke('bound'), { key, token:'next' });
+      expect(await f.queue.finishUnenteredSignalClaim(key, 'next', 'retry')).toBe(false);
+      expect(await f.queue.finishUnenteredSignalClaim(key, 'next', 'failed')).toBe(false);
+      expect(await f.queue.getByInvokeId(key)).toMatchObject({ status:'done', recoveryInvokeId:'bound', attempts:1 });
+    } finally { f.db.close(); }
+  });
 });

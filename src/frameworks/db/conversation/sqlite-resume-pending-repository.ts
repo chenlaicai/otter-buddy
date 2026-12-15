@@ -84,6 +84,15 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     return result.changes > 0;
   }
 
+  async finishUnenteredSignalClaim(key: string, token: string, outcome: "retry" | "failed"): Promise<boolean> {
+    const clause = outcome === "retry"
+      ? "claim_token=NULL, boot_epoch=NULL, claim_pid=NULL, attempts=MAX(0,attempts-1)"
+      : "status='failed', settled_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+    const result = this.db.prepare(`UPDATE restart_pending_resumes SET ${clause}
+      WHERE invoke_id=? AND status='pending' AND claim_token=? AND recovery_invoke_id IS NULL`).run(key, token);
+    return result.changes === 1;
+  }
+
   async appendRecoveryInvoke(invokeId: string, recoveryInvokeId: string): Promise<void> {
     // 追加式审计链——多次恢复全历史不丢（单槽覆盖改逗号追加，
     // attempts 上限钳住链长 ≤5）；首次写入为单值，兼容既有单次恢复断言。

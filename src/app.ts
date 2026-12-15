@@ -23,7 +23,7 @@ import { auditMemoryVec } from "@frameworks/db/memory/memory-vec-hygiene";
 import { createDurableUsageSource } from "@frameworks/agent/durable-health-usage-source";
 import type { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
 import { HandoffWriteFence } from "@frameworks/agent/handoff-write-fence";
-import { SqliteHandoffSignals } from "@frameworks/db/conversation/sqlite-handoff-signals";
+import { hasAcceptedHandoffWork, SqliteHandoffSignals } from "@frameworks/db/conversation/sqlite-handoff-signals";
 import { KeyedHandoffRegistration } from "@frameworks/agent/keyed-handoff-registration";
 import type { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
 import type { SchedulerService } from "@usecases/scheduler/scheduler-service";
@@ -142,7 +142,7 @@ export interface BuildAppOptions {
   startRhiWorker?: boolean;
   /** 重启自动恢复服务启动开关（对齐 startScheduler 模式；测试/CI 可关） */
   startResume?: boolean;
-  /** Isolated validation only: the accepted-@ ingress/notification path is not yet ready. */
+  /** Isolation only: enable new exact watermarks. False still drains previously accepted work. */
   enableExactWatermarkRecovery?: boolean;
   /** 启动窗口期孤儿 invoke 延迟 reconcile 开关（对齐 startRhiWorker 模式；测试/CI 可关） */
   enableDelayedReconcile?: boolean;
@@ -457,7 +457,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 工具动作面直接走 Registry（统一注册制：无对话级回退路由——显式目标必填，
   // fail-closed 报错含机器池清单）。
   const toolActionRunner = executionMachines;
-  const handoffWriteFence = options.enableExactWatermarkRecovery && options.startResume !== false ? new HandoffWriteFence(db) : undefined;
+  const admitNewWatermarks = options.enableExactWatermarkRecovery === true && options.startResume !== false;
+  const handoffWriteFence = admitNewWatermarks || hasAcceptedHandoffWork(db) ? new HandoffWriteFence(db) : undefined;
   const { agentGateway, resolveOtterToolClient, resolveManageScheduledTask, resolveAttachmentUpload } = await createAgentGateway({
     repos, otterConfigProvider, model, modelPool, db, logger,
     handoffWriteFence, sessionDir,
@@ -1026,12 +1027,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 重启自动恢复服务重建（8/28 同名机制被 误删后按 invoke 模型回归）。
   // 补扫已删除（9/17 重启风暴实证）——只恢复队列里的中断 invoke。
   // 装配在 agentInvoker 之后（invokeFn 闭包捕获）；fire-and-forget 不阻塞服务就绪。
-  if (options.startResume ?? true) {
+  if (handoffWriteFence || (options.startResume ?? true)) {
     const bootEpoch = Date.now();
     const keyedHandoff = handoffWriteFence && new KeyedHandoffRegistration(db, handoffWriteFence,
       otterId => agentGateway.invalidateKeyedHandoffSession(otterId));
     if (keyedHandoff) agentInvoker.attachWatermarkHandoffAdmission({
-      admit: input => keyedHandoff.admitWatermark(input, bootEpoch),
+      admit: input => admitNewWatermarks ? keyedHandoff.admitWatermark(input, bootEpoch) : Promise.resolve(null),
       restore: claim => keyedHandoff.restoreWatermark(claim),
     });
     const resumeService = new ResumeInterruptedService({
@@ -1041,10 +1042,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         dispatch: (item, token) => {
           if (!item.triggerEntryId) throw Error("Exact handoff signal has no trigger");
           let first = true;
+          let firstError: { error: unknown } | undefined;
           return signalRouter.dispatchHandoffSignal(item.conversationId, item.otterId, item.triggerEntryId, params => {
             const claim = first ? { key: item.invokeId, token } : undefined;
             first = false;
-            return agentInvoker.invokeConversation({ ...params, exactSignalClaim: claim });
+            if (!claim) return agentInvoker.invokeConversation(params);
+            return agentInvoker.invokeConversation({ ...params, exactSignalClaim: claim }).catch(error => {
+              firstError = { error };
+              throw error;
+            });
+          }).then(() => {
+            // The chain engine logs/swallow hop failures. Return the first hop's exact cause.
+            if (firstError) throw firstError.error;
           });
         },
       },

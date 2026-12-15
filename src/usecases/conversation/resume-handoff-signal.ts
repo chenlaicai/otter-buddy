@@ -1,9 +1,10 @@
+import { ExactSignalReservationConflict } from "./invoke-repository";
 import { randomUUID } from "node:crypto";
 import type { PendingResume } from "@entities/conversation/pending-resume";
 import type { ConversationRepository } from "./conversation-repository";
 import type { ResumePendingRepository } from "./resume-pending-repository";
 
-type SignalResult = "done" | "skipped" | "failed";
+type SignalResult = "done" | "skipped" | "failed" | "retry";
 type SignalAddress = Pick<PendingResume, "invokeId" | "conversationId" | "otterId" | "triggerEntryId">;
 
 
@@ -36,10 +37,25 @@ export async function resumeExactSignal(deps: {
   const token = randomUUID();
   if (await claim(token) !== "claimed") return "skipped";
   if (participant?.status !== "active") {
-    await deps.resumePendingRepo.settleResumeHeld(item.invokeId, token, "failed", new Date().toISOString());
+    await deps.resumePendingRepo.finishUnenteredSignalClaim?.(item.invokeId, token, "failed");
     return "skipped";
   }
-  await exact.dispatch(item, token);
-  const row = await deps.resumePendingRepo.getByInvokeId(item.invokeId);
-  return row?.status === "done" && row.recoveryInvokeId ? "done" : "failed";
+  return dispatchClaim(deps.resumePendingRepo, exact, item, token);
+}
+
+async function dispatchClaim(repo: ResumePendingRepository, exact: ExactSignalDispatcher, item: SignalAddress, token: string): Promise<SignalResult> {
+  let transient = false;
+  try { await exact.dispatch(item, token); }
+  catch (error) {
+    transient = error instanceof ExactSignalReservationConflict;
+    const outcome = transient ? "retry" : "failed";
+    if (await repo.finishUnenteredSignalClaim?.(item.invokeId, token, outcome)) {
+      if (transient) return "retry";
+      throw error;
+    }
+  }
+  const row = await repo.getByInvokeId(item.invokeId);
+  if (row?.status === "done" && row.recoveryInvokeId) return "done";
+  if (!transient) await repo.finishUnenteredSignalClaim?.(item.invokeId, token, "failed");
+  return "failed";
 }

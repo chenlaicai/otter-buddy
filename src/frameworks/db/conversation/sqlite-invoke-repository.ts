@@ -7,6 +7,7 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
+import { ExactSignalReservationConflict } from "@usecases/conversation/invoke-repository";
 import type {
   InvokeRepository,
   GetInvokesOptions,
@@ -157,7 +158,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
     const invalid = this.db.prepare(`SELECT 1 FROM prototype_handoff_signals m WHERE m.work_key=? AND m.ready=0
       UNION SELECT 1 FROM prototype_handoff_reservations r JOIN prototype_keyed_handoffs h ON h.work_key=r.work_key
       WHERE json_extract(h.admission_json,'$.otterId')=?`).get(key, invoke.otterId);
-    if (invalid) throw Error('Exact signal target still has a handoff reservation');
+    if (invalid) throw new ExactSignalReservationConflict('Exact signal target still has a handoff reservation');
   }
 
   private releaseRegisteredHandoff(invoke: Invoke, ownership: ExactInvokeOwnership): void {
