@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { SqliteFeatureRepository } from "@frameworks/db/document/sqlite-feature-repository";
@@ -88,6 +88,27 @@ describe("SyncDocuments 单篇作用域", () => {
     expect(failed).toMatchObject({ synced: 0, skipped: 0, updated: 0, archived: 0 });
     expect(failed.errors).toEqual([{ file: resolve(root, RESEARCH), error: expect.any(String) }]);
     expect((await research.findById("R20260803tstx"))?.summary).toBe("研究摘要");
+  });
+
+  it.each([
+    { kind: "特性", oldPath: FEATURE, id: "F20260803tst1" },
+    { kind: "研究", oldPath: RESEARCH, id: "R20260803tstx" },
+  ])("$kind 文档改名：单篇不改已有记录的路径，全量仍可处理改名", async ({ oldPath, id }) => {
+    const repo = id.startsWith("F") ? features : research;
+    await put(oldPath, markdown(id, "原路径的文档摘要"));
+    expect(await sync.execute(root, { filePath: oldPath })).toMatchObject({ synced: 1, errors: [] });
+    const renamedPath = oldPath.replace(/\.md$/, "-renamed.md");
+    await rename(join(root, oldPath), join(root, renamedPath));
+    await put(renamedPath, markdown(id, "改名后更新的摘要"));
+
+    const selected = await sync.execute(root, { filePath: renamedPath, canonicalRootDir: root });
+    expect(selected).toMatchObject({ synced: 0, updated: 0, archived: 0, chunkEntriesIndexed: 0 });
+    expect(selected.errors).toEqual([{ file: resolve(root, renamedPath), error: expect.stringContaining("已关联另一路径") }]);
+    expect(await repo.findById(id)).toMatchObject({ filePath: oldPath, summary: "原路径的文档摘要", status: "active" });
+
+    const full = await sync.execute(root, { canonicalRootDir: root });
+    expect(full).toMatchObject({ updated: 1, archived: 0, errors: [] });
+    expect(await repo.findById(id)).toMatchObject({ filePath: renamedPath, summary: "改名后更新的摘要", status: "active" });
   });
 
   it.each(["", "docs/README.md", MISSING])("非法或缺失目标 %j 不回退全量同步", async (filePath) => {

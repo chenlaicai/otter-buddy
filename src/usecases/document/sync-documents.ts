@@ -83,6 +83,15 @@ function parseTargetFilePath(filePath: string): { segments: string[]; type: "fea
   return { segments, type: kind === "features" ? "feature" : "research" };
 }
 
+type SyncLocation = { filePath: string; selectedOnly: boolean };
+
+function assertSelectedDocumentPath(location: SyncLocation, existingPath?: string): void {
+  // 文档路径范围不等于编号范围；部分视角不能把已有文档迁到本次选中的路径。
+  if (location.selectedOnly && existingPath !== undefined && existingPath !== location.filePath) {
+    throw new Error("目标文档编号已关联另一路径，单篇同步不会迁移已有文档；请先核对编号与文档路径");
+  }
+}
+
 export class SyncDocuments {
   constructor(
     private readonly fs: FileSystemGateway,
@@ -171,7 +180,7 @@ export class SyncDocuments {
         parent = path.join(parent, name);
       }
       file = parent;
-      await this.syncFile(rootDir, file, type, result);
+      await this.syncFile(rootDir, file, type, result, true);
     } catch (error) {
       result.errors.push({ file, error: error instanceof Error ? error.message : String(error) });
     }
@@ -202,7 +211,8 @@ export class SyncDocuments {
     rootDir: string,
     file: string,
     type: "feature" | "research",
-    result: SyncResult
+    result: SyncResult,
+    selectedOnly = false,
   ): Promise<void> {
     const relativePath = path.relative(rootDir, file);
     const content = await this.fs.readFile(file);
@@ -228,10 +238,11 @@ export class SyncDocuments {
     // 同时保留 rawBody（给 chunkMarkdown 切分）和 cleanedBody（给 computeBodyHash）
     const cleanedBody = cleanMarkdownForFts(rawBody);
 
+    const location = { filePath: relativePath, selectedOnly };
     if (type === "feature") {
-      await this.syncFeatureDoc(frontmatter, relativePath, rawBody, cleanedBody, result);
+      await this.syncFeatureDoc(frontmatter, location, rawBody, cleanedBody, result);
     } else {
-      await this.syncResearchDoc(frontmatter, relativePath, rawBody, cleanedBody, result);
+      await this.syncResearchDoc(frontmatter, location, rawBody, cleanedBody, result);
     }
   }
 
@@ -258,13 +269,15 @@ export class SyncDocuments {
 
   private async syncFeatureDoc(
     fm: Record<string, unknown>,
-    filePath: string,
+    location: SyncLocation,
     rawBody: string,
     cleanedBody: string,
-    result: SyncResult
+    result: SyncResult,
   ): Promise<void> {
+    const { filePath } = location;
     const doc = this.buildFeatureDocument(fm, filePath, cleanedBody);
     const existing = await this.featureRepo.findById(doc.id);
+    assertSelectedDocumentPath(location, existing?.filePath);
     const meta = {
       doc_type: "feature" as const, title: doc.title, change_type: doc.changeType, tags: doc.tags,
       modules: doc.modules, from: doc.causalLinksFrom, supersedes: doc.supersedes,
@@ -300,13 +313,15 @@ export class SyncDocuments {
 
   private async syncResearchDoc(
     fm: Record<string, unknown>,
-    filePath: string,
+    location: SyncLocation,
     rawBody: string,
     cleanedBody: string,
-    result: SyncResult
+    result: SyncResult,
   ): Promise<void> {
+    const { filePath } = location;
     const doc = this.buildResearchDocument(fm, filePath, cleanedBody);
     const existing = await this.researchRepo.findById(doc.id);
+    assertSelectedDocumentPath(location, existing?.filePath);
     const meta = {
       doc_type: "research" as const, title: doc.title, exploration_type: doc.explorationType, tags: doc.tags,
       conclusion: doc.conclusion, from: doc.causalLinksFrom, supersedes: doc.supersedes,
