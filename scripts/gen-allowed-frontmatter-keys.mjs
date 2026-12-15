@@ -30,6 +30,9 @@ export function deriveAllowedConfig(truth) {
     // 未登记路径保持 fail-closed——与 BIG_OTTER.md 单文件登记同型）：
     // SYSTEM.md 无 frontmatter——空 allowed = 路径面放行、任何新增键 fail-closed。
     { glob: ".pi/SYSTEM.md", allowed: [] },
+    // Existing repository prose: allow these two paths, not any metadata.
+    { glob: ".github/pull_request_template.md", allowed: [] },
+    { glob: "docs/README.md", allowed: [] },
     { glob: "prompts/identity/SMALL_OTTER.md", allowed: ["name", "description"] },
     { glob: "prompts/scheduled/daily-ai-radar.md", allowed: ["task_name"] },
     { glob: "prompts/scheduled/daily-health-check.md", allowed: ["task_name", "budget_bytes"] },

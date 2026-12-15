@@ -18,7 +18,7 @@ intent:
     type: behavior_check
 capability_test: 'n/a: 本次验证启停边界和零模型调用，用离线构造的开关正反例；不以真模型评测来验证真模型评测已关闭。'
 tags: [evaluation, golden, ci]
-modules: [config/golden-gate.json, scripts/golden-gate-policy.mjs, .github/workflows/ci.yml, .github/pull_request_template.md, .pi/skills/code-implementation/SKILL.md, .pi/skills/adversarial-review/SKILL.md, tests/capability/golden/golden.runner.ts, tests/capability/helpers/skip-reporter.ts, scripts/lint-intent.mjs, scripts/check-pr-evidence.mjs, prompts/scheduled/daily-health-check.md]
+modules: [config/golden-gate.json, scripts/golden-gate-policy.mjs, .github/workflows/ci.yml, .github/pull_request_template.md, .pi/skills/code-implementation/SKILL.md, .pi/skills/adversarial-review/SKILL.md, tests/capability/golden/golden.runner.ts, tests/capability/helpers/skip-reporter.ts, scripts/lint-intent.mjs, scripts/check-pr-evidence.mjs, prompts/scheduled/daily-health-check.md, docs/README.md, scripts/gen-allowed-frontmatter-keys.mjs, scripts/allowed-frontmatter-keys.json]
 ---
 
 # Golden Gate 总开关（默认关闭）
@@ -114,3 +114,6 @@ R1 报告（`55898838`/交回 `d674f051`）确认治本，0 严重，7 建议。
 | 普通回归与独立审视 | 不变 | 检索排序回归、普通 CI、独立代码审 | 各自按原闸处理，不由开关豁免 |
 
 风险：关闭期不再自动发现模型行为漂移；保留历史结果并不代表继续验证。恢复时以独立审视的 PR 将配置改回 `true` 或撤销本变更，再验原 on 路径；不删除历史记录、不改线上路由。仓库策略在目标版本的测试和流程中生效，不宣称现网角色即时换模板。
+
+
+文档门随实施修补：两份原有正文 `.github/pull_request_template.md`、`docs/README.md` 在权威生成器中按精确路径登记，均为 `allowed: []`。生成文件随仓库命令更新；不改变逐提交扫描、字段校验或其他作用域。实测旧门拒绝两路径，新门认可正文；两处增加任意键（含值为空对象）或相似未知路径仍被拦。该窄修涉及高杠杆允许集，纳入独立重对抗；撤销整个 PR 可撤销新增登记，不影响历史模型结果。
