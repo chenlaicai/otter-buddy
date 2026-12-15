@@ -88,6 +88,8 @@ interface ChainInput {
   excludeMessageIds?: Set<string>;
   /** Cold-open recovery resumes the original assignment, not a new user turn. */
   initialYieldEntryId?: string;
+  /** The first exact recovery hop must create its own invoke, never delegate into a live one. */
+  initialSerialYield?: boolean;
   initialRoomAssignmentKey?: string;
   /** Recovery must report a rejected hop instead of mistaking it for a dispatched assignment. */
   failOnInvokeError?: boolean;
@@ -263,6 +265,7 @@ export class DispatchChainEngine {
     const inbox = new ChainInbox();
     const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({
       otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
+      serialYield: input.initialSerialYield,
     }));
     const running = new Set<string>();
     const seen = new Set<string>();

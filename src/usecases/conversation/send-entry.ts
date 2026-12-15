@@ -24,7 +24,7 @@ import type {
 import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
 import { isRoomInvoke, roomYieldKey } from "@entities/conversation/execution-mode";
 import { assertExternalYieldAllowed } from "./yield-assignment";
-import type { InvokeRepository } from "./invoke-repository";
+import type { ExactInvokeOwnership, InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
 import type { ConversationRepository } from "./conversation-repository";
 import type { Logger } from "@usecases/ports/logger";
@@ -54,6 +54,7 @@ export interface CreateInvokeInput {
   conversationId: string;
   otterId: string;
   triggerEntryId?: string;
+  exactOwnership?: ExactInvokeOwnership;
   /** 创建即携带的 metadata（traceId/trigger 证据——工作账本归属的数据底座）。
    *  可选：旧调用点不传时行为不变（metadata=null，与现状等价）。 */
   metadata?: Record<string, unknown> | null;
@@ -284,7 +285,10 @@ export class SendEntry {
       pid: process.pid, metadata,
     };
 
-    await this.invokeRepo.createInvoke(invoke);
+    if (input.exactOwnership) {
+      if (!this.invokeRepo.createExactRecoveryInvoke) throw Error('Exact invoke registration unavailable');
+      await this.invokeRepo.createExactRecoveryInvoke(invoke, input.exactOwnership);
+    } else await this.invokeRepo.createInvoke(invoke);
 
     // 创建 invoke_start 条目
     const invokeStartEntry: Entry = {

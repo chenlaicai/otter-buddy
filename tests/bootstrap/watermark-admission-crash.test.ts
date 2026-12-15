@@ -15,20 +15,31 @@ import { createCapturingLogger } from '../helpers/logger';
 import { createTestExecutionMachineRegistry } from '../helpers/execution-machine';
 import { PiSessionFactory } from '@frameworks/agent/pi-session-factory';
 import { SqliteOtterConfigProvider } from '@frameworks/db/otter/sqlite-otter-config-provider';
-import { fauxProvider } from '@earendil-works/pi-ai/providers/faux';
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle, type FauxResponseFactory } from '@earendil-works/pi-ai/providers/faux';
 
-vi.mock('@frameworks/config', () => ({ getConfig: () => ({ circuitBreaker: {} }) }));
+import { buildApp, type BuiltApp } from '../../src/app';
+import { initConfig, loadConfig } from '@frameworks/config';
+import { initFauxModels } from '@frameworks/llm/models-factory';
+import { ModelPool } from '@frameworks/llm/model-pool';
+import { registerModelSource } from '@frameworks/agent/durable-model-runtime';
+
+vi.mock('@frameworks/execution/hub-connector-supervisor', () => ({
+  HubConnectorSupervisor: class { async start() {} async stop() {} },
+}));
 vi.setConfig({testTimeout: 20000});
 const mode = process.env.REPRO_MODE!;
 const base = process.env.REPRO_DIR!;
 const t = new Date().toISOString();
 function snapshot(db: Database.Database) {
   return {
-    invokes: db.prepare('SELECT id, status, trigger_entry_id FROM invokes ORDER BY started_at,id').all(),
-    queue: db.prepare('SELECT invoke_id,status,attempts,trigger_entry_id,claim_token,claim_pid FROM restart_pending_resumes ORDER BY invoke_id').all(),
+    invokes: db.prepare('SELECT id, status, trigger_entry_id, tool_call_count FROM invokes ORDER BY started_at,id').all(),
+    queue: db.prepare('SELECT invoke_id,status,attempts,trigger_entry_id,claim_token,claim_pid,recovery_invoke_id FROM restart_pending_resumes ORDER BY invoke_id').all(),
     entries: db.prepare('SELECT sequence_num,entry_type,body,invoke_id FROM entries ORDER BY sequence_num').all(),
     sessions: db.prepare('SELECT id,status,previous_session_id,summary FROM otter_sessions ORDER BY started_at,id').all(),
   };
+}
+function triggerId(db: Database.Database): string {
+  return (db.prepare("SELECT id FROM entries WHERE entry_type='yield' AND invoke_id='prior'").get() as { id: string }).id;
 }
 function record(name: string, value: unknown) { fs.writeFileSync(`${base}/${name}.json`, JSON.stringify(value, null, 2)+'\n'); }
 const logger = createCapturingLogger();
@@ -45,26 +56,32 @@ function piSnapshot(db: Database.Database) {
   } finally {pi.close();}
 }
 
-test.skipIf(!process.env.REPRO_MODE)('watermark admission persists the exact handoff before invoke', async () => {
+test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch'))('watermark admission persists the exact handoff before invoke', async () => {
   const db = mode === 'boot' ? new Database(dbFile,{fileMustExist:true}) : createTestDb(dbFile);
   db.pragma('journal_mode = WAL'); db.pragma('synchronous = FULL');
   const repos = initRepositories(db, logger);
   if (mode !== 'boot') {
   db.prepare("INSERT INTO otters (id,name,type,created_at) VALUES ('otter','Fixture','big',?)").run(t);
   db.prepare("INSERT INTO conversations (id,title,status,created_at,updated_at) VALUES ('conv','Fixture','active',?,?)").run(t,t);
-  db.prepare("INSERT INTO invokes (id,conversation_id,otter_id,status,started_at,ended_at) VALUES ('prior','conv','otter','completed',?,?)").run(t,t);
-  db.prepare(`INSERT INTO entries (id,conversation_id,sequence_num,entry_type,sender_type,sender_id,body,invoke_id,yield_targets,status,created_at,completed_at)
-    VALUES ('fixture-yield','conv',2,'yield','otter','otter','fixture self-yield','prior','["otter"]','completed',?,?)`).run(t,t);
+  db.prepare("INSERT INTO invokes (id,conversation_id,otter_id,status,started_at,ended_at,tool_call_count) VALUES ('prior','conv','otter','completed',?,?,3)").run(t,t);
   db.prepare(`INSERT INTO entries (id,conversation_id,sequence_num,entry_type,sender_type,sender_id,status,created_at)
     VALUES ('chain-origin','conv',1,'user','user','partner','completed',?)`).run(t);
   db.prepare("INSERT INTO conversation_participants (id,conversation_id,otter_id) VALUES ('participant','conv','otter')").run();
   }
   const sendEntry = new SendEntry(repos.entry,repos.invoke,repos.otter,repos.conversation,{logger});
+  if (mode !== 'boot') {
+    const { entry } = await sendEntry.createSpeakEntry({ conversationId: 'conv', otterId: 'otter', invokeId: 'prior', body: 'original fixture work' });
+    const { yieldEntry } = await sendEntry.createYieldEntry({ conversationId: 'conv', otterId: 'otter', invokeId: 'prior', speakEntryId: entry.id, yieldTargets: ['otter'] });
+    expect(yieldEntry.senderId).toBeNull();
+  }
+  const trigger = triggerId(db);
   const halt = (point: string): never => {
-    record('crash',{mode,point,pid:process.pid,events,snapshot:snapshot(db),pi:piSnapshot(db),modelCalls});
+    const reservation = db.prepare('SELECT * FROM prototype_handoff_reservations').get();
+    record('crash',{mode,point,pid:process.pid,events,snapshot:snapshot(db),pi:piSnapshot(db),modelCalls,reservation});
     process.kill(process.pid,'SIGKILL');
     throw new Error('SIGKILL did not terminate child');
   };
+  initConfig(fixtureConfig().config);
   const otterConfigProvider = new SqliteOtterConfigProvider(db);
   if (mode !== 'boot') otterConfigProvider.setConfig('otter',{otterType:'big',systemPrompt:'fixture only'});
   const factory = new PiSessionFactory({db,sessionDir:`${base}/session-files`,dataDir:base,
@@ -92,7 +109,7 @@ test.skipIf(!process.env.REPRO_MODE)('watermark admission persists the exact han
   const system = sendEntry.createSystemEntry.bind(sendEntry);
   sendEntry.createSystemEntry = async input => {
     const entry = await system(input);
-    if (mode !== 'boot' && mode !== 'progress' && input.body.includes('前世已封存')) halt('after real generation registration, before invoke');
+    if (mode !== 'boot' && mode !== 'progress' && mode !== 'live' && input.body.includes('前世已封存')) halt('after real generation registration, before invoke');
     return entry;
   };
   const invoker = new AgentInvoker(sdk as any,{} as any,manage,
@@ -112,7 +129,7 @@ test.skipIf(!process.env.REPRO_MODE)('watermark admission persists the exact han
     const scanned = snapshot(db);
     expect(scanned.queue).toHaveLength(expected ? 1 : 0);
     if (expected) {
-      expect(scanned.queue[0]).toMatchObject({ invoke_id: exactResumeKey('conv','otter','fixture-yield'), trigger_entry_id:'fixture-yield',status:'pending'});
+      expect(scanned.queue[0]).toMatchObject({ invoke_id: exactResumeKey('conv','otter',trigger), trigger_entry_id:trigger,status:'pending'});
       expect(scanned.invokes).toEqual([expect.objectContaining({id:'prior',status:'completed'})]);
     }
     if (crash.mode==='progress') expect(scanned.sessions).toEqual([expect.objectContaining({status:'active'})]);
@@ -131,11 +148,114 @@ test.skipIf(!process.env.REPRO_MODE)('watermark admission persists the exact han
   invoker.attachWatermarkHandoffAdmission({ admit: input => gate.admitWatermark(input,1) });
   (invoker as any).handoffState.setLastCtxTokens('otter',85000);
   const run = () => invoker.invokeConversation({conversationId:'conv',otterId:'otter',senderId:'otter',
-    triggerMessageId:'chain-origin', yieldEntryId:mode==='no-key'?undefined:mode==='not-self'?'chain-origin':'fixture-yield',
+    triggerMessageId:'chain-origin', yieldEntryId:mode==='no-key'?undefined:mode==='not-self'?'chain-origin':trigger,
     userMessageContent:'fixture next hop'});
+  if (mode==='live') {
+    await run();
+    expect(modelCalls).toHaveLength(1);
+    const after = snapshot(db);
+    expect(after.queue).toEqual([expect.objectContaining({ status: 'done', attempts: 1, trigger_entry_id: trigger })]);
+    expect(after.invokes).toHaveLength(2);
+    expect(after.invokes).toContainEqual(expect.objectContaining({ trigger_entry_id: trigger, status: 'completed' }));
+    db.close(); return;
+  }
   if (mode==='busy') {
     const binding=db.prepare("SELECT session_file FROM agent_sessions WHERE otter_id='otter'").get() as {session_file:string};
     await fence.write(binding.session_file,run);
   } else await run();
   throw Error('Expected to hit crash point before any new invoke');
+});
+
+function fixtureConfig() {
+  const configPath = `${base}/config.yaml`;
+  fs.writeFileSync(configPath, ['llm:', '  models:', '    - alias: faux', '      provider: openai',
+    '      model: faux-model', '      handoffThresholdTokens: 40000', 'database:', `  path: ${dbFile}`, 'server:', '  port: 0'].join('\n'));
+  return { config: loadConfig(logger, configPath), configPath };
+}
+
+async function bootRealApp(responses: Parameters<typeof initFauxModels>[0]): Promise<{ app: BuiltApp; faux: FauxProviderHandle }> {
+  vi.stubEnv('OTTER_EMBEDDING', 'off');
+  const { config, configPath } = fixtureConfig();
+  const { model, models, faux } = await initFauxModels(responses);
+  const modelPool = new ModelPool(config.llm.default, new Map(config.llm.models.map(entry => [entry.alias, { config: entry, model }])));
+  registerModelSource(modelPool, models);
+  const app = await buildApp({ config, configPath, models: { model, modelPool }, logger, dataDir: `${base}/data`,
+    sessionDir: `${base}/session-files`, rootDir: base, startScheduler: false, startRhiWorker: false,
+    startResume: true, syncAuth: false, enableDelayedReconcile: false, staticRoot: false,
+    enableExactWatermarkRecovery: process.env.REPRO_LEGACY_ONLY !== '1' });
+  return { app, faux: faux as FauxProviderHandle };
+}
+
+async function insertUnrelatedInvoke(): Promise<void> {
+  const db = new Database(dbFile, { fileMustExist: true });
+  try {
+    const repos = initRepositories(db, logger);
+    const previous = await repos.invoke.getInvokeById('prior');
+    if (!previous) throw Error('Missing prior invoke fixture');
+    const trigger = triggerId(db);
+    const admitted = await repos.resumePending.getByInvokeId(exactResumeKey('conv', 'otter', trigger));
+    if (!admitted) throw Error('Missing exact admission fixture');
+    const startedAt = new Date(Date.parse(admitted.createdAt) + 1).toISOString();
+    await repos.invoke.createInvoke({ ...previous, id: 'unrelated', triggerEntryId: trigger, startedAt, endedAt: startedAt, toolCallCount: 0 });
+  } finally { db.close(); }
+}
+
+test.skipIf(!mode?.endsWith('-dispatch'))('actual startup resumes the reserved watermark once, at the faux model', async () => {
+  const repeat = mode === 'repeat-dispatch';
+  const crash = JSON.parse(fs.readFileSync(`${base}/crash.json`, 'utf8'));
+  expect(crash.pid).not.toBe(process.pid);
+  expect(crash.modelCalls).toEqual([]);
+  const originalRun = repeat ? JSON.parse(fs.readFileSync(`${base}/first-dispatch.json`, 'utf8')) : null;
+  if (!repeat) await insertUnrelatedInvoke();
+  const snapshots: unknown[] = [];
+  let app: BuiltApp | undefined;
+  const response: FauxResponseFactory = context => {
+    expect(JSON.stringify(context.messages.at(-1))).toContain('original fixture work');
+    snapshots.push(snapshot(app!.db));
+    return fauxAssistantMessage(fauxToolCall('speak', { body: 'fixture recovered' }, { id: 'recovery-speak' }), { stopReason: 'toolUse' });
+  };
+  try {
+    const booted = await bootRealApp([response,
+      fauxAssistantMessage(fauxToolCall('yield', { to: ['user'] }, { id: 'recovery-yield' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage('fixture done')]);
+    app = booted.app;
+    const trigger = triggerId(app.db);
+    const key = exactResumeKey('conv', 'otter', trigger);
+    if (!repeat) {
+      await expect.poll(() => snapshots.length, { timeout: 8_000 }).toBe(1);
+      const row = await app.repos.resumePending.getByInvokeId(key);
+      expect(row).toMatchObject({ status: 'done', attempts: 2, triggerEntryId: trigger });
+      expect(row?.recoveryInvokeId).toBeTruthy();
+      expect(row?.recoveryInvokeId).not.toBe('unrelated');
+      const beforeFirstCall = snapshots[0] as ReturnType<typeof snapshot>;
+      expect(beforeFirstCall.queue).toEqual([expect.objectContaining({ status: 'done', recovery_invoke_id: row?.recoveryInvokeId })]);
+      expect(beforeFirstCall.invokes).toContainEqual(expect.objectContaining({ id: row?.recoveryInvokeId, status: 'running', trigger_entry_id: trigger }));
+      await expect.poll(async () => (await app!.repos.invoke.getInvokeById(row!.recoveryInvokeId!))?.status, { timeout: 5_000 }).toBe('completed');
+    } else {
+      // Wait beyond the real startup consumer's dispatch delay, without shortening its path.
+      expect(process.pid).not.toBe(originalRun.pid);
+      await new Promise(resolve => setTimeout(resolve, 3_500));
+    }
+    const final = snapshot(app.db);
+    if (repeat) {
+      expect(final.queue).toEqual(originalRun.final.queue);
+      expect(final.invokes).toEqual(originalRun.final.invokes);
+    }
+    const reservedTarget = crash.reservation.target_generation as string;
+    expect(final.sessions).toContainEqual(expect.objectContaining({ id: reservedTarget, status: 'active' }));
+    expect(snapshots).toHaveLength(repeat ? 0 : 1);
+    expect(booted.faux.state.callCount).toBe(repeat ? 0 : 3);
+    expect(final.invokes).toHaveLength(3);
+    expect(final.queue).toHaveLength(1);
+    expect(final.invokes).toContainEqual(expect.objectContaining({ id: 'prior', status: 'completed', tool_call_count: 3 }));
+    expect((piSnapshot(app.db).resets as unknown[])).toHaveLength(2);
+    expect(app.db.prepare('SELECT count(*) n FROM prototype_handoff_reservations').get()).toEqual({ n: 0 });
+    record(mode, { pid: process.pid, modelCalls: booted.faux.state.callCount, atFirstModel: snapshots[0], final, events: logger.captured });
+  } catch (error) {
+    record(`${mode}-failure`, { final: app && snapshot(app.db), events: logger.captured });
+    throw error;
+  } finally {
+    await app?.dispose();
+    vi.unstubAllEnvs();
+  }
 });

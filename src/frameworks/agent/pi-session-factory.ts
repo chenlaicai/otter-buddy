@@ -309,6 +309,7 @@ function buildPromptOptions(options: InvokeOptions | undefined): { images?: Arra
 /** initAgentSessionFactory 配置 */
 export interface AgentSessionFactoryConfig {
   db: Database.Database;
+  handoffWriteFence?: HandoffWriteFence;
   sessionDir?: string;
   otterToolClient: OtterToolClient | null;
   /** pi-ai Model 对象（由 models-factory 创建，为 modelPool 的默认模型） */
@@ -743,6 +744,15 @@ export class PiSessionFactory implements AgentGateway {
     // 且冷开 recoverAfterReopen 会 abort 未完任务，与下方 注释「不撕裂旧 invoke」相反）。
     //  池的守护/出池/活句柄取用全部内聚到 _resetInternal 单点（出池语义仍为 markStale 不 dispose）。
     await this._resetInternal(otterId, context);
+  }
+
+  /** Keyed reset edits the durable file directly. Drop any cached pre-reset handle
+   * while the caller holds both the session lock and the generation fence. */
+  invalidateKeyedHandoffSession(otterId: string): void {
+    if (!this.holdsGenerationWrite(otterId)) throw Error('Keyed handoff requires generation ownership');
+    this.assertNotRunningForReset(otterId);
+    this.pool.markStale(otterId);
+    this.poolMeta.delete(otterId);
   }
 
   holdsGenerationWrite(otterId: string): boolean {
@@ -2172,6 +2182,7 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
   return new PiSessionFactory({
     db: config.db,
     sessionDir: config.sessionDir ?? "./data/sessions",
+    handoffWriteFence: config.handoffWriteFence,
     otterToolClient: config.otterToolClient,
     model: config.model,
     modelPool: config.modelPool,

@@ -22,6 +22,8 @@ import { readEmbeddingHealth } from "@usecases/memory/embedding-health";
 import { auditMemoryVec } from "@frameworks/db/memory/memory-vec-hygiene";
 import { createDurableUsageSource } from "@frameworks/agent/durable-health-usage-source";
 import type { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
+import { HandoffWriteFence } from "@frameworks/agent/handoff-write-fence";
+import { KeyedHandoffRegistration } from "@frameworks/agent/keyed-handoff-registration";
 import type { AgentInvoker } from "@interface-adapters/agent-runtime/agent-invoker";
 import type { SchedulerService } from "@usecases/scheduler/scheduler-service";
 import { SignalRouter } from "@usecases/conversation/signal-router";
@@ -139,6 +141,8 @@ export interface BuildAppOptions {
   startRhiWorker?: boolean;
   /** 重启自动恢复服务启动开关（对齐 startScheduler 模式；测试/CI 可关） */
   startResume?: boolean;
+  /** Isolated validation only: the accepted-@ ingress/notification path is not yet ready. */
+  enableExactWatermarkRecovery?: boolean;
   /** 启动窗口期孤儿 invoke 延迟 reconcile 开关（对齐 startRhiWorker 模式；测试/CI 可关） */
   enableDelayedReconcile?: boolean;
   /** 测试注入预构建模型（如 initFauxModels），跳过 initModels */
@@ -452,9 +456,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 工具动作面直接走 Registry（统一注册制：无对话级回退路由——显式目标必填，
   // fail-closed 报错含机器池清单）。
   const toolActionRunner = executionMachines;
+  const handoffWriteFence = options.enableExactWatermarkRecovery && options.startResume !== false ? new HandoffWriteFence(db) : undefined;
   const { agentGateway, resolveOtterToolClient, resolveManageScheduledTask, resolveAttachmentUpload } = await createAgentGateway({
     repos, otterConfigProvider, model, modelPool, db, logger,
-    sessionDir,
+    handoffWriteFence, sessionDir,
     identityPromptDir: options.identityPromptDir,
     // 执行机池感知数据源：与 /api/execution-machines 同源
     // （connectorRegistry 设备全量含离线），单一投影实现在 usecases 层。
@@ -1015,7 +1020,19 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 补扫已删除（9/17 重启风暴实证）——只恢复队列里的中断 invoke。
   // 装配在 agentInvoker 之后（invokeFn 闭包捕获）；fire-and-forget 不阻塞服务就绪。
   if (options.startResume ?? true) {
+    const bootEpoch = Date.now();
+    const keyedHandoff = handoffWriteFence && new KeyedHandoffRegistration(db, handoffWriteFence,
+      otterId => agentGateway.invalidateKeyedHandoffSession(otterId));
+    if (keyedHandoff) agentInvoker.attachWatermarkHandoffAdmission({
+      admit: input => keyedHandoff.admitWatermark(input, bootEpoch),
+      restore: claim => keyedHandoff.restoreWatermark(claim),
+    });
     const resumeService = new ResumeInterruptedService({
+      bootEpoch: keyedHandoff ? bootEpoch : undefined,
+      exactWatermark: keyedHandoff && {
+        ownsKey: key => keyedHandoff.hasWatermark(key),
+        invoke: (params, claim) => agentInvoker.invokeConversation({ ...params, exactHandoffClaim: claim }),
+      },
       conversationRepo: repos.conversation,
       entryRepo: repos.entry,
       invokeRepo: repos.invoke,

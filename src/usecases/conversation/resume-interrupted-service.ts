@@ -1,3 +1,4 @@
+import { resumeWatermark, type ExactWatermarkDispatcher } from "./resume-watermark";
 import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
 import type { EntryRepository } from "./entry-repository";
@@ -71,6 +72,8 @@ export class ResumeInterruptedService {
       dispatchChainEngine: DispatchChainEngine;
       /** invokeFn 在装配处闭包捕获 agentInvoker（旧模式沿用） */
       invokeFn: InvokeFn;
+      /** Restrict exact consumption to the watermark work assembled by this hub. */
+      exactWatermark?: ExactWatermarkDispatcher;
       /** 失败/跳过的用户可见系统消息写入（装配处闭包 uc.sendEntry.createSystemEntry） */
       sendSystemEntry: (conversationId: string, body: string) => Promise<void>;
       /** （移植）：healing 台账写入（服务重启事件落账） */
@@ -190,9 +193,10 @@ export class ResumeInterruptedService {
    * 持有者终态收口用 settleResumeHeld（token 校验）。
    */
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
-    // Until exact admission/dispatch is assembled, leave such work intact.
-    // The legacy path may infer success from an unrelated invoke.
-    if (isExactResumeKey(item.invokeId)) return "skipped";
+    if (isExactResumeKey(item.invokeId)) {
+      if (trigger?.deviceOnline || !this.deps.exactWatermark) return "skipped";
+      return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
+    }
     const claimToken = randomUUID();
     const routingDeps = {
       invokeRepo: this.deps.invokeRepo,

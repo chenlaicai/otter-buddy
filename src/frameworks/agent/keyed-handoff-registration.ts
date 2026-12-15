@@ -24,11 +24,11 @@ interface Admission {
   summary: string;
 }
 
-/** Isolated adapter for the keyed path; not registered in the hub until the
- * message ingress and invoke-ownership boundaries can consume its work. */
+/** Bridges the exact queue claim and the reserved Pi/app generation. */
 export class KeyedHandoffRegistration {
   private readonly queue: SqliteResumePendingRepository;
-  constructor(private readonly db: Database.Database, private readonly fence: HandoffWriteFence) {
+  constructor(private readonly db: Database.Database, private readonly fence: HandoffWriteFence,
+    private readonly invalidateSession?: (otterId: string) => void) {
     this.queue = new SqliteResumePendingRepository(db);
     db.exec(`CREATE TABLE IF NOT EXISTS prototype_keyed_handoffs (
       work_key TEXT PRIMARY KEY, admission_json TEXT NOT NULL, receipt INTEGER
@@ -37,7 +37,7 @@ export class KeyedHandoffRegistration {
 
   /** Admission boundary for AgentInvoker's opt-in watermark lane. */
   async admitWatermark(input: { conversationId: string; otterId: string; triggerEntryId: string }, bootEpoch: number,
-    clock: () => Date = () => new Date()): Promise<{ register(archive: string): Promise<OtterSession> } | null> {
+    clock: () => Date = () => new Date()): Promise<ReturnType<KeyedHandoffRegistration['restoreWatermark']> | null> {
     const binding = this.db.prepare('SELECT session_file, pi_session_id FROM agent_sessions WHERE otter_id=?')
       .get(input.otterId) as { session_file: string | null; pi_session_id: string } | undefined;
     const repo = new SqliteOtterRepository(this.db);
@@ -63,12 +63,23 @@ export class KeyedHandoffRegistration {
     if (!await this.queue.claimPendingResume(key, { token, pid: process.pid, bootEpoch })) {
       throw Error('Accepted handoff already held by another owner');
     }
-    return { register: async archive => {
+    return this.restoreWatermark({ key, token }, clock);
+  }
+
+  hasWatermark(key: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM prototype_keyed_handoffs WHERE work_key=?').get(key);
+  }
+
+  restoreWatermark({ key, token }: { key: string; token: string }, clock: () => Date = () => new Date()) {
+    const { admission, receipt } = this.owned(key, token);
+    return { ownership: { key, token, generationId: admission.target }, triggerEntryId: admission.triggerEntryId,
+      otterId: admission.otterId, conversationId: admission.conversationId,
+      registered: receipt !== null, register: async (archive: string): Promise<OtterSession> => {
       this.owned(key, token);
       this.db.prepare(`UPDATE prototype_keyed_handoffs SET admission_json=json_set(admission_json,'$.summary',?)
         WHERE work_key=? AND receipt IS NULL`).run(archive, key);
       await this.register(key, token, clock().toISOString());
-      const registered = await repo.getSessionById(target);
+      const registered = await new SqliteOtterRepository(this.db).getSessionById(admission.target);
       if (!registered) throw Error('Missing registered target');
       return registered;
     } };
@@ -79,8 +90,10 @@ export class KeyedHandoffRegistration {
     const key = exactResumeKey(input.conversationId, input.otterId, input.triggerEntryId);
     return this.fence.tryReserve(file, { key, source: input.source, target: input.target }, undefined, () => {
       const selfYield = this.db.prepare(`SELECT 1 FROM entries e JOIN json_each(e.yield_targets) t ON t.value = ?
-        WHERE e.id = ? AND e.conversation_id = ? AND e.entry_type = 'yield' AND e.sender_type = 'otter'
-          AND e.sender_id = ? AND e.status = 'completed'`).get(input.otterId, input.triggerEntryId, input.conversationId, input.otterId);
+        JOIN invokes i ON i.id=e.invoke_id AND i.conversation_id=e.conversation_id
+        WHERE e.id=? AND e.conversation_id=? AND e.entry_type='yield' AND e.status='completed'
+          AND i.otter_id=? AND i.status='completed' AND json_extract(i.metadata,'$.externalProfile') IS NOT 'restricted'`)
+        .get(input.otterId, input.triggerEntryId, input.conversationId, input.otterId);
       if (!selfYield) throw Error('Only a committed self-yield can reserve a generation');
       this.assertSource(input);
       this.queue.enqueueExact(input, now);
@@ -100,8 +113,7 @@ export class KeyedHandoffRegistration {
     }
   }
 
-  /** The production invoker must additionally hold the factory freeze lock.
-   * This helper is exercised on an isolated hub, with no parallel SDK opener. */
+  /** The hub invoker holds the factory freeze lock before entering this method. */
   async register(key: string, claimToken: string, now: string, afterReset?: () => void): Promise<number> {
     const { admission } = this.owned(key, claimToken);
     const { file, source, target } = admission;
@@ -119,6 +131,7 @@ export class KeyedHandoffRegistration {
     }
     const identity: ResetIdentity = { key, source: admission.source, target: admission.target, conversation: admission.piConversation };
     this.assertSource(admission);
+    this.invalidateSession?.(admission.otterId);
     const resetEntry = await applyKeyedGenerationReset(admission.file, identity);
     afterReset?.();
     this.db.transaction(() => {

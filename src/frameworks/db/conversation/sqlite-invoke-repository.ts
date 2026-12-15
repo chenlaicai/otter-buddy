@@ -10,7 +10,7 @@ import type {
 import type {
   InvokeRepository,
   GetInvokesOptions,
-  FailRunningInvokesGuard,
+  FailRunningInvokesGuard, ExactInvokeOwnership,
 } from "@usecases/conversation/invoke-repository";
 
 /** Invoke 表行类型 */
@@ -84,19 +84,34 @@ export class SqliteInvokeRepository implements InvokeRepository {
   }
 
   /** Claim check and real invoke registration are one SQLite transaction. */
-  async createExactRecoveryInvoke(invoke: Invoke, ownership: { key: string; token: string }): Promise<void> {
+  async createExactRecoveryInvoke(invoke: Invoke, ownership: ExactInvokeOwnership): Promise<void> {
     const trigger = invoke.triggerEntryId;
     if (!trigger || ownership.key !== exactResumeKey(invoke.conversationId, invoke.otterId, trigger)
       || invoke.status !== 'running') throw new Error('Invoke does not match exact recovery work');
     this.db.transaction(() => {
       const updated = this.db.prepare(`UPDATE restart_pending_resumes
-        SET recovery_invoke_id = ?
+        SET recovery_invoke_id = ?, status = 'done', settled_at = ?
         WHERE invoke_id = ? AND status = 'pending' AND claim_token = ?
           AND conversation_id = ? AND otter_id = ? AND trigger_entry_id = ? AND recovery_invoke_id IS NULL`)
-        .run(invoke.id, ownership.key, ownership.token, invoke.conversationId, invoke.otterId, trigger);
+        .run(invoke.id, invoke.startedAt, ownership.key, ownership.token, invoke.conversationId, invoke.otterId, trigger);
       if (updated.changes !== 1) throw new Error('Exact recovery owner lost or already dispatched');
+      if (ownership.generationId) this.releaseRegisteredHandoff(invoke, ownership);
+      else if (this.db.prepare("SELECT 1 FROM entries WHERE id=? AND entry_type='yield'").get(trigger)) {
+        throw Error('Exact yield dispatch requires its registered generation');
+      }
       this.insertInvoke(invoke);
     }).immediate();
+  }
+
+  private releaseRegisteredHandoff(invoke: Invoke, ownership: ExactInvokeOwnership): void {
+    const released = this.db.prepare(`DELETE FROM prototype_handoff_reservations AS r
+      WHERE r.work_key=? AND r.target_generation=? AND EXISTS (
+        SELECT 1 FROM prototype_keyed_handoffs h
+        JOIN otter_sessions s ON s.id=r.target_generation AND s.previous_session_id=r.source_generation
+        JOIN agent_sessions p ON p.otter_id=s.otter_id AND p.pi_session_id=json_extract(h.admission_json,'$.piSession')
+        WHERE h.work_key=r.work_key AND h.receipt IS NOT NULL AND s.status='active' AND s.otter_id=?
+      )`).run(ownership.key, ownership.generationId, invoke.otterId);
+    if (released.changes !== 1) throw Error('Exact handoff target is not registered or no longer active');
   }
 
   private insertInvoke(invoke: Invoke): void {

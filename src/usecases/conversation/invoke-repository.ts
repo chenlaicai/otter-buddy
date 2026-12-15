@@ -23,9 +23,17 @@ export interface FailRunningInvokesGuard {
   beforeTs: string;
 }
 
+export interface ExactInvokeOwnership {
+  key: string;
+  token: string;
+  /** Expected active generation, when the exact trigger reserved a handoff. */
+  generationId?: string;
+}
+
 export interface InvokeRepository {
   // Invoke 生命周期
   createInvoke(invoke: Invoke): Promise<void>;
+  createExactRecoveryInvoke?(invoke: Invoke, ownership: ExactInvokeOwnership): Promise<void>;
   updateInvokeStatus(
     invokeId: string,
     status: InvokeStatus,

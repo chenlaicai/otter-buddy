@@ -45,10 +45,10 @@ describe('exact recovery admission transaction', () => {
       await expect(f.invokes.createExactRecoveryInvoke({...f.invoke('wrong'),triggerEntryId:'new-at'}, {key,token:'replacement'})).rejects.toThrow('does not match');
       await f.invokes.createInvoke(f.invoke('existing'));
       await expect(f.invokes.createExactRecoveryInvoke(f.invoke('existing'),{key,token:'replacement'})).rejects.toThrow('UNIQUE');
-      expect(await f.queue.getByInvokeId(key)).toMatchObject({recoveryInvokeId:null});
+      expect(await f.queue.getByInvokeId(key)).toMatchObject({status:"pending",recoveryInvokeId:null,settledAt:null});
       await f.invokes.createExactRecoveryInvoke(f.invoke('bound'),{key,token:'replacement'});
       expect(await f.invokes.getInvokeById('bound')).toMatchObject({status:'running',triggerEntryId:'trigger'});
-      expect(await f.queue.getByInvokeId(key)).toMatchObject({claimToken:'replacement',recoveryInvokeId:'bound'});
+      expect(await f.queue.getByInvokeId(key)).toMatchObject({status:'done',claimToken:'replacement',recoveryInvokeId:'bound',settledAt:now});
       await expect(f.invokes.createExactRecoveryInvoke(f.invoke('duplicate'),{key,token:'replacement'})).rejects.toThrow('already dispatched');
       expect(await f.invokes.getInvokeById('duplicate')).toBeNull();
     } finally { f.db.close(); }

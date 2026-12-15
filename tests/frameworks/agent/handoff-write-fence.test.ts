@@ -282,8 +282,10 @@ describe('prototype: keyed registration after durable reset', () => {
       await f.factory(f.db).create('otter',{systemPrompt:'fixture'});
       const source = await manage.createSession('otter');
       f.db.prepare("INSERT INTO conversations (id,title,status,created_at,updated_at) VALUES ('room','Fixture','active',?,?)").run(now,now);
-      f.db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,sender_type,sender_id,yield_targets,status,created_at)
-        VALUES ('yield','room',1,'yield','otter','otter','["otter"]','completed',?)`).run(now);
+      f.db.prepare(`INSERT INTO invokes (id,conversation_id,otter_id,status,started_at,ended_at)
+        VALUES ('source-invoke','room','otter','completed',?,?)`).run(now,now);
+      f.db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,invoke_id,yield_targets,status,created_at)
+        VALUES ('yield','room',1,'yield','source-invoke','["otter"]','completed',?)`).run(now);
       const binding=f.db.prepare("SELECT pi_session_id FROM agent_sessions WHERE otter_id='otter'").get() as {pi_session_id:string};
       const harness=await Harness.open(await openNodeSqliteStorage(f.file),{models,registry:createRegistry()},ctx);
       const piConversation=(await harness.root(ctx)).id; await harness.close(ctx);
