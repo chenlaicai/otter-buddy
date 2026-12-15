@@ -18,6 +18,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { GOLDEN_DISABLED_STATUS, GOLDEN_POLICY_PATH, goldenMode, parseGoldenPolicy } from "./golden-gate-policy.mjs";
 
 /** 豁免目录（纯叙述文档树） */
 const DOC_TREE_RE = /^docs\//;
@@ -135,6 +136,28 @@ function fail(lines) {
   process.exit(1);
 }
 
+export function checkGoldenEvidence(body, enabled, changed) {
+  // Comments / fenced samples are not evidence. A quoted or partial line is not a declaration.
+  const visible = body.replace(/<!--[\s\S]*?-->/g, "").replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?^ {0,3}\1[ \t]*$|^ {0,3}(`{3,}|~{3,})[^\n]*[\s\S]*/gm, "");
+  const section = extractSection(visible, "Verification[ \t]*\\r?$");
+  const disabledClaim = section?.split(/\r?\n/).includes(GOLDEN_DISABLED_STATUS) ?? false;
+  if (enabled && disabledClaim) return ["Verification claims Golden Gate disabled but the PR commit enables it"];
+  if (!enabled && changed && !disabledClaim) return [`Verification must contain the exact line: ${GOLDEN_DISABLED_STATUS}`];
+  return [];
+}
+
+function verifyCommittedGolden(base, changed, body) {
+  const read = (ref) => execFileSync("git", ["show", `${ref}:${GOLDEN_POLICY_PATH}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const enabled = parseGoldenPolicy(read("HEAD"), `HEAD:${GOLDEN_POLICY_PATH}`);
+  if (changed) {
+    const ancestor = execFileSync("git", ["merge-base", base, "HEAD"], { encoding: "utf8" }).trim();
+    const hadPolicy = execFileSync("git", ["ls-tree", "--name-only", ancestor, "--", GOLDEN_POLICY_PATH], { encoding: "utf8" }).trim();
+    const previous = hadPolicy ? goldenMode(parseGoldenPolicy(read(ancestor), `${ancestor}:${GOLDEN_POLICY_PATH}`)) : "enabled (legacy: no policy file)";
+    console.log(`[check-pr-evidence] Golden Gate: ${previous} → ${goldenMode(enabled)}`);
+  }
+  return body === undefined ? [] : checkGoldenEvidence(body, enabled, changed);
+}
+
 function main() {
   const argv = process.argv.slice(2);
   let base = "origin/main";
@@ -159,15 +182,19 @@ function main() {
     process.exit(2);
   }
 
+  const hasBody = bodyFile !== null || Object.hasOwn(process.env, "PR_BODY");
+  const prBody = bodyFile ? fs.readFileSync(path.resolve(bodyFile), "utf8") : process.env.PR_BODY ?? "";
+  try {
+    const goldenErrors = verifyCommittedGolden(base, paths.includes(GOLDEN_POLICY_PATH), hasBody ? prBody : undefined);
+    if (goldenErrors.length) fail(goldenErrors);
+  } catch (error) {
+    fail([`Cannot verify committed Golden policy (${GOLDEN_POLICY_PATH}): ${error.message}`]);
+  }
+
   const triggers = paths.filter((p) => !isDocOnlyPath(p));
   if (triggers.length === 0) {
     console.log(`✅ [check-pr-evidence] 纯文档交付（${paths.length} 个文件），证据包豁免`);
     return;
-  }
-
-  let prBody = process.env.PR_BODY || "";
-  if (bodyFile) {
-    prBody = fs.readFileSync(path.resolve(bodyFile), "utf8");
   }
 
   const errors = checkEvidenceBody(prBody, { trigger: true });

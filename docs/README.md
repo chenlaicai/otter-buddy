@@ -72,6 +72,7 @@ intent:
 
 - 缺 `intent` 块 → **error（阻断 commit）**；2026-10-05 前的存量文档在豁免清单 `scripts/intent-exempt-list.txt` 内降为 warning（ratchet 地板，只减不增——补齐 intent 后从清单移除，新增路径不进清单；清单键 = 仓库根相对路径）
 - `intent.problem` / `expected_effect` 缺失或空 → error（上述全部适用文档）
+- 仓库模型行为 Golden Gate 用 `node scripts/golden-gate-policy.mjs` 查策略。关闭时不新增 `golden_replay` 声明，不追同值旧声明的结果，不停普通测试或独立审视；Verification 的关闭状态不是通过。 关闭时 `lint-intent`（含提交钩子）需用 `origin/main` 和当前提交找共同基线；普通 worktree 要有该远程引用，浅克隆要补足历史（例如 `git fetch --unshallow origin`，必要时再获取 `origin/main`）。找不到可信基线会非零退出并提示获取历史，不用 `HEAD` 代替。
 - `verify_by` 必须是对象且 type 在合法枚举内；`capability_test`/`golden_replay` 要求 expected_effect 可判定（含模糊词 → error）
 - 顶层 `verify_by` 是非法位置（schema 已统一为 intent 块内嵌套式，#1158）
 

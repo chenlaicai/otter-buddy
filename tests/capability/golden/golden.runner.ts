@@ -19,6 +19,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
+import { GOLDEN_DISABLED_STATUS, readGoldenPolicy } from "../../../scripts/golden-gate-policy.mjs";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { bootCapabilityApp, type CapabilityContext } from "../helpers/boot";
 import { acquireSleepAssertion } from "../../helpers/sleep-assertion";
@@ -137,17 +138,16 @@ function resolveResultsPath(): string {
   return path.join(targetDir, "golden-results.jsonl");
 }
 
-const RESULTS_PATH = resolveResultsPath();
-
 // 导出供离线隔离落点证明（GOLDEN_RESULTS_PATH 注入后实际 append 验证）
 export function appendResult(record: Record<string, unknown>): void {
   try {
+    const resultsPath = resolveResultsPath();
     // 确保目录存在
-    const dir = path.dirname(RESULTS_PATH);
+    const dir = path.dirname(resultsPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    fs.appendFileSync(RESULTS_PATH, JSON.stringify(record) + "\n", "utf8");
+    fs.appendFileSync(resultsPath, JSON.stringify(record) + "\n", "utf8");
   } catch (err) {
     /** 结果沉淀失败不阻断 gate——assert 已通过 expectSampledBehavior 判定，
      *  记一行警告即可，避免本地文件系统问题把 PR 打红 */
@@ -247,6 +247,11 @@ export async function runSelftest(
  * 采样期间持防睡眠断言（sleep-assertion.ts，M-a8f8f080 定案）。
  */
 export function registerGoldenScenarios(modules: GoldenModule[]): void {
+  if (!readGoldenPolicy()) {
+    console.log(`${GOLDEN_DISABLED_STATUS} (not run)`);
+    it.skip(GOLDEN_DISABLED_STATUS, () => {});
+    return;
+  }
   describe("golden 场景集：软代码行为回归（PR gate 精简视图）", () => {
     let ctx: CapabilityContext;
     /** 采样期间防系统睡眠（真 LLM 长链分钟级，撞睡眠 = 假挂起） */

@@ -7,6 +7,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { GOLDEN_DISABLED_STATUS } from "../../../scripts/golden-gate-policy.mjs";
 
 interface TestTaskLike {
   name: string;
@@ -41,6 +42,7 @@ function llmConfigured(): boolean {
 export default class CapabilitySkipReporter {
   onTestRunEnd(testModules: ReadonlyArray<TestModuleLike>): void {
     let skipped = 0;
+    let goldenDisabled = 0;
     for (const mod of testModules) {
       for (const testCase of mod.children.allTests()) {
         /** 计数语义（全域探针实测固化，见 skip-reporter.capability.test.ts）：
@@ -54,16 +56,20 @@ export default class CapabilitySkipReporter {
         const state = typeof rawResult === "function"
           ? (rawResult as () => { state?: string }).call(testCase)?.state
           : (rawResult?.state ?? testCase.task?.result?.state);
-        if (mode === "skip" || (state === "skipped" && mode !== "todo")) skipped++;
+        if (mode === "skip" || (state === "skipped" && mode !== "todo")) {
+          if (testCase.name === GOLDEN_DISABLED_STATUS) goldenDisabled++;
+          else skipped++;
+        }
       }
     }
 
+    if (goldenDisabled) console.log(`\n[capability] ${GOLDEN_DISABLED_STATUS} (not run)\n`);
     if (skipped > 0) {
       const reason = llmConfigured()
         ? "LLM 已配置但仍有 skip（请检查具体用例的 skip 条件）"
         : "未配置 LLM 端点：创建 config/config.test.local.yaml 或设置 OTTER_TEST_LLM_API_KEY 后重跑";
       console.log(`\n[capability] SKIP REPORT: ${skipped} 个用例被跳过\n[capability] 原因: ${reason}\n`);
-    } else {
+    } else if (!goldenDisabled) {
       console.log(`\n[capability] 全部用例真实执行，无跳过\n`);
     }
   }

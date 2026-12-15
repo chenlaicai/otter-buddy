@@ -60,6 +60,14 @@
     "allowed": []
   },
   {
+    "glob": ".github/pull_request_template.md",
+    "allowed": []
+  },
+  {
+    "glob": "docs/README.md",
+    "allowed": []
+  },
+  {
     "glob": "prompts/identity/SMALL_OTTER.md",
     "allowed": [
       "name",

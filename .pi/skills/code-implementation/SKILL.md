@@ -59,8 +59,8 @@ category: technique
 
    **最简实现检查**（必答，结论记入交付物「验证」节——特性文档；目标仓无文档规则时为 PR 描述）：此方案能否用更少代码/文件/依赖达成同等效果？先过一道阶梯——仓库已有实现 → stdlib/平台原生 → 已装依赖 → 才写新代码（思想源 R20260828pntr §0：LLM 天然偏好过度建设，"我要一个函数，它给我一个框架"）。发现更简实现且不改语义 → 采简弃繁；确认已最简 → 在验证节记"已过最简检查"。
 
-   **Golden Gate 自检（软代码改动必须）**：
-   - **触发条件**：本次变更涉及 prompt/skill/协议层（软代码）时，必须跑 golden gate
+   **Golden Gate 自检（仓库开启时适用）**：
+   - **触发条件**：先运行 `node scripts/golden-gate-policy.mjs`。`disabled` 不跑、不追记录，Verification 单列 `Golden Gate: disabled by repository policy`（不是通过）；普通测试和独立审视照旧。无效配置先修。`enabled` 时，prompt/skill/协议层改动按下列规则跑。
    - **豁免（检视修正）**：verify_by.type 为 `static_only` / `human_judge`（纯润色或写作纪律类，golden 无对应场景可跑）时豁免跑 gate——但必须将豁免声明写入 PR Verification 节（「Golden Gate: n/a（verify_by=human_judge，无场景可跑）」），供 B7 核验。记录缺失且 PR 无豁免声明 = 严重发现
    - **执行**：在 worktree 内运行 `npm run test:capability` 或 `npx vitest run --config vitest.capability.config.ts`
    - **记录留存**：results.jsonl 会自动写入主仓根 `data/metrics/golden-results.jsonl`（P0-b 修通后）
@@ -131,8 +131,9 @@ category: technique
 
 检视獭报上来的发现不适用上述规则 → 走 review-protocol 作者处置协议（`../adversarial-review/references/author-response-protocol.md`），带证据的反驳是合法处置。走「建 issue」子路径前必须过**关联度前置闸**：与本 PR 语义强关联的发现（守护本 PR 行为不回退 / 澄清本 PR 刚改的口径 / 修本 PR 变更直接引入或暴露的问题）默认当场修——原 PR 未合入修在原 PR，已合入立即开补充 PR；建 issue 的举证责任在作者，须论证为什么**不能**现在修且理由命中合法清单（依赖未就绪 / 需产品决策 / 增量 >300 行或 >3 个新模块），「需搭 fixture」「非本 PR 文件」不构成承载障碍。
 
-## 锚点重放评审（核心 prompt 改动必须）
+## 锚点重放评审（仓库 Golden Gate 开启时适用）
 
+仅在仓库策略 `enabled` 时应用本节；`disabled` 不强制重放，不影响人工独立审视。
 **触发条件**（规则化，不再是枚举清单——枚举式 gate 的盲区是「被改对象 ≠ 保护对象」的前提被 skill 改动打破）：本次变更涉及**任何 prompt/skill/tool description 的行为触发语义**时，必须在 PR 提交前跑一次「锚点重放评审」。判据一句话：改动会影响獭「什么时候做什么」的判断 → 必跑；纯润色/错别字/格式 → 豁免（豁免声明写入 PR Verification 节）。**拿不准 → 必跑**——判据模糊本身说明触达了行为语义边界。枚举参考（非穷举）：SYSTEM.md、全部 SKILL.md 工作流段、scheduled prompts、tool description 字符串。
 
 **目的**：验证 prompt 改动没有让好产出变味或让坏产出的同类错再现——fail-closed。

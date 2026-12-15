@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { extractCommitIssueNumbers } from "../../scripts/check-pr-claim.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const SCRIPTS = ["scripts/commit-msg-claim-gate.mjs", "scripts/check-pr-claim.mjs", "scripts/check-pr-evidence.mjs"];
+const SCRIPTS = ["scripts/commit-msg-claim-gate.mjs", "scripts/check-pr-claim.mjs", "scripts/check-pr-evidence.mjs", "scripts/golden-gate-policy.mjs"];
 const N = 999000001; // 不存在的 issue：fake gh 对它 exit 1 → fail-open 路径
 const N2 = 999000002; // fake gh 返回空评论（存在但零认领）→ 拒 commit 路径
 
@@ -87,6 +87,12 @@ beforeAll(() => {
 
 afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
+});
+
+it("loads the complete claim gate module graph from the copied worktree", () => {
+  // No argv[2]: module linking still runs, then the real entry exits before issue lookups.
+  const r = spawnSync(process.execPath, ["scripts/commit-msg-claim-gate.mjs"], { cwd: wtA, encoding: "utf8", env: ENV });
+  expect(r.status, `临时仓认领闸无法加载：${r.error ?? r.stderr}`).toBe(0);
 });
 
 describe("commit-msg 认领闸 marker 隔离（BLOCK-2 回归）", () => {

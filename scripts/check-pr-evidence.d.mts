@@ -9,3 +9,4 @@ export declare function checkEvidenceBody(
   prBody: string,
   opts: { trigger: boolean },
 ): string[];
+export function checkGoldenEvidence(body: string, enabled: boolean, changed: boolean): string[];

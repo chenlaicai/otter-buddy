@@ -23,6 +23,9 @@ import {
   run,
 } from "../../scripts/check-doc-frontmatter-keys.mjs";
 
+import { deriveAllowedConfig } from "../../scripts/gen-allowed-frontmatter-keys.mjs";
+import truth from "../../src/entities/document/frontmatter-keys.json";
+
 // ---------- 纯函数 ----------
 
 const SCOPES = compileScopes([
@@ -493,4 +496,28 @@ describe("run() 候选集与口径", () => {
     expect(r.ok).toBe(false);
     expect(r.violations[0].detail).toContain("legacy_field");
   });
+});
+
+
+it.each([".github/pull_request_template.md", "docs/README.md"])("%s allows only existing repository prose", (file) => {
+  const dir = initRepo();
+  try {
+    const scopes = compileScopes(deriveAllowedConfig(truth));
+    const prose = "# Existing prose\nBody\n";
+    writeDoc(dir, file, prose);
+    commitAll(dir, "existing prose");
+    const base = git(dir, ["rev-parse", "HEAD"]).trim();
+    const runRange = () => run({ cwd: dir, scopes, range: `${base}..HEAD`, exec: git });
+    writeDoc(dir, file, `${prose}Updated body\n`);
+    commitAll(dir, "edit body in existing file");
+    expect(runRange().violations).toEqual([]);
+    writeDoc(dir, file, `---\nmetadata: {}\n---\n${prose}`);
+    commitAll(dir, "add an unapproved field");
+    writeDoc(dir, file, prose);
+    writeDoc(dir, file.replace(/\.md$/, "-other.md"), prose);
+    commitAll(dir, "remove field and introduce similar unregistered path");
+    expect(runRange().violations.map(v => v.reason).sort()).toEqual(["keys-out-of-allowed", "path-no-match"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

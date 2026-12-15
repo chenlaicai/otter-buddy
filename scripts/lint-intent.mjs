@@ -16,8 +16,10 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+
+import { readGoldenPolicy, GOLDEN_DISABLED_STATUS } from "./golden-gate-policy.mjs";
 
 const root = process.cwd();
 // golden_replay 执行核对读此路径。测试通过临时切 cwd 覆盖。
@@ -209,7 +211,7 @@ async function computeDeclarationStats(files, root) {
   return stats;
 }
 
-function validateIntent(fm, exemptKey) {
+function validateIntent(fm, exemptKey, { goldenEnabled = true } = {}) {
   const errors = [];
   const warnings = [];
 
@@ -379,7 +381,7 @@ function validateIntent(fm, exemptKey) {
   // created_at 缺失的文档（存量无此字段）无时间界锚点，跳过核对——与声明收口的
   // 「missing created_at 按存量宽容」同口径，不追诉（实测：/
   // 声明 golden_replay 但无 created_at，不跳过会在主仓本地必误伤）。
-  if (intent.verify_by && typeof intent.verify_by === "object" &&
+  if (goldenEnabled && intent.verify_by && typeof intent.verify_by === "object" &&
       intent.verify_by.type === "golden_replay" && isSoftCodeChange(fm) &&
       typeof fm.created_at === "string") {
     const resultsPath = goldenResultsPath();
@@ -427,17 +429,49 @@ function validateIntent(fm, exemptKey) {
 // 无任何 "Missing intent" 类 error 才算已补齐——否则 bad-schema（intent:{goal,why}）
 // 存量会被误判「已补齐」，照提示移出清单即 CI 红（检视实证）。
 // 导出供测试锁定（main() 消费同一函数，防止判据与豁免触发条件再分叉）。
-function isIntentComplete(fm) {
-  const nonExempt = validateIntent(fm);
+function isIntentComplete(fm, options) {
+  const nonExempt = validateIntent(fm, undefined, options);
   return nonExempt.errors.every((e) => !e.startsWith("Missing intent"));
 }
 
 export { validateIntent, isSoftCodeChange, isNewEnough, isNewEnoughFor, VALID_VERIFY_BY_TYPES, SOFT_CODE_ENFORCE_DATE, ALL_DOMAIN_ENFORCE_DATE, EXEMPT_MAX, EXEMPT_IDS, EXEMPT_LIST_PATH, isIntentComplete };
 
-/** 仅作为脚本直接运行时执行 lint 主流程；被测试 import 时只取纯函数，不触发 dist 依赖与文件遍历 */
-const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-if (isMain) {
-  await main();
+const isFeatureMarkdown = file => file.startsWith("docs/features/") && file.endsWith(".md");
+const replay = fm => fm?.intent?.verify_by?.type === "golden_replay";
+
+export function newGoldenReplayDeclarations(repo, parse, files) {
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  let base;
+  try { base = git("merge-base", "origin/main", "HEAD").trim(); }
+  catch (error) { throw new Error("[lint:intent] Cannot compare Golden declarations: fetch origin/main with usable history", { cause: error }); }
+  const baseFiles = new Set(git("ls-tree", "-r", "--name-only", "-z", base).split("\0"));
+  const baseReplay = (file) => {
+    if (!isFeatureMarkdown(file) || !baseFiles.has(file)) return false;
+    const text = git("show", `${base}:${file}`);
+    try { return replay(parse(text)); } catch { return false; }
+  };
+  const rejected = new Set();
+  for (const staged of [false, true]) {
+    const fields = git("diff", "--name-status", "-z", "-M", ...(staged ? ["--cached"] : []), base).split("\0");
+    const oldPaths = new Map();
+    const candidates = new Set(staged ? [] : files);
+    while (fields[0]) {
+      const status = fields.shift();
+      const old = fields.shift();
+      const dst = status.startsWith("R") ? fields.shift() : old;
+      if (!isFeatureMarkdown(dst) || status === "D") continue;
+      if (status.startsWith("R")) oldPaths.set(dst, old);
+      candidates.add(dst);
+    }
+    for (const file of candidates) {
+      const text = staged ? git("show", `:${file}`)
+        : fs.existsSync(path.join(repo, file)) ? fs.readFileSync(path.join(repo, file), "utf8") : "";
+      let fm;
+      try { fm = parse(text); } catch { continue; } // ordinary document lint owns invalid frontmatter
+      if (replay(fm) && !baseReplay(oldPaths.get(file) ?? file)) rejected.add(file);
+    }
+  }
+  return [...rejected].sort();
 }
 
 async function main() {
@@ -452,6 +486,16 @@ async function main() {
   let errors = 0;
   let warnings = 0;
   const files = walk(path.join(root, "docs/features"));
+  const goldenEnabled = readGoldenPolicy();
+  const validationOptions = { goldenEnabled };
+  if (!goldenEnabled) {
+    console.log(GOLDEN_DISABLED_STATUS);
+    for (const file of newGoldenReplayDeclarations(root, text => parseFrontmatterFromContent(text).frontmatter,
+      files.map(file => path.relative(root, file)))) {
+      errors++;
+      console.error(`✗ ${file}\n    Golden Gate disabled: new intent.verify_by.type=golden_replay is not allowed; declare the verification actually used`);
+    }
+  }
 
   // 过期豁免条目检测——已补齐 intent 的文档若 ID 仍在豁免清单，提示移除
   // （ratchet 只减不增的机械推动力；不阻断，但提示要定期清理）。
@@ -471,11 +515,11 @@ async function main() {
       // 缺少 frontmatter 的文件由 lint-docs 处理，这里跳过
       continue;
     }
-    if (isIntentComplete(frontmatter)) {
+    if (isIntentComplete(frontmatter, validationOptions)) {
       completePaths.add(rel);
     }
 
-    const result = validateIntent(frontmatter, rel);
+    const result = validateIntent(frontmatter, rel, validationOptions);
 
     if (result.errors.length > 0) {
       errors++;
@@ -523,4 +567,10 @@ async function main() {
   console.log(`  本期判定（本次 PR 修改的文档）：`);
   console.log(`    intent 存在率：${stats.current.intentExists}/${stats.current.total} = ${stats.current.intentRate}%`);
   console.log(`    verify_by 率（分母=有 intent 的文档）：${stats.current.verifyByExists}/${stats.current.intentExists} = ${stats.current.verifyByRate}%`);
+}
+
+/** 仅作为脚本直接运行时执行 lint 主流程；被测试 import 时只取纯函数，不触发 dist 依赖与文件遍历 */
+const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (isMain) {
+  try { await main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
