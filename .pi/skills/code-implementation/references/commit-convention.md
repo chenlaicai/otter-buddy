@@ -87,4 +87,4 @@ Same format as commit message. PR number is appended by GitHub automatically.
 
 - 已顺手修复的问题写入 What Changed 与 Verification，不与未解决事项混放。
 - Discovered Issues 只索引本 PR 未修且已立案的问题；优先链接既有 issue，确需新建时遵守 SYSTEM.md 的立案条件，不因模板要求而重复开单。
-- 每轮按当前状态重写正文，保留仍有效的决定、未解决事项、当前验证和追溯链接；逐轮处置留在 review comment。
+- 每轮按当前状态重写正文，保留仍有效的决定、未解决事项、当前验证和追溯链接；逐轮处置按目标仓规则留在 PR 评论或原对话。

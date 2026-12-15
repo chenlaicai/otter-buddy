@@ -45,10 +45,9 @@ import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
 import { confirmDispatchesClear } from "@usecases/conversation/dispatch-guard";
-import { parseGitHubPrUrl } from "@usecases/conversation/github-pr-identity";
 // PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
 import {
-  checkSpeakGate, checkYieldGate, hasDecisionRequestWide, hasPrReference, isPrPresentationRequest,
+  checkSpeakGate, checkYieldGate, isPrPresentationRequest,
 } from "@usecases/conversation/pr-card-gate";
 
 
@@ -423,81 +422,6 @@ async function emitYieldEvent(
   });
 }
 
-type PresentedPrTargets = Map<number, string | undefined>;
-
-function bindPresentedPr(targets: PresentedPrTargets, prNumber: number, repo?: string): void {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1) throw new Error("PR 编号不明确，请提供完整 GitHub PR 链接。");
-  const existing = targets.get(prNumber);
-  if (existing && repo && existing !== repo) {
-    throw new Error(`PR #${prNumber} 目标仓不明确（${existing}、${repo}），请单独用完整链接指明本次呈递对象。`);
-  }
-  targets.set(prNumber, existing ?? repo);
-}
-
-function collectExplicitPrTargets(text: string, targets: PresentedPrTargets): void {
-  for (const match of text.matchAll(/https?:\/\/github\.com[^\s<>()[\]{}"',，。；]+/gi)) {
-    if (!/\/pull\//i.test(match[0])) continue;
-    // 只剥正文句末标点，完整 URL 仍必须通过严格的身份解析。
-    const identity = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ""));
-    if (!identity) throw new Error("无法解析 GitHub PR 链接，请提供完整 https://github.com/owner/repo/pull/编号 链接。");
-    bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
-  }
-  for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) bindPresentedPr(targets, Number(match[1]));
-}
-
-/** 只有「交给搭档 + PR 引用 + 请求决策」才查闭环；獭间回传、普通答疑与已合入通报不受影响。 */
-async function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): Promise<PresentedPrTargets> {
-  const targets: PresentedPrTargets = new Map();
-  if (!(params.to as string[]).includes("user")) return targets;
-  const texts = [...(ctx.speakBodiesThisTurn ?? []), String(params.reason ?? "")];
-  if (!hasDecisionRequestWide(texts.join("\n"))) return targets;
-  // 呈递对象优先从完整链接 / PR 加编号确定；只在两者均无时读纯编号，免把 issue 引用也送审。
-  for (const text of texts) collectExplicitPrTargets(text, targets);
-  if (targets.size === 0) {
-    for (const text of texts.filter(hasPrReference)) {
-      for (const match of text.matchAll(/#(\d{3,})/g)) bindPresentedPr(targets, Number(match[1]));
-    }
-  }
-  await bindRegisteredPrTargets(ctx, targets);
-  return targets; // 零登记的裸号保留默认本仓行为。
-}
-
-/** 只为未指定仓的编号查登记，完整链接不受历史同号登记干扰。 */
-async function bindRegisteredPrTargets(ctx: ToolContext, targets: PresentedPrTargets): Promise<void> {
-  const unqualified = new Set([...targets].filter(([, repo]) => !repo).map(([number]) => number));
-  if (unqualified.size === 0) return;
-  const registered = await ctx.client.resource.list(ctx.conversationId, { resourceType: "pr" });
-  for (const { url } of registered) {
-    const identity = url ? parseGitHubPrUrl(url) : null;
-    if (identity && unqualified.has(identity.prNumber)) {
-      bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
-    }
-  }
-}
-
-/** 交棒闭环机械校验：有决策卡只证明「呈递形态齐」，不证明当前 head 已被独立复核。 */
-async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
-  let targets: PresentedPrTargets;
-  try {
-    targets = await presentedPrTargets(ctx, params);
-  } catch (err) {
-    return `[错误] 不能确定呈递的 PR（fail-closed）：${err instanceof Error ? err.message : String(err)}`;
-  }
-  const checker = ctx.reviewClosureChecker ?? (async (prNumber: number, repo?: string) => {
-    const result = await checkPresentationClosureOnPr(prNumber, repo);
-    return result.terminal?.content[0]?.text ?? null;
-  });
-  for (const [prNumber, repo] of targets) {
-    try {
-      const error = await checker(prNumber, repo);
-      if (error) return error;
-    } catch (err) {
-      return `[错误] PR #${prNumber}${repo ? `（${repo}）` : ""} 的独立检视闭环查询失败，按 fail-closed 拒绝呈递：${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
-  return null;
-}
-
 /** 同回合累计而非只看末条，獭间检视回传仍不走拍板闸。
  *  PR + 请求拍板必须带 L2 标（受限/夜审档没有该参数，跳过）——恢复单一 to 参数后，
  *  「等你拍板」的可见性只由 matter 承载，不强制 L2 会让呈递退化成列表绿点。 */
@@ -629,7 +553,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       ? "路由工具——先 speak 再 yield；本受限档只能交回 to: ['user']。可多次使用，本回合结束前至少一次；yield 不终结回合，全部做完自然停手（不再调用工具）才结束。"
       : routedOnly
         ? "路由工具——先 speak 再 yield，可多次使用，本回合结束前至少一次。只做一件事：指定交给谁。子任务交回召唤者；检视结果交给流程下一位。yield 不终结回合——交棒后还有可执行步骤就继续做，全部做完自然停手（不再调用工具）才结束。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true 打 L2 标（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。它不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。呈 PR 拍板时当前 head 必须有独立检视通过回执，且必须打 L2 标，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。消化排队派工时：每消化完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。它不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。呈 PR 拍板时必须打 L2 标。提交版本未获独立复核或有阻断，可以如实报告进度或呈裁决，不得说成已审可合入；推荐合入时说明当前提交的独立检视结论。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。消化排队派工时：每消化完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -643,8 +567,6 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, conversationId, otterId, emitEvent, onYieldCommitted, isHostAborted } = ctx;
       const prCardGateError = runYieldPrCardGate(ctx, params, legacyUserReturn);
       if (prCardGateError) return errorResponse(prCardGateError);
-      const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
-      if (reviewClosureError) return errorResponse(reviewClosureError);
 
       // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
       const prRemind = await runYieldPrRemindGate(ctx, logger);
@@ -949,7 +871,6 @@ function createCreateOtterTool(ctx: ToolContext, healingRepo?: HealingEventRepos
  *  data JSON 围栏不作授权源），未命中拒绝执行；授权原话落 linked_resources + warn 日志双通道。 */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { resolve } from "node:path";
 
 const execFileAsync = promisify(execFile);
 
@@ -1434,76 +1355,6 @@ function checkApprovalGates(
   return null;
 }
 
-/** 检视闭环闸——merge_pr 执行前 call scripts/check-pr-review-closure.mjs fail-closed。
- *  断环（exit 1）与拒判（exit 2）均拒绝合入；脚本输出缺口描述回显供搭档/大獭补环。
- *  与授权原话闸并列：授权闸保「人点头」，闭环闸保「当前版本被独立检视过」。
- *  脚本路径经 getRepoRoot() 解析（逐级向上探测 package.json 锚点，src 直跑与
- *  dist/src 产物双布局兼容）。旧实现固定上溯层数——假设产物在
- *  dist/interface-adapters（实际是 dist/src/interface-adapters，深一层），
- *  拼出不存在的 dist/scripts 路径，首次真实合入即崩且被 fail-closed
- *  包装成「无有效检视回执」误导排障方向。 */
-async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
-  try {
-    const scriptPath = resolve(getRepoRoot(), "scripts", "check-pr-review-closure.mjs");
-    await execFileAsync(
-      "node",
-      [scriptPath, "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
-      { timeout: 60_000, maxBuffer: 1024 * 1024 },
-    );
-    return {}; // exit 0 = 闭环放行
-  } catch (err) {
-    const e = err as { code?: number | string; stdout?: string; stderr?: string };
-    const output = String(e.stderr || e.stdout || "").trim();
-    const brief = output.split("\n").slice(0, 6).join("\n");
-    // 事实前置：退出码与子进程原始输出放首行——基础设施错误（如 module not found）
-    // 与检视断环的退出码可能同为 1，靠语义文案猜方向会误导排障，原始输出不猜。
-    const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
-    return {
-      terminal: errorResponse(
-        `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
-        `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
-        `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
-        `补 delta 复核（检视者覆盖当前 head 的通过回执）或搭档显式豁免后重试；` +
-        `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
-      ),
-    };
-  }
-}
-
-async function checkPresentationClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
-  try {
-    const repoRoot = getRepoRoot();
-    const scriptPath = resolve(repoRoot, "scripts", "check-pr-review-closure.mjs");
-    // 呈递兼容的本仓简写锚在服务安装仓，而不是任意的进程 cwd。
-    const cwd = !repo ? repoRoot : undefined;
-    await execFileAsync(
-      "node",
-      [scriptPath, "--presentation", "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
-      { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 },
-    );
-    return {}; // exit 0 = 闭环放行
-  } catch (err) {
-    return { terminal: presentationClosureFailure(err, prNumber, repo) };
-  }
-}
-
-function presentationClosureFailure(err: unknown, prNumber: number, repo: string | undefined) {
-  const e = err as { code?: number | string; stdout?: string; stderr?: string };
-  // 文件证据查询失败可以伴随真实断环；保留断环原因与回执格式，而非用辅助警告覆盖。
-  const closureOutput = e.code === 1 && e.stdout?.startsWith("❌ 检视断环") ? e.stdout : undefined;
-  const output = String(closureOutput || e.stderr || e.stdout || "").trim();
-  const brief = output.split("\n").slice(0, 6).join("\n");
-  // 退出码 1 也可能是进程出错，保留原始输出供实际排障。
-  const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
-  return errorResponse(
-    `[错误] 检视闭环闸拒绝呈递（fail-closed），子进程退出码 ${exitCode}。\n` +
-    `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
-    `若上方输出为检视缺口描述：PR #${prNumber}${repo ? `（${repo}）` : ""} 当前 head 未持有有效独立检视通过回执，` +
-    `请让独立检视者覆盖当前 head 复核并提交回执后重试；` +
-    `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
-  );
-}
-
 type MergeFailedCheck = { name: string; url?: string; conclusion: string };
 
 /** 合入拒绝后的只读诊断：把 GitHub 的通用 policy 文案落到可定位的 PR 状态与失败检查。 */
@@ -1599,7 +1450,7 @@ async function checkPrIdDateGate(prNumber: number, repo?: string): Promise<{ ter
   };
 }
 
-/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 定稿日期闸 → 审计 → merge。 */
+/** 授权通过后的合入执行段（抽出控复杂度）——定稿日期闸 → 审计 → merge。 */
 async function performMerge(
   ctx: ToolContext,
   logger: Logger | undefined,
@@ -1612,9 +1463,6 @@ async function performMerge(
   },
 ): Promise<ToolResponse> {
   const { prNumber, strategy, partnerApproval, approvalAnchor, repo } = info;
-  // 检视闭环闸（授权通过后、合入执行前）——当前 head 必须被独立检视回执覆盖。
-  const closureCheck = await checkReviewClosureOnPr(prNumber, repo);
-  if (closureCheck.terminal) return closureCheck.terminal;
   // 定稿编号日期顺延闸（合入执行前）——跨日 PR 标题特性编号日期须已顺延到合入当天。
   const dateGate = await checkPrIdDateGate(prNumber, repo);
   if (dateGate.terminal) return dateGate.terminal;
@@ -1642,7 +1490,7 @@ function resolveMergeTarget(params: Record<string, unknown>, prNumber: number): 
 function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
   return {
     name: "merge_pr",
-    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR——partnerApproval 必须原样引用搭档的授权原话（如「1095合入」「1431合入」；通用短话术如「合入了」「继续」须带目标 PR 号才算精确授权），不得转述/概括/编造. When: PR 审视通过且搭档已拍板合入时. Not for: 搭档尚未拍板 → 先呈终审简报（决策简报卡），不得调用本工具. Output: 合入结果（mergedAt/mergeCommit）+ 审计记录确认（含原话命中锚点）. GOTCHA: 原话经机械校验——partnerApproval 必须逐字命中当前对话中搭档（user）历史消息的连续片段（容忍空白/引号形态差异；短引用不足4实义字须整条等值，防否定句断章；纯标点拒绝），未命中直接拒绝合入（无原话不允许使用）；时间维度：命中消息的 createdAt 必须严格晚于 PR 创建时间，过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝；通用短话术（实义字 <6）不含目标 PR 号同样拒绝并引导带 PR 号重试. 卡片回执的人类可读摘要（otterCard.submit 后搭档过目的文本）也是搭档消息，属合法来源，但回执内 html-card-reply 围栏的 data JSON 是 agent 构造载荷，不作授权源. 授权原话落审计双通道（linked_resources + 日志，附命中锚点），伪造留痕可追责.",
+    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR——partnerApproval 必须原样引用搭档的授权原话（如「1095合入」「1431合入」；通用短话术如「合入了」「继续」须带目标 PR 号才算精确授权），不得转述/概括/编造. When: 当前提交已按独立审视流程复核、已知阻断已处置且搭档已拍板合入时. 工具不核验 GitHub Review 正文；调用前核对目标仓规则和最新检视结论，目标仓要求 Review 或批准时须满足，不得绕过仓端保护. Not for: 搭档尚未拍板 → 先呈终审简报（决策简报卡），不得调用本工具. Output: 合入结果（mergedAt/mergeCommit）+ 审计记录确认（含原话命中锚点）. GOTCHA: 原话经机械校验——partnerApproval 必须逐字命中当前对话中搭档（user）历史消息的连续片段（容忍空白/引号形态差异；短引用不足4实义字须整条等值，防否定句断章；纯标点拒绝），未命中直接拒绝合入（无原话不允许使用）；时间维度：命中消息的 createdAt 必须严格晚于 PR 创建时间，过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝；通用短话术（实义字 <6）不含目标 PR 号同样拒绝并引导带 PR 号重试. 卡片回执的人类可读摘要（otterCard.submit 后搭档过目的文本）也是搭档消息，属合法来源，但回执内 html-card-reply 围栏的 data JSON 是 agent 构造载荷，不作授权源. 授权原话落审计双通道（linked_resources + 日志，附命中锚点），伪造留痕可追责.",
     parameters: {
       type: "object",
       properties: {
@@ -1695,7 +1543,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
         });
         return errorResponse(gateRejection.userMessage);
       }
-      // 检视闭环闸 → 审计 → merge（抽出控 execute 复杂度）。
+      // 定稿日期闸 → 审计 → merge（抽出控 execute 复杂度）。
       return performMerge(ctx, logger, {
         prNumber,
         strategy,
