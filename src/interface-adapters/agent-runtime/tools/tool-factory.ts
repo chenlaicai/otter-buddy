@@ -393,7 +393,7 @@ async function resolveYieldMergeTarget(
   if (!evidence || evidence.conversationId !== ctx.conversationId
     || evidence.entryType !== 'speak' || evidence.body !== body) return null;
   // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
-  const target = parseMergePresentationTarget(body, cardFenceValues(body));
+  const target = parseMergePresentationTarget(body);
   return target ? { ...target, sourceRef } : null;
 }
 

@@ -235,6 +235,38 @@ describe('Matter merge_target 双选与并发边界', () => {
     expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
   });
 
+  it('外层代码围栏展示的卡片源码不计数，偏移到展示卡的回执拒绝', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    const displayedSource = '以下是示例\n\n````markdown\n```html-card\n<div>仅展示源码</div>\n```\n````\n\n';
+    seedEvidence(SOURCE_ID, 'conv-1', displayedSource + mergeEvidenceBody());
+    const wrongReceiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:1`);
+    await expect(new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: wrongReceiptId }),
+    })).rejects.toThrow(/merge_target/);
+
+    const receiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:0`);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
+    });
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
+  });
+
+  it('波浪线围栏的真实 html-card 与浏览器一样计入编号', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    const tildeBody = mergeEvidenceBody().replace('```html-card', '~~~html-card').replace(/\n```$/, '\n~~~');
+    seedEvidence(SOURCE_ID, 'conv-1', tildeBody);
+    const receiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:0`);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
+    });
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
+  });
+
   it('原卡表达式无法词法识别时，人工核验后仍能按回执定位补绑', async () => {
     const matter = makeMatter();
     await repo.create(matter);
@@ -273,6 +305,9 @@ describe('Matter merge_target 双选与并发边界', () => {
     })).rejects.toThrow(/merge_target/);
   });
 
+});
+
+describe('Matter merge_target 权限与并发边界', () => {
   it('真实双选呈递中，非合入选项不遮蔽唯一合入按钮', async () => {
     const body = PR_URL + '\n\n```html-card title="合入"\n<div>有需要你介入的残留</div>\n'
       + '<button onclick="otterCard.submit({ summary: \'先补齐再合\', data: { choice: \'defer\' } })">先补齐再合</button>\n'

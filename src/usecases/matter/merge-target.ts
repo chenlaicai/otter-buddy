@@ -1,11 +1,11 @@
 import { DomainError } from '@entities/errors';
 import type { MatterMergeTarget } from '@entities/matter/matter';
 import { parseGitHubPrUrl } from '@usecases/conversation/github-pr-identity';
+import { parseHtmlCardFences } from '@entities/conversation/html-card-markdown';
 import type { MatterEvidenceEntry, MatterMergeTargetIdentity, MatterRepository } from './matter-repository';
 
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+\/[a-z0-9._-]+$/;
 const PR_URL_RE = /https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi;
-const CARD_FENCE_RE = /```(html-card(?:-play)?)(?:[ \t][^\n]*)?\n([\s\S]*?)```/g;
 const CARD_REPLY_RE = /```html-card-reply[ \t]+card=["']([^"']+)["'][^\n]*\n([\s\S]*?)```/g;
 const BUTTON_RE = /<button\b([^>]*)>[\s\S]*?<\/button\s*>/gi;
 const ONCLICK_RE = /(?:^|\s)onclick\s*=\s*(["'])([\s\S]*?)\1/i;
@@ -75,8 +75,8 @@ function uniqueCanonicalPr(body: string): MatterMergeTargetIdentity | null {
   return targets.size === 1 ? [...targets.values()][0]! : null;
 }
 
-function defaultCardFenceEntries(body: string): Array<{ language: string; content: string }> {
-  return [...body.matchAll(CARD_FENCE_RE)].map(match => ({ language: match[1] ?? '', content: match[2] ?? '' }));
+function defaultCardFenceEntries(body: string) {
+  return parseHtmlCardFences(body);
 }
 
 function defaultCardFenceValues(body: string): string[] {
