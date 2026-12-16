@@ -608,7 +608,7 @@ export class AgentInvoker implements AgentTurnPort {
     if (roomRoute && params.roomAssignmentKey && params.roomAssignmentKey !== assignedRoomKey) {
       throw new DomainError('房间派工恢复键与业务投影 receipt 不一致，拒绝执行。', 'validation');
     }
-    if (roomRoute && params.yieldEntryId && !assignedRoomKey) {
+    if (roomRoute && params.yieldEntryId && !assignedRoomKey && !sourceYield?.metadata?.replyToYield) {
       throw new DomainError('房间派工缺少已提交的 assignment receipt，拒绝走未入账执行。', 'validation');
     }
 

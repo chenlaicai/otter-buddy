@@ -51,6 +51,9 @@ async function runRoomChain(checkColdRecovery: boolean) {
     fauxAssistantMessage(fauxToolCall("yield", { to: ["小獭"] }, { id: "big-yield-1" }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("speak", { body: "已派工，原轮自然收尾" }, { id: "big-speak-2" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("发出方自然结束"),
+    fauxAssistantMessage(fauxToolCall("speak", { body: "回执已收悉" }, { id: "big-reply-speak" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-reply-yield" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("回执自然结束"),
   ]);
   let receivedWorkId: string | undefined;
   smallProvider.setResponses([
@@ -130,12 +133,12 @@ async function runRoomChain(checkColdRecovery: boolean) {
     const speaks = (await repos.entry.getEntries("conv", { entryType: "speak" }))
       .sort((a, b) => a.sequenceNum - b.sequenceNum);
     const bigSpeech = speaks.filter(entry => entry.body !== "核验完成，回交大獭");
-    expect(bigSpeech.map(entry => entry.body)).toEqual(["请小獭核验这项生产派工", "已派工，原轮自然收尾"]);
+    expect(bigSpeech.map(entry => entry.body)).toEqual(["请小獭核验这项生产派工", "已派工，原轮自然收尾", "回执已收悉"]);
     expect(bigSpeech[0].invokeId).toBe(bigSpeech[1].invokeId);
     expect(admittedInRoom.mock.calls).toHaveLength(2);
     expect(progressCalls.filter(call => call.error)).toEqual([]);
     expect(progressCalls).toHaveLength(1);
-    expect(bigProvider.state.callCount).toBe(4);
+    expect(bigProvider.state.callCount).toBe(7);
     expect(smallProvider.state.callCount).toBe(3);
     const roomFile = join(dir, "durable-sessions", "rooms", "conv", "room.sqlite");
     expect(existsSync(roomFile)).toBe(true);
@@ -144,7 +147,7 @@ async function runRoomChain(checkColdRecovery: boolean) {
     expect(JSON.stringify(await factory.readCurrentSessionEntries("big", "conv"))).toContain("请小獭核验这项生产派工");
     expect(await factory.getCurrentSessionFile("big", "conv")).toBe(roomFile);
     const invokes = db.prepare("SELECT otter_id, status, metadata FROM invokes ORDER BY started_at, rowid").all() as Array<{ otter_id: string; status: string; metadata: string }>;
-    expect(invokes.map(row => row.otter_id).sort()).toEqual(["big", "small"]);
+    expect(invokes.map(row => row.otter_id).sort()).toEqual(["big", "big", "small"]);
     expect(invokes.every(row => row.status === "completed")).toBe(true);
     expect(invokes.every(row => JSON.parse(row.metadata).executionMode === "room-v1")).toBe(true);
     const yields = await repos.entry.getEntries("conv", { entryType: "yield" });
@@ -153,7 +156,7 @@ async function runRoomChain(checkColdRecovery: boolean) {
     expect(receivedWorkId).toBe(roomYield?.id);
     const reply = yields.find(entry => entry.metadata?.replyToYield === receivedWorkId);
     expect(reply?.yieldTargets).toEqual(["big"]);
-    expect(yields).toHaveLength(2);
+    expect(yields).toHaveLength(3);
     expect(bigSpeech[1].sequenceNum).toBeGreaterThan(roomYield!.sequenceNum);
     const ends = await repos.entry.getEntries("conv", { entryType: "invoke_end" });
     expect(ends.filter(end => end.invokeId === bigSpeech[0].invokeId)).toHaveLength(1);
