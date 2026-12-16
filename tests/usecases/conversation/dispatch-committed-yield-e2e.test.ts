@@ -887,9 +887,12 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     if (args[0].includes(reports[0]) && scenario === "throw-after-write") throw new Error("fixture: admission outcome unavailable");
     return result;
   });
-  const healingSpy = scenario === "bookkeeping"
-    ? vi.spyOn(repos.healingEvent, "create").mockRejectedValue(new Error("fixture: healing write unavailable"))
-    : undefined;
+  const acceptanceLogs: unknown[] = [];
+  logger.info = (message, context) => {
+    if (message !== "Committed yield admitted") return;
+    acceptanceLogs.push(context);
+    if (scenario === "bookkeeping") throw new Error("fixture: admission info logger unavailable");
+  };
   try {
     await factory.warmup();
     for (const [id] of providers) await factory.create(id, { systemPrompt: id, modelAlias: id, context: { otterType: id === "a" ? "big" : "small" } });
@@ -972,7 +975,16 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
         expect.stringContaining(`${sourceYield!.id}）接纳状态不明，接收运行：${invokes[0].id}`),
       ]);
     }
-    if (healingSpy) expect(healingSpy.mock.calls.filter(([event]) => event.context?.reason === "chain-delegated")).toHaveLength(2);
+    if (["queue", "interrupt", "bookkeeping"].includes(scenario)) {
+      const returns = yields.filter(row => row.yieldTargets?.includes("a")).sort((a, b) => a.sequenceNum! - b.sequenceNum!);
+      expect(returns).toHaveLength(2);
+      expect(acceptanceLogs).toEqual(returns.map((row, i) => ({
+        conversationId: "conv", otterId: "a", yieldEntryId: row.id, holderInvokeId: invokes[0].id,
+        mode: i === 0 && scenario === "interrupt" ? "interrupt" : "queue",
+      })));
+      const healing = await repos.healingEvent.findByConversation("conv");
+      expect(healing.filter(event => event.otterId === "a" && event.messageId === invokes[0].id)).toEqual([]);
+    }
   } finally {
     release.resolve(); settle.resolve(); p4Entered.resolve();
     vi.restoreAllMocks();
