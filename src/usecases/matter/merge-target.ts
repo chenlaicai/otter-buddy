@@ -6,7 +6,10 @@ import type { MatterMergeTargetIdentity, MatterRepository } from './matter-repos
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+\/[a-z0-9._-]+$/;
 const PR_URL_RE = /https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi;
 const CARD_FENCE_RE = /```html-card(?:[ \t][^\n]*)?\n([\s\S]*?)```/g;
-const MERGE_SUBMIT_RE = /otterCard\.submit\s*\(\s*\{\s*summary\s*:\s*(['"`])([^'"`]*?)\1\s*,\s*data\s*:\s*\{\s*pr\s*:\s*(\d+)\s*\}\s*,?\s*\}\s*\)/g;
+const BUTTON_RE = /<button\b([^>]*)>[\s\S]*?<\/button\s*>/gi;
+const ONCLICK_RE = /(?:^|\s)onclick\s*=\s*(["'])([\s\S]*?)\1/i;
+const DISPLAY_REGION_RE = /<!--[\s\S]*?-->|<(code|pre|textarea|script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const BUTTON_SUBMIT_RE = /^\s*otterCard\.submit\s*\(\s*\{\s*summary\s*:\s*(['"`])([^'"`]*?)\1\s*,\s*data\s*:\s*\{([\s\S]*?)\}\s*,?\s*\}\s*\)\s*;?\s*$/;
 
 function validationError(message: string): DomainError {
   return new DomainError(`merge_target 校验失败：${message}`, 'validation');
@@ -63,25 +66,39 @@ function defaultCardFenceValues(body: string): string[] {
   return [...body.matchAll(CARD_FENCE_RE)].map(match => match[1] ?? '');
 }
 
-/** 只接受合入决策卡的固定提交结构；其他 JS 形态留空，避免把普通文本讨论解释成授权用途。 */
+/** HTML 属性中的固定载荷；不支持任意表达式，无法确认时留空而不猜。 */
+function decodeOnclick(value: string): string {
+  return value.replace(/&quot;/g, '"').replace(/&#0?39;|&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+/** number=合入提交；undefined=非合入按钮；null=有合入意图但载荷矛盾或形态不完整。 */
+function matchedGroup(source: string, pattern: RegExp, group = 1): string | null {
+  return source.match(pattern)?.[group] ?? null;
+}
+
+function buttonMergeSubmission(attributes: string): number | null | undefined {
+  const onclick = matchedGroup(attributes, ONCLICK_RE, 2);
+  if (!onclick) return undefined;
+  const source = decodeOnclick(onclick);
+  if (!source.includes('otterCard.submit')) return undefined;
+  const submit = source.match(BUTTON_SUBMIT_RE);
+  if (!submit) return source.includes('合入') ? null : undefined;
+  const summaryNumber = matchedGroup(submit[2] ?? '', /^(?:PR\s*)?#?(\d+)\s*合入$/i);
+  if (!summaryNumber) return undefined;
+  const dataNumber = matchedGroup(submit[3] ?? '', /^\s*pr\s*:\s*(\d+)\s*,?\s*$/);
+  if (!dataNumber || dataNumber !== summaryNumber) return null;
+  return Number(dataNumber);
+}
+
+/** 只认真实 button 的固定 onclick 提交；script、字符串和展示区都不是授权用途。 */
 function mergeSubmissionNumbers(cards: string[]): number[] | null {
   const numbers: number[] = [];
   for (const card of cards) {
-    for (const script of card.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-      // Why: 注释里的示例不是提交动作；只分析 script 正文，不执行卡片脚本。
-      const source = (script[1] ?? '')
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/^\s*\/\/.*$/gm, '');
-      const matches = [...source.matchAll(MERGE_SUBMIT_RE)];
-      const signalCount = source.match(/otterCard\.submit/g)?.length ?? 0;
-      if (signalCount !== matches.length) return null;
-      for (const match of matches) {
-        const summary = match[2] ?? '';
-        const summaryNumber = summary.match(/^(?:PR\s*)?#?(\d+)\s*合入$/i)?.[1];
-        const dataNumber = match[3];
-        if (!summaryNumber || summaryNumber !== dataNumber) return null;
-        numbers.push(Number(dataNumber));
-      }
+    const interactiveHtml = card.replace(DISPLAY_REGION_RE, '');
+    for (const button of interactiveHtml.matchAll(BUTTON_RE)) {
+      const submission = buttonMergeSubmission(button[1] ?? '');
+      if (submission === null) return null;
+      if (submission !== undefined) numbers.push(submission);
     }
   }
   return numbers;

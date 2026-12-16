@@ -44,8 +44,8 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
 
 1. **定位 PR**：从对话上下文找 PR 编号。找不到则问搭档。若搭档给了分支名，用 `gh pr list --head <branch>` 找对应 PR。
 
-2. **验证合入状态并取证**：`gh pr view <PR> --json state,mergedAt,mergeCommit,url,number`
-   - `MERGED` → 继续；同时保留 `url`、`mergedAt`、`mergeCommit.oid`、`number`，供第 7 步复用，不另发逐 Matter 查询
+2. **验证合入状态并取证**：`gh pr view <PR> --json state,mergedAt,mergeCommit,url,number,headRefName`
+   - `MERGED` → 继续；同时保留 `url`、`mergedAt`、`mergeCommit.oid`、`number`、`headRefName`，供第 3–7 步复用，不另发逐 Matter 查询
    - `OPEN` → 报告搭档"这个 PR 好像还没合入"，终止
    - `CLOSED`（未合入）→ 报告搭档，终止
    - 证据字段缺失或 URL/编号与目标不一致 → 不处置 Matter，列入「Matter 未决」，不得编造 SHA

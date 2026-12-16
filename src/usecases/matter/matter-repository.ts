@@ -51,9 +51,9 @@ export interface MatterRepository {
     id: string,
     fromState: Matter['state'],
     /** 可迁移字段（与 SQL UPDATE 列一一对应——勿加字段不留 SQL 列：接口-实现漂移即潜伏缺陷）。
-     * closure_kind：迁移补标留痕，patch 未传时 SQLite 端 COALESCE 保留存量值。
-     * carrier_kind/carrier_ref：补救通道——patch 里永远是最终值（usecase 层兜底存量），
-     * SQL 直接写，显式清空（partner_board 清 ref）可表达 */
+     * patch 中未出现的列不进入 SQL 写集，保留数据库当前值，避免旧快照覆写并发补救。
+     * closure_kind/carrier/merge_target 均只在调用者显式提交时更新。
+     */
     patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
     expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null>;

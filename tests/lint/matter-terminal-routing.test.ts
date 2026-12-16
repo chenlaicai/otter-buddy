@@ -17,7 +17,7 @@ describe('Matter 终态处置路由（软代码静态契约）', () => {
     expect(skill).toContain('PR 已合入不等于残余义务消失');
     expect(skill).toContain('跨对话命中只列证据和原对话');
     expect(skill).toContain('Matter 未决');
-    expect(skill).toContain('state,mergedAt,mergeCommit,url,number');
+    expect(skill).toContain('state,mergedAt,mergeCommit,url,number,headRefName');
     expect(skill).toContain('清单截断');
     expect(skill).toContain('只有完整清单无命中才能报告「关联 Matter：无」');
   });

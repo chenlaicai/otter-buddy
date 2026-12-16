@@ -175,7 +175,7 @@ function normalizedActor(actor: string): string {
 /**
  * 迁移 patch 构造（execute 只做编排；resolvedBy 单写记实际执行獭，无二次留痕写入）
  * carrierRef patch 联动规则（补救通道语义）：
- * - carrierKind 未传 → 兜底存量（两字段不动）
+ * - carrierKind 未传 → 两列不进入写集，保留数据库当前值
  * - carrierKind='partner_board' → ref 联动清空（搭档看板无引用）
  * - carrierKind=scheduled_task/issue → ref 取传入值（assertCarrier 已校验必填+形态）
  */
@@ -187,7 +187,7 @@ function resolveCarrierRefPatch(matter: Matter, input: TransitionMatterInput): s
 
 /**
  * 同态载体补救写白名单（守卫旁路收窄——对检视发现「同态 patch 写边界未限定」的处置）：
- * 同态补救只接受 carrier 两列；payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf
+ * 同态补救只接受 carrier 与 merge_target 列；payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf
  * 显式传入一律拒绝。closureKind 是宣告权分流输入（assertCloseAuthority 读「补标优先于存量」），
  * 同态预写 fact + 真迁 CLOSED 的两步绕过由此堵死——改这些字段请走真迁移路径过三重守卫。
  */
@@ -203,24 +203,17 @@ function assertSameStatePatchInput(input: TransitionMatterInput): void {
   }
 }
 
-/** 同态补救专用窄 patch：只允许载体与合入关联，其余字段全部兜底存量。 */
+/** 同态补救专用窄 patch：只写调用者显式提交的列，其余列不进入 SQL 写集。 */
 function buildSameStatePatch(
   matter: Matter, input: TransitionMatterInput, now: string, mergeTarget: Matter['mergeTarget'],
 ): Parameters<MatterRepository['transition']>[2] {
   return {
-    state: matter.state,
-    waitingOn: matter.waitingOn,
-    waitingFor: matter.waitingFor,
-    payload: matter.payload,
-    resolution: matter.resolution,
-    closureKind: matter.closureKind,
-    carrierKind: input.carrierKind !== undefined ? input.carrierKind : matter.carrierKind,
-    carrierRef: resolveCarrierRefPatch(matter, input),
-    mergeTarget,
-    // 同态补救不是闭环或重新宣告，原闭环署名与时间都必须原样保留。
-    resolvedBy: matter.resolvedBy,
     updatedAt: now,
-    closedAt: matter.closedAt,
+    ...(input.carrierKind !== undefined ? {
+      carrierKind: input.carrierKind,
+      carrierRef: resolveCarrierRefPatch(matter, input),
+    } : {}),
+    ...(input.mergeTarget !== undefined ? { mergeTarget } : {}),
   };
 }
 
@@ -240,16 +233,17 @@ function buildTransitionPatch(
     waitingFor: input.waitingFor ?? matter.waitingFor,
     payload: input.payload ?? matter.payload,
     resolution: input.resolution ?? matter.resolution,
-    // 补标留痕（closure_kind 列持久化）；未传不动存量值
-    closureKind: input.closureKind !== undefined ? input.closureKind : matter.closureKind,
-    // 载体补救：传入按校验落最终值；未传兜底存量（repo 直写，含显式清空——partner_board 清 ref）
-    carrierKind: input.carrierKind !== undefined ? input.carrierKind : matter.carrierKind,
-    carrierRef: resolveCarrierRefPatch(matter, input),
-    mergeTarget: matter.mergeTarget,
+    // 未显式提交的补标、载体与关联列不进入写集；避免真实迁移把并发补救写回旧快照。
+    ...(input.closureKind !== undefined ? { closureKind: input.closureKind } : {}),
+    ...(input.carrierKind !== undefined ? {
+      carrierKind: input.carrierKind,
+      carrierRef: resolveCarrierRefPatch(matter, input),
+    } : {}),
     // resolvedBy 统一记实际执行獭（审计谁动了表）——被代理者身份经 resolution「代搭档执行：<原话>」留痕
     resolvedBy: normalizedActor(input.actor),
     updatedAt: now,
-    ...(isTerminal ? { closedAt: now } : {}),
+    // 真迁移离开终态时必须清闭环时间；同态补救走另一构造器，不碰此列。
+    closedAt: isTerminal ? now : null,
   };
 }
 

@@ -1,10 +1,10 @@
 ---
-id: F20261217mtrcn
+id: F20261216mtrcn
 title: Matter 终态对账：校验会话归属，合入取证与裁决分离
 summary: 修复 Matter 状态迁移的会话归属检查；用结构化 PR 关联和既有每日 sweep 查明终态，原对话的 owner 或搭档按既有权限逐件处理。
 change_type: bugfix
 tags: [matters, reconciliation, authorization]
-created_at: 2026-12-17
+created_at: 2026-12-16
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 causal_links: [F20261201mtfcd, F20261210mtcar]
 modules:
@@ -120,7 +120,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 
 - 守卫：同会话短锚/完整 ID 成功，跨会话短锚/完整 ID、缺少或伪造会话全部无写入；验证正常 owner/fact、搭档决策与 UI 链不退化。
 - 证据：同号不同 repo、真实外仓、issue URL、歧义、404/权限/限流、CLOSED 未合入、MERGED 但无完整证据；测试多 Matter 同 PR、外部合入、初次扫漏页重试和失败覆盖统计。`matter_sweep` 运行两次无写入，不重复建项。
-- 写路径：`RegisterMatter`/`TransitionMatter` 的 `mergeTarget` 字段正反向用例（合法绑定/补证写入、缺 sourceRef/形态非法/跨会话/普通讨论/非 speak/多目标/提交编号矛盾/夹带禁列/与 closureKind 同写全部拒绝）；终态补证与并发旧快照覆写拒绝；键集分页四类场景（跨页、同时间戳、翻页中关闭、失败续扫等价性）。
+- 写路径：`RegisterMatter`/`TransitionMatter` 的 `mergeTarget` 字段正反向用例（合法绑定/补证写入、真实双选卡绑定、缺 sourceRef/形态非法/跨会话/普通讨论/纯 script/非 speak/多目标/提交编号矛盾/夹带禁列/与 closureKind 同写全部拒绝）；终态补证与并发旧快照覆写拒绝，关联补证保留并发载体；键集分页四类场景（跨页、同时间戳、翻页中关闭、失败续扫等价性）。
 - 闭环路由：`merge_pr` 成功返回含「Matter 处置提示」段（本对话命中/跨对话仅列证据/无命中三态），失败或拒绝路径不出现该段；提示段本身不产生任何 matter 状态写。post-merge-cleanup 新步骤为行为检查：skill 文本含该步骤，处置不了的事项进清理报告未决段不静默跳过。
 - 人工样本：抽查 M-8592c8ff 的 e2e 不被自动结案、真实待搭档未变、字段错配与语义错配分别点名；逐笔核对原事项、授权、接手载体与结果。
 - **2026-12-20 前**按 issue 的取反断言完整复扫：`state=WAITING_PARTNER` 且确认为关联 `state=MERGED` 的计数 >0（含部署后新增），仍有问题；分别列历史/新增、已核验真正需要裁决、未解析/未扫覆盖。若未知未消除，结论为证据不足，不报通过；待办仍可见与「死账为零」不等价。部署后首轮及后续至少一次成功日报比对新增积压。人工清账或变更验收口径由搭档决定，证据交 regression-verify 回查。
@@ -141,8 +141,8 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 ### 实际落点
 
 - **A 归属闸**：`TransitionMatterInput.conversationId` 必填；usecase 读取后、幂等/补证/写 patch 前校验目标归属。不存在、缺会话和跨会话统一 `not_found`，不返回目标标题或状态。工具只传服务端 `ctx.conversationId`，没有新增自由会话参数；UI 仍走 `sendMessage` → owner → 同一工具，无第二写口。
-- **结构化关联**：`matters.merge_target` 为可空 JSON；实体、DTO、SQLite create/transition 全链贯通。`sourceRef` 必须指向同会话真实 speak，且正文只有唯一 canonical PR，并含编号与 `data.pr` 一致的唯一合入提交；普通讨论、非 speak、多目标、issue URL、异仓/异号、伪造和跨会话证据均拒。显式清空不是补证。
-- **两个写口**：L2 yield 仅在最后一条呈递发言含唯一完整 PR URL、同条卡片含对应合入提交且 source entry 可回查时绑定；裸号/多目标不猜。`TransitionMatter` 只许 owner/搭档对非终态事项同态补证，carrier+merge_target 之外禁列不变，禁与 `closureKind` 同写；补证保留原 `resolvedBy/closedAt`，所有迁移以状态+关联快照做乐观锁，防止并发覆写。
+- **结构化关联**：`matters.merge_target` 为可空 JSON；实体、DTO、SQLite create/transition 全链贯通。`sourceRef` 必须指向同会话真实 speak，且正文只有唯一 canonical PR，并含唯一真实 button 的固定 `onclick="otterCard.submit(...)"` 合入载荷，summary 与 `data.pr` 同号；合法双选卡的非合入按钮不干扰，script/字符串/展示区不算提交。普通讨论、非 speak、多目标、issue URL、异仓/异号、伪造和跨会话证据均拒。显式清空不是补证。
+- **两个写口**：L2 yield 仅在最后一条呈递发言含唯一完整 PR URL、同条卡片含对应真实合入按钮且 source entry 可回查时绑定；裸号/多目标不猜。`TransitionMatter` 只许 owner/搭档对非终态事项同态补证，carrier+merge_target 之外禁列不变，禁与 `closureKind` 同写；SQL 只更新显式提交列，不把快照中的未请求列写回，补证不改原 `resolvedBy/closedAt`，所有迁移以状态+关联快照做乐观锁。
 - **全集对账**：`waitingPartnerPage` 以 `(updated_at,id)` 键集分页，默认 100、上限 500；sweep 按 id 去重、同 PR 复用取证，输出本次覆盖分母/页数/起始与续扫游标。只有从零游标读到表尾才置 `fullCoverage=true`；续扫尾段即使 complete 也不得清零。失败条目不计入已分流覆盖分母。MERGED 必须有 URL 身份、mergedAt 与 mergeCommit；OPEN、CLOSED 未合入、未知和未绑定分流。传输/限流中断退回当前页首游标，续扫合并与全量重扫等价；对账两次运行零写。
 - **三层路由**：`merge_pr` 成功附本对话短锚/有权者与跨对话原会话提示；`post-merge-cleanup` 新步骤 7 位于关 issue 与产物状态之间，复用步骤 2 的 URL/mergedAt/mergeCommit，list_matters 截断必须复扫且未决入报告；每日 prompt 强制消费终态段，未知、未扫页和非全集尾段不得报清零。
 - **并发**：开工 fetch 后 main 与分支基线均为 `dd36d47c5`，PR 2225 仍 OPEN，按大獭 21:02 派工预案不重基；PR 描述保留物理重叠与后续重基预案。
@@ -155,7 +155,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 - 同态 merge_target 补证要求原 owner 或搭档；carrier-only 既有行为不变。补证不能借 `onBehalfOf` 绕过同态禁列。
 - 未另建终态副本、已读标记、自动迁移或 webhook。成本是人工处置仍可能滞留；这是保留裁决权的明确代价，不写成机制收益。
 
-### 代码审视修订（2026-12-17）
+### 代码审视修订（2026-12-16）
 
 首轮代码审视的 S1–S7 均判定「修复让系统更好」，接受并在本 PR 修复；S8 是独立复核回执与 CI 闭环项，不伪造通过：
 
@@ -163,12 +163,22 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 |---|---|
 | S1 补证覆写留痕、并发丢关联 | 终态禁止同态写；非终态补证保留 resolvedBy/closedAt；repo 条件更新同时比较 merge_target 快照。并发同态/真迁移回归均须 conflict 且新关联不变。 |
 | S2 尾段假清零、分母多计 | 结果增加 fullCoverage/startedAfter；工具明确标「续扫尾段完整（非全集）」，日报清零只认 fullCoverage。失败条目在成功分流后才计入 seen。 |
-| S3 证据来源与用途不足 | entryType 必须为 speak；同一正文唯一 canonical PR 与唯一固定结构合入提交一致，summary 与 data.pr 同号；自动登记与人工补证共用解析器。 |
+| S3 证据来源与用途不足 | entryType 必须为 speak；同一正文唯一 canonical PR 与真实 button 的固定合入提交一致，summary 与 data.pr 同号；自动登记与人工补证共用解析器。 |
 | S4 清理缺证据、截断假无 | 步骤 2 取 url/mergedAt/mergeCommit/number；list_matters 多取一条探测截断，截断禁止报无关联并须提高 limit 复扫。 |
 | S5 网络契约矛盾 | 设计段改为如实声明一次同步 gh pr view，与实现段及 Risks 一致；失败只降级提示，不逆转合入。 |
 | S6 prompt 增量未申报 | 压缩重复口径并加入 fullCoverage；相对基线由净增 1745B 变为净减 868B，lint:prompt-size 通过。 |
 | S7 本地证据误列机器锚点 | PR 把本地测试/生产副本统一标为实现者陈述、未由检视者独立复跑；本轮红绿原始输出另存日志并在处置评论附摘要，不再冒充机器锚点。 |
 | S8 检视闭环未绿 | 本修复推送后交原检视者 delta；通过回执覆盖新 head 后重跑 CI，不在作者侧自审放行。 |
+
+第二轮 delta 的 D1–D4 同样接受并修复；附带建议恢复 headRefName 取证：
+
+| 发现 | 处置与回读判据 |
+|---|---|
+| D1 关联补证覆写并发载体 | 同态 patch 只含显式提交的 carrier 或 merge_target 列，SQLite 按 patch 动态生成 SET；并发载体先提交后，旧快照补证成功且新载体保持不变。 |
+| D2 词法脚本误判与双选漏绑 | 不实现通用 JS 解析器；只解析剔除展示区后的真实 button 固定 onclick。非合入选项忽略，唯一同号合入按钮可绑定；纯 script 文本反例拒绝。 |
+| D3 证据层标签不命中守卫 | PR 正文使用守卫原词「agent 陈述（未复验）」，实时正文本地运行 check-pr-evidence 通过后再推送。 |
+| D4 交付身份分叉 | 最终 PR 标题、文档路径/frontmatter、后续提交统一回 F20261216mtrcn；不改写已有提交历史，合入呈递使用同一编号。 |
+| 建议：清理分支来源 | gh pr view 恢复 headRefName，与终态证据一次取回，供步骤 3–5 确定性定位分支。 |
 
 ### 受影响特性文档 intent 审计
 
@@ -188,7 +198,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | 跨会话完整 UUID | `npx vitest run tests/usecases/matter/conversation-scope.test.ts` | 同会话正常迁移；跨会话/缺会话/同态读取均 not_found，DB 原态不变 |
-| merge_target 证据与窄补丁 | `npx vitest run tests/usecases/matter/merge-target.test.ts` | 合法登记/补证落库；伪造、跨会话、普通讨论、非 speak、多目标、提交编号矛盾、禁列、closureKind 同写、清空与终态补证全拒；并发旧快照不覆写新关联或闭环留痕 |
+| merge_target 证据与窄补丁 | `npx vitest run tests/usecases/matter/merge-target.test.ts` | 合法登记/补证与真实双选卡落库；伪造、跨会话、普通讨论、纯 script、非 speak、多目标、提交编号矛盾、禁列、closureKind 同写、清空与终态补证全拒；并发旧快照不覆写新关联、载体或闭环留痕 |
 | 键集分页与可空迁移 | `npx vitest run tests/frameworks/db/matter/matter-terminal-repository.test.ts` | 25 条跨 3 页无重复遗漏；同刻按 id 定序；翻页关闭自然出集；幂等 ALTER 保数据/PK/读写 |
 | 终态与失败续扫 | `npx vitest run tests/usecases/matter/terminal-sweep.test.ts` | 五态分流；MERGED 缺证据为未知；失败项不多计分母；续扫标非全集，空尾段也不能清零；两次扫描零写 |
 | L2 自动绑定 | `npx vitest run tests/interface-adapters/agent-runtime/tools/matter-yield-registration.test.ts` | 唯一 URL+合入卡绑定；多目标/纯数字留空且 Matter 登记不受影响 |
@@ -221,6 +231,7 @@ B 机制测试先行亦红：merge_target 7 个用例全败，终态对账 3 个
 - Golden Gate：仓库策略 disabled，未执行；CI 结果待 PR 创建后回读，不提前写成通过。
 - 代码审视修订红绿：修复前新增回归 37 项中 7 项失败（S1 三项、S2 两项、S3/S4 各一项），原始输出存 `2226-review-red.log`；修复后同四套件 37/37，通过扩大到 15 文件 254/254（`2226-review-green.log`）。最终全量 615 文件 PASS、1 skip，7918 用例 PASS、13 skip；build 与 lint 通过（`2226-review-full.log`）。这些是附日志的实现者本地记录，未由检视者独立复跑。
 - prompt 增量出清：`prompts/scheduled/未闭环扫描.md` 从基线 5091B 降为 4223B，净减 868B；加入 fullCoverage 语义后 `lint:prompt-size` 仍通过。
+- 第二轮 delta 红绿：新增反向用例先得到 5 failed/24 passed（载体覆写、双选登记与 yield、纯 script 误接受、headRefName 漏取，`2226-delta2-red.log`）；修复后同三套件 29/29，相关 16 文件 259/259（`2226-delta2-green.log`）。最终全量 7921 PASS、13 skip，build/lint 通过（`2226-delta2-full.log`）。仍属实现者本地记录，未由检视者独立复跑。
 
 ## 自检与负向验收
 

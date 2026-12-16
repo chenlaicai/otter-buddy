@@ -235,7 +235,7 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
         carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         merge_target: {
           type: "object",
-          description: "同会话同态补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 必须指向本对话真实 speak，正文只有同一 canonical PR 且含 summary/data.pr 一致的唯一合入提交；只能原 owner 或搭档补证，不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
+          description: "同会话同态补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 必须指向本对话真实 speak，正文只有同一 canonical PR，且含唯一真实 button 的固定 onclick 合入提交，summary/data.pr 同号；合法双选卡的非合入按钮不干扰，script/字符串不算提交。只能原 owner 或搭档补证，不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
           properties: {
             host: { type: "string", enum: ["github.com"] },
             repository: { type: "string", description: "owner/name" },

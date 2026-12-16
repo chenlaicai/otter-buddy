@@ -83,7 +83,14 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
   function mergePresentationBody(urls: string[]): string {
     return `请拍板合入\n\n${urls.join('\n\n')}\n\n`
       + '```html-card title="合入"\n<div>无残留</div>\n'
-      + '<script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })</script>\n```';
+      + '<button onclick="otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })">合入</button>\n```';
+  }
+
+  function dualMergePresentationBody(url: string): string {
+    return `请拍板合入\n\n${url}\n\n`
+      + '```html-card title="合入"\n<div>有需要你介入的残留</div>\n'
+      + '<button onclick="otterCard.submit({ summary: \'先补齐再合\', data: { choice: \'defer\' } })">先补齐再合</button>\n'
+      + '<button onclick="otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })">带残留合入</button>\n```';
   }
 
   it('唯一完整 PR URL + 同条合入卡：登记时绑定可回查的 merge_target', async () => {
@@ -105,11 +112,26 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     });
   });
 
+  it('双选呈递的真实合入按钮不会被先补齐选项误伤', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const body = dualMergePresentationBody(url);
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
+    expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toEqual({
+      host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2128,
+      sourceRef: 'speak-entry-1',
+    });
+  });
+
   it('卡片 summary 与实际提交 data.pr 不一致：保留 matter 但不绑定目标', async () => {
     const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
     const body = '请拍板合入\n\n' + url + '\n\n'
       + '```html-card title="合入"\n<div>无残留</div>\n'
-      + '<script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2225 } })</script>\n```';
+      + '<button onclick="otterCard.submit({ summary: \'2128合入\', data: { pr: 2225 } })">合入</button>\n```';
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
@@ -135,7 +157,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
 
   it('卡片只有数字而没有 canonical PR URL：不补默认仓库', async () => {
     const body = '请拍板合入\n\n```html-card title="合入"\n<div>无残留</div>\n'
-      + '<script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })</script>\n```';
+      + '<button onclick="otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })">合入</button>\n```';
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];

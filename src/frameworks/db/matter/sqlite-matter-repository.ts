@@ -66,8 +66,8 @@ export function rowToMatter(row: MatterRow): Matter {
 }
 
 /** nullable patch 值归一（拆出控 transition 复杂度——patch 由 usecase 兑底最终值，undefined 仅防御） */
-function orNull<T>(v: T | null | undefined): T | null {
-  return v ?? null;
+function optionalNull<T>(v: T | null | undefined): T | null | undefined {
+  return v === undefined ? undefined : v ?? null;
 }
 
 /** 查询过滤 WHERE 片段（AND 拼接，参数数组同步返回） */
@@ -176,26 +176,32 @@ export class SqliteMatterRepository implements MatterRepository {
     patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
     expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null> {
+    const columns = [
+      ['state', patch.state],
+      ['waiting_on', optionalNull(patch.waitingOn)],
+      ['waiting_for', optionalNull(patch.waitingFor)],
+      ['payload', optionalNull(patch.payload)],
+      ['resolution', optionalNull(patch.resolution)],
+      ['resolved_by', optionalNull(patch.resolvedBy)],
+      ['closure_kind', optionalNull(patch.closureKind)],
+      ['carrier_kind', optionalNull(patch.carrierKind)],
+      ['carrier_ref', optionalNull(patch.carrierRef)],
+      ['merge_target', patch.mergeTarget === undefined ? undefined : patch.mergeTarget ? JSON.stringify(patch.mergeTarget) : null],
+      ['closed_at', patch.closedAt],
+      ['updated_at', patch.updatedAt],
+    ] as const;
+    const assignments: string[] = [];
+    const values: Array<string | null> = [];
+    for (const [column, value] of columns) {
+      if (value === undefined) continue;
+      assignments.push(`${column} = ?`);
+      values.push(value);
+    }
     const result = this.db.prepare(`
-      UPDATE matters SET
-        state = ?, waiting_on = ?, waiting_for = ?, payload = ?,
-        resolution = ?, resolved_by = ?, closure_kind = COALESCE(?, closure_kind),
-        carrier_kind = ?, carrier_ref = ?, merge_target = ?,
-        updated_at = ?, closed_at = ?
+      UPDATE matters SET ${assignments.join(', ')}
       WHERE id = ? AND state = ? AND merge_target IS ?
     `).run(
-      patch.state!,
-      orNull(patch.waitingOn),
-      orNull(patch.waitingFor),
-      orNull(patch.payload),
-      orNull(patch.resolution),
-      orNull(patch.resolvedBy),
-      orNull(patch.closureKind),
-      orNull(patch.carrierKind),
-      orNull(patch.carrierRef),
-      patch.mergeTarget ? JSON.stringify(patch.mergeTarget) : null,
-      patch.updatedAt,
-      patch.closedAt !== undefined ? patch.closedAt : null,
+      ...values,
       id,
       fromState,
       expectedMergeTarget ? JSON.stringify(expectedMergeTarget) : null,
