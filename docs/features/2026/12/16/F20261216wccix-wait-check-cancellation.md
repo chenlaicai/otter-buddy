@@ -1,10 +1,10 @@
 ---
-id: F20261215wccix
+id: F20261216wccix
 title: 等待 CI 时不把已取消的检查误报为就绪
 summary: wait 结合 gh pr checks 的退出码与普通 TAB 表格判就绪；取消项被 gh 打印成 fail 即使退出码是 0，也不会报就绪。保留待定轮询、传输错误重试与原探测边界。
 doc_type: feature
 change_type: fix
-created_at: 2026-12-15
+created_at: 2026-12-16
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 from: [F20261026wfpb, F20261211wtres]
 intent:
