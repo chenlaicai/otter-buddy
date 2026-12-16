@@ -99,6 +99,9 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
           ...(scenario === "reviewer" && { assignmentRole: "reviewer" }) }, `${id}-yield`);
       },
       () => { ++requests[id]; return response("派工方自然结束"); },
+      () => tool("speak", { body: `${id}已收到回执` }, `receipt-speak-${id}`),
+      () => tool("yield", { to: ["user"] }, `receipt-yield-${id}`),
+      () => response("回执自然结束"),
     ]);
   }
   const models = createModels();
@@ -234,6 +237,7 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
     verifyTeamOutcome({
       mode, scenario, ordered, committed, bigInvokes, receipts, admissions, starts, requests, placed, modelUserInputs, dispositions, observedRoomResults,
       invokeOwners: (db.prepare("SELECT id, otter_id FROM invokes").all() as Array<{id: string; otter_id: string}>).map(({id, otter_id}) => ({id, otterId: otter_id})),
+      invokeStatuses: (db.prepare("SELECT status FROM invokes").all() as Array<{status: string}>).map(row => row.status),
       readBackModes: readBack.mock.calls.map(([input]) => input.mode),
       wrong: wrong.value, wrongRecipientRejected,
       followUpCallCount: followUp.mock.calls.length, steerCallCount: steer.mock.calls.length,

@@ -11,6 +11,7 @@ type Input = {
   committed: Entry[];
   bigInvokes: BigInvoke[];
   invokeOwners: Array<{ id: string; otterId: string }>;
+  invokeStatuses: string[];
   receipts: Entry[];
   admissions: Array<{ id: string; mode: string }>;
   starts: Start[];
@@ -124,6 +125,7 @@ function verifyProtected(input: Input): void {
 }
 
 export function verifyTeamOutcome(input: Input): void {
+  expect(input.invokeStatuses.every(status => status === "completed")).toBe(true);
   if (verifyExplicit(input) || verifyWrongInvoke(input) || verifySenderPair(input) || verifyIdle(input)) return;
   expect(input.committed).toHaveLength(input.scenario === "busy-pair" || input.scenario === "unknown" || input.scenario === "wrong-reply" || input.scenario === "user-first" || input.scenario === "wrong-work" ? 2 : 1);
   if (["busy-pair", "unknown", "wrong-reply", "user-first", "wrong-work"].includes(input.scenario)) {
