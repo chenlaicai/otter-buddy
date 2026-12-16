@@ -2314,11 +2314,16 @@ function createSyncDocsTool(ctx: ToolContext): AgentTool {
       type: "object",
       properties: {
         root_dir: { type: "string", description: "扫描根目录绝对路径。在 worktree 中写文档时传 worktree 路径（如 /path/to/.otter/worktrees/xxx）；不传默认主仓根" },
+        file_path: { type: "string", minLength: 1, description: "可选。相对于扫描根目录的一个 docs/features/ 或 docs/research/ 下的 .md 路径。结果仅含该文件，不做全仓对账或归档；省略时仍全量同步。" },
       },
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
+      const filePath = params.file_path;
+      if (filePath !== undefined && typeof filePath !== "string") {
+        return errorResponse("[错误] file_path 必须是字符串");
+      }
       try {
-        const stats = await ctx.client.docs.sync(params.root_dir as string | undefined);
+        const stats = await ctx.client.docs.sync(params.root_dir as string | undefined, filePath);
         return textResponse(JSON.stringify(stats));
       } catch (err) {
         return errorResponse(`[错误] 文档同步失败：${err instanceof Error ? err.message : String(err)}`);
