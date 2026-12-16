@@ -3,7 +3,7 @@ name: adversarial-review
 description: >-
   Use when: 搭档或父 agent 要求对代码变更（PR）或设计文档进行对抗审视.
   Not for: 闲聊评审 → companion. 实现者自审 → 违反异体执行原则.
-  Output: 结构化审视报告（本轮焦点 + 当前基础维度 + 焦点维度 + 严重发现附 file:line + 建议发现附更好/更差判断），代码审视按 state 决策表留痕到 PR review（严重→request-changes / delta 通过→approve / 初轮仅建议→comment）.
+  Output: 结构化审视报告（本轮焦点 + 当前基础维度 + 焦点维度 + 严重发现附 file:line + 建议发现附更好/更差判断），目标仓要求 GitHub Review 时按仓规和 state 决策表留痕（严重→request-changes / delta 通过→approve / 初轮仅建议→comment）.
 co_loads: []
 category: technique
 ---
@@ -96,26 +96,26 @@ category: technique
 
 5. **独立核实**：不只检查开发者的结果。只读测试可在 worktree；会写产物的构建或测试去独立临时目录/单独 worktree，并记录位置与结果；无条件安全复跑时标「未核」，不污染作者工作区。
 
-6. **输出报告到 PR**：先将检视结论 post 到 PR（按步骤 6a 的 state 决策表带 request-changes/approve/comment），再在 otter 对话中发轻量通知。报告中的处置栏格式见 `references/author-response-protocol.md`；多轮审视的收敛判据与终止条件见 `references/review-loop.md`。
+6. **输出独立检视报告**：报告明确被审提交 SHA、结论及未解决阻断项。目标仓要求 GitHub Review 时，按仓规及步骤 6a 提交 Review，再在对话通知；本仓继续用供 CI 判定的原有结构化回执。目标仓没有此要求时，完整报告可留对话并交回作者/编排者，不为平台补发固定格式回执。无法核实要求或无法按要求提交时，先如实报告，不把对话当目标仓批准。报告中的处置栏格式见 `references/author-response-protocol.md`；多轮审视的收敛判据与终止条件见 `references/review-loop.md`。
 
-   **步骤 6a：post PR review（按结论带 state + 正文必走 body-file）**：
+   **步骤 6a：需要 GitHub 留痕时提交 PR review（按结论带 state + 正文必走 body-file）**：
 
    审查内容可能含被审查代码的进程终止族词元——内联进 `--body` 会触发 bash 守卫拦截（现场：检视獭被拦 13 起、对抗审视流程在守卫层断裂）。正文一律先落文件（write 工具或工作区），再 `--body-file` 引用。
 
-   **review state 决策表（机械闸门——不可一律 --comment）**：
+   **review state 决策表（实际机械效果取决于目标仓规则）**：
 
    | 检视结论 | gh 命令 | 语义 |
    |---|---|---|
-   | 有严重发现（任何轮次，含 delta） | `gh pr review <PR> --request-changes --body-file <f>` | 机械挡合并 |
-   | delta 复核通过（全部发现已处置，含建议级） | `gh pr review <PR> --approve --body-file <f>` | 闸门打开 |
+   | 有严重发现（任何轮次，含 delta） | `gh pr review <PR> --request-changes --body-file <f>` | 表达阻断；是否机械挡合并由目标仓规则决定 |
+   | delta 复核通过（全部发现已处置，含建议级） | `gh pr review <PR> --approve --body-file <f>` | 表达复核通过，不代替其他合入要求 |
    | 仅建议发现、待作者处置（初轮中间态） | `gh pr review <PR> --comment --body-file <f>` | 待处置——不构成合入依据，处置终态达成前不得请求合入 |
-   | 初轮 0 严重 0 建议（一次通过） | `gh pr review <PR> --approve --body-file <f>` | 闸门直接打开 |
+   | 初轮 0 严重 0 建议（一次通过） | `gh pr review <PR> --approve --body-file <f>` | 表达首轮通过，不代替其他合入要求 |
 
    > **发现必处置（硬规则）**：「通过」结论只适用于两种情况——初轮零发现、或全部发现（**含建议级**）均有显式处置终态（修复+delta 确认 / 反驳成立 / 建 issue+登记 / 搭档裁决，四选一）。有任何发现悬置，结论只能是「需要修改」或「待处置」。**禁用「可留可弃」「可忽略」「可选」类措辞描述任何发现**——建议级只表示优先级低于严重级，不表示可以不处置。Why：严重度评估是检视者单点判断，评错级别没有兜底；兜底只能是「每条发现必有显式终态 + 处置表呈搭档」（2026-10-14 现场：笔误被「建议/可留可弃」降级后随 PR 合入，修复悬置 worktree 成孤儿改动，处置责任被检视/开发/编排三家稀释）。
 
    > **检视者不写修复方案（硬边界，2026-11-10 检视现场确立）**：检视报告只含事实、位置、影响、证据、严重度——**不含修复路线、实现方案、代码草稿，也不给发现预指派处置**（「建议建 issue」「建议文档收编」都是作者决策域的越位）。**本文件其他条款与本文冲突时，以本边界为准**（如「建议层根因闸」已按本边界降维：检视者只描述根因方向，三问举证归作者）。Why：检视权与设计权合一时独立性当场瓦解——①作者被锚定，方案空间收窄到检视者的想象力；②delta 复核退化为检视者验证自己的方案（确认偏误回环）——「未被设计者思维污染的第二双眼睛」这个核心价值在给出方案那一刻就没了；③方案日后出问题时实现责任与设计责任混同（现场：检视者给 A/B/C 三条路线，作者选 A，delta 复核被迫申报「确认偏误」结构性偏见——需要靠申报偏见打补丁，证明结构已污染）。方案设计与处置选择归作者（`references/author-response-protocol.md` 决策树）。**边界**：复现/验证命令（grep、测试命令）是定位证据不是方案，保留；严重级「必须整改」是分级政策不是方案指派，保留。
 
-   > **单账号环境降级（实证修正）**：GitHub 平台硬规则——同账号下 approve 与 request-changes **均物理不可达**（"can not review your own pull request"），仅 comment 放行。单账号（獭借搭档 token 操作）时全量降级 `--comment`，严肃结论以正文首行结论词为准（「需要修改」/「通过（首轮零发现）」/「通过（delta 复核）」），合并拦截靠分支保护 CI check + 大獭编排纪律。多账号环境（如 GitHub App 独立身份）接入后本表直接生效，无需改 skill。
+   > **单账号环境降级（实证修正）**：GitHub 平台硬规则——同账号下 approve 与 request-changes **均物理不可达**（"can not review your own pull request"），仅 comment 放行。单账号（獭借搭档 token 操作）时全量降级 `--comment`，严肃结论以正文首行结论词为准（「需要修改」/「通过（首轮零发现）」/「通过（delta 复核）」），comment 不等于批准，目标仓要求的独立账号批准不能降级。本仓仍由原 CI 检查结构化回执，工作流仍需处理阻断。多账号环境（如 GitHub App 独立身份）接入后本表直接生效，无需改 skill。
 
    > state 是「本 review 提交时的结论」，不是终身判决——先 request-changes、修复后 delta 通过再 approve 是正常流程。审查结论措辞与 state 对应：request-changes ↔ 「**需要修改**」；approve ↔ 「**通过（首轮零发现）**」或「**通过（delta 复核）**」。
 
@@ -170,9 +170,9 @@ category: technique
    （末尾附 signature-convention skill 的 review 署名行）
    "```
 
-   **步骤 6b：在 otter 对话中发轻量通知**：
+   **步骤 6b：对话留痕或通知**：
 
-   只通知作者去 PR 上查看检视意见，不需要在 otter 对话中输出完整报告。格式：
+   完整报告已按要求留在 GitHub 时，只通知作者去 PR 查看；只在对话留痕时发完整报告。轻量通知格式：
 
    ```
    检视完成，请查看 PR #<PR_NUMBER> 上的检视意见。
@@ -180,10 +180,9 @@ category: technique
    ```
 
    **注意**：
-   - PR 是检视意见的 single source of truth
-   - otter 对话中只发轻量通知，不重复输出完整报告
+   - 同一报告只维护一个可下钻原件，通知给出原件锚点。
    - PR review comment 放审查者名号、审查结论、基础维度检查、严重发现清单和建议发现，不放审视者自省、维度扫视等内部细节
-   - PR review 按 state 决策表留痕（严重→request-changes / delta 通过→approve / 初轮仅建议→comment）——COMMENT state 不挡合并，发现严重问题却只留 comment = 闸门失效
+   - PR review 按 state 决策表留痕（严重→request-changes / delta 通过→approve / 初轮仅建议→comment）——COMMENT state 不等于批准，也不解除实质阻断
    - 如果检视獭没有 `gh` 工具或 PR 信息缺失，在 otter 对话中输出完整报告，并声明"未留痕到 PR"
    - 文档审视不需要 PR 留痕，在 otter 对话中输出完整报告
 
@@ -252,7 +251,7 @@ category: technique
 发现 N 个严重问题、M 个建议发现。
 ```
 
-### Otter 对话完整报告模板（无 gh 工具或文档审视时）
+### Otter 对话完整报告模板（对话留痕、无 gh 工具或文档审视时）
 
 报告末尾署名行同样按 signature-convention skill 的 review 署名格式。
 
@@ -369,7 +368,7 @@ category: technique
 
 | 产出 | 下一步 | 执行者 |
 |------|--------|--------|
-| PR review comment | 作者按处置协议回应 | 实现者 |
+| GitHub Review 或对话内独立检视报告 | 作者按处置协议回应 | 实现者 |
 | Otter 轻量通知 | 作者去 PR 上处置 | 实现者 |
 | 审视通过 | 搭档终审（呈终审发言必须附决策简报，`../review-protocol/references/decision-briefing.md`，SYSTEM.md R8） | 搭档 |
 
@@ -379,7 +378,7 @@ category: technique
 
 | 阶段 | yield.to |
 |------|---------------------|
-| PR review comment 发布后 | 传 [实现者/大獭] 处置 |
+| 独立检视报告留痕后 | 传 [实现者/大獭] 处置 |
 | 实现者修复完成 | 传 [审视者] 做 delta 复核 |
 | 复核通过 | 传 [实现者/大獭]，由大獭决定是否传 'user' 终审 |
 | 整个任务终审 | 传 'user'（附决策简报） |

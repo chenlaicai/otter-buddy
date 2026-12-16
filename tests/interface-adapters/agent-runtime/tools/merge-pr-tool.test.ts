@@ -16,8 +16,6 @@
  * 验证「参数校验 → PR 状态门 → 原话校验 → 审计双通道 → 合入执行」全链路。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { existsSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import type { ToolContext } from '@usecases/ports/agent-tools';
 import type { Logger } from '@usecases/ports/logger';
 
@@ -26,16 +24,6 @@ const execFileMock = vi.fn();
 vi.mock('node:child_process', () => ({
   execFile: (...args: unknown[]) => execFileMock(...args),
 }));
-
-// repo-root spy 包装：默认转发真实 getRepoRoot()（行为不变，既有用例不破坏）；
-// 判别力钉用 mockReturnValueOnce 注入受控假根——闭环闸路径若不来自定位器（旧固定
-// 层数实现），假根拼接对照必不相等，测试即红。
-const { getRepoRootSpy } = vi.hoisted(() => ({ getRepoRootSpy: vi.fn() }));
-vi.mock('@frameworks/repo-root', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@frameworks/repo-root')>();
-  getRepoRootSpy.mockImplementation(() => actual.getRepoRoot());
-  return { ...actual, getRepoRoot: getRepoRootSpy };
-});
 
 import { createTools, checkFeatureIdDateOnMerge } from '@interface-adapters/agent-runtime/tools/tool-factory';
 
@@ -80,21 +68,8 @@ function findMergePr(ctx: ToolContext, logger?: Logger) {
 /** gh 调用编排：view 返回 {state,createdAt} JSON（checkPrMergeable 拉 state,createdAt 供时间窗校验）；merge 返回成功。
  *  DEFAULT_PR_CREATED_AT 早于 DEFAULT_USER_ENTRIES 全部消息时间——既有放行用例在时间窗下不回归。 */
 const DEFAULT_PR_CREATED_AT = '2026-09-22T02:00:00.000Z';
-function stubGh(state: string, prCreatedAt = DEFAULT_PR_CREATED_AT, mergeStdout = 'Merged PR #1095', reviewClosureExit = 0) {
-  execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-    // 检视闭环闸脚本调用（node scripts/check-pr-review-closure.mjs --pr-number <n>）
-    if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-      if (reviewClosureExit === 0) cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-      else {
-        // 模拟真实 execFile：exit 非零时 error 对象带数字 code + stdout/stderr 属性
-        const err = new Error(`Command failed: exit ${reviewClosureExit}`) as Error & { code?: number; stdout?: string; stderr?: string };
-        err.code = reviewClosureExit;
-        err.stdout = '';
-        err.stderr = '❌ 检视断环（status=head_not_covered）：\n   - 当前 head 无检视覆盖';
-        cb(err, { stdout: '', stderr: err.stderr });
-      }
-      return;
-    }
+function stubGh(state: string, prCreatedAt = DEFAULT_PR_CREATED_AT, mergeStdout = 'Merged PR #1095') {
+  execFileMock.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
     if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state, createdAt: prCreatedAt }), stderr: '' });
     else if (args[1] === 'merge') cb(null, { stdout: `${mergeStdout}\n`, stderr: '' });
     else cb(new Error(`unexpected gh args: ${args.join(' ')}`));
@@ -171,55 +146,46 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
     expect(JSON.stringify(bad)).toContain('正整数');
   });
 
-  it('检视闭环闸：判定器断环（exit 1）→ 拒绝合入不 merge', async () => {
-    stubGh('OPEN', DEFAULT_PR_CREATED_AT, 'Merged PR #1095', 1);
-    const linkMock = vi.fn().mockResolvedValue({ id: 'res-1' });
-    const tool = findMergePr(makeCtx(linkMock));
-    const result = await tool.execute('t7', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-    expect(JSON.stringify(result)).toContain('检视闭环闸拒绝合入');
-    expect(JSON.stringify(result)).toContain('head_not_covered');
-    // 事实前置：退出码与子进程输出在语义说明之前
-    expect(JSON.stringify(result)).toContain('子进程退出码 1');
-    expect(JSON.stringify(result)).toContain('—— 子进程输出（前 6 行）——');
-    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
-  });
+  it.each(['no_conclusion', 'no_disposition', 'no_review', 'head_not_covered', 'GraphQL timeout'])(
+    '原通用回执拒绝场景 %s：有授权时交给目标仓正常合入', async (oldResult) => {
+      stubGh('OPEN');
+      const gh = execFileMock.getMockImplementation()!;
+      execFileMock.mockImplementation((cmd, args, opts, cb) => {
+        if (cmd !== 'gh') return cb(new Error(oldResult));
+        return gh(cmd, args, opts, cb);
+      });
+      const getEntries = vi.fn().mockResolvedValue([{ ...DEFAULT_USER_ENTRIES[0], body: '5304合入' }]);
+      const linkMock = vi.fn().mockResolvedValue({ id: 'merge-audit' });
+      const tool = findMergePr(makeCtx(linkMock, getEntries));
+      const result = await tool.execute('t', { prNumber: 5304, partnerApproval: '5304合入', repo: 'colink-group/CoLink' });
 
-  it('检视闭环闸：基础设施错误（module not found）→ 原始 stderr 首行前置展示，不排向检视断环方向（#1976）', async () => {
-    stubGh('OPEN', DEFAULT_PR_CREATED_AT, 'Merged PR #1095', 1);
-    // 覆盖闭环闸调用形态：node check-pr-review-closure.mjs → 模拟 Cannot find module 失败
-    // （mock 为回调风格；条件式包装拦截 node 调用，其余透传 stubGh——Once 会被前置 gh 调用消耗）
-    const prevImpl = execFileMock.getMockImplementation();
-    execFileMock.mockImplementation((cmd: string, args: string[], opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-        const err = Object.assign(new Error("Command failed: node scripts/check-pr-review-closure.mjs"), {
-          code: 1,
-          stderr: "node:internal/modules/cjs/loader:1140\n  Cannot find module '/repo/dist/scripts/check-pr-review-closure.mjs'",
-          stdout: '',
-        }) as Error & { code?: number; stdout?: string; stderr?: string };
-        cb(err, { stdout: '', stderr: err.stderr! });
-        return;
-      }
-      return prevImpl?.(cmd, args, opts, cb);
-    });
-    const linkMock = vi.fn().mockResolvedValue({ id: 'res-2' });
-    const tool = findMergePr(makeCtx(linkMock));
-    const result = await tool.execute('t8', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-    const text = JSON.stringify(result);
-    // 原始 stderr 在前：Cannot find module 字样出现位置早于检视缺口文案
-    const moduleIdx = text.indexOf('Cannot find module');
-    const closureIdx = text.indexOf('未持有有效独立检视通过回执');
-    expect(moduleIdx).toBeGreaterThan(-1);
-    expect(closureIdx).toBeGreaterThan(-1);
-    expect(moduleIdx).toBeLessThan(closureIdx);
-    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
+      expect(result.isError, result.content[0]?.text).toBeUndefined();
+      expect(result.content[0]?.text).toContain('PR #5304 已合入');
+      expect(execFileMock.mock.calls.map(([cmd, args]) => [cmd, ...args])).toEqual([
+        ['gh', 'pr', 'view', '5304', '--repo', 'colink-group/CoLink', '--json', 'state,createdAt'],
+        ['gh', 'pr', 'view', '5304', '--repo', 'colink-group/CoLink', '--json', 'title'],
+        ['gh', 'pr', 'merge', '5304', '--repo', 'colink-group/CoLink', '--squash'],
+      ]);
+      expect(linkMock.mock.calls[0]?.[0]).toMatchObject({ category: 'merge-authorization' });
+    },
+  );
+
+  it('无法确认 PR 状态 → 只尝试读取状态，不审计成已执行授权或发起合入', async () => {
+    execFileMock.mockImplementation((_cmd, _args, _opts, cb) => cb(new Error('GraphQL: state query timeout')));
+    const linkMock = vi.fn();
+    const result = await findMergePr(makeCtx(linkMock)).execute('t', { prNumber: 1095, partnerApproval: '1095合入，你更新下' });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('状态失败');
+    expect(result.content[0]?.text).toContain('state query timeout');
+    expect(execFileMock.mock.calls.map(([cmd, args]) => [cmd, ...args])).toEqual([
+      ['gh', 'pr', 'view', '1095', '--json', 'state,createdAt'],
+    ]);
+    expect(linkMock.mock.calls).toEqual([]);
   });
 
   it('分支保护拒绝 → 回执附 mergeStateStatus 与失败检查定位，并保留原始错误（#1998）', async () => {
-    execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-        cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-        return;
-      }
+    execFileMock.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
       if (args[1] === 'view' && args.includes('mergeStateStatus,statusCheckRollup')) {
         cb(null, { stdout: JSON.stringify({
           mergeStateStatus: 'BLOCKED',
@@ -236,9 +202,18 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
       else if (args[1] === 'merge') cb(new Error('Command failed: gh pr merge\nGraphQL: base branch policy prohibits merging'), { stdout: '', stderr: 'GraphQL: base branch policy prohibits merging' });
       else cb(new Error(`unexpected gh args: ${args.join(' ')}`));
     });
-    const tool = findMergePr(makeCtx());
+    const linkMock = vi.fn().mockResolvedValue({ id: 'merge-audit' });
+    const tool = findMergePr(makeCtx(linkMock));
     const result = await tool.execute('t9', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
 
+    expect(result.isError).toBe(true);
+    expect(linkMock.mock.calls[0]?.[0]).toMatchObject({ category: 'merge-authorization' });
+    expect(execFileMock.mock.calls.map(([cmd, args]) => [cmd, ...args])).toEqual([
+      ['gh', 'pr', 'view', '1095', '--json', 'state,createdAt'],
+      ['gh', 'pr', 'view', '1095', '--json', 'title'],
+      ['gh', 'pr', 'merge', '1095', '--squash'],
+      ['gh', 'pr', 'view', '1095', '--json', 'mergeStateStatus,statusCheckRollup'],
+    ]);
     expect(result.details.mergeStateStatus).toBe('BLOCKED');
     expect(result.details.failedChecks).toEqual([
       { name: 'check', url: 'https://github.com/chenlaicai/otter-buddy/actions/runs/123/job/456', conclusion: 'FAILURE' },
@@ -251,11 +226,7 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
   });
 
   it('失败诊断查询异常 → 不覆盖原始合入错误，机器状态显式 UNKNOWN（#1998）', async () => {
-    execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-      if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-        cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-        return;
-      }
+    execFileMock.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
       if (args[1] === 'view' && args.includes('mergeStateStatus,statusCheckRollup')) {
         cb(new Error('GraphQL: diagnostic query timeout'), { stdout: '', stderr: 'GraphQL: diagnostic query timeout' });
         return;
@@ -678,59 +649,6 @@ describe('SG2 畸形返回兜底（原 F20260929mpav 用例）', () => {
   });
 });
 
-describe('检视闭环闸脚本路径解析（产物布局回归）', () => {
-  beforeEach(() => {
-    execFileMock.mockReset();
-    getRepoRootSpy.mockClear();
-  });
-
-  /** 端到端可达钉：传给 node 的脚本路径经定位器解析且真实存在。 */
-  it('闭环闸脚本路径经仓库根定位器解析且真实存在', async () => {
-    stubGh('OPEN', DEFAULT_PR_CREATED_AT, 'Merged PR #1095', 0);
-    const linkMock = vi.fn().mockResolvedValue({ id: 'res-1' });
-    const tool = findMergePr(makeCtx(linkMock));
-    await tool.execute('tp', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-    const call = execFileMock.mock.calls.find(
-      (c: unknown[]) => c[0] === 'node' && String((c[1] as string[])[0]).includes('check-pr-review-closure'),
-    );
-    expect(call, '闭环闸脚本应被调用').toBeDefined();
-    const scriptPath = (call![1] as string[])[0];
-    expect(getRepoRootSpy).toHaveBeenCalled();
-    expect(scriptPath).toBe(resolve(getRepoRootSpy.mock.results.at(-1)!.value, 'scripts', 'check-pr-review-closure.mjs'));
-    expect(existsSync(scriptPath), `脚本路径应真实存在: ${scriptPath}`).toBe(true);
-  });
-
-  /** 判别力钉（受控假根注入）：定位器返回受控根时，传给 node 的路径必须随之变为
-   *  假根拼接结果——固定层数实现不调定位器，路径仍是真实根，对照必不相等即红。
-   *  src 直跑布局下新旧公式输出恰好同值，不注入受控根无法区分实现。 */
-  it('闭环闸脚本路径必须来自仓库根定位器（受控假根注入：固定层数实现下必红）', async () => {
-    const fakeRoot = '/tmp/rvcp-fake-root-1949';
-    getRepoRootSpy.mockReturnValueOnce(fakeRoot);
-    stubGh('OPEN', DEFAULT_PR_CREATED_AT, 'Merged PR #1095', 0);
-    const linkMock = vi.fn().mockResolvedValue({ id: 'res-1' });
-    const tool = findMergePr(makeCtx(linkMock));
-    await tool.execute('td', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-    const call = execFileMock.mock.calls.find(
-      (c: unknown[]) => c[0] === 'node' && String((c[1] as string[])[0]).includes('check-pr-review-closure'),
-    );
-    expect(call, '闭环闸脚本应被调用').toBeDefined();
-    expect((call![1] as string[])[0]).toBe(resolve(fakeRoot, 'scripts', 'check-pr-review-closure.mjs'));
-  });
-
-  it('固定层数上溯公式在 dist/src 产物布局下锚定错误（事实钉：为什么不能写死层数）', async () => {
-    const { findRepoRoot, getRepoRoot } = await import('@frameworks/repo-root');
-    const fakeModulePath = resolve(getRepoRoot(), 'dist', 'src', 'interface-adapters', 'agent-runtime', 'tools', 'tool-factory.js');
-    const legacyResolved = resolve(dirname(fakeModulePath), '..', '..', '..', '..', 'scripts', 'check-pr-review-closure.mjs');
-    expect(legacyResolved).toBe(resolve(getRepoRoot(), 'dist', 'scripts', 'check-pr-review-closure.mjs'));
-    expect(existsSync(legacyResolved)).toBe(false);
-    const viaProbe = findRepoRoot(dirname(fakeModulePath));
-    expect(viaProbe).toBe(getRepoRoot());
-    const probedScript = resolve(viaProbe!, 'scripts', 'check-pr-review-closure.mjs');
-    expect(existsSync(probedScript)).toBe(true);
-    expect(probedScript).not.toBe(legacyResolved);
-  });
-});
-
 describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo）', () => {
   /** 跨仓用例的搭档消息集：含 4052 授权原话（createdAt 晚于 PR 创建，过时间窗） */
   const COLINK_USER_ENTRIES = [
@@ -740,7 +658,7 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     execFileMock.mockReset();
   });
 
-  it('跨仓合入：repo=owner/name → gh view/merge/闭环脚本全部显式带 --repo（#2037 失败证据：旧实现不带 → 查进程 cwd 仓必 404）', async () => {
+  it('跨仓合入：repo=owner/name → gh view/merge 全部显式带 --repo（#2037 失败证据：旧实现不带 → 查进程 cwd 仓必 404）', async () => {
     stubGh('OPEN', '2026-11-26T09:00:00.000Z');
     const tool = findMergePr(makeCtx(vi.fn().mockResolvedValue({ id: 'res-1' }), vi.fn().mockResolvedValue(COLINK_USER_ENTRIES)));
     const result = await tool.execute('r1', { prNumber: 4052, partnerApproval: '4052合入', repo: 'colink-group/CoLink' });
@@ -751,12 +669,6 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     expect(mergeCall).toBeDefined();
     expect((mergeCall![1] as string[])).toContain('--repo');
     expect((mergeCall![1] as string[])).toContain('colink-group/CoLink');
-    const closureCall = execFileMock.mock.calls.find(
-      (c: unknown[]) => c[0] === 'node' && String((c[1] as string[])[0]).includes('check-pr-review-closure'),
-    );
-    expect(closureCall, '闭环闸脚本应被调用').toBeDefined();
-    expect((closureCall![1] as string[])).toContain('--repo');
-    expect((closureCall![1] as string[])).not.toContain('--presentation');
     expect(JSON.stringify(result)).toContain('已合入');
   });
 
@@ -897,13 +809,9 @@ describe('F20261210fiddr 定稿编号日期顺延闸（merge_pr 合入点机械�
   });
 
   describe('merge_pr 工具合入路径（经 tool.execute 走完整闸链）', () => {
-    /** 返回标题可注入的 gh 编排 mock：state 查询 / title 查询 / 闭环脚本 / merge 全链。 */
+    /** 返回标题可注入的 gh 编排 mock：state 查询 / title 查询 / merge 全链。 */
     function stubGhWithTitle(title: string, state = 'OPEN') {
-      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-        if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-          cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-          return;
-        }
+      execFileMock.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
         if (args[1] === 'view' && args.includes('title')) {
           cb(null, { stdout: JSON.stringify({ title }), stderr: '' });
           return;
@@ -953,11 +861,7 @@ describe('F20261210fiddr 定稿编号日期顺延闸（merge_pr 合入点机械�
     });
 
     it('标题查询失败 → fail-closed 拒绝，不执行 merge', async () => {
-      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-        if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-          cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-          return;
-        }
+      execFileMock.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
         if (args[1] === 'view' && args.includes('title')) {
           cb(new Error('Command failed: gh pr view'), { stdout: '', stderr: 'gh: pr view failed' });
           return;

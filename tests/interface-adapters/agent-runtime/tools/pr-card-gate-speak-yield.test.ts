@@ -11,6 +11,11 @@ import { describe, it, expect, vi } from "vitest";
 import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
 import type { ToolContext, AgentTool } from "@usecases/ports/agent-tools";
 
+const execFileMock = vi.fn();
+vi.mock("node:child_process", () => ({
+  execFile: (...args: unknown[]) => execFileMock(...args),
+}));
+
 interface SpeakEntryParams { body: string; conversationId: string; invokeId: string; otterId: string }
 
 const DECISION_CARD = [
@@ -57,7 +62,6 @@ function makeCtx(speakEntryMock?: (params: SpeakEntryParams) => Promise<unknown>
     currentMessageId: "msg-1",
     currentInvokeId: "invoke-1",
     speakBodiesThisTurn: [] as string[],
-    reviewClosureChecker: async () => null,
   } as unknown as ToolContext;
   return { ctx, speakCalls, yieldCalls };
 }
@@ -146,80 +150,6 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
     expect(yieldCalls).toHaveLength(1);
   });
 
-  it("B5：决策卡齐全但当前 head 未获独立复核 → 仍拒绝呈搭档", async () => {
-    const { ctx, yieldCalls } = makeCtx();
-    const checkedPrs: number[] = [];
-    ctx.reviewClosureChecker = async (prNumber) => {
-      checkedPrs.push(prNumber);
-      return "[错误] PR #1960 当前 head 未持有有效独立检视通过回执";
-    };
-    const tools = createTools(ctx);
-    const speak = findTool(tools, "speak");
-    const yieldTool = findTool(tools, "yield");
-
-    await speak.execute("c1", { body: "#1960 已修，原检视者未复核，可以合入了" });
-    await speak.execute("c2", { body: DECISION_CARD.replace("PR #1952", "本 PR") });
-    const res = await yieldTool.execute("c3", { to: ["user"], expects_partner_decision: true, reason: "待拍板" });
-
-    expect(res.isError).toBe(true);
-    expect(res.content[0].text).toContain("未持有有效独立检视通过回执");
-    expect(checkedPrs).toEqual([1960]);
-    expect(yieldCalls).toHaveLength(0);
-  });
-
-  it("PR 拍板正文顺带修复 issue 时只核 PR，不误拒 issue 编号", async () => {
-    const { ctx, yieldCalls } = makeCtx();
-    const checkedPrs: number[] = [];
-    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
-    const tools = createTools(ctx);
-    const speak = findTool(tools, "speak");
-    const yieldTool = findTool(tools, "yield");
-
-    await speak.execute("c1", { body: "PR #2139 已修并复核，fixes #2206，可以合入了" });
-    await speak.execute("c2", { body: DECISION_CARD.replaceAll("#1952", "#2139") });
-    const res = await yieldTool.execute("c3", { to: ["user"], expects_partner_decision: true, reason: "PR #2139 待拍板" });
-
-    expect(res.isError).toBeUndefined();
-    expect(checkedPrs).toEqual([2139]);
-    expect(yieldCalls).toHaveLength(1);
-  });
-
-  it("同一 PR 跨多条发言重复出现时，后续 issue 仍不进入闭环查询", async () => {
-    const { ctx, yieldCalls } = makeCtx();
-    const checkedPrs: number[] = [];
-    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
-    const tools = createTools(ctx);
-    const speak = findTool(tools, "speak");
-    const yieldTool = findTool(tools, "yield");
-
-    await speak.execute("c1", { body: "PR #2139 已完成独立复核" });
-    await speak.execute("c2", { body: "PR #2139 修复 issue #2206，可以合入了" });
-    await speak.execute("c3", { body: DECISION_CARD.replaceAll("#1952", "#2139") });
-    const res = await yieldTool.execute("c4", { to: ["user"], expects_partner_decision: true, reason: "PR #2139 待拍板" });
-
-    expect(res.isError).toBeUndefined();
-    expect(checkedPrs).toEqual([2139]);
-    expect(yieldCalls).toHaveLength(1);
-  });
-
-  it("后续发言只写 issue 时，整轮显式 PR 优先级仍避免误查", async () => {
-    const { ctx, yieldCalls } = makeCtx();
-    const checkedPrs: number[] = [];
-    ctx.reviewClosureChecker = async (prNumber) => { checkedPrs.push(prNumber); return null; };
-    const tools = createTools(ctx);
-    const speak = findTool(tools, "speak");
-    const yieldTool = findTool(tools, "yield");
-
-    await speak.execute("c1", { body: "PR #2139 已完成独立复核" });
-    await speak.execute("c2", { body: "另：修复 issue #2206" });
-    await speak.execute("c3", { body: DECISION_CARD.replaceAll("#1952", "#2139") });
-    const res = await yieldTool.execute("c4", { to: ["user"], expects_partner_decision: true, reason: "PR #2139 待拍板" });
-
-    expect(res.isError).toBeUndefined();
-    expect(checkedPrs).toEqual([2139]);
-    expect(yieldCalls).toHaveLength(1);
-  });
-
   it("检视獭 yield 回大獭（to 不含 user）→ 主闸不触发", async () => {
     const { ctx, yieldCalls } = makeCtx();
     const tools = createTools(ctx);
@@ -261,68 +191,36 @@ describe("#1952 yield 主闸（交棒前拦截）", () => {
   });
 });
 
-describe("按目标仓校验 PR 呈递闭环", () => {
-  const targetUrl = "https://github.com/test-org/target-repo/pull/1960";
-  const secondUrl = "https://github.com/test-org/another-repo/pull/1960";
+describe("PR 交棒不替目标仓查询 GitHub Review", () => {
+  const url = "https://github.com/colink-group/CoLink/pull/5304";
 
   it.each([
-    ["正文显式 URL + reason 裸编号", targetUrl, [targetUrl]],
-    ["只提供编号且唯一登记", "PR #1960", [targetUrl]],
-  ])("%s 只核目标仓一次", async (_label, reference, registered) => {
-    const { ctx, yieldCalls } = makeCtx(undefined, registered);
-    const checked: unknown[] = [];
-    ctx.reviewClosureChecker = async (prNumber, repo) => {
-      checked.push([prNumber, repo]);
-      return repo === "test-org/target-repo" ? null : "[错误] 假 PR 不在默认仓";
-    };
+    ["CoLink 首份 COMMENTED", "no_conclusion", "当前提交已独立审视，GitHub 回执未采用固定格式。"],
+    ["CoLink 第二份 COMMENTED", "no_disposition", "当前提交已独立审视，检视结论在对话。"],
+    ["没有 Review", "no_review", "当前提交未审，请决定后续检视安排，不请求合入。"],
+    ["只有旧 head 的 Review", "head_not_covered", "只有上一提交已审，当前提交待复核，不请求合入。"],
+    ["Review 查询失败", "GraphQL timeout", "GitHub 回执未核实，不声明已经通过；请决定后续安排。"],
+  ])("%s 时仍可如实交棒", async (_scenario, oldResult, status) => {
+    execFileMock.mockReset().mockImplementation((_cmd, _args, _opts, cb) => cb(new Error(oldResult)));
+    const { ctx, speakCalls, yieldCalls } = makeCtx(undefined, [url]);
     const tools = createTools(ctx);
-    await findTool(tools, "speak").execute("c1", { body: `${reference}\n\n${DECISION_CARD}` });
-    const result = await findTool(tools, "yield").execute("c2", { to: ["user"], expects_partner_decision: true, reason: "PR #1960 待拍板" });
+    const card = [
+      '```html-card title="PR 5304 检视安排"',
+      `<p>残留：${status}</p>`,
+      '<button id="next">确认后续检视安排</button>',
+      "<script>document.getElementById('next').onclick = () => otterCard.submit({ summary: '5304 确认检视安排' });</script>",
+      '```',
+    ].join("\n");
+    const body = `${status}\n\n${url}\n\n${card}`;
+    const speakResult = await findTool(tools, "speak").execute("s", { body });
+    expect(speakResult.isError).toBeUndefined();
+    expect(speakCalls[0]?.body).toContain(status);
 
-    expect(result.content[0].text).not.toContain("假 PR 不在默认仓");
-    expect(result.isError).toBeUndefined();
-    expect(checked).toEqual([[1960, "test-org/target-repo"]]);
-    expect(yieldCalls).toHaveLength(1);
-  });
-
-  it.each([".", "!", ";", "："])("已登记目标出现在自然语言中，尾标点 %s 不改变仓和编号", async (punctuation) => {
-    const { ctx, yieldCalls } = makeCtx(undefined, [targetUrl]);
-    const checker = vi.fn(async () => null);
-    ctx.reviewClosureChecker = checker;
-    const tools = createTools(ctx);
-    await findTool(tools, "speak").execute("c1", { body: `${targetUrl}\n\n${DECISION_CARD}` });
-    const result = await findTool(tools, "yield").execute("c2", {
-      to: ["user"], expects_partner_decision: true, reason: `待拍板：${targetUrl}${punctuation}`,
+    const result = await findTool(tools, "yield").execute("y", {
+      to: ["user"], expects_partner_decision: true, reason: "PR #5304 的下一步待拍板",
     });
-
-    expect(result.isError).toBeUndefined();
-    expect(checker.mock.calls).toEqual([[1960, "test-org/target-repo"]]);
+    expect(result.isError, result.content[0]?.text).toBeUndefined();
     expect(yieldCalls).toHaveLength(1);
-  });
-
-  it("身份尾部不是标点时不截短成有效 PR", async () => {
-    const { ctx, yieldCalls } = makeCtx(undefined, [targetUrl]);
-    const checker = vi.fn(async () => null);
-    ctx.reviewClosureChecker = checker;
-    const tools = createTools(ctx);
-    await findTool(tools, "speak").execute("c1", { body: `${targetUrl}\n\n${DECISION_CARD}` });
-    const result = await findTool(tools, "yield").execute("c2", {
-      to: ["user"], expects_partner_decision: true, reason: `待拍板：${targetUrl}/files.`,
-    });
-
-    expect(result.isError).toBe(true);
-    expect(checker).not.toHaveBeenCalled();
-    expect(yieldCalls).toHaveLength(0);
-  });
-
-  it("只提供编号且登记跨仓同号时拒绝，不猜目标仓", async () => {
-    const { ctx, yieldCalls } = makeCtx(undefined, [targetUrl, secondUrl]);
-    const tools = createTools(ctx);
-    await findTool(tools, "speak").execute("c1", { body: `PR #1960\n\n${DECISION_CARD}` });
-    const result = await findTool(tools, "yield").execute("c2", { to: ["user"], expects_partner_decision: true, reason: "PR #1960 待拍板" });
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("目标仓不明确");
-    expect(yieldCalls).toHaveLength(0);
+    expect(execFileMock.mock.calls).toEqual([]);
   });
 });
