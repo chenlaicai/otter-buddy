@@ -57,6 +57,7 @@ intent:
 - 若原对话确实无法正常进入，或缺少合法签署人，先列为阻塞交大獭核实。恢复会话或追加面向搭档、带本人授权的管理入口均须另案确认；没有合法路线的条目保持可见且不能算清零。
 - Issue 的全量判据不等于「已确认无未完成裁决的死账」子集。若有合入后仍真实待裁且原条目必须保留关联，原判据仍 >0，不能自行缩口径；由搭档决定保留未达标，或审批明确的语义迁移/修订验收。
 - 并发对账：开放 PR #2225（F20261215ypari，撰写时 OPEN）正改 `tool-factory.ts`、`schema.ts` 与 yield 链，与本方案的登记绑定（`registerMatterOnTaggedYield` 路径）和存储扩展物理重叠；未发现它引用 #2128 或同一死账问题，语义不冲突。实现前必须在其合入后的基线重基，并复核 `registerMatterOnTaggedYield` 的绑定时机语义未被并发改动破坏。
+- 卡片回执真伪的机械标记是系统级既有缺口：浏览器 `useCardBridge` 构造回执后复用普通消息发送管线，DB 没有「宿主合成/真实点击」标记，影响所有卡片回执消费方，先于本 PR 存在。本 PR 仅允许 owner/搭档人工验真后补绑，系统保证引用一致性。机械标记需要 API+DB+web 三端契约变更，须单独立项，超出本 PR 已批准范围，不写成已托底。
 
 ## 方案设计
 
@@ -120,7 +121,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 
 - 守卫：同会话短锚/完整 ID 成功，跨会话短锚/完整 ID、缺少或伪造会话全部无写入；验证正常 owner/fact、搭档决策与 UI 链不退化。
 - 证据：同号不同 repo、真实外仓、issue URL、歧义、404/权限/限流、CLOSED 未合入、MERGED 但无完整证据；测试多 Matter 同 PR、外部合入、初次扫漏页重试和失败覆盖统计。`matter_sweep` 运行两次无写入，不重复建项。
-- 写路径：`RegisterMatter`/`TransitionMatter` 的 `mergeTarget` 字段正反向用例（脚本接线/双选卡绑定、人工回执定位补绑、自动登记使用回执拒绝、原卡不可词法识别仍可人工补绑、html-card/play 混合卡序、缺 sourceRef/形态非法/跨会话/普通讨论/展示区脚本文本/非 speak/多目标/提交编号矛盾/夹带禁列/与 closureKind 同写全部拒绝）；终态补证与并发旧快照覆写拒绝，关联补证保留并发载体；键集分页四类场景（跨页、同时间戳、翻页中关闭、失败续扫等价性）。
+- 写路径：`RegisterMatter`/`TransitionMatter` 的 `mergeTarget` 字段正反向用例（脚本接线/双选卡绑定、人工回执定位补绑（buildCardReplyBody+SendEntry 实际管线）、自动登记使用回执拒绝、原卡不可词法识别仍可人工补绑、html-card/play 混合卡序正负、缺 sourceRef/形态非法/跨会话/普通讨论/展示区脚本文本/非 speak/多目标/提交编号矛盾/夹带禁列/与 closureKind 同写全部拒绝）；终态补证与并发旧快照覆写拒绝，关联补证保留并发载体；键集分页四类场景（跨页、同时间戳、翻页中关闭、失败续扫等价性）。
 - 闭环路由：`merge_pr` 成功返回含「Matter 处置提示」段（本对话命中/跨对话仅列证据/无命中三态），失败或拒绝路径不出现该段；提示段本身不产生任何 matter 状态写。post-merge-cleanup 新步骤为行为检查：skill 文本含该步骤，处置不了的事项进清理报告未决段不静默跳过。
 - 人工样本：抽查 M-8592c8ff 的 e2e 不被自动结案、真实待搭档未变、字段错配与语义错配分别点名；逐笔核对原事项、授权、接手载体与结果。
 - **2026-12-20 前**按 issue 的取反断言完整复扫：`state=WAITING_PARTNER` 且确认为关联 `state=MERGED` 的计数 >0（含部署后新增），仍有问题；分别列历史/新增、已核验真正需要裁决、未解析/未扫覆盖。若未知未消除，结论为证据不足，不报通过；待办仍可见与「死账为零」不等价。部署后首轮及后续至少一次成功日报比对新增积压。人工清账或变更验收口径由搭档决定，证据交 regression-verify 回查。
@@ -187,15 +188,15 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 | 契约声明形态必须可识别 | 契约 script 内固定 API 字面量与 button onclick 都识别；data.pr 必须是字面量且允许附加字段，不做通用 JS 分析。 |
 | 不静默 | 未识别的合入决策卡仍登记，yield 工具回执显式 merge_target=未绑定，并列出人工核真伪→get_message→回执条目 ID→transition_matter 的补绑方法；sweep 未绑定分流不变。 |
 | 补绑路径真实存在 | sourceRef 接受 html-card-reply 用户回执作人工定位；校验同会话、回执 pr/合入摘要、card 指向的原 speak 与卡序号、canonical PR 身份。原卡表达式不可词法识别也能补绑；点击真伪由人核验。 |
-| 测试 | 脚本接线按钮与 data 附加字段正例、展示区脚本文本反例、未绑定回执提示、自动登记使用回执拒绝、人工补绑正例及编号错配/原卡缺失/跨会话/混合卡序用例。 |
+| 测试 | 脚本接线按钮与 data 附加字段正例、展示区脚本文本反例、未绑定回执提示、自动登记使用回执拒绝、实际消息管线人工补绑正例及编号错配/伪造引用/原卡缺失/跨会话/混合卡序负例。 |
 | 文档措辞 | 自动绑定只称固定字面量提示/词法识别，不称结构化证明；回执只作人工补绑定位，不称系统证明真实点击。 |
 
 D2a/D2b 最终处置：
 
 | 发现 | 最终边界 |
 |---|---|
-| D2a 回执真伪不能机械判定 | RegisterMatter 自动登记使用回执明确拒绝；仅 TransitionMatter 的 owner/搭档人工补绑可用回执定位。工具指引与 Risks 要求人工核对亲手提交，系统只保证引用一致性；机械标记缺口另立项，不在本 PR 伪称托底。 |
-| D2b 浏览器/服务端卡序不一致 | 服务端围栏枚举同时匹配 html-card 与 html-card-play，与 remark-html-card-index 文档顺序一致；可玩卡在前、合入卡在后的回执 cardId=...:1 正例通过。 |
+| D2a 回执真伪不能机械判定 | RegisterMatter 自动登记使用回执明确拒绝；仅 TransitionMatter 的 owner/搭档人工补绑可用回执定位。正例通过 buildCardReplyBody + SendEntry.sendUserEntry + SqliteEntryRepository 生成实际管线回执，不直接种普通 user 条目；工具指引与未决问题记录系统级既有缺口，机械标记另立项。 |
+| D2b 浏览器/服务端卡序不一致 | 服务端围栏枚举同时匹配 html-card 与 html-card-play，与 remark-html-card-index 文档顺序一致；被引用序号必须落在 html-card，play 不能作合入证据。混合卡序 ...:1 正例与 ...:0 负例均使用实际发送管线回执。 |
 
 ### 受影响特性文档 intent 审计
 
@@ -250,7 +251,7 @@ B 机制测试先行亦红：merge_target 7 个用例全败，终态对账 3 个
 - prompt 增量出清：`prompts/scheduled/未闭环扫描.md` 从基线 5091B 降为 4223B，净减 868B；加入 fullCoverage 语义后 `lint:prompt-size` 仍通过。
 - 第二轮 delta 红绿：新增反向用例先得到 5 failed/24 passed（载体覆写、双选登记与 yield、纯 script 误接受、headRefName 漏取，`2226-delta2-red.log`）；修复后同三套件 29/29，相关 16 文件 259/259（`2226-delta2-green.log`）。最终全量 7921 PASS、13 skip，build/lint 通过（`2226-delta2-full.log`）。仍属实现者本地记录，未由检视者独立复跑。
 - D2 五条裁决红绿：契约脚本/回执补绑用例先得到 10 failed/21 passed（`2226-delta3-red.log`）；修复后同两套件 32/32，相关 16 文件 264/264（`2226-delta3-green.log`）。标准 `npm test` 在高并发下出现一个既有文档门 5s timeout（该套件单独 58/58）；显式 `--testTimeout=15000` 的全量最终 615 文件 PASS、1 skip，7926 PASS、13 skip（`2226-delta3-full-timeout15.log`）。浏览器缺失补齐后相关 12/12 通过。以上仍为实现者本地记录，未由检视者独立复跑。
-- D2a/D2b 最终红绿：自动回执登记、混合卡序和人工责任提示先得到 3 failed/30 passed（`2226-delta4-red.log`）；修复后同两套件 33/33，相关 16 文件 265/265（`2226-delta4-green.log`）。显式 `--testTimeout=15000` 全量 615 文件 PASS、1 skip，7927 PASS、13 skip，build/lint 通过（`2226-delta4-full.log`）。仍为实现者本地记录，未由检视者独立复跑。
+- D2a/D2b 最终红绿：自动回执登记、混合卡序和人工责任提示先得到 3 failed/30 passed（`2226-delta4-red.log`）；修复后同两套件 33/33，相关 16 文件 265/265（`2226-delta4-green.log`）。显式 `--testTimeout=15000` 全量 615 文件 PASS、1 skip，7927 PASS、13 skip，build/lint 通过（最终实际管线回执版本见 `2226-delta4-final-full.log`）。仍为实现者本地记录，未由检视者独立复跑。
 
 ## 自检与负向验收
 

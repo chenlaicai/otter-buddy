@@ -5,10 +5,13 @@ import type { Matter, MatterMergeTarget } from '@entities/matter/matter';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
 import { RegisterMatter } from '@usecases/matter/register-matter';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
+import { SendEntry } from '@usecases/conversation/send-entry';
+import { SqliteEntryRepository } from '@frameworks/db/conversation/sqlite-entry-repository';
+import type { Logger } from '@usecases/ports/logger';
+import { buildCardReplyBody } from '../../../web/src/lib/html-card';
 
 const PR_URL = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
 const SOURCE_ID = '11111111-1111-4111-8111-111111111111';
-const RECEIPT_ID = '33333333-3333-4333-8333-333333333333';
 
 function target(overrides: Partial<MatterMergeTarget> = {}): MatterMergeTarget {
   return {
@@ -54,9 +57,14 @@ function mergeEvidenceBody(url = PR_URL, summary = '2128合入', dataPr = 2128):
     + ' });</script>\n```';
 }
 
-function cardReceiptBody(cardId = `${SOURCE_ID}:0`, pr = 2128): string {
-  return '已选择：' + pr + '合入\n\n```html-card-reply card="' + cardId + '"\n'
-    + JSON.stringify({ pr, choice: 'merge' }) + '\n```';
+async function sendCardReceipt(db: Database.Database, conversationId: string, cardId: string, pr = 2128): Promise<string> {
+  const logger = { info() {}, warn() {}, error() {}, debug() {}, child() { return this; } } as unknown as Logger;
+  const send = new SendEntry(new SqliteEntryRepository(db), {} as never, {} as never, {} as never, { logger });
+  const body = buildCardReplyBody(`${pr}合入`, cardId, { pr, choice: 'merge' });
+  const { entry } = await send.sendUserEntry({
+    conversationId, senderId: 'partner-user', body, source: 'web', talkingStonePassedTo: ['otter-owner'],
+  });
+  return entry.id;
 }
 
 class StaleReadMatterRepository extends SqliteMatterRepository {
@@ -196,29 +204,35 @@ describe('Matter merge_target 双选与并发边界', () => {
     const matter = makeMatter();
     await repo.create(matter);
     seedEvidence(SOURCE_ID, 'conv-1', mergeEvidenceBody());
-    seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(), 'user', 2);
+    const receiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:0`);
     await expect(new RegisterMatter(repo).execute({
       conversationId: 'conv-1', title: '不允许自动回执绑定', initialState: 'WAITING_PARTNER',
-      mergeTarget: target({ sourceRef: RECEIPT_ID }),
+      mergeTarget: target({ sourceRef: receiptId }),
     })).rejects.toThrow(/人工/);
     const patched = await new TransitionMatter(repo).execute({
       matterId: matter.id, conversationId: 'conv-1', to: matter.state,
-      actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
     });
-    expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
   });
 
-  it('可玩卡在前时，回执卡序号与浏览器 html-card/play 联合编号一致', async () => {
+  it('可玩卡在前时，回执卡序号与浏览器联合编号一致，错误序号拒绝', async () => {
     const matter = makeMatter();
     await repo.create(matter);
     const mixedBody = '先看可玩卡\n\n```html-card-play title="演示"\n<div>demo</div>\n```\n\n' + mergeEvidenceBody();
     seedEvidence(SOURCE_ID, 'conv-1', mixedBody);
-    seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(`${SOURCE_ID}:1`), 'user', 2);
+    const wrongReceiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:0`);
+    await expect(new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: wrongReceiptId }),
+    })).rejects.toThrow(/merge_target/);
+
+    const receiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:1`);
     const patched = await new TransitionMatter(repo).execute({
       matterId: matter.id, conversationId: 'conv-1', to: matter.state,
-      actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
     });
-    expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
   });
 
   it('原卡表达式无法词法识别时，人工核验后仍能按回执定位补绑', async () => {
@@ -228,31 +242,35 @@ describe('Matter merge_target 双选与并发边界', () => {
       .replace('<script>', '<script>const dynamicPr = 2128; ')
       .replace('pr: 2128', 'pr: dynamicPr');
     seedEvidence(SOURCE_ID, 'conv-1', dynamicBody);
-    seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(), 'user', 2);
+    const receiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:0`);
     const patched = await new TransitionMatter(repo).execute({
       matterId: matter.id, conversationId: 'conv-1', to: matter.state,
-      actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
     });
-    expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
   });
 
-  it('回执编号错配、原卡缺失或跨会话都不能事后补绑', async () => {
+  it('回执编号错配、伪造引用、原卡缺失或跨会话都不能人工补绑', async () => {
     const matter = makeMatter();
     await repo.create(matter);
     const cases = [
-      { receipt: cardReceiptBody(`${SOURCE_ID}:0`, 2225), receiptConversation: 'conv-1', withOriginal: true },
-      { receipt: cardReceiptBody('99999999-9999-4999-8999-999999999999:0'), receiptConversation: 'conv-1', withOriginal: false },
-      { receipt: cardReceiptBody(), receiptConversation: 'conv-2', withOriginal: true },
+      { cardId: `${SOURCE_ID}:0`, pr: 2225, receiptConversation: 'conv-1', withOriginal: true },
+      { cardId: '99999999-9999-4999-8999-999999999999:0', pr: 2128, receiptConversation: 'conv-1', withOriginal: false },
+      { cardId: `${SOURCE_ID}:0`, pr: 2128, receiptConversation: 'conv-2', withOriginal: true },
     ];
     for (const testCase of cases) {
       db.prepare('DELETE FROM entries').run();
       if (testCase.withOriginal) seedEvidence(SOURCE_ID, 'conv-1', mergeEvidenceBody());
-      seedEvidence(RECEIPT_ID, testCase.receiptConversation, testCase.receipt, 'user', 2);
+      const receiptId = await sendCardReceipt(db, testCase.receiptConversation, testCase.cardId, testCase.pr);
       await expect(new TransitionMatter(repo).execute({
         matterId: matter.id, conversationId: 'conv-1', to: matter.state,
-        actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+        actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
       })).rejects.toThrow(/merge_target/);
     }
+    await expect(new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: 'nonexistent-receipt' }),
+    })).rejects.toThrow(/merge_target/);
   });
 
   it('真实双选呈递中，非合入选项不遮蔽唯一合入按钮', async () => {

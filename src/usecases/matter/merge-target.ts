@@ -5,7 +5,7 @@ import type { MatterEvidenceEntry, MatterMergeTargetIdentity, MatterRepository }
 
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+\/[a-z0-9._-]+$/;
 const PR_URL_RE = /https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi;
-const CARD_FENCE_RE = /```html-card(?:-play)?(?:[ \t][^\n]*)?\n([\s\S]*?)```/g;
+const CARD_FENCE_RE = /```(html-card(?:-play)?)(?:[ \t][^\n]*)?\n([\s\S]*?)```/g;
 const CARD_REPLY_RE = /```html-card-reply[ \t]+card=["']([^"']+)["'][^\n]*\n([\s\S]*?)```/g;
 const BUTTON_RE = /<button\b([^>]*)>[\s\S]*?<\/button\s*>/gi;
 const ONCLICK_RE = /(?:^|\s)onclick\s*=\s*(["'])([\s\S]*?)\1/i;
@@ -75,8 +75,12 @@ function uniqueCanonicalPr(body: string): MatterMergeTargetIdentity | null {
   return targets.size === 1 ? [...targets.values()][0]! : null;
 }
 
+function defaultCardFenceEntries(body: string): Array<{ language: string; content: string }> {
+  return [...body.matchAll(CARD_FENCE_RE)].map(match => ({ language: match[1] ?? '', content: match[2] ?? '' }));
+}
+
 function defaultCardFenceValues(body: string): string[] {
-  return [...body.matchAll(CARD_FENCE_RE)].map(match => match[1] ?? '');
+  return defaultCardFenceEntries(body).map(card => card.content);
 }
 
 function decodeOnclick(value: string): string {
@@ -236,8 +240,8 @@ async function assertReceiptReference(
   if (!original || original.conversationId !== conversationId || original.entryType !== 'speak') {
     throw validationError('回执引用的原 speak 必须真实存在且属于同一会话');
   }
-  const card = defaultCardFenceValues(original.body ?? '')[receipt.fenceIndex];
-  if (!card) throw validationError('回执引用的原卡序号不存在');
+  const fence = defaultCardFenceEntries(original.body ?? '')[receipt.fenceIndex];
+  if (!fence || fence.language !== 'html-card') throw validationError('回执引用的原卡序号不存在或不是 html-card');
   const presentation = uniqueCanonicalPr(original.body ?? '');
   if (!isTargetIdentity(presentation, target)) {
     throw validationError('回执原卡与目标 PR 身份不一致');
