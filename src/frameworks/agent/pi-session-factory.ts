@@ -2018,11 +2018,9 @@ export class PiSessionFactory implements AgentGateway {
       return { state: "unknown", holderInvokeId: invokeId };
     }
 
-    // Scope the bookkeeping to the original invoke; it cannot reverse admission.
+    // Successful admission is not a lock degradation. Keep its log anchored to the holder.
     try {
       this.logger.info("Committed yield admitted", { conversationId, otterId, yieldEntryId, holderInvokeId: invokeId, mode });
-      void this.recordLockDegradation(otterId, { currentInvokeId: invokeId, conversationId }, "chain-delegated", true,
-        "已提交交棒被 SDK 接纳；不代表接收者已读或已处理。").catch(() => {});
     } catch { /* Observability cannot change admission. */ }
     return { state: "accepted", holderInvokeId: invokeId };
   }
