@@ -59,8 +59,10 @@ lockfile 仅包含上述包及必要传递依赖变化：`playwright-core` 同�
 - Playwright 浏览器处置：首次全量测试因 1.66.0 所需 `chromium_headless_shell-1259` 未安装而在 `tests/game/game-harness-tools.test.ts` 与 `tests/web-mahjong/page-visual.test.ts` 失败；执行 `npx playwright install chromium` 后，两文件定向复跑 **2 files / 12 tests 全通过**。
 - 全量测试时序问题：第二次全量出现临时端口 31994 `EADDRINUSE` 和 frontmatter 测试 5 秒超时；端口用例定向复跑通过。frontmatter 用例在升级后曾 5.29 秒超时、随后 4.544 秒通过；`origin/main` 依赖下同一用例 4.077 秒通过，说明其接近默认 5 秒阈值，不能把单次超时直接归因于某一个包。
 - 第三次全量 `npm test`：**608 files / 7880 tests 通过，13 skipped；1 条失败**仍为上述 frontmatter 5 秒超时。为排除既有问题，随后在同 worktree 暂存本批 diff、`npm ci` 回基线并全量复跑：基线 **609 files / 7881 tests 通过，13 skipped**。基线通过后已恢复本批 diff 与升级依赖；该时序差异作为残余验证风险保留，不宣称与升级无关。
+- PR 创建后的第四次全量 `npm test`：**608 files / 7879 tests 通过，13 skipped；2 条失败**，均为 `tests/scripts/check-doc-frontmatter-keys.test.ts` 内不同 Git 操作用例的 5 秒超时。该结果已同步到 PR Verification，不沿用第三轮数字。
 - `npm run lint:docs`：PASS，1229 docs OK；仅存量 change_type / backlink warning，不阻断。
 - `npm run lint:intent`：PASS，本期文档 intent 与 verify_by 声明率均 100%；637 条存量 warning 不阻断。
+- `npm run check:doc-frontmatter`（commit 后，range `origin/main..HEAD`）：PASS，1 个候选文档全部在允许集内。
 - `node scripts/golden-gate-policy.mjs`：`disabled`，未运行 Golden Gate。
 
 ## 验收标准
