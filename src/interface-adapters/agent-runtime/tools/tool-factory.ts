@@ -397,6 +397,11 @@ async function resolveYieldMergeTarget(
   return target ? { ...target, sourceRef } : null;
 }
 
+function hasUnboundMergeCard(ctx: ToolContext): boolean {
+  const body = ctx.speakBodiesThisTurn?.at(-1) ?? '';
+  return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
+}
+
 async function registerMatterOnTaggedYield(
   ctx: ToolContext,
   params: Record<string, unknown>,
@@ -426,7 +431,12 @@ async function registerMatterOnTaggedYield(
       // 简报内容单源：payload 存 reason 全文——板上详情/ P2 简报卡渲染的数据源
       payload: JSON.stringify({ brief: reason }),
     });
-    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。`;
+    const binding = mergeTarget
+      ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
+      : hasUnboundMergeCard(ctx)
+        ? ' merge_target=未绑定；搭档提交后，用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；sweep 会继续点名未绑定。'
+        : '';
+    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}`;
   } catch (err) {
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）
     return `\n[待办] 登记失败（不阻断交棒）：${err instanceof Error ? err.message : String(err)}`;

@@ -8,6 +8,7 @@ import { TransitionMatter } from '@usecases/matter/transition-matter';
 
 const PR_URL = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
 const SOURCE_ID = '11111111-1111-4111-8111-111111111111';
+const RECEIPT_ID = '33333333-3333-4333-8333-333333333333';
 
 function target(overrides: Partial<MatterMergeTarget> = {}): MatterMergeTarget {
   return {
@@ -47,7 +48,15 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
 function mergeEvidenceBody(url = PR_URL, summary = '2128合入', dataPr = 2128): string {
   return `请拍板合入\n\n${url}\n\n`
     + '```html-card title="合入"\n<div>无残留</div>\n'
-    + `<button onclick="otterCard.submit({ summary: '${summary}', data: { pr: ${dataPr} } })">合入</button>\n\`\`\``;
+    + '<button id="merge-action">合入</button>\n<script>'
+    + "document.getElementById('merge-action').addEventListener('click', () => { "
+    + `otterCard.submit({ summary: '${summary}', data: { pr: ${dataPr}, choice: 'merge' } });`
+    + ' });</script>\n```';
+}
+
+function cardReceiptBody(cardId = `${SOURCE_ID}:0`, pr = 2128): string {
+  return '已选择：' + pr + '合入\n\n```html-card-reply card="' + cardId + '"\n'
+    + JSON.stringify({ pr, choice: 'merge' }) + '\n```';
 }
 
 class StaleReadMatterRepository extends SqliteMatterRepository {
@@ -75,15 +84,16 @@ class StaleReadMatterRepository extends SqliteMatterRepository {
     conversationId = 'conv-1',
     body = mergeEvidenceBody(),
     entryType = 'speak',
+    sequenceNum = 1,
   ): void {
     db.prepare(`
       INSERT INTO entries (
         id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
         body, invoke_id, yield_targets, status, source, metadata, sender_name,
         context_tokens, context_tokens_max, created_at, completed_at
-      ) VALUES (?, ?, 1, ?, 'otter', 'otter-owner', ?, NULL, NULL,
+      ) VALUES (?, ?, ?, ?, 'otter', 'otter-owner', ?, NULL, NULL,
         'completed', NULL, NULL, '大獭', NULL, NULL, '2026-12-16T00:00:00.000Z', NULL)
-    `).run(id, conversationId, entryType, body);
+    `).run(id, conversationId, sequenceNum, entryType, body);
   }
 
   beforeEach(() => {
@@ -159,7 +169,7 @@ describe('Matter merge_target 证据与写路径', () => {
       mergeEvidenceBody(PR_URL, '2225合入', 2128),
       mergeEvidenceBody(PR_URL, '2128合入', 2225),
       `请拍板 ${PR_URL}\n<div>otterCard.submit({ summary: '2128合入', data: { pr: 2128 } })</div>`,
-      "请拍板 " + PR_URL + "\n```html-card\n<div>无残留</div>\n<script>otterCard.submit({ summary: '2128合入', data: { pr: 2128 } })</script>\n```",
+      "请拍板 " + PR_URL + "\n```html-card\n<div>无残留</div>\n<pre><code>otterCard.submit({ summary: '2128合入', data: { pr: 2128 } })</code></pre>\n```",
     ];
     for (const body of bodies) {
       seedEvidence(SOURCE_ID, 'conv-1', body);
@@ -174,7 +184,7 @@ describe('Matter merge_target 证据与写路径', () => {
       await expect(register.execute({
         conversationId: 'conv-1', title: '合入后关账', initialState: 'WAITING_PARTNER',
         mergeTarget: target(),
-      })).rejects.toThrow(/speak/);
+      })).rejects.toThrow(entryType === 'user' ? /回执/ : /speak/);
       db.prepare('DELETE FROM entries WHERE id = ?').run(SOURCE_ID);
     }
   });
@@ -182,6 +192,52 @@ describe('Matter merge_target 证据与写路径', () => {
 });
 
 describe('Matter merge_target 双选与并发边界', () => {
+  it('卡片回执可用于事后补绑，并回查原卡、会话和 PR 编号', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    seedEvidence(SOURCE_ID, 'conv-1', mergeEvidenceBody());
+    seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(), 'user', 2);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+    });
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
+  });
+
+  it('原卡表达式无法词法识别时，仍能凭真实回执事后补绑', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    const dynamicBody = mergeEvidenceBody()
+      .replace('<script>', '<script>const dynamicPr = 2128; ')
+      .replace('pr: 2128', 'pr: dynamicPr');
+    seedEvidence(SOURCE_ID, 'conv-1', dynamicBody);
+    seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(), 'user', 2);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+    });
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
+  });
+
+  it('回执编号错配、原卡缺失或跨会话都不能事后补绑', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    const cases = [
+      { receipt: cardReceiptBody(`${SOURCE_ID}:0`, 2225), receiptConversation: 'conv-1', withOriginal: true },
+      { receipt: cardReceiptBody('99999999-9999-4999-8999-999999999999:0'), receiptConversation: 'conv-1', withOriginal: false },
+      { receipt: cardReceiptBody(), receiptConversation: 'conv-2', withOriginal: true },
+    ];
+    for (const testCase of cases) {
+      db.prepare('DELETE FROM entries').run();
+      if (testCase.withOriginal) seedEvidence(SOURCE_ID, 'conv-1', mergeEvidenceBody());
+      seedEvidence(RECEIPT_ID, testCase.receiptConversation, testCase.receipt, 'user', 2);
+      await expect(new TransitionMatter(repo).execute({
+        matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+        actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+      })).rejects.toThrow(/merge_target/);
+    }
+  });
+
   it('真实双选呈递中，非合入选项不遮蔽唯一合入按钮', async () => {
     const body = PR_URL + '\n\n```html-card title="合入"\n<div>有需要你介入的残留</div>\n'
       + '<button onclick="otterCard.submit({ summary: \'先补齐再合\', data: { choice: \'defer\' } })">先补齐再合</button>\n'

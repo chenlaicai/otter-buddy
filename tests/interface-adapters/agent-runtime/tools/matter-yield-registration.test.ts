@@ -83,7 +83,10 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
   function mergePresentationBody(urls: string[]): string {
     return `请拍板合入\n\n${urls.join('\n\n')}\n\n`
       + '```html-card title="合入"\n<div>无残留</div>\n'
-      + '<button onclick="otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })">合入</button>\n```';
+      + '<button id="merge-action">合入</button>\n<script>'
+      + "document.getElementById('merge-action').addEventListener('click', () => { "
+      + "otterCard.submit({ summary: '2128合入', data: { pr: 2128, choice: 'merge' } });"
+      + ' });</script>\n```';
   }
 
   function dualMergePresentationBody(url: string): string {
@@ -110,6 +113,39 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     expect(matters[0]?.mergeTarget).toEqual({
       host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2128, sourceRef: 'speak-entry-1',
     });
+  });
+
+  it('契约脚本接线的真实按钮可绑定，data 允许附加 choice', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const body = mergePresentationBody([url]);
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    const result = await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
+    expect(result.content[0]!.text).toContain('merge_target=已绑定');
+    expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget?.number).toBe(2128);
+  });
+
+  it('识别不到绑定形态的决策卡：登记回执显式未绑定并给出回执补绑方法', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const body = `请拍板合入\n\n${url}\n\n`
+      + '```html-card title="合入"\n<div>无残留</div><script>'
+      + "const pr = 2128; otterCard.submit({ summary: '2128合入', data: { pr } });"
+      + '</script>\n```';
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    const result = await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
+    const text = result.content[0]!.text;
+    expect(text).toContain('merge_target=未绑定');
+    expect(text).toContain('html-card-reply');
+    expect(text).toContain('transition_matter');
+    expect(text).toContain('source_ref');
+    expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
   });
 
   it('双选呈递的真实合入按钮不会被先补齐选项误伤', async () => {
