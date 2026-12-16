@@ -217,8 +217,10 @@ function buildSameStatePatch(
     carrierKind: input.carrierKind !== undefined ? input.carrierKind : matter.carrierKind,
     carrierRef: resolveCarrierRefPatch(matter, input),
     mergeTarget,
-    resolvedBy: normalizedActor(input.actor),
+    // 同态补救不是闭环或重新宣告，原闭环署名与时间都必须原样保留。
+    resolvedBy: matter.resolvedBy,
     updatedAt: now,
+    closedAt: matter.closedAt,
   };
 }
 
@@ -279,7 +281,9 @@ export class TransitionMatter {
     if (input.mergeTarget !== undefined) {
       throw new DomainError('merge_target 是补证字段，只能随同态窄补丁写入', 'validation');
     }
-    const updated = await this.repo.transition(matter.id, matter.state, buildTransitionPatch(matter, input, new Date().toISOString()));
+    const updated = await this.repo.transition(
+      matter.id, matter.state, buildTransitionPatch(matter, input, new Date().toISOString()), matter.mergeTarget,
+    );
     if (!updated) {
       return this.resolveConcurrentOutcome(matter, input.to, input.to === 'CLOSED' || input.to === 'SUPERSEDED' || input.to === 'ABANDONED');
     }
@@ -289,6 +293,9 @@ export class TransitionMatter {
   /** 同态窄补丁不是状态迁移；只允许载体与 merge_target，其余字段保持原值。 */
   private async applySameStatePatch(matter: Matter, input: TransitionMatterInput): Promise<Matter> {
     if (input.carrierKind === undefined && input.mergeTarget === undefined) return matter;
+    if (matter.state === 'CLOSED' || matter.state === 'SUPERSEDED' || matter.state === 'ABANDONED') {
+      throw new DomainError('终态 matter 不可同态补证或补救载体；请按既有翻案路径处理', 'validation');
+    }
     if (input.carrierKind === null) {
       throw new DomainError(
         '载体补救失败：carrier_kind 只接受 scheduled_task/issue/partner_board——清空载体不是补救（处置请走 ABANDONED）',
@@ -298,9 +305,12 @@ export class TransitionMatter {
     assertSameStatePatchInput(input);
     const mergeTarget = await this.resolveMergeTargetPatch(matter, input);
     const patched = await this.repo.transition(
-      matter.id, matter.state, buildSameStatePatch(matter, input, new Date().toISOString(), mergeTarget),
+      matter.id, matter.state, buildSameStatePatch(matter, input, new Date().toISOString(), mergeTarget), matter.mergeTarget,
     );
-    return patched ?? this.resolveConcurrentOutcome(matter, input.to, false);
+    if (!patched || patched.state !== matter.state) {
+      throw new DomainError(`matter ${matter.id} 已被并发修改，同态补救未应用，请重读后重试`, 'conflict');
+    }
+    return patched;
   }
 
   private async resolveMergeTargetPatch(matter: Matter, input: TransitionMatterInput): Promise<Matter['mergeTarget']> {

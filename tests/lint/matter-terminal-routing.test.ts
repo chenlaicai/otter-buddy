@@ -17,6 +17,9 @@ describe('Matter 终态处置路由（软代码静态契约）', () => {
     expect(skill).toContain('PR 已合入不等于残余义务消失');
     expect(skill).toContain('跨对话命中只列证据和原对话');
     expect(skill).toContain('Matter 未决');
+    expect(skill).toContain('state,mergedAt,mergeCommit,url,number');
+    expect(skill).toContain('清单截断');
+    expect(skill).toContain('只有完整清单无命中才能报告「关联 Matter：无」');
   });
 
   it('每日扫描强制消费终态对账，未知/未扫页不得报清零', () => {
@@ -26,5 +29,7 @@ describe('Matter 终态处置路由（软代码静态契约）', () => {
     expect(prompt).toContain('terminal_after');
     expect(prompt).toContain('未知与未扫页存在时结论是「证据不足」');
     expect(prompt).toContain('MERGED/未知/未绑定均为 0');
+    expect(prompt).toContain('`fullCoverage=true` 才代表全集完整');
+    expect(prompt).toContain('续扫读到表尾也只是尾段，不得据此清零');
   });
 });

@@ -105,6 +105,19 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     });
   });
 
+  it('卡片 summary 与实际提交 data.pr 不一致：保留 matter 但不绑定目标', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const body = '请拍板合入\n\n' + url + '\n\n'
+      + '```html-card title="合入"\n<div>无残留</div>\n'
+      + '<script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2225 } })</script>\n```';
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
+    expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
+  });
+
   it('多 PR 目标或卡片只有数字而无可信仓库：保留 matter 但不猜 merge_target', async () => {
     const urls = [
       'https://github.com/chenlaicai/otter-buddy/pull/2128',

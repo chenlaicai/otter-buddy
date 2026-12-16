@@ -193,7 +193,8 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     });
     const res = await tool.execute('call-terminal', { now: NOW, terminal_batch_size: 1 });
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
-    expect(text).toContain('终态对账：覆盖 1 件 WAITING_PARTNER');
+    expect(text).toContain('终态对账：本次覆盖 1 件 WAITING_PARTNER');
+    expect(text).toContain('全集扫描完整');
     expect(text).toContain('MERGED 且仍 WAITING_PARTNER = 1');
     expect(text).toContain('mergedAt=2026-12-16T06:00:00.000Z');
     expect(text).toContain('M-99999999');

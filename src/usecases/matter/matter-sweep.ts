@@ -75,10 +75,15 @@ export interface MatterTerminalReconciliationItem {
 
 export interface MatterTerminalReconciliationResult {
   items: MatterTerminalReconciliationItem[];
+  /** 本次游标路径是否读到表尾；续扫尾段为 true 也不代表全集完整。 */
   complete: boolean;
-  /** 本次实际覆盖的去重 WAITING_PARTNER 数；DONE_PENDING_CONFIRM 不混进主计数。 */
+  /** 仅从零游标开始且读到表尾才为 true；清零判断只认此字段。 */
+  fullCoverage: boolean;
+  /** 本次实际成功分流的去重 WAITING_PARTNER 数；失败条目不计入分母。 */
   scannedCount: number;
   pageCount: number;
+  /** 本次起始游标；非空即明确标记为续扫尾段。 */
+  startedAfter: MatterPageCursor | null;
   /** 失败时指向当前页之前，续扫会重读整页并按 matter id 去重。 */
   nextCursor: MatterPageCursor | null;
   error?: string;
@@ -163,10 +168,12 @@ export class MatterSweep {
     const evidenceCache = new Map<string, MatterTerminalEvidenceResult>();
     const batchSize = terminalBatchSize(options.batchSize);
     let cursor = options.after ?? null;
+    const startedAfter = cursor;
     let pageCount = 0;
 
     const finish = (complete: boolean, nextCursor: MatterPageCursor | null, error?: string) => ({
-      items: [...items.values()], complete, scannedCount: seen.size, pageCount, nextCursor, ...(error ? { error } : {}),
+      items: [...items.values()], complete, fullCoverage: complete && startedAfter === null,
+      scannedCount: seen.size, pageCount, startedAfter, nextCursor, ...(error ? { error } : {}),
     });
 
     while (true) {
@@ -179,10 +186,10 @@ export class MatterSweep {
       }
       pageCount++;
       for (const matter of page.rows) {
-        seen.add(matter.id);
         try {
           const item = await this.reconcileMatter(matter, options.reader, evidenceCache);
           items.set(matter.id, item);
+          seen.add(matter.id);
         } catch (err) {
           // Why: 当前页可能只处理了一半，游标退回页首；续扫重读并按 id 去重，避免漏掉页内后续事项。
           return finish(false, pageStart, errorMessage(err));

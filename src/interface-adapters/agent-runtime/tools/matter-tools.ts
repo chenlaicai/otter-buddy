@@ -57,9 +57,13 @@ export function createListMattersTool(ctx: ToolContext, matterRepo: MatterReposi
   const exec = async (_id: string, params: Record<string, unknown>): Promise<ReturnType<typeof textResponse>> => {
     const listMatters = new ListMatters(matterRepo);
     const includeClosed = params.include_closed === true;
-    const matters = includeClosed
-      ? await listMatters.byConversation(ctx.conversationId, undefined, (params.limit as number) ?? 50)
-      : await listMatters.openByConversation(ctx.conversationId, (params.limit as number) ?? 50);
+    const rawLimit = params.limit === undefined ? 50 : Number(params.limit);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 50;
+    const rows = includeClosed
+      ? await listMatters.byConversation(ctx.conversationId, undefined, limit + 1)
+      : await listMatters.openByConversation(ctx.conversationId, limit + 1);
+    const truncated = rows.length > limit;
+    const matters = rows.slice(0, limit);
     if (matters.length === 0) {
       return textResponse(includeClosed ? "（本对话无 matters 记录）" : "（本对话待办板为空——无未闭环事项）");
     }
@@ -71,11 +75,12 @@ export function createListMattersTool(ctx: ToolContext, matterRepo: MatterReposi
       (m.waitingOn ? `  等待: ${m.waitingOn}${m.waitingFor ? `（${m.waitingFor}）` : ''}\n` : '') +
       (m.resolution ? `  结果: ${m.resolution.length > 100 ? m.resolution.slice(0, 100) + '…' : m.resolution}` : ''),
     );
-    return textResponse(`matters（${matters.length} 件${includeClosed ? '，含已闭环' : '，未闭环'}）：\n${lines.join('\n')}`);
+    return textResponse(`matters（${matters.length} 件${includeClosed ? '，含已闭环' : '，未闭环'}）：\n${lines.join('\n')}`
+      + (truncated ? `\n（已达 ${limit} 件上限，清单截断；禁止据此判定无关联，请提高 limit 复扫。）` : ''));
   };
   return {
     name: "list_matters",
-    description: "查询本对话的待办清单（matters 表——未闭环事情台账）. When: 獭查板/接班时了解本对话未闭环事项；通道 A 对话直复裁决前确认搭档回复对应哪件 matter. Not for: 迁移状态（用 transition_matter）/ 跨对话查询（matters 按对话隔离）. Output: open 事项列表（短锚 M-xxx/标题/状态/等待方）.",
+    description: "查询本对话的待办清单（matters 表——未闭环事情台账）. When: 獭查板/接班时了解本对话未闭环事项；通道 A 对话直复裁决前确认搭档回复对应哪件 matter. Not for: 迁移状态（用 transition_matter）/ 跨对话查询（matters 按对话隔离）. Output: open 事项列表（短锚 M-xxx/标题/状态/等待方）；达到 limit 会显式标清单截断，截断时禁止据此判定无关联，须提高 limit 复扫.",
     parameters: {
       type: "object",
       properties: {
@@ -230,7 +235,7 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
         carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         merge_target: {
           type: "object",
-          description: "同会话同态补证（to 必须等于当前状态）：唯一合入 PR 及原始证据。source_ref 必须是本对话真实 speak 条目 ID，正文含同一 canonical PR URL；只能 owner 补证，不可夹带 closure_kind/resolution 等字段，不可用于清空旧关联。",
+          description: "同会话同态补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 必须指向本对话真实 speak，正文只有同一 canonical PR 且含 summary/data.pr 一致的唯一合入提交；只能原 owner 或搭档补证，不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
           properties: {
             host: { type: "string", enum: ["github.com"] },
             repository: { type: "string", description: "owner/name" },
@@ -410,18 +415,26 @@ function formatResumeCursor(result: MatterTerminalReconciliationResult): string 
   return `未扫页未计通过；续扫游标: ${cursor}`;
 }
 
+/** 全集与续扫尾段分开标记，避免尾段被当成清零证明。 */
+function terminalCoverageLabel(result: MatterTerminalReconciliationResult): string {
+  return result.fullCoverage ? '全集扫描完整' : result.complete ? '续扫尾段完整（非全集）' : '扫描中断';
+}
+
 /** 按 PR 聚合展示，但每个 Matter 独立成行；重复未处置不会被“已读”状态隐藏。 */
+
 function formatTerminalReconciliationSection(result: MatterTerminalReconciliationResult): string[] {
   const counts = countTerminalStatuses(result.items);
   const merged = counts.get('merged') ?? 0;
+  const coverage = terminalCoverageLabel(result);
   const lines = [
-    `终态对账：覆盖 ${result.scannedCount} 件 WAITING_PARTNER · ${result.pageCount} 页 · ${result.complete ? '扫描完整' : '扫描中断'}`,
+    `终态对账：本次覆盖 ${result.scannedCount} 件 WAITING_PARTNER · ${result.pageCount} 页 · ${coverage}`,
     `状态计数：MERGED=${merged} · OPEN=${counts.get('open') ?? 0} · CLOSED未合入=${counts.get('closed_unmerged') ?? 0} · 未知=${counts.get('unknown') ?? 0} · 未绑定=${counts.get('unbound') ?? 0}`,
     `MERGED 且仍 WAITING_PARTNER = ${merged}（>0 表示问题还在；以下仅是证据与处置路由，不是自动关账）`,
   ];
   for (const [key, items] of groupTerminalItems(result.items)) lines.push(...formatTerminalGroup(key, items));
   if (result.error) lines.push(`中断原因: ${result.error}`);
   if (!result.complete) lines.push(formatResumeCursor(result));
+  if (result.complete && !result.fullCoverage) lines.push('本次仅覆盖续扫尾段，不得据此清零；请从页首完整重扫后再作全集判断。');
   return lines;
 }
 
@@ -491,7 +504,7 @@ export function createMatterSweepTool(
   };
   return {
     name: "matter_sweep",
-    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」（跨对话 transition 物理不可达）. Output: 无载体 OPEN 待处置清单（登记时没写载体的祖父债——要求当场三选一处置）+ 停滞 matter 列表 + 候选漏登记 yield 列表. GOTCHA: ①无载体节语义强于停滞节——那是登记闸的漏网债，点名要求 owner/搭档当场补载体/转 issue/放弃，不是「有空看看」；②停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；③提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；④跨对话查询权仅大獭型持有（small 型白名单不含本工具）；⑤yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
+    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」（跨对话 transition 物理不可达）. Output: 无载体 OPEN 待处置清单（登记时没写载体的祖父债——要求当场三选一处置）+ 停滞 matter 列表 + 候选漏登记 yield 列表 + 终态对账（本次覆盖/页数/fullCoverage/五态与游标；只有从零游标读到表尾才是全集，续扫尾段不得清零）. GOTCHA: ①无载体节语义强于停滞节——那是登记闸的漏网债，点名要求 owner/搭档当场补载体/转 issue/放弃，不是「有空看看」；②停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；③提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；④跨对话查询权仅大獭型持有（small 型白名单不含本工具）；⑤yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
     parameters: {
       type: "object",
       properties: {

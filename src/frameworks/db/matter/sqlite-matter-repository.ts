@@ -125,10 +125,10 @@ export class SqliteMatterRepository implements MatterRepository {
   }
 
   async findEntryEvidence(id: string): Promise<MatterEvidenceEntry | null> {
-    const row = this.db.prepare('SELECT id, conversation_id, body FROM entries WHERE id = ?').get(id) as {
-      id: string; conversation_id: string; body: string | null;
+    const row = this.db.prepare('SELECT id, conversation_id, entry_type, body FROM entries WHERE id = ?').get(id) as {
+      id: string; conversation_id: string; entry_type: string; body: string | null;
     } | undefined;
-    return row ? { id: row.id, conversationId: row.conversation_id, body: row.body } : null;
+    return row ? { id: row.id, conversationId: row.conversation_id, entryType: row.entry_type, body: row.body } : null;
   }
 
   async findByMergeTarget(target: MatterMergeTargetIdentity): Promise<Matter[]> {
@@ -169,11 +169,12 @@ export class SqliteMatterRepository implements MatterRepository {
     return rows.map(rowToMatter);
   }
 
-  /** 条件更新（乐观锁：WHERE state = ?）——并发迁移只有一方成功，另一方走幂等/冲突语义 */
+  /** 条件更新同时锁定状态和关联快照，防止同态补证被基于旧值的迁移覆盖。 */
   async transition(
     id: string,
     fromState: Matter['state'],
     patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
+    expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null> {
     const result = this.db.prepare(`
       UPDATE matters SET
@@ -181,7 +182,7 @@ export class SqliteMatterRepository implements MatterRepository {
         resolution = ?, resolved_by = ?, closure_kind = COALESCE(?, closure_kind),
         carrier_kind = ?, carrier_ref = ?, merge_target = ?,
         updated_at = ?, closed_at = ?
-      WHERE id = ? AND state = ?
+      WHERE id = ? AND state = ? AND merge_target IS ?
     `).run(
       patch.state!,
       orNull(patch.waitingOn),
@@ -197,6 +198,7 @@ export class SqliteMatterRepository implements MatterRepository {
       patch.closedAt !== undefined ? patch.closedAt : null,
       id,
       fromState,
+      expectedMergeTarget ? JSON.stringify(expectedMergeTarget) : null,
     );
     if (result.changes === 0) {
       const row = await this.findById(id);

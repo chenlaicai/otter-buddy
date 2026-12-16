@@ -25,6 +25,7 @@ export interface MatterPage {
 export interface MatterEvidenceEntry {
   id: string;
   conversationId: string;
+  entryType: string;
   body: string | null;
 }
 
@@ -42,10 +43,9 @@ export interface MatterRepository {
   /** 按对话查询（可选 state/openOnly/owner/waitingOn 过滤），created_at 倒序 */
   findByConversation(conversationId: string, filter?: MatterQueryFilter, limit?: number): Promise<Matter[]>;
   /**
-   * 状态迁移写路径（单入口的物理落点）：
-   * 条件更新（WHERE state = ?）——并发迁移只有一方成功，另一方读到 changes=0
-   * 走幂等/冲突语义（与 SqliteSignalEventRepository.resolve 同模式）。
-   * @returns 更新后的实体；id 不存在或状态已迁走返回 null（乐观锁防重）
+   * 状态迁移写路径（单入口的物理落点）。条件更新同时锁定状态与合入关联；
+   * 状态未变不代表关联未变，后者也必须防旧快照覆写。
+   * @returns 更新后的实体；目标已迁走时可返回当前实体，由 usecase 判定幂等或冲突
    */
   transition(
     id: string,
@@ -55,6 +55,7 @@ export interface MatterRepository {
      * carrier_kind/carrier_ref：补救通道——patch 里永远是最终值（usecase 层兜底存量），
      * SQL 直接写，显式清空（partner_board 清 ref）可表达 */
     patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
+    expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null>;
   /**
    * 等待方消亡规则（等待方生命周期规则①）：owner 獭被解散 →

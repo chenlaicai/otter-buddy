@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import { createTestDb } from '../../helpers/db';
 import type { Matter, MatterMergeTarget } from '@entities/matter/matter';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
+import { createMatterSweepTool } from '@interface-adapters/agent-runtime/tools/matter-tools';
 import {
   MatterSweep,
   type MatterTerminalEvidenceReader,
@@ -126,6 +127,8 @@ describe('MatterSweep 终态对账', () => {
     const options = { reader: flakyReader, batchSize: 2 };
     const interrupted = await new MatterSweep(repo).execute(NOW, 7, options);
     expect(interrupted.terminalReconciliation.complete).toBe(false);
+    expect(interrupted.terminalReconciliation.scannedCount).toBe(2);
+    expect(interrupted.terminalReconciliation.items).toHaveLength(2);
     expect(interrupted.terminalReconciliation.nextCursor).toEqual({
       updatedAt: matters[1]!.updatedAt, id: matters[1]!.id,
     });
@@ -141,5 +144,32 @@ describe('MatterSweep 终态对账', () => {
     const full = await new MatterSweep(repo).execute(NOW, 7, options);
     expect(sortedItems([...combined.values()])).toEqual(sortedItems(full.terminalReconciliation.items));
     expect(resumed.terminalReconciliation.complete).toBe(true);
+    expect(resumed.terminalReconciliation.fullCoverage).toBe(false);
+    expect(resumed.terminalReconciliation.startedAfter).toEqual(interrupted.terminalReconciliation.nextCursor);
+  });
+
+  it('续扫即使读到表尾也只报告尾段覆盖，空尾段不得伪装成全集清零', async () => {
+    const matters = [
+      makeMatter({ id: '00000000-0000-4000-8000-000000000001', mergeTarget: target(1) }),
+      makeMatter({ id: '00000000-0000-4000-8000-000000000002', mergeTarget: target(2), updatedAt: '2026-12-16T01:00:00.000Z' }),
+    ];
+    for (const matter of matters) await repo.create(matter);
+    const after = { updatedAt: matters[0]!.updatedAt, id: matters[0]!.id };
+    const resumed = await new MatterSweep(repo).execute(NOW, 7, {
+      reader: readerFor({ 2: evidence(2, 'OPEN') }), after,
+    });
+    expect(resumed.terminalReconciliation).toMatchObject({
+      complete: true, fullCoverage: false, scannedCount: 1, startedAfter: after,
+    });
+
+    const tool = createMatterSweepTool({} as never, repo, readerFor({}));
+    const emptyTail = await tool.execute('call-tail', {
+      terminal_after: { updated_at: matters[1]!.updatedAt, id: matters[1]!.id },
+    });
+    const text = emptyTail.content[0]!.text;
+    expect(text).toContain('续扫尾段完整（非全集');
+    expect(text).toContain('不得据此清零');
+    expect(text).toContain('本次覆盖 0 件');
+    expect(text).not.toContain('· 扫描完整');
   });
 });

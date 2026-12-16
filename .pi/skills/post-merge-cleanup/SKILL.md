@@ -44,10 +44,11 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
 
 1. **定位 PR**：从对话上下文找 PR 编号。找不到则问搭档。若搭档给了分支名，用 `gh pr list --head <branch>` 找对应 PR。
 
-2. **验证合入状态**：`gh pr view <PR> --json state,mergedAt,headRefName`
-   - `MERGED` → 继续
+2. **验证合入状态并取证**：`gh pr view <PR> --json state,mergedAt,mergeCommit,url,number`
+   - `MERGED` → 继续；同时保留 `url`、`mergedAt`、`mergeCommit.oid`、`number`，供第 7 步复用，不另发逐 Matter 查询
    - `OPEN` → 报告搭档"这个 PR 好像还没合入"，终止
    - `CLOSED`（未合入）→ 报告搭档，终止
+   - 证据字段缺失或 URL/编号与目标不一致 → 不处置 Matter，列入「Matter 未决」，不得编造 SHA
 
 3. **清理 worktree**：
    - **先停实例再删目录**（2026-10-05 孤儿实例事故后插入，实证：fix-1252-port-tdz 的 3194 实例在 worktree 删除后空转 5 天 10 小时、单核打满 99.4% CPU）：删目录不终止进程 = 进程成孤儿且失去最后线索（锁文件随目录消失）。顺序不可反——alpha.sh 随 worktree 一并消失，先删目录则设计回收路径（锁文件 + alpha.sh stop）失效，只剩端口监听扫描（lsof -i）等事后补救。
@@ -91,8 +92,8 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
      - 无匹配 → 跳过（不问搭档，不阻塞）
 
 7. **处置关联 Matter（合入取证与裁决分离）**：
-   - 用 `list_matters(include_closed=false)` 查本对话未闭环事项，筛出 `merge_target` 的 host/repository/number 与本 PR 完全一致的条目；无命中则报告「关联 Matter：无」，不根据标题或裸号猜关联。
-   - 复用第 2 步已核实的 MERGED 证据（PR URL、mergedAt、mergeCommit），逐条核对事项是否只关于这次交付、是否还有后续动作。PR 已合入不等于残余义务消失。
+   - 用 `list_matters(include_closed=false, limit=500)` 查本对话未闭环事项，筛出 `merge_target` 的 host/repository/number 与本 PR 完全一致的条目。出现「清单截断」就提高 limit 复扫，直到取得完整清单；无法取得时将截断事实列入「Matter 未决」。只有完整清单无命中才能报告「关联 Matter：无」，不根据标题或裸号猜关联。
+   - 复用第 2 步已核实的 `url`、`mergedAt`、`mergeCommit.oid`；字段不全或身份不一致的条目列入未决。逐条核对事项是否只关于这次交付、是否还有后续动作。PR 已合入不等于残余义务消失。
    - 本对话且 owner 确认无残余义务：已明确 fact 型按既有 `transition_matter` fact 闭环路径处理，resolution 留 PR URL + mergeCommit + 核验范围；decision/未标注、多义务或效果验收仍呈搭档，不擅自补标或代签。
    - `merge_pr` 提示中出现的跨对话命中只列证据和原对话，不在当前对话代处置；无法合法处置、owner 不可达或仍有真实裁决的条目保留挂账，并列入清理报告「Matter 未决」段，禁止静默跳过。
    - 本步骤不追求指标清零；处置后复扫同一关联，仍挂账的必须可见，次日 `matter_sweep` 继续兜底点名。

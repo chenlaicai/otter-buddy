@@ -25,6 +25,7 @@ import { createHaltOtterTool, createQuerySignalsTool, createResolveSignalTool, c
 import { createListMattersTool, createTransitionMatterTool, createRegisterMatterTool, createMatterSweepTool } from "./matter-tools";
 import { createTrackWorkTool } from "./work-ledger-tools";
 import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
+import { parseMergePresentationTarget } from "@usecases/matter/merge-target";
 import { HANDOFF_SYNTHESIZE_PAST_DEFAULT } from "../agent-invoker";
 import { createTriageSignalTool, createListRhiSignalsTool } from "./rhi-signal-tools";
 import { DomainError } from "@entities/errors";
@@ -389,20 +390,11 @@ async function resolveYieldMergeTarget(
   const body = ctx.speakBodiesThisTurn?.at(-1);
   if (!body || !ctx.matterRepo) return null;
   const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
-  if (!evidence || evidence.conversationId !== ctx.conversationId || evidence.body !== body) return null;
-  const targets: PresentedPrTargets = new Map();
-  try {
-    collectExplicitPrTargets(body, targets);
-  } catch {
-    return null;
-  }
-  if (targets.size !== 1) return null;
-  const [number, repository] = [...targets][0]!;
-  if (!repository) return null;
-  // Why: PR 链接只说明交付对象；同条卡片的合入提交才说明本事项的用途，普通 decision 不绑定。
-  const summary = new RegExp(`summary\\s*:\\s*['"\`](?:PR\\s*)?#?${number}\\s*合入`, 'i');
-  const mergeCard = cardFenceValues(body).some(card => card.includes('otterCard.submit') && summary.test(card));
-  return mergeCard ? { host: 'github.com', repository: repository.toLowerCase(), number, sourceRef } : null;
+  if (!evidence || evidence.conversationId !== ctx.conversationId
+    || evidence.entryType !== 'speak' || evidence.body !== body) return null;
+  // Why: URL 与提交载荷必须来自同一条原始 speak，并由同一解析结果证明用途和编号一致。
+  const target = parseMergePresentationTarget(body, cardFenceValues(body));
+  return target ? { ...target, sourceRef } : null;
 }
 
 async function registerMatterOnTaggedYield(

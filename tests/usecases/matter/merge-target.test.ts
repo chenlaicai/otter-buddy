@@ -44,19 +44,47 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
   };
 }
 
+function mergeEvidenceBody(url = PR_URL, summary = '2128合入', dataPr = 2128): string {
+  return `请拍板合入\n\n${url}\n\n`
+    + '```html-card title="合入"\n<div>无残留</div>\n'
+    + `<script>otterCard.submit({ summary: '${summary}', data: { pr: ${dataPr} } })</script>\n\`\`\``;
+}
+
+class StaleReadMatterRepository extends SqliteMatterRepository {
+  private stale: Matter | null = null;
+
+  returnStaleOnce(matter: Matter): void {
+    this.stale = matter;
+  }
+
+  override async findById(id: string): Promise<Matter | null> {
+    if (this.stale?.id === id) {
+      const stale = this.stale;
+      this.stale = null;
+      return stale;
+    }
+    return super.findById(id);
+  }
+}
+
 describe('Matter merge_target 证据与写路径', () => {
   let db: Database.Database;
   let repo: SqliteMatterRepository;
 
-  function seedEvidence(id = SOURCE_ID, conversationId = 'conv-1', body = `请拍板合入\n\n${PR_URL}`): void {
+  function seedEvidence(
+    id = SOURCE_ID,
+    conversationId = 'conv-1',
+    body = mergeEvidenceBody(),
+    entryType = 'speak',
+  ): void {
     db.prepare(`
       INSERT INTO entries (
         id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
         body, invoke_id, yield_targets, status, source, metadata, sender_name,
         context_tokens, context_tokens_max, created_at, completed_at
-      ) VALUES (?, ?, 1, 'speak', 'otter', 'otter-owner', ?, NULL, NULL,
+      ) VALUES (?, ?, 1, ?, 'otter', 'otter-owner', ?, NULL, NULL,
         'completed', NULL, NULL, '大獭', NULL, NULL, '2026-12-16T00:00:00.000Z', NULL)
-    `).run(id, conversationId, body);
+    `).run(id, conversationId, entryType, body);
   }
 
   beforeEach(() => {
@@ -117,9 +145,90 @@ describe('Matter merge_target 证据与写路径', () => {
       await expect(register.execute({
         conversationId: 'conv-1', title: '合入后关账', initialState: 'WAITING_PARTNER',
         mergeTarget: target(),
-      })).rejects.toThrow(/一致/);
+      })).rejects.toThrow(/merge_target/);
       db.prepare('DELETE FROM entries WHERE id = ?').run(SOURCE_ID);
     }
+  });
+
+  it('普通 PR 讨论、非 speak 条目、多 PR 或提交卡编号矛盾都不是合入证据', async () => {
+    const register = new RegisterMatter(repo);
+    const bodies = [
+      `一般讨论 ${PR_URL}`,
+      mergeEvidenceBody(`${PR_URL}\nhttps://github.com/chenlaicai/otter-buddy/pull/2225`),
+      `${mergeEvidenceBody()}\nhttps://github.com/chenlaicai/otter-buddy/pull/not-a-number`,
+      mergeEvidenceBody(PR_URL, '2225合入', 2128),
+      mergeEvidenceBody(PR_URL, '2128合入', 2225),
+      `请拍板 ${PR_URL}\n<div>otterCard.submit({ summary: '2128合入', data: { pr: 2128 } })</div>`,
+    ];
+    for (const body of bodies) {
+      seedEvidence(SOURCE_ID, 'conv-1', body);
+      await expect(register.execute({
+        conversationId: 'conv-1', title: '合入后关账', initialState: 'WAITING_PARTNER',
+        mergeTarget: target(),
+      })).rejects.toThrow(/merge_target/);
+      db.prepare('DELETE FROM entries WHERE id = ?').run(SOURCE_ID);
+    }
+    for (const entryType of ['user', 'yield', 'system']) {
+      seedEvidence(SOURCE_ID, 'conv-1', mergeEvidenceBody(), entryType);
+      await expect(register.execute({
+        conversationId: 'conv-1', title: '合入后关账', initialState: 'WAITING_PARTNER',
+        mergeTarget: target(),
+      })).rejects.toThrow(/speak/);
+      db.prepare('DELETE FROM entries WHERE id = ?').run(SOURCE_ID);
+    }
+  });
+
+  it('同态补证不改原 resolvedBy；终态事项不可再借补证改写闭环留痕', async () => {
+    seedEvidence();
+    const open = makeMatter({ resolvedBy: 'partner' });
+    await repo.create(open);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: open.id, conversationId: 'conv-1', to: open.state,
+      actor: 'otter-owner', mergeTarget: target(),
+    });
+    expect(patched.resolvedBy).toBe('partner');
+
+    const closed = makeMatter({
+      state: 'CLOSED', resolution: '原闭环结论', resolvedBy: 'partner',
+      closedAt: '2026-12-16T01:00:00.000Z',
+    });
+    await repo.create(closed);
+    await expect(new TransitionMatter(repo).execute({
+      matterId: closed.id, conversationId: 'conv-1', to: 'CLOSED',
+      actor: 'otter-owner', mergeTarget: target(),
+    })).rejects.toThrow(/终态/);
+    expect(await repo.findById(closed.id)).toMatchObject({
+      mergeTarget: null, resolution: '原闭环结论', resolvedBy: 'partner',
+      closedAt: '2026-12-16T01:00:00.000Z',
+    });
+  });
+
+  it('并发补证后，基于旧关联的同态补救与真实迁移都冲突且不覆写新关联', async () => {
+    seedEvidence();
+    const staleRepo = new StaleReadMatterRepository(db);
+    const original = makeMatter();
+    await staleRepo.create(original);
+    const transition = new TransitionMatter(staleRepo);
+    await transition.execute({
+      matterId: original.id, conversationId: 'conv-1', to: original.state,
+      actor: 'otter-owner', mergeTarget: target(),
+    });
+
+    staleRepo.returnStaleOnce(original);
+    await expect(transition.execute({
+      matterId: original.id, conversationId: 'conv-1', to: original.state,
+      actor: 'otter-owner', carrierKind: 'issue', carrierRef: '#2128',
+    })).rejects.toThrow(/并发/);
+    expect((await staleRepo.findById(original.id))?.mergeTarget).toEqual(target());
+
+    staleRepo.returnStaleOnce(original);
+    await expect(transition.execute({
+      matterId: original.id, conversationId: 'conv-1', to: 'DONE_PENDING_CONFIRM',
+      actor: 'partner', resolution: '批准交付',
+    })).rejects.toThrow(/并发/);
+    expect(await staleRepo.findById(original.id)).toMatchObject({
+      state: 'WAITING_PARTNER', mergeTarget: target(), carrierKind: 'partner_board', carrierRef: null,
+    });
   });
 
   it('同会话同态补证成功；真实状态迁移保留既有目标', async () => {
