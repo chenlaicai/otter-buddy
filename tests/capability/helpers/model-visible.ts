@@ -29,8 +29,8 @@ export function speakScript(body: string): ScriptedReply {
   return { toolCalls: [{ name: "speak", input: { body } }] };
 }
 
-/** yield 工具调用回复（交棒收尾，终结回合）。必须与 speak 分开两轮脚本（yield 与其他工具同批时 terminate 不生效） */
-export function yieldScript(input: { to: string[]; reason?: string; expects_partner_decision?: boolean } = { to: ["user"] }): ScriptedReply {
+/** yield 工具调用回复；准备立即结束时显式 terminate:true，否则需给自然 stop 的后续脚本。 */
+export function yieldScript(input: { to: string[]; reason?: string; expects_partner_decision?: boolean; terminate?: boolean } = { to: ["user"] }): ScriptedReply {
   return { toolCalls: [{ name: "yield", input }] };
 }
 

@@ -445,7 +445,8 @@ export class DispatchChainEngine {
     const reviewer = entry.metadata?.assignmentRole === "reviewer";
     const roomLedgerYield = this.isRoomLedgerYield(input, entry);
     const protectedRoute = this.isProtectedAssignment(input, entry);
-    const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute && targets.some(id => id !== hop.otterId);
+    const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute &&
+      targets.some(id => id !== hop.otterId && (!roomLedgerYield || this.roomAssignmentKeyForTarget(entry, id)));
     const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry) : undefined;
     const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
@@ -460,7 +461,8 @@ export class DispatchChainEngine {
       if (otterId === hop.otterId) return self.aborted ? [] : [{ ...common, otterId, serialYield: protectedRoute, steerText: self.steerText }];
       if (liveRoute && !source) return [];
       const roomAssignmentKey = this.roomAssignmentKeyForTarget(entry, otterId);
-      if (roomLedgerYield && !roomAssignmentKey) return [];
+      if (this.hasMissingRoomReceipt(entry, roomAssignmentKey, roomLedgerYield)) return [];
+      if (this.isLegacySerialRoomTarget(roomAssignmentKey, roomLedgerYield)) return [{ ...common, otterId, serialYield: true }];
       return [{ ...common, otterId, roomAssignmentKey, serialYield: roomLedgerYield || protectedRoute || liveRoute,
         committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined }];
     });
@@ -470,6 +472,14 @@ export class DispatchChainEngine {
     const receipts = entry.metadata?.roomAssignments;
     const matches = Array.isArray(receipts) ? receipts.filter(r => r?.target === otterId && typeof r.key === "string") : [];
     return matches.length === 1 ? matches[0].key as string : undefined;
+  }
+
+  private hasMissingRoomReceipt(entry: CommittedYieldRow, key: string | undefined, roomLedgerYield: boolean): boolean {
+    return roomLedgerYield && !!entry.metadata?.roomAssignments && !key;
+  }
+
+  private isLegacySerialRoomTarget(key: string | undefined, roomLedgerYield: boolean): boolean {
+    return roomLedgerYield && !key;
   }
 
   private isProtectedAssignment(input: ChainInput, entry: CommittedYieldRow): boolean {
