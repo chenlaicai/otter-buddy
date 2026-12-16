@@ -1,9 +1,9 @@
 ---
-id: F20261215dctgt
+id: F20261216dctgt
 title: 单篇文档同步只处理指定文件
 summary: sync_docs 接受可选的仓根相对文件路径。指定一篇特性或研究文档时，统计和错误只对应这篇文档，不扫描其他文档、不做全库对账或归档；不传时仍按原规则全量同步。文档格式、编号校验及入库逻辑不变。
 change_type: fix
-created_at: '2026-12-15T17:05:49+08:00'
+created_at: '2026-12-16T11:24:05+08:00'
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 modules: [memory]
 tags: [sync_docs, documents]
@@ -26,7 +26,7 @@ intent:
 
 ## 用法
 
-已有 `root_dir` 仍指主仓或 worktree 的绝对路径。可选的 `file_path` 填该根目录下的一条相对 Markdown 路径，例如 `docs/features/2026/12/15/F20261215dctgt-target-doc-sync.md`。结果保留原字段，单篇模式的 `synced`、`updated`、`skipped`、`errors` 和错误明细仅对应该文件。非法、找不到或校验未通过时可定位到目标错误，不会退回全量扫描；不支持符号链接。若该文档编号在库里已有不同路径，单篇同步会报告冲突，保持旧记录不变。维护时，在确认改名意图及作用域后，仍可使用原全量模式处理有意的迁移。
+已有 `root_dir` 仍指主仓或 worktree 的绝对路径。可选的 `file_path` 填该根目录下的一条相对 Markdown 路径，例如 `docs/features/2026/12/16/F20261216dctgt-target-doc-sync.md`。结果保留原字段，单篇模式的 `synced`、`updated`、`skipped`、`errors` 和错误明细仅对应该文件。非法、找不到或校验未通过时可定位到目标错误，不会退回全量扫描；不支持符号链接。若该文档编号在库里已有不同路径，单篇同步会报告冲突，保持旧记录不变。维护时，在确认改名意图及作用域后，仍可使用原全量模式处理有意的迁移。
 
 ## 设计取舍
 
