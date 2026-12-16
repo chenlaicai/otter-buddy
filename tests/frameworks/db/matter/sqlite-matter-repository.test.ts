@@ -21,6 +21,7 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     closureKind: null,
     carrierKind: null,
     carrierRef: null,
+    mergeTarget: null,
     state: 'OPEN',
     waitingOn: null,
     waitingFor: null,

@@ -36,6 +36,7 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     closureKind: null,
     carrierKind: null,
     carrierRef: null,
+    mergeTarget: null,
     state: 'DONE_PENDING_CONFIRM',
     waitingOn: 'partner',
     waitingFor: '闭环确认',
@@ -66,6 +67,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 owner 携机器证据（PR 号）直关放行 + resolvedBy 留痕', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'PR #1535 已合入 main——机器事实闭环',
     });
@@ -77,6 +79,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 owner 携 commit sha 证据直关放行', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'mergeCommit a1b2c3d4e5f60718293a4b5c 已进 main',
     });
@@ -86,6 +89,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 owner 携 mergedAt + PR 号复合证据直关放行（关键词单独不构成证据——收紧后须与锚点同现）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'GitHub API mergedAt=2026-10-19T02:00:00Z（PR #1535）——非 null 即已合入',
     });
@@ -95,6 +99,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 缺机器证据被拒（resolution 只有自述，无锚点）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '做完了，我确认没问题',
     })).rejects.toThrow(/机器证据/);
@@ -103,6 +108,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 resolution 为空被拒（工具层必填校验之外的双保险）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, resolution: null,
     })).rejects.toThrow(DomainError);
   });
@@ -110,6 +116,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 纯 mergedAt 关键词无锚点被拒（零锚点散文不可直关——检视建议 1 收紧）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'GitHub API mergedAt 字段非空，我确认已合入',
     })).rejects.toThrow(/机器证据/);
@@ -118,6 +125,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('fact 型 L2 纯 mergeCommit 关键词无锚点被拒（同上——关键词不单独成立）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '查了 mergeCommit 字段存在，见上文',
     })).rejects.toThrow(/机器证据/);
@@ -126,6 +134,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('decision 型 L2 owner 直关被拒——闸不变（防矫枉过正）', async () => {
     await repo.create(makeMatter({ closureKind: 'decision' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'PR #1535 已合入，效果我认为达标',
     })).rejects.toThrow(/宣告权拒绝/);
@@ -134,6 +143,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('decision 型 L2 即使带机器证据 owner 直关仍被拒——证据不豁免判断型', async () => {
     await repo.create(makeMatter({ closureKind: 'decision' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'PR #1535 已合入 + mergedAt 确认——但这是验收型闭环',
     })).rejects.toThrow(/宣告权拒绝/);
@@ -142,6 +152,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('存量 null 保守视同 decision：owner 直关被拒（老数据不放开）', async () => {
     await repo.create(makeMatter({ closureKind: null }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'PR #1535 已合入',
     })).rejects.toThrow(/宣告权拒绝/);
@@ -150,6 +161,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('partner 关 decision 型放行（搭档确认路径不受分流影响）', async () => {
     await repo.create(makeMatter({ closureKind: 'decision' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: 'partner', resolution: '确认闭环',
     });
     expect(updated.state).toBe('CLOSED');
@@ -159,6 +171,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('partner 关 fact 型放行（搭档永远有权确认，无需证据形态约束）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: 'partner', resolution: '我看过了，确认',
     });
     expect(updated.state).toBe('CLOSED');
@@ -167,12 +180,14 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('L1 不受影响：closureKind 任意取值 owner 均自关放行', async () => {
     await repo.create(makeMatter({ level: 'L1', closureKind: null }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, resolution: 'L1 自关',
     });
     expect(updated.state).toBe('CLOSED');
 
     await repo.create(makeMatter({ id: '5678efab-2222-3333-4444-555555555555', level: 'L1', closureKind: 'decision' }));
     const updated2 = await transition.execute({
+      conversationId: 'conv-1',
       matterId: '5678efab-2222-3333-4444-555555555555', to: 'CLOSED', actor: OWNER, resolution: 'L1 自关2',
     });
     expect(updated2.state).toBe('CLOSED');
@@ -181,6 +196,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('迁移时补标 fact + 携证据一步直关（存量 null 件补标放行 + closure_kind 列留痕）', async () => {
     await repo.create(makeMatter({ closureKind: null }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       closureKind: 'fact',
       resolution: 'issue #1457 对应 PR #1535 已 MERGED（mergedAt 2026-10-19）',
@@ -195,6 +211,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('迁移时补标 fact 但缺证据仍拒（补标不豁免证据）', async () => {
     await repo.create(makeMatter({ closureKind: null }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       closureKind: 'fact',
       resolution: '做完了',
@@ -204,6 +221,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('非 owner 獭对 fact 型直关被拒（矩阵触发者守卫仍兜底——allowed=owner/partner）', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OTHER_OTTER,
       resolution: 'PR #1535 已合入',
     })).rejects.toThrow(/非法迁移触发者/);
@@ -212,6 +230,7 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
   it('补标 kind 不改变 L2 decision 闸：补标 decision 的 fact 存量件直关被拒', async () => {
     await repo.create(makeMatter({ closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       closureKind: 'decision',
       resolution: 'PR #1535 已合入',
@@ -223,8 +242,9 @@ describe('fact 型闭环分流（F20261019fckd，#1457）', () => {
       conversationId: 'conv-1', title: '验收客观化', initialState: 'OPEN',
       ownerOtterId: OWNER, level: 'L2', carrierKind: 'issue', carrierRef: '#2157',
     });
-    await transition.execute({ matterId: m.id, to: 'WAITING_OTTER', actor: OWNER });
+    await transition.execute({ matterId: m.id, conversationId: 'conv-1', to: 'WAITING_OTTER', actor: OWNER });
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: m.id, to: 'DONE_PENDING_CONFIRM', actor: OWNER,
       resolution: '已交付', closureKind: 'fact',
     });
@@ -289,6 +309,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('fact 型 L2 owner 携机器证据（PR 号）WAITING_PARTNER→CLOSED 一步成功（healing 09f143b5/e16676d3/e10b392d 回归钉）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'fact' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '#2068 MERGED 9aefeb1bb924d8822b211061388fd18df2129dbf，fact 关账',
     });
@@ -300,6 +321,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('存量 null 件迁移时补标 fact + 携证据一步成功（不经 DONE_PENDING_CONFIRM）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       closureKind: 'fact',
       resolution: 'commit a1b2c3d 已合入 main',
@@ -311,6 +333,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('fact 型缺机器证据被拒（一步闭环不放行零锚点散文）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '搭档说可以关了',
     })).rejects.toThrow(/机器证据/);
@@ -319,6 +342,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('decision 型 L2 owner 直关被拒——闸不放宽，错误文案含合法两步路径', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '#2068 MERGED',
     })).rejects.toThrow(/两步：.*WAITING_PARTNER → DONE_PENDING_CONFIRM.*partner 确认/s);
@@ -327,6 +351,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('decision 型即使带机器证据 owner 直关仍被拒（证据不豁免判断型）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '#2068 MERGED 9aefeb1bb924d8822b211061388fd18df2129dbf',
     })).rejects.toThrow(/宣告权拒绝/);
@@ -335,6 +360,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('存量 null 视同 decision：owner 直关被拒（老数据不放开）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: '#2068 MERGED',
     })).rejects.toThrow(/宣告权拒绝/);
@@ -343,6 +369,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('partner 亲裁直关放行（无需证据形态约束）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: 'partner',
       resolution: '搭档裁决：这事做完了，直接关',
     });
@@ -353,6 +380,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('owner 獭代执行搭档裁决（onBehalfOf=partner）直关放行 + resolvedBy 记实际执行獭', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, onBehalfOf: 'partner',
       resolution: '代搭档执行：2068合入（授权原话过机械闸）',
     });
@@ -363,6 +391,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('L1 owner 自关放行（宣告权守卫不拦，搭档可翻案）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', level: 'L1' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       resolution: 'L1 獭拍板闭环',
     });
@@ -372,6 +401,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('非 owner 非 partner 獭直关被触发者守卫拒（allowed=owner/partner）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'fact' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OTHER_OTTER,
       resolution: '#2068 MERGED',
     })).rejects.toThrow(/非法迁移触发者/);
@@ -380,6 +410,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('decision 存量补标 fact + 机器证据：owner 一步直关放行（补标视同声明为事实型——既有取舍钉边界，审计面 closure_kind 列留痕）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       closureKind: 'fact',
       resolution: '#2068 MERGED 9aefeb1bb924d8822b211061388fd18df2129dbf',
@@ -392,6 +423,7 @@ describe('WAITING_PARTNER 一步闭环（F20261201mtfcd，#2069）', () => {
   it('decision 存量补标 fact 但缺机器证据仍拒（补标不豁免证据）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', closureKind: 'decision' }));
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
       closureKind: 'fact',
       resolution: '搭档说关了吧',

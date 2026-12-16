@@ -1,5 +1,6 @@
-import type { MatterLevel, MatterState } from '@entities/matter/matter';
-import type { MatterRepository } from './matter-repository';
+import type { Matter, MatterLevel, MatterMergeTarget, MatterState } from '@entities/matter/matter';
+import { parseGitHubPrUrl } from '@usecases/conversation/github-pr-identity';
+import type { MatterMergeTargetIdentity, MatterPageCursor, MatterRepository } from './matter-repository';
 
 /**
  * MatterSweep——未闭环扫描升格的数据源 usecase。
@@ -44,6 +45,51 @@ export interface MatterSweepStalledRow {
   registeredMatterId: string | null;
 }
 
+export interface MatterTerminalEvidence {
+  host: 'github.com';
+  repository: string;
+  number: number;
+  state: string;
+  mergedAt: string | null;
+  mergeCommit: string | null;
+  url: string;
+}
+
+export type MatterTerminalEvidenceResult =
+  | { status: 'ok'; evidence: MatterTerminalEvidence }
+  | { status: 'unknown'; reason: string };
+
+/** GitHub 只读取证端口；404/权限/限流可返回 unknown，传输中断可 throw 触发分页断点。 */
+export interface MatterTerminalEvidenceReader {
+  read(identity: MatterMergeTargetIdentity): Promise<MatterTerminalEvidenceResult>;
+}
+
+export type MatterTerminalStatus = 'merged' | 'open' | 'closed_unmerged' | 'unknown' | 'unbound';
+
+export interface MatterTerminalReconciliationItem {
+  matter: Matter;
+  status: MatterTerminalStatus;
+  evidence?: MatterTerminalEvidence;
+  reason?: string;
+}
+
+export interface MatterTerminalReconciliationResult {
+  items: MatterTerminalReconciliationItem[];
+  complete: boolean;
+  /** 本次实际覆盖的去重 WAITING_PARTNER 数；DONE_PENDING_CONFIRM 不混进主计数。 */
+  scannedCount: number;
+  pageCount: number;
+  /** 失败时指向当前页之前，续扫会重读整页并按 matter id 去重。 */
+  nextCursor: MatterPageCursor | null;
+  error?: string;
+}
+
+export interface MatterTerminalReconciliationOptions {
+  reader?: MatterTerminalEvidenceReader;
+  batchSize?: number;
+  after?: MatterPageCursor;
+}
+
 /** 扫描结果汇总 */
 export interface MatterSweepResult {
   stalled: MatterSweepStall[];
@@ -53,6 +99,7 @@ export interface MatterSweepResult {
   truncated: { stalled: boolean; carrierlessOpen: boolean };
   /** 超阈 yield 条目（候选漏登记——调用方按 originMessageId 去重后决定补登记） */
   unregisteredYields: MatterSweepStalledRow[];
+  terminalReconciliation: MatterTerminalReconciliationResult;
   scannedAt: string;
 }
 
@@ -62,6 +109,14 @@ const STALL_THRESHOLD_HOURS = 24;
 /** 单节清单上限（与 repo limit 默认值对齐——repo 多取一条做溢出探测） */
 const SWEEP_LIMIT = 200;
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function terminalBatchSize(value: number | undefined): number {
+  return Number.isFinite(value) ? Math.max(1, Math.min(500, Math.trunc(value!))) : 100;
+}
+
 export class MatterSweep {
   constructor(private readonly repo: MatterRepository) {}
 
@@ -70,7 +125,11 @@ export class MatterSweep {
    * @param now 当前时间（ISO，测试可注入）
    * @param yieldLookbackDays yield 兜底回看天数（默认 7 天——漏登记不会跨周仍高频提醒）
    */
-  async execute(now: Date, yieldLookbackDays = 7): Promise<MatterSweepResult> {
+  async execute(
+    now: Date,
+    yieldLookbackDays = 7,
+    terminalOptions: MatterTerminalReconciliationOptions = {},
+  ): Promise<MatterSweepResult> {
     const nowIso = now.toISOString();
     const stallThreshold = new Date(now.getTime() - STALL_THRESHOLD_HOURS * 3_600_000).toISOString();
     const yieldSince = new Date(now.getTime() - yieldLookbackDays * 24 * 3_600_000).toISOString();
@@ -79,6 +138,7 @@ export class MatterSweep {
     const stalledRaw = await this.repo.stalledOpen(nowIso, stallThreshold);
     const carrierlessRaw = await this.repo.carrierlessOpen(nowIso, stallThreshold);
     const unregisteredYields = await this.repo.unregisteredYieldsToUser(yieldSince);
+    const terminalReconciliation = await this.reconcileTerminalMatters(terminalOptions);
 
     const stalledTruncated = stalledRaw.length > SWEEP_LIMIT;
     const carrierlessTruncated = carrierlessRaw.length > SWEEP_LIMIT;
@@ -90,7 +150,90 @@ export class MatterSweep {
       carrierlessOpen,
       truncated: { stalled: stalledTruncated, carrierlessOpen: carrierlessTruncated },
       unregisteredYields,
+      terminalReconciliation,
       scannedAt: nowIso,
     };
   }
+
+  private async reconcileTerminalMatters(
+    options: MatterTerminalReconciliationOptions,
+  ): Promise<MatterTerminalReconciliationResult> {
+    const items = new Map<string, MatterTerminalReconciliationItem>();
+    const seen = new Set<string>();
+    const evidenceCache = new Map<string, MatterTerminalEvidenceResult>();
+    const batchSize = terminalBatchSize(options.batchSize);
+    let cursor = options.after ?? null;
+    let pageCount = 0;
+
+    const finish = (complete: boolean, nextCursor: MatterPageCursor | null, error?: string) => ({
+      items: [...items.values()], complete, scannedCount: seen.size, pageCount, nextCursor, ...(error ? { error } : {}),
+    });
+
+    while (true) {
+      const pageStart = cursor;
+      let page;
+      try {
+        page = await this.repo.waitingPartnerPage(pageStart ?? undefined, batchSize);
+      } catch (err) {
+        return finish(false, pageStart, `分页读取失败：${errorMessage(err)}`);
+      }
+      pageCount++;
+      for (const matter of page.rows) {
+        seen.add(matter.id);
+        try {
+          const item = await this.reconcileMatter(matter, options.reader, evidenceCache);
+          items.set(matter.id, item);
+        } catch (err) {
+          // Why: 当前页可能只处理了一半，游标退回页首；续扫重读并按 id 去重，避免漏掉页内后续事项。
+          return finish(false, pageStart, errorMessage(err));
+        }
+      }
+      cursor = page.nextCursor;
+      if (!page.hasMore) return finish(true, cursor);
+      if (!cursor || page.rows.length === 0) return finish(false, pageStart, '分页游标未前进，停止扫描以防漏页');
+    }
+  }
+
+  private async reconcileMatter(
+    matter: Matter,
+    reader: MatterTerminalEvidenceReader | undefined,
+    cache: Map<string, MatterTerminalEvidenceResult>,
+  ): Promise<MatterTerminalReconciliationItem> {
+    const target = matter.mergeTarget;
+    if (!target) return { matter, status: 'unbound', reason: '未绑定 merge_target，需人工核验原始交付关联' };
+    if (!reader) return { matter, status: 'unknown', reason: '未配置 GitHub 只读取证' };
+    const identity = { host: target.host, repository: target.repository, number: target.number };
+    const key = `${identity.host}/${identity.repository.toLowerCase()}/${identity.number}`;
+    let result = cache.get(key);
+    if (!result) {
+      result = await reader.read(identity);
+      cache.set(key, result);
+    }
+    if (result.status === 'unknown') return { matter, status: 'unknown', reason: result.reason };
+    return classifyTerminalEvidence(matter, target, result.evidence);
+  }
+}
+
+function classifyTerminalEvidence(
+  matter: Matter,
+  target: MatterMergeTarget,
+  evidence: MatterTerminalEvidence,
+): MatterTerminalReconciliationItem {
+  const identity = parseGitHubPrUrl(evidence.url);
+  const identityMatches = evidence.host === target.host
+    && evidence.repository.toLowerCase() === target.repository.toLowerCase()
+    && evidence.number === target.number
+    && identity
+    && `${identity.owner}/${identity.repo}` === target.repository.toLowerCase()
+    && identity.prNumber === target.number;
+  if (!identityMatches) return { matter, status: 'unknown', reason: 'GitHub 返回的 PR 身份与 merge_target 不一致' };
+  if (evidence.state === 'MERGED') {
+    if (!evidence.mergedAt || !evidence.mergeCommit) {
+      return { matter, status: 'unknown', reason: 'MERGED 终态证据不完整（mergedAt/mergeCommit 缺失）' };
+    }
+    return { matter, status: 'merged', evidence };
+  }
+  if (evidence.state === 'OPEN') return { matter, status: 'open', evidence };
+  if (evidence.state === 'CLOSED') return { matter, status: 'closed_unmerged', evidence };
+  return { matter, status: 'unknown', reason: `未知 PR state=${evidence.state}` };
 }

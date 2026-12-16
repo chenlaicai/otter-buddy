@@ -90,13 +90,20 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
      - 匹配到 `Related to #N` → 只在 issue 加评论，不关闭
      - 无匹配 → 跳过（不问搭档，不阻塞）
 
-7. **更新产物状态**：
+7. **处置关联 Matter（合入取证与裁决分离）**：
+   - 用 `list_matters(include_closed=false)` 查本对话未闭环事项，筛出 `merge_target` 的 host/repository/number 与本 PR 完全一致的条目；无命中则报告「关联 Matter：无」，不根据标题或裸号猜关联。
+   - 复用第 2 步已核实的 MERGED 证据（PR URL、mergedAt、mergeCommit），逐条核对事项是否只关于这次交付、是否还有后续动作。PR 已合入不等于残余义务消失。
+   - 本对话且 owner 确认无残余义务：已明确 fact 型按既有 `transition_matter` fact 闭环路径处理，resolution 留 PR URL + mergeCommit + 核验范围；decision/未标注、多义务或效果验收仍呈搭档，不擅自补标或代签。
+   - `merge_pr` 提示中出现的跨对话命中只列证据和原对话，不在当前对话代处置；无法合法处置、owner 不可达或仍有真实裁决的条目保留挂账，并列入清理报告「Matter 未决」段，禁止静默跳过。
+   - 本步骤不追求指标清零；处置后复扫同一关联，仍挂账的必须可见，次日 `matter_sweep` 继续兜底点名。
+
+8. **更新产物状态**：
    - `list_artifacts` 按 groupId 过滤相关资源
    - worktree 类型 → archived
    - PR 类型 → archived
    - 已 archived → 跳过
 
-8. **工作区文件清理（时效性判据，自主执行不请示）**：
+9. **工作区文件清理（时效性判据，自主执行不请示）**：
    - 用 `workspace_list` 列出本对话工作区文件清单（含子目录递归），按文件大小降序排列
    - 按时效性判据分类：
      - **直接删（两类，不请示授权）**：
@@ -107,19 +114,19 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
    - 有意产出的长期资产（研究报告、方案文档等本该沉淀进 docs/ 或产物登记的）不在清理范围：未沉淀的先补沉淀再删，补不了的归疑难文件
    - 若工作区为空，跳过本步
 
-9. **关键资源状态流转**：
+10. **关键资源状态流转**：
    - `list_artifacts` 按当前对话过滤所有资源
    - PR 已合入且资源类型为 pr/worktree/branch、状态仍 active 的 → `update_artifact_status` 流转至 archived
    - fact/file/url 类型资源默认保留（记录型资源有长期追溯价值）
    - 已 archived/superseded → 跳过
    - 流转结果记入清理报告
 
-10. **解散检视獭**：
+11. **解散检视獭**：
    - `get_active_participants` 查在场成员
    - 名字含"检视"/"delta"/"review" 且非当前獭/搭档 → `dissolve_otter`
    - 最后执行，确认清理完成再解散
 
-11. **汇报**：用结构化格式向搭档报告（见产出）。
+12. **汇报**：用结构化格式向搭档报告（见产出）。
 
 ### 批量扫尾模式
 
@@ -173,6 +180,7 @@ daily-health-check 收敛段与 worktree-converge 定时任务均引用本表，
 - 本地分支: <branch> ✅
 - 远程分支: <branch> ✅
 - 源头 issue: #<N>（已关闭）
+- 关联 Matter: <N> 件已按既有权限处置 / 无；Matter 未决: <N> 件（逐件短锚、原对话、有权者与原因；无则写 0）
 - 产物状态: <N> 个资源 → archived
 - 工作区清理: <N> 个时效性文件已自主删除（<大小>）/ 无临时文件，跳过
 - 关键资源流转: <N> 个 pr/worktree/branch 资源 → archived
@@ -186,6 +194,7 @@ daily-health-check 收敛段与 worktree-converge 定时任务均引用本表，
 - 本地分支: <branch> ✅
 - 远程分支: <branch> ❌（权限不足，需手动删除）
 - 源头 issue：未找到关联编号，跳过
+- 关联 Matter: <N> 件已处置；Matter 未决: <N> 件（不得省略未决原因与有权者）
 - 工作区清理: <N> 个时效性文件已删除；<N> 个疑难文件呈搭档（价值未沉淀/归属不明）
 - 关键资源流转: <N> 个资源 → archived
 ```

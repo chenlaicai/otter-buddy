@@ -1,4 +1,4 @@
-import type { Matter, MatterQueryFilter } from '@entities/matter/matter';
+import type { Matter, MatterMergeTarget, MatterQueryFilter } from '@entities/matter/matter';
 import type { MatterSweepStall, MatterSweepStalledRow } from './matter-sweep';
 
 /**
@@ -10,9 +10,35 @@ import type { MatterSweepStall, MatterSweepStalledRow } from './matter-sweep';
  * 每列消费方声明见⑥纪律。
  */
 
+export interface MatterPageCursor {
+  updatedAt: string;
+  id: string;
+}
+
+export interface MatterPage {
+  rows: Matter[];
+  hasMore: boolean;
+  nextCursor: MatterPageCursor | null;
+}
+
+/** sourceRef 所需的最小原始条目证据，避免把完整时间线仓储泄漏给 matter usecase。 */
+export interface MatterEvidenceEntry {
+  id: string;
+  conversationId: string;
+  body: string | null;
+}
+
+export type MatterMergeTargetIdentity = Omit<MatterMergeTarget, 'sourceRef'>;
+
 export interface MatterRepository {
   create(matter: Matter): Promise<void>;
   findById(id: string): Promise<Matter | null>;
+  /** 原始证据只读查询；sourceRef 的真实性与会话归属在 usecase 校验。 */
+  findEntryEvidence(id: string): Promise<MatterEvidenceEntry | null>;
+  /** 合入成功提示的精确关联查询；只读，不做任何状态迁移。 */
+  findByMergeTarget(target: MatterMergeTargetIdentity): Promise<Matter[]>;
+  /** WAITING_PARTNER 全集键集分页，扫描中修改只会令行后移重扫，不漏未改行。 */
+  waitingPartnerPage(after?: MatterPageCursor, limit?: number): Promise<MatterPage>;
   /** 按对话查询（可选 state/openOnly/owner/waitingOn 过滤），created_at 倒序 */
   findByConversation(conversationId: string, filter?: MatterQueryFilter, limit?: number): Promise<Matter[]>;
   /**
@@ -28,7 +54,7 @@ export interface MatterRepository {
      * closure_kind：迁移补标留痕，patch 未传时 SQLite 端 COALESCE 保留存量值。
      * carrier_kind/carrier_ref：补救通道——patch 里永远是最终值（usecase 层兜底存量），
      * SQL 直接写，显式清空（partner_board 清 ref）可表达 */
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef'>> & { updatedAt: string; closedAt?: string | null },
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
   ): Promise<Matter | null>;
   /**
    * 等待方消亡规则（等待方生命周期规则①）：owner 獭被解散 →

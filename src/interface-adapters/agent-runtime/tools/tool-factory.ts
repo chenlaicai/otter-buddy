@@ -17,6 +17,7 @@ import type { HealingEventRepository } from "@usecases/healing/healing-event-rep
 import { FACT_CONTENT_MAX_LENGTH, FACT_CONTENT_TOO_LONG_MESSAGE, GROUP_ID_REQUIRED_TYPES, GROUP_ID_REQUIRED_MESSAGE_PREFIX } from "@usecases/conversation/manage-key-info";
 import type { Logger } from "@usecases/ports/logger";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
+import type { MatterMergeTarget } from "@entities/matter/matter";
 import { isTimerWait, isWaitDuration, WAIT_SECONDS_MIN, WAIT_SECONDS_MAX, WAIT_SECONDS_MAX_WITH_UNTIL } from "@entities/execution/wait-budget";
 import { probeUntil, type WaitProbeTarget } from "./wait-probe";
 import { parseHealingParam, persistHealingIssues, SPEAK_HEALING_PARAM_SCHEMA, createManageHealingEventsTool } from "./healing-tools";
@@ -381,11 +382,35 @@ function validateMessageHasContent(ctx: ToolContext): string | null {
  * matterRepo 未注入（旧装配）时静默跳过——登记是增强不是 yield 前置条件。
  * 返回附在交棒回执后的待办注记（空串 = 无登记）。
  */
+async function resolveYieldMergeTarget(
+  ctx: ToolContext,
+  sourceRef: string,
+): Promise<MatterMergeTarget | null> {
+  const body = ctx.speakBodiesThisTurn?.at(-1);
+  if (!body || !ctx.matterRepo) return null;
+  const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
+  if (!evidence || evidence.conversationId !== ctx.conversationId || evidence.body !== body) return null;
+  const targets: PresentedPrTargets = new Map();
+  try {
+    collectExplicitPrTargets(body, targets);
+  } catch {
+    return null;
+  }
+  if (targets.size !== 1) return null;
+  const [number, repository] = [...targets][0]!;
+  if (!repository) return null;
+  // Why: PR 链接只说明交付对象；同条卡片的合入提交才说明本事项的用途，普通 decision 不绑定。
+  const summary = new RegExp(`summary\\s*:\\s*['"\`](?:PR\\s*)?#?${number}\\s*合入`, 'i');
+  const mergeCard = cardFenceValues(body).some(card => card.includes('otterCard.submit') && summary.test(card));
+  return mergeCard ? { host: 'github.com', repository: repository.toLowerCase(), number, sourceRef } : null;
+}
+
 async function registerMatterOnTaggedYield(
   ctx: ToolContext,
   params: Record<string, unknown>,
   resolvedIds: string[],
   yieldEntryId: string,
+  sourceRef: string,
 ): Promise<string> {
   if (params.expects_partner_decision !== true || !resolvedIds.includes('user') || !ctx.matterRepo) {
     return '';
@@ -395,7 +420,9 @@ async function registerMatterOnTaggedYield(
     // reason 已放宽为可选：缺省时用固定兜底文案登记，不能让 trim 抛错把登记吞掉
     const rawReason = typeof params.reason === "string" ? params.reason.trim() : "";
     const reason = rawReason || "待搭档裁决（本轮 yield 未填 reason，详见本轮发言）";
+    const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef).catch(() => null);
     const matter = await register.execute({
+      ...(mergeTarget ? { mergeTarget } : {}),
       conversationId: ctx.conversationId,
       title: reason.slice(0, 200),
       originMessageId: yieldEntryId,
@@ -536,13 +563,14 @@ async function finalizeYieldSideEffects(
   params: Record<string, unknown>,
   resolvedIds: string[],
   yieldResult: { invoke?: { metadata?: Record<string, unknown> | null }; yieldEntry: { id: string } },
+  sourceRef: string,
 ): Promise<string> {
   await recordCompletedReviewRoundOnYield(ctx, yieldResult.invoke?.metadata, resolvedIds);
   // （改造）：yield 成功后记账派工——
   // markDispatched 只刷 created 状态行（首次派工时间戳不被后续多轮交棒刷新）
   await updateDispatchLedgerOnYield(ctx, resolvedIds);
   // L2 显式拍板项打标自动登记 matter（准入路径 1）
-  return registerMatterOnTaggedYield(ctx, params, resolvedIds, yieldResult.yieldEntry.id);
+  return registerMatterOnTaggedYield(ctx, params, resolvedIds, yieldResult.yieldEntry.id, sourceRef);
 }
 
 function shouldClearCommittedDispatch(ctx: ToolContext, params: Record<string, unknown>, result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>, origin: { invokeId: string; conversationId: string }): boolean {
@@ -566,7 +594,7 @@ async function publishYieldPresentation(
   if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
   try { origin.onYieldCommitted?.(result.yieldEntry.id, origin.speakEntryId); } catch (err) { report(err); }
   const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent };
-  const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result).catch(report);
+  const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
   await emitYieldEvent(committedCtx, result, targets).catch(report);
   return note ?? "";
 }
@@ -1651,6 +1679,75 @@ async function checkPrIdDateGate(prNumber: number, repo?: string): Promise<{ ter
   };
 }
 
+interface MergedPrEvidence {
+  host: 'github.com';
+  repository: string;
+  number: number;
+  mergedAt: string;
+  mergeCommit: string;
+  url: string;
+}
+
+/** gh pr merge 的人类可读 stdout 不含合入时间/SHA；成功后统一取一次终态，供所有命中复用。 */
+async function queryMergedPrEvidence(prNumber: number, repo?: string): Promise<MergedPrEvidence> {
+  const { stdout } = await execFileAsync('gh', [
+    'pr', 'view', String(prNumber), ...(repo ? ['--repo', repo] : []),
+    '--json', 'number,state,mergedAt,mergeCommit,url',
+  ], { timeout: 30_000 });
+  const parsed = JSON.parse(stdout) as {
+    number?: number; state?: string; mergedAt?: string | null;
+    mergeCommit?: { oid?: string } | null; url?: string;
+  };
+  const identity = parseGitHubPrUrl(parsed.url ?? '');
+  if (parsed.state !== 'MERGED' || !parsed.mergedAt || !parsed.mergeCommit?.oid || !identity
+    || identity.prNumber !== prNumber || parsed.number !== prNumber
+    || (repo && `${identity.owner}/${identity.repo}` !== repo.toLowerCase())) {
+    throw new Error('PR 终态证据不完整或仓库/编号身份不一致');
+  }
+  return {
+    host: 'github.com',
+    repository: `${identity.owner}/${identity.repo}`,
+    number: prNumber,
+    mergedAt: parsed.mergedAt,
+    mergeCommit: parsed.mergeCommit.oid,
+    url: parsed.url!,
+  };
+}
+
+/** 纯只读提示：本对话给短锚和有权者，跨对话只给证据、原会话和有权者，不代处置。 */
+async function buildMatterDispositionHint(
+  ctx: ToolContext,
+  prNumber: number,
+  repo?: string,
+): Promise<string> {
+  if (!ctx.matterRepo) return '\n\nMatter 处置提示：未注入待办只读仓储；由每日 sweep 兜底复核。';
+  try {
+    const evidence = await queryMergedPrEvidence(prNumber, repo);
+    const matches = await ctx.matterRepo.findByMergeTarget({
+      host: evidence.host, repository: evidence.repository, number: evidence.number,
+    });
+    const lines = [
+      '', '', 'Matter 处置提示（只读，不自动关账）',
+      `合入证据：${evidence.url} · mergedAt=${evidence.mergedAt} · mergeCommit=${evidence.mergeCommit}`,
+    ];
+    if (matches.length === 0) {
+      lines.push('无 merge_target 命中。');
+      return lines.join('\n');
+    }
+    for (const matter of matches) {
+      const owner = matter.ownerOtterId ? `owner=${matter.ownerOtterId}` : 'owner=未登记';
+      if (matter.conversationId === ctx.conversationId) {
+        lines.push(`[${matterShortAnchor(matter.id)}] ${matter.title} · 当前=${matter.state} · ${owner} / 搭档——核实残余义务后按既有 fact/裁决路径处置。`);
+      } else {
+        lines.push(`跨对话关联：原对话=${matter.conversationId} · ${owner} / 搭档——仅列出合入证据，请回原对话处置，当前对话不可代签。`);
+      }
+    }
+    return lines.join('\n');
+  } catch (err) {
+    return `\n\nMatter 处置提示：合入证据或关联查询未完成（${err instanceof Error ? err.message : String(err)}）；合入已成功，由每日 sweep 兜底复核，不伪报已覆盖。`;
+  }
+}
+
 /** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 定稿日期闸 → 审计 → merge。 */
 async function performMerge(
   ctx: ToolContext,
@@ -1675,7 +1772,8 @@ async function performMerge(
   await writeMergeAudit(ctx, logger, { prNumber, strategy, partnerApproval, approvalAnchor, repo });
   try {
     const { stdout } = await execFileAsync("gh", ["pr", "merge", String(prNumber), ...(repo ? ["--repo", repo] : []), `--${strategy}`], { timeout: 60_000 });
-    return textResponse(`PR #${prNumber} 已合入（${strategy}）。${stdout.trim()}\n审计：授权原话已落 linked_resources（category=merge-authorization）+ 日志`);
+    const matterHint = await buildMatterDispositionHint(ctx, prNumber, repo);
+    return textResponse(`PR #${prNumber} 已合入（${strategy}）。${stdout.trim()}\n审计：授权原话已落 linked_resources（category=merge-authorization）+ 日志${matterHint}`);
   } catch (err) {
     return buildMergeFailureResponse(prNumber, err, repo);
   }

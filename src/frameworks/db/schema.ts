@@ -1021,6 +1021,7 @@ function createMattersTable(db: Database.Database): void {
       owner_otter_id TEXT,
       level TEXT,
       closure_kind TEXT,
+      merge_target TEXT,
       state TEXT NOT NULL,
       waiting_on TEXT,
       waiting_for TEXT,
@@ -1035,6 +1036,7 @@ function createMattersTable(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_matters_conv_state ON matters(conversation_id, state);
     CREATE INDEX IF NOT EXISTS idx_matters_state ON matters(state);
     CREATE INDEX IF NOT EXISTS idx_matters_waiting_on ON matters(waiting_on);
+    CREATE INDEX IF NOT EXISTS idx_matters_terminal_page ON matters(state, updated_at, id);
   `);
 
   // 存量库迁移——closure_kind 列（存量 NULL 保守视同 decision，守卫不放开）。
@@ -1054,6 +1056,13 @@ function createMattersTable(db: Database.Database): void {
   }
   try {
     db.exec(`ALTER TABLE matters ADD COLUMN carrier_ref TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
+
+  // 可空合入关联：存量 NULL 表示没有强证据，禁止从标题或裸号补猜。
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN merge_target TEXT`);
   } catch {
     // 列已存在，忽略
   }

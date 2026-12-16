@@ -63,7 +63,71 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
   beforeEach(() => {
     db = new Database(':memory:');
     initSchema(db);
+    db.prepare("INSERT INTO otters (id, name, type) VALUES ('otter-big', '大獭', 'big')").run();
+    db.prepare("INSERT INTO conversations (id, title, status) VALUES ('conv-1', '测试对话', 'active')").run();
     repo = new SqliteMatterRepository(db);
+  });
+
+  function seedSpeakEvidence(body: string): void {
+    db.prepare(`
+      INSERT INTO entries (
+        id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
+        body, invoke_id, yield_targets, status, source, metadata, sender_name,
+        context_tokens, context_tokens_max, created_at, completed_at
+      ) VALUES ('speak-entry-1', 'conv-1', 1, 'speak', 'otter', 'otter-big', ?,
+        NULL, NULL, 'completed', NULL, NULL, '大獭', NULL, NULL,
+        '2026-12-16T00:00:00.000Z', NULL)
+    `).run(body);
+  }
+
+  function mergePresentationBody(urls: string[]): string {
+    return `请拍板合入\n\n${urls.join('\n\n')}\n\n`
+      + '```html-card title="合入"\n<div>无残留</div>\n'
+      + '<script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })</script>\n```';
+  }
+
+  it('唯一完整 PR URL + 同条合入卡：登记时绑定可回查的 merge_target', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const body = mergePresentationBody([url]);
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+
+    const result = await runYield(ctx, {
+      to: ['user'], reason: '2128合入', expects_partner_decision: true,
+    });
+    expect(result.content[0].text).toContain('已登记 M-');
+    const matters = await repo.findByConversation('conv-1');
+    expect(matters[0]?.mergeTarget).toEqual({
+      host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2128, sourceRef: 'speak-entry-1',
+    });
+  });
+
+  it('多 PR 目标或卡片只有数字而无可信仓库：保留 matter 但不猜 merge_target', async () => {
+    const urls = [
+      'https://github.com/chenlaicai/otter-buddy/pull/2128',
+      'https://github.com/chenlaicai/otter-buddy/pull/2225',
+    ];
+    const body = mergePresentationBody(urls);
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    ctx.turnPrUrls = { strong: urls, weak: [], registered: urls };
+    await runYield(ctx, { to: ['user'], reason: '请拍板合入', expects_partner_decision: true });
+    expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
+  });
+
+  it('卡片只有数字而没有 canonical PR URL：不补默认仓库', async () => {
+    const body = '请拍板合入\n\n```html-card title="合入"\n<div>无残留</div>\n'
+      + '<script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } })</script>\n```';
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    await runYield(ctx, { to: ['user'], reason: '请拍板合入', expects_partner_decision: true });
+    expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
   });
 
   it('打标 + to=[user] → 登记 matter（WAITING_PARTNER / L2 / owner=调用獭 / origin=yield entry）', async () => {
@@ -178,6 +242,7 @@ describe('transition_matter 代执行（§3.5 通道 A 工具面——S1 修复�
       closureKind: null,
       carrierKind: null,
       carrierRef: null,
+    mergeTarget: null,
       state: 'WAITING_PARTNER',
       waitingOn: 'partner',
       waitingFor: '选 A/B',

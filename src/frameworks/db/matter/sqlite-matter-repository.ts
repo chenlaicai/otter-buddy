@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
-import type { Matter, MatterQueryFilter } from '@entities/matter/matter';
-import type { MatterRepository } from '@usecases/matter/matter-repository';
+import type { Matter, MatterMergeTarget, MatterQueryFilter } from '@entities/matter/matter';
+import type { MatterEvidenceEntry, MatterMergeTargetIdentity, MatterPage, MatterPageCursor, MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterSweepStall, MatterSweepStalledRow } from '@usecases/matter/matter-sweep';
 
 /**
@@ -18,6 +18,7 @@ export interface MatterRow {
   closure_kind: string | null;
   carrier_kind: string | null;
   carrier_ref: string | null;
+  merge_target: string | null;
   state: string;
   waiting_on: string | null;
   waiting_for: string | null;
@@ -27,6 +28,16 @@ export interface MatterRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+}
+
+function parseMergeTarget(raw: string | null): MatterMergeTarget | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as MatterMergeTarget;
+  } catch {
+    // Why: 单行坏 JSON 不应让整个只读台账崩溃；坏关联按未绑定进入人工核验，不能参与自动对账。
+    return null;
+  }
 }
 
 /** DB Row -> Entity */
@@ -41,6 +52,7 @@ export function rowToMatter(row: MatterRow): Matter {
     closureKind: (row.closure_kind as Matter['closureKind']) ?? null,
     carrierKind: (row.carrier_kind as Matter['carrierKind']) ?? null,
     carrierRef: row.carrier_ref ?? null,
+    mergeTarget: parseMergeTarget(row.merge_target),
     state: row.state as Matter['state'],
     waitingOn: row.waiting_on,
     waitingFor: row.waiting_for,
@@ -81,9 +93,9 @@ export class SqliteMatterRepository implements MatterRepository {
     this.db.prepare(`
       INSERT INTO matters (
         id, conversation_id, title, origin_message_id, owner_otter_id,
-        level, closure_kind, carrier_kind, carrier_ref, state, waiting_on, waiting_for, payload, resolution, resolved_by,
+        level, closure_kind, carrier_kind, carrier_ref, merge_target, state, waiting_on, waiting_for, payload, resolution, resolved_by,
         created_at, updated_at, closed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       matter.id,
       matter.conversationId,
@@ -94,6 +106,7 @@ export class SqliteMatterRepository implements MatterRepository {
       matter.closureKind,
       matter.carrierKind,
       matter.carrierRef,
+      matter.mergeTarget ? JSON.stringify(matter.mergeTarget) : null,
       matter.state,
       matter.waitingOn,
       matter.waitingFor,
@@ -111,6 +124,43 @@ export class SqliteMatterRepository implements MatterRepository {
     return row ? rowToMatter(row) : null;
   }
 
+  async findEntryEvidence(id: string): Promise<MatterEvidenceEntry | null> {
+    const row = this.db.prepare('SELECT id, conversation_id, body FROM entries WHERE id = ?').get(id) as {
+      id: string; conversation_id: string; body: string | null;
+    } | undefined;
+    return row ? { id: row.id, conversationId: row.conversation_id, body: row.body } : null;
+  }
+
+  async findByMergeTarget(target: MatterMergeTargetIdentity): Promise<Matter[]> {
+    const rows = this.db.prepare(`
+      SELECT * FROM matters WHERE merge_target IS NOT NULL ORDER BY updated_at ASC, id ASC
+    `).all() as MatterRow[];
+    const repository = target.repository.toLowerCase();
+    return rows.map(rowToMatter).filter(matter => matter.mergeTarget
+      && matter.mergeTarget.host === target.host
+      && matter.mergeTarget.repository.toLowerCase() === repository
+      && matter.mergeTarget.number === target.number);
+  }
+
+  async waitingPartnerPage(after?: MatterPageCursor, limit = 100): Promise<MatterPage> {
+    const pageSize = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const cursorClause = after ? 'AND (updated_at, id) > (?, ?)' : '';
+    const params = after ? [after.updatedAt, after.id, pageSize + 1] : [pageSize + 1];
+    const rows = this.db.prepare(`
+      SELECT * FROM matters
+      WHERE state = 'WAITING_PARTNER' ${cursorClause}
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all(...params) as MatterRow[];
+    const pageRows = rows.slice(0, pageSize).map(rowToMatter);
+    const last = pageRows.at(-1);
+    return {
+      rows: pageRows,
+      hasMore: rows.length > pageSize,
+      nextCursor: last ? { updatedAt: last.updatedAt, id: last.id } : null,
+    };
+  }
+
   async findByConversation(conversationId: string, filter?: MatterQueryFilter, limit = 50): Promise<Matter[]> {
     const { clause, params } = buildMatterFilterClause(filter);
     const rows = this.db.prepare(
@@ -123,13 +173,13 @@ export class SqliteMatterRepository implements MatterRepository {
   async transition(
     id: string,
     fromState: Matter['state'],
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef'>> & { updatedAt: string; closedAt?: string | null },
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
   ): Promise<Matter | null> {
     const result = this.db.prepare(`
       UPDATE matters SET
         state = ?, waiting_on = ?, waiting_for = ?, payload = ?,
         resolution = ?, resolved_by = ?, closure_kind = COALESCE(?, closure_kind),
-        carrier_kind = ?, carrier_ref = ?,
+        carrier_kind = ?, carrier_ref = ?, merge_target = ?,
         updated_at = ?, closed_at = ?
       WHERE id = ? AND state = ?
     `).run(
@@ -142,6 +192,7 @@ export class SqliteMatterRepository implements MatterRepository {
       orNull(patch.closureKind),
       orNull(patch.carrierKind),
       orNull(patch.carrierRef),
+      patch.mergeTarget ? JSON.stringify(patch.mergeTarget) : null,
       patch.updatedAt,
       patch.closedAt !== undefined ? patch.closedAt : null,
       id,

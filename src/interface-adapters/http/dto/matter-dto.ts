@@ -1,4 +1,4 @@
-import type { Matter } from '@entities/matter/matter';
+import type { Matter, MatterMergeTarget } from '@entities/matter/matter';
 
 /** matter 响应（只读——右侧栏「待办」tab 数据源） */
 export interface MatterDTO {
@@ -13,6 +13,8 @@ export interface MatterDTO {
   /** 载体声明——「这件事靠谁/什么触发」一眼可见（深潜成本落点）；null=无载体祖父债 */
   carrierKind: 'scheduled_task' | 'issue' | 'partner_board' | null;
   carrierRef: string | null;
+  /** 合入对账只读证据关联；不代表事项已经具备闭环裁决。 */
+  mergeTarget: MatterMergeTarget | null;
   state: string;
   waitingOn: string | null;
   waitingFor: string | null;
@@ -36,6 +38,7 @@ export function toMatterDTO(matter: Matter): MatterDTO {
     closureKind: matter.closureKind,
     carrierKind: matter.carrierKind,
     carrierRef: matter.carrierRef,
+    mergeTarget: matter.mergeTarget,
     state: matter.state,
     waitingOn: matter.waitingOn,
     waitingFor: matter.waitingFor,

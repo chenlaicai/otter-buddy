@@ -66,7 +66,7 @@ const FALLBACK_CHANGE_TYPE = "feature";
 // 清单外文档触发缺字段规则 → error；清单内 → warning（存量豁免）。
 // 数量上限 EXEMPT_MAX 冻结当前规模：往清单加 ID 必须同步上调该值，膨胀在 diff 中显形。
 const EXEMPT_LIST_PATH = "scripts/intent-exempt-list.txt";
-const EXEMPT_MAX = 256;
+const EXEMPT_MAX = 255;
 
 function loadExemptSet() {
   const p = path.join(process.cwd(), EXEMPT_LIST_PATH);

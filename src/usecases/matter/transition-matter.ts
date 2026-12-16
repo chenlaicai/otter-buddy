@@ -27,10 +27,13 @@ import type { Matter, MatterCarrierKind, MatterClosureKind, MatterState } from '
 import { findMatterTransition, type MatterTransition } from '@entities/matter/matter-transitions';
 import type { MatterRepository } from './matter-repository';
 import { assertCarrier } from './register-matter';
+import { assertMergeTargetEvidence } from './merge-target';
 
 export interface TransitionMatterInput {
   /** matter ID（短锚 M-xxx 由工具层解析成完整 ID 后传入） */
   matterId: string;
+  /** 服务端可信会话上下文；禁止由工具自由参数或目标记录反填。 */
+  conversationId: string;
   to: MatterState;
   /** 实际执行者：'partner' | otterId */
   actor: string;
@@ -42,6 +45,8 @@ export interface TransitionMatterInput {
    * scheduled_task/issue 必须携 carrier_ref；未传两字段不动存量值 */
   carrierKind?: MatterCarrierKind | null;
   carrierRef?: string | null;
+  /** 同会话同态补证；显式 null 不允许清除已有强证据关联。 */
+  mergeTarget?: Matter['mergeTarget'];
   resolution?: string | null;
   waitingOn?: string | null;
   waitingFor?: string | null;
@@ -186,21 +191,21 @@ function resolveCarrierRefPatch(matter: Matter, input: TransitionMatterInput): s
  * 显式传入一律拒绝。closureKind 是宣告权分流输入（assertCloseAuthority 读「补标优先于存量」），
  * 同态预写 fact + 真迁 CLOSED 的两步绕过由此堵死——改这些字段请走真迁移路径过三重守卫。
  */
-function assertCarrierOnlyPatchInput(input: TransitionMatterInput): void {
+function assertSameStatePatchInput(input: TransitionMatterInput): void {
   const forbidden = ['payload', 'resolution', 'closureKind', 'waitingOn', 'waitingFor', 'onBehalfOf'] as const;
   for (const key of forbidden) {
     if (input[key] !== undefined) {
       throw new DomainError(
-        `载体补救失败：同态补救只接受 carrier_kind/carrier_ref 两列——${key} 不允许随同态补救写入（请走真迁移路径）`,
+        `同态补救只接受 carrier_kind/carrier_ref 与 merge_target 列——${key} 不允许随同态补救写入（请走真迁移路径）`,
         'validation',
       );
     }
   }
 }
 
-/** 同态补救专用窄 patch：只写 carrier 两列 + resolvedBy（审计谁补的）+ updatedAt，其余字段全部兜底存量 */
-function buildCarrierOnlyPatch(
-  matter: Matter, input: TransitionMatterInput, now: string,
+/** 同态补救专用窄 patch：只允许载体与合入关联，其余字段全部兜底存量。 */
+function buildSameStatePatch(
+  matter: Matter, input: TransitionMatterInput, now: string, mergeTarget: Matter['mergeTarget'],
 ): Parameters<MatterRepository['transition']>[2] {
   return {
     state: matter.state,
@@ -209,8 +214,9 @@ function buildCarrierOnlyPatch(
     payload: matter.payload,
     resolution: matter.resolution,
     closureKind: matter.closureKind,
-    carrierKind: input.carrierKind!,
+    carrierKind: input.carrierKind !== undefined ? input.carrierKind : matter.carrierKind,
     carrierRef: resolveCarrierRefPatch(matter, input),
+    mergeTarget,
     resolvedBy: normalizedActor(input.actor),
     updatedAt: now,
   };
@@ -237,6 +243,7 @@ function buildTransitionPatch(
     // 载体补救：传入按校验落最终值；未传兜底存量（repo 直写，含显式清空——partner_board 清 ref）
     carrierKind: input.carrierKind !== undefined ? input.carrierKind : matter.carrierKind,
     carrierRef: resolveCarrierRefPatch(matter, input),
+    mergeTarget: matter.mergeTarget,
     // resolvedBy 统一记实际执行獭（审计谁动了表）——被代理者身份经 resolution「代搭档执行：<原话>」留痕
     resolvedBy: normalizedActor(input.actor),
     updatedAt: now,
@@ -244,55 +251,64 @@ function buildTransitionPatch(
   };
 }
 
+function assertTransitionPatchShape(input: TransitionMatterInput): void {
+  if (input.mergeTarget === null) {
+    throw new DomainError('merge_target 补证失败：清空既有合入关联不是补证', 'validation');
+  }
+  if (input.carrierKind !== undefined) {
+    assertCarrier(input.carrierKind, input.carrierRef, false);
+  } else if (input.carrierRef !== undefined) {
+    throw new DomainError('载体补救失败：carrier_ref 必须搭配 carrier_kind 一起传', 'validation');
+  }
+}
+
 export class TransitionMatter {
   constructor(private readonly repo: MatterRepository) {}
 
   async execute(input: TransitionMatterInput): Promise<Matter> {
     const matter = await this.repo.findById(input.matterId);
-    if (!matter) {
+    // Why: 不存在与越界统一按未知目标处理——迁移、同态幂等和详情返回都不能泄露其他会话的台账。
+    if (!matter || matter.conversationId !== input.conversationId) {
       throw new DomainError(`matter ${input.matterId} 不存在`, 'not_found');
     }
-
-    // 载体补救校验（传了才校验——requireCarrier=false；ref 单传不搭配 kind 报错防误）
-    if (input.carrierKind !== undefined) {
-      assertCarrier(input.carrierKind, input.carrierRef, false);
-    } else if (input.carrierRef !== undefined) {
-      throw new DomainError('载体补救失败：carrier_ref 必须搭配 carrier_kind 一起传', 'validation');
-    }
-
-    // 幂等短路：已是目标态直接返回（同目标重复迁移/并发重试不产生副作用）。
-    // 例外：同态 + carrier patch 是补救写（祖父件补载体），不是状态迁移——
-    // 矩阵无自迁移条目，本分支跳过矩阵/触发者守卫直接走写路径（宣告权守卫不涉，to 非 CLOSED）。
-    // 写边界收窄：carrierKind 显式 null 拒（清空载体不是补救）；白名单外字段拒（堵两步绕宣告权）；
-    // patch 只写 carrier 两列（buildCarrierOnlyPatch），其余字段兜底存量。
-    if (matter.state === input.to) {
-      if (input.carrierKind === undefined) {
-        return matter;
-      }
-      if (input.carrierKind === null) {
-        throw new DomainError(
-          '载体补救失败：carrier_kind 只接受 scheduled_task/issue/partner_board——清空载体不是补救（处置请走 ABANDONED）',
-          'validation',
-        );
-      }
-      assertCarrierOnlyPatchInput(input);
-      const patched = await this.repo.transition(
-        matter.id, matter.state, buildCarrierOnlyPatch(matter, input, new Date().toISOString()),
-      );
-      if (!patched) {
-        return this.resolveConcurrentOutcome(matter, input.to, false);
-      }
-      return patched;
-    }
+    assertTransitionPatchShape(input);
+    if (matter.state === input.to) return this.applySameStatePatch(matter, input);
 
     // ---- 守卫 1+2+3：矩阵 + 触发者 + 宣告权 ----
     assertTransitionAllowed(matter, input);
-
+    if (input.mergeTarget !== undefined) {
+      throw new DomainError('merge_target 是补证字段，只能随同态窄补丁写入', 'validation');
+    }
     const updated = await this.repo.transition(matter.id, matter.state, buildTransitionPatch(matter, input, new Date().toISOString()));
     if (!updated) {
       return this.resolveConcurrentOutcome(matter, input.to, input.to === 'CLOSED' || input.to === 'SUPERSEDED' || input.to === 'ABANDONED');
     }
     return updated;
+  }
+
+  /** 同态窄补丁不是状态迁移；只允许载体与 merge_target，其余字段保持原值。 */
+  private async applySameStatePatch(matter: Matter, input: TransitionMatterInput): Promise<Matter> {
+    if (input.carrierKind === undefined && input.mergeTarget === undefined) return matter;
+    if (input.carrierKind === null) {
+      throw new DomainError(
+        '载体补救失败：carrier_kind 只接受 scheduled_task/issue/partner_board——清空载体不是补救（处置请走 ABANDONED）',
+        'validation',
+      );
+    }
+    assertSameStatePatchInput(input);
+    const mergeTarget = await this.resolveMergeTargetPatch(matter, input);
+    const patched = await this.repo.transition(
+      matter.id, matter.state, buildSameStatePatch(matter, input, new Date().toISOString(), mergeTarget),
+    );
+    return patched ?? this.resolveConcurrentOutcome(matter, input.to, false);
+  }
+
+  private async resolveMergeTargetPatch(matter: Matter, input: TransitionMatterInput): Promise<Matter['mergeTarget']> {
+    if (input.mergeTarget === undefined) return matter.mergeTarget;
+    if (input.actor !== 'partner' && input.actor !== matter.ownerOtterId) {
+      throw new DomainError('merge_target 补证只能由原 owner 或搭档执行', 'validation');
+    }
+    return assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
   }
 
   /**
