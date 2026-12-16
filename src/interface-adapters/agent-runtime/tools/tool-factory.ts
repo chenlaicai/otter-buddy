@@ -976,26 +976,52 @@ function waitDelay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-/** gh pr checks 失败表格行首 bucket 枚举（gh 2.89 help：pass/fail/pending/skipping/cancel）。 */
-const GH_PR_CHECKS_BUCKETS = ["pass", "fail", "pending", "skipping", "cancel"] as const;
+type UntilProbe = Awaited<ReturnType<typeof probeUntil>>;
 
-/** v3（Review-1640 delta）：gh pr checks 探活的终态失败判定。
- *  退出码不可用：exit 1 同时覆盖业务失败、transport 错误、NONE、GraphQL 错误。
- *  stderr 分类：gh 业务输出（含失败表格）只写 stdout 且 stderr 为空；
- *  transport/NONE/GraphQL 错误全在 stderr。argv 必须2是 `pr checks` 子命令；
- *  表格列按 TAB 分隔（check 名可含空格，如 "Build Web Frontend<TAB>fail"——
- *  任意空白拆列会把名字中的词误当 bucket，Review-1640 独立复现）。 */
-function isGhPrChecksTerminalFailure(untilArgv: string[], probe: { exitCode?: number; stdout?: string; stderr?: string }): boolean {
-  if (untilArgv[0] !== "gh" || untilArgv[1] !== "pr" || untilArgv[2] !== "checks") return false;
-  if (probe.exitCode !== 1) return false;
-  if ((probe.stderr ?? "") !== "") return false;
-  // gh pr checks 表格列序：name<TAB>bucket<TAB>duration<TAB>url（实测 /
-  // "check\tfail\t9s\thttps://…"）——bucket 在第 2 个 TAB 列，check 名可含空格。
-  const lines = (probe.stdout ?? "").split("\n");
-  return lines.some((line) => {
-    const cols = line.trim().split("\t");
-    return (GH_PR_CHECKS_BUCKETS as readonly string[]).includes((cols[1] ?? "").trim());
-  });
+function parseGhPrCheckRow(line: string) {
+  const columns = line.replace(/\r$/, "").split("\t");
+  const [name = "", bucket = "", elapsed = "", link = ""] = columns;
+  // Everything after the URL is a single opaque description: non-TTY gh
+  // writes its embedded tabs verbatim. Validate the fixed prefix for status.
+  if (columns.length < 3 || !name.trim() ||
+      !/^(?:0|(?:\d+(?:\.\d+)?(?:ns|µs|ms|s|m|h))+)$/.test(elapsed) ||
+      !/^(?:pass|pending|skipping|fail|cancel)$/.test(bucket) ||
+      columns.some(column => /\p{Cc}/u.test(column))) return undefined;
+  return { name, bucket, elapsed, link };
+}
+
+function readGhPrChecksTable(probe: UntilProbe) {
+  // The ordinary non-TTY table terminates every row. Neither a partial row
+  // nor a known omission can establish readiness from the received prefix.
+  if (probe.stderr || probe.outputSkipped || !probe.stdout.endsWith("\n")) return undefined;
+  const rows = probe.stdout.slice(0, -1).split("\n").map(parseGhPrCheckRow);
+  return rows.every(row => row !== undefined) ? rows : undefined;
+}
+
+function describeGhPrChecks(probe: UntilProbe, attempts: number): { ready: boolean; terminalMessage?: string } {
+  // exit 8 can contain a cancellation alongside pending work. A bare exit 1
+  // can be a transport/query error, so only a recognizable fail row confirms it.
+  if (probe.exitCode !== 0 && probe.exitCode !== 1) return { ready: false };
+  const rows = readGhPrChecksTable(probe);
+  const blocked = rows?.find(row => row.bucket === "fail" || row.bucket === "cancel");
+  // Non-TTY gh renders cancelled checks as fail even when it exits 0.
+  if (blocked) {
+    const { name, bucket, elapsed, link } = blocked;
+    const outcome = probe.exitCode === 1 ? "确认 CI 失败" : "确认 CI 检查未通过（可能取消）";
+    // Prefer a relevant row over the first 2 KiB of the table. Bound the
+    // name separately so an oversized name cannot push its link out.
+    const evidence = `${name.slice(0, 512)}\t${bucket}\t${elapsed}\t${link}`.slice(0, WAIT_UNTIL_OUTPUT_MAX);
+    return { ready: false, terminalMessage: `\nuntil 条件未通过（第 ${attempts} 次探测${outcome}，已停止轮询）：gh exit code ${probe.exitCode}。\n未通过的 check（gh pr checks 输出）：\n${evidence}\n请先核对该 check 的实际结论并处置，再继续等待。` };
+  }
+  if (probe.exitCode === 1) return { ready: false };
+  if (rows?.some(row => row.bucket === "pass") && !rows.some(row => row.bucket === "pending")) return { ready: true };
+  return { ready: false, terminalMessage: `\nuntil 条件未确认（第 ${attempts} 次探测，已停止轮询）：gh exit code 0，但未收到足以确认 CI 通过的检查表格。请核对实际检查状态；仅跳过不算通过。` };
+}
+
+function describeUntilProbe(argv: string[], probe: UntilProbe, attempts: number) {
+  const [cmd, subcommand, operation] = argv;
+  if (cmd === "gh" && subcommand === "pr" && operation === "checks") return describeGhPrChecks(probe, attempts);
+  return { ready: probe.ready };
 }
 
 /** 立即探测，未就绪时在 seconds 总预算内重试。
@@ -1023,20 +1049,13 @@ async function runUntilPolling(
       throw new Error(`${message}\n最后一次有回执的结果（不是本次结果）：${cmd} exit code ${lastExitCode}。`, { cause: error });
     });
     lastExitCode = probe.exitCode;
-    if (probe.ready && Date.now() <= deadline) {
+    const { ready, terminalMessage } = describeUntilProbe(argv, probe, attempts);
+    if (terminalMessage) return terminalMessage;
+    if (ready && Date.now() <= deadline) {
       const elapsedSeconds = seconds - Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       return `\nuntil 条件通过（第 ${attempts} 次探测，已等待 ${elapsedSeconds} 秒）。\n苏醒检查（${cmd}）${probe.text}`;
     }
-    // 返修：仅 gh pr checks 的真实业务应答（stderr 空 + stdout 有 bucket 表格）
-    // 判终态失败立即终止；exit 1 的其他形态（test/grep 未就绪、gh transport 错误、NONE、
-    // GraphQL 错误）语义可恢复或未知，一律保留预算内重试（Review-1640 反例实证）。
-    if (isGhPrChecksTerminalFailure(argv, probe)) {
-      // v3：失败现场必须带回 stdout 表格（含失败 check 名与 job 链接）——
-      // 只报「Command failed」等于把现场丢了，拏搭档/拏獭都无从下手。
-      const evidence = (probe.stdout ?? "").trim().slice(0, WAIT_UNTIL_OUTPUT_MAX);
-      return `\nuntil 条件未通过（第 ${attempts} 次探测确认 CI 失败，已停止轮询）：${probe.text}。\n失败 check 现场（gh pr checks 输出）：\n${evidence}\nCI check 失败不会随时间自愈，请先处置失败原因再重试；若这是误判，请改用其他探活命令。其他命令的 exit 1（文件未就绪/未匹配/网络错误等）不会触发提前终止，会继续在预算内重试。`;
-    }
-    lastFailure = probe.ready ? `${cmd} 检查返回时已超过等待预算` : probe.text;
+    lastFailure = ready ? `${cmd} 检查返回时已超过等待预算` : probe.text;
 
     const remainingAfterCheckMs = deadline - Date.now();
     if (remainingAfterCheckMs <= 0) break;
@@ -1071,7 +1090,7 @@ function validateUntil(
   }
   const untilArgv = parseUntilArgv(until);
   if (!untilArgv) {
-    return { error: errorResponse("[错误] until 只支持单命令、无 shell 展开——管道/重定向/分号/反引号/变量替换/引号不可用。gh pr checks 的判定裸命令已内建（0=全绿、1=有失败、8=pending），勿加 --json（JSON 模式恒 exit 0 会假绿）；其他命令请接受全量输出自行判读。") };
+    return { error: errorResponse("[错误] until 只支持单命令、无 shell 展开——管道/重定向/分号/反引号/变量替换/引号不可用。gh pr checks 的就绪判定结合退出码与普通检查表格，勿加 --json；其他命令请接受全量输出自行判读。") };
   }
   return { untilArgv };
 }
@@ -1116,7 +1135,7 @@ function createWaitTool(ctx: ToolContext, actionRunner?: ActionRunner): AgentToo
   return {
     name: "wait",
     description: WAIT_DESCRIPTION + (canProbe
-      ? "；带非空 until 时必须显式提供在线 machine，在所选设备的对话工作区内立即探测，未就绪每 10 秒重试，直到条件为真或 seconds 总预算耗尽；gh pr checks 确认 CI 失败（真实业务应答）时提前终止（带 until 才轮询，不要写 bash 轮询）."
+      ? "；带非空 until 时必须显式提供在线 machine，在所选设备的对话工作区内立即探测，未就绪每 10 秒重试，直到条件为真或 seconds 总预算耗尽；gh pr checks 确认 CI 检查未通过时提前终止（带 until 才轮询，不要写 bash 轮询）."
       : `. ${WAIT_PROBE_UNAVAILABLE}`),
     parameters: {
       type: "object",
@@ -1138,7 +1157,7 @@ function createWaitTool(ctx: ToolContext, actionRunner?: ActionRunner): AgentToo
           },
           until: {
             type: "string",
-            description: "可选——条件检查命令（带 until 必须传 machine；按 argv 直跑，不经 shell，禁管道/重定向/分号/引号等）。等 CI / 服务 / 状态就用它：exit 0=就绪，立即探测；非零退出每 10 秒重试，直到通过或 seconds 总预算耗尽。设备工作区不继承中枢 cwd 或认证；等 CI 时用 gh pr checks 123 --repo owner/name 明确仓库（三态已内建：0=全绿、1=有失败、8=有 pending；gh ≥2.89 无需 --exit-status，勿加 --json——JSON 模式恒 exit 0 会假绿；也不可加 --watch——单次探测上限 30 秒，watch 会超时被杀）；确认 CI 失败（真实业务应答，非网络错误）时提前终止不盲等；网络错误/未就绪会继续重试。其他命令（test/grep/curl 等）exit 1 表示未就绪或未匹配，不会提前终止，继续预算内重试。可确认的非零退出返回退出码与 stderr；若设备执行失败或没有确认回执，结束本次等待，不启动下一次探测。",
+            description: "可选——条件检查命令（带 until 必须传 machine；按 argv 直跑，不经 shell，禁管道/重定向/分号/引号等）。等 CI / 服务 / 状态就用它：立即探测，未就绪每 10 秒重试，直到通过或 seconds 总预算耗尽。设备工作区不继承中枢 cwd 或认证；等 CI 时用 gh pr checks 123 --repo owner/name 明确仓库（gh ≥2.89 无需 --exit-status，勿加 --json——判定依赖普通检查表格；也不可加 --watch——单次探测上限 30 秒，watch 会超时被杀）。CI 就绪需 exit 0 且表格至少一项 pass，其余仅 pass/skipping；确认检查未通过（含取消）或 exit 0 但表格不足以确认时提前终止；exit 8 有 pending、网络错误等继续重试。其他命令（test/grep/curl 等）以 exit 0 判就绪，exit 1 表示未就绪或未匹配，不会提前终止，继续预算内重试。可确认的非零退出返回退出码与 stderr；若设备执行失败或没有确认回执，结束本次等待，不启动下一次探测。",
           },
         } : {}),
       },

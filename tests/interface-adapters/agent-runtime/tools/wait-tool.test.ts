@@ -71,17 +71,17 @@ it("工具描述引导等 CI / 服务 / 状态使用 until，并明确一次调�
       until: { description: expect.stringContaining("等 CI / 服务 / 状态就用它") },
     },
   });
-  // 描述不再引导 --json（JSON 模式恒 exit 0 会假绿），
-  // 设备工作区必须写明仓库，同时保留三态语义并禁用 --watch。
+  // 设备工作区必须写明仓库；就绪须读普通表格，不改用 --json 或 --watch。
   const untilDesc = (tool.parameters as { properties: { until: { description: string } } }).properties.until.description;
   // 旧描述「带过滤需求请让命令自身支持（如 gh pr checks --json）」是假绿陷阱，必须已删
   expect(untilDesc).not.toContain("带过滤需求请让命令自身支持");
   expect(untilDesc).toContain("machine");
   expect(untilDesc).toContain("--repo owner/name");
-  expect(untilDesc).toContain("0=全绿、1=有失败、8=有 pending");
+  expect(untilDesc).toContain("至少一项 pass，其余仅 pass/skipping");
+  expect(untilDesc).toContain("exit 8 有 pending");
   expect(untilDesc).toContain("勿加 --json");
   expect(untilDesc).toContain("不可加 --watch");
-  expect(untilDesc).toContain("确认 CI 失败（真实业务应答，非网络错误）时提前终止");
+  expect(untilDesc).toContain("确认检查未通过（含取消）或 exit 0 但表格不足以确认时提前终止");
 });
 
 /** 推进无 until 的固定时长 wait；条件等待用例按自身预算推进。 */
@@ -184,7 +184,7 @@ describe("F20260928slan wait 工具", () => {
 
   it("带 until 时 seconds=560 边界放行", async () => {
     const tool = findWait();
-    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "pass\n"));
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "check\tpass\t0\n"));
     const result = await tool.execute("t1", { seconds: 560, machine: MACHINE, until: "gh pr checks" });
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toContain("苏醒检查");
@@ -293,18 +293,18 @@ describe("F20260928slan wait 工具", () => {
 
   it("until 命令执行成功把输出返回（苏醒检查「好了」路径）", async () => {
     const tool = findWait();
-    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "CI pass\n"));
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "check\tpass\t1s\n"));
     const result = await tool.execute("t1", { seconds: 5, machine: MACHINE, until: "gh pr checks", reason: "等 CI" });
     const text = result.content[0].text;
     expect(text).toContain("苏醒检查");
-    expect(text).toContain("CI pass");
+    expect(text).toContain("check\tpass\t1s");
     expect(text).toContain("第 1 次探测");
   });
 
   it("成功输出返回上下文仍截断为 2048 字符", async () => {
     const tool = findWait();
     probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, "x".repeat(5000)));
-    const result = await tool.execute("t1", { seconds: 5, machine: MACHINE, until: "gh pr checks" });
+    const result = await tool.execute("t1", { seconds: 5, machine: MACHINE, until: "node --version" });
     const text = result.content[0].text;
     expect(text).toContain("x".repeat(2048));
     expect(text).not.toContain("x".repeat(2049));
@@ -380,23 +380,36 @@ describe("F20260928slan wait 工具", () => {
   });
 });
 
-describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（stderr 分类）", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    execFileMock.mockReset();
-    probe.mockReset();
-  });
+describe("gh pr checks 表格与退出码分类", () => {
+  const passedCheck = "check\tpass\t1m\thttps://example.invalid/job/2\n";
+  const failedCheck = "check\tfail\t9s\thttps://example.invalid/job/1\n";
+  const ghUntil = { seconds: 25, machine: MACHINE, until: "gh pr checks 1604" };
 
-  afterEach(() => {
-    expect(execFileMock.mock.calls).toEqual([]);
-    vi.useRealTimers();
+  it("四个 pass 和一个被取消的 guard-macos（exit 0）不能报就绪", async () => {
+    const stdout = [
+      "check\tpass\t5m27s\thttps://github.com/chenlaicai/otter-buddy/actions/runs/49538729932/job/152521897293\t\n",
+      "e2e\tpass\t3m50s\thttps://github.com/chenlaicai/otter-buddy/actions/runs/49538729932/job/152521897430\t\n",
+      "golden-selftest\tpass\t9s\thttps://github.com/chenlaicai/otter-buddy/actions/runs/49538729932/job/152521897204\t\n",
+      "windows-connector\tpass\t2m17s\thttps://github.com/chenlaicai/otter-buddy/actions/runs/49538729932/job/152521896696\t\n",
+      "guard-macos\tfail\t15m2s\thttps://github.com/chenlaicai/otter-buddy/actions/runs/49538729932/job/152521897281\t\n",
+    ].join("");
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, stdout));
+    const resultPromise = findWait().execute("t1", {
+      seconds: 60, machine: MACHINE, until: "gh pr checks 2211 --repo chenlaicai/otter-buddy",
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const text = (await resultPromise).content[0].text;
+    expect(text).not.toContain("until 条件通过");
+    expect(text).toContain("until 条件未通过");
+    expect(text).toContain("第 1 次探测");
+    expect(text).toContain("guard-macos\tfail");
+    expect(text).toContain("https://github.com/chenlaicai/otter-buddy/actions/runs/49538729932/job/152521897281");
+    expect(text).toContain("可能取消");
+    expect(probe.mock.calls.map(([action]) => action.input.command)).toEqual([
+      ["gh", "pr", "checks", "2211", "--repo", "chenlaicai/otter-buddy"],
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
   });
-
-  // ─── （返修）：gh pr checks 业务失败 fail-fast（stderr 分类，非裸退出码）───
-  // Review-1640 反例实证：exit 1 同时覆盖业务失败、test -f/grep 未就绪、gh transport 错误、
-  // NONE、GraphQL 错误——退出码不可分类。改为：gh + exit 1 + stderr 空 + stdout 含 bucket
-  // 行 = 真实业务应答 → 终态失败；其余（含所有非 gh 命令）保留预算内重试。
-  const failedCheck = "check\tfail\t9s\thttps://example.invalid/job/1";
 
   it("gh pr checks 真实业务失败（stdout 表格 + stderr 空）立即终止轮询，不盲等满预算", async () => {
     const tool = findWait();
@@ -407,21 +420,18 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
     const result = await execPromise;
     const text = result.content[0].text;
     expect(text).toContain("确认 CI 失败，已停止轮询");
-    // 报文 text 来自 formatUntilFailure（stderr 优先）；业务失败 stderr 空时为 message。
-    // 失败表格 stdout 已在判定内部使用，不再重复断言其文本形态。
     // 只探测一次就终止：报文只报告第 1 次，且轮询已收尾不留计时器
     expect(text).toContain("第 1 次探测确认");
-    // v3：失败现场必须带回 stdout 表格（check 名 + job 链接），不能只剩 "Command failed"
-    expect(text).toContain("失败 check 现场（gh pr checks 输出）");
+    expect(text).toContain("未通过的 check（gh pr checks 输出）");
     expect(text).toContain("check\tfail");
     expect(text).toContain("https://example.invalid/job/1");
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("v3：check 名含空格（Build Web Frontend<TAB>fail）仍正确 fail-fast——TAB 分列不受名字空格干扰", async () => {
+  it("check 名含空格（Build Web Frontend<TAB>fail）仍正确 fail-fast——TAB 分列不受名字空格干扰", async () => {
     const tool = findWait();
     probe.mockImplementation(async (_action, _machine, opts) =>
-      completeProbe(opts, 1, "Build Web Frontend\tfail\t5m\thttps://example.invalid/job/9"));
+      completeProbe(opts, 1, "Build Web Frontend\tfail\t5m\thttps://example.invalid/job/9\n"));
     const execPromise = tool.execute("t1", { seconds: 300, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await Promise.resolve();
     await vi.advanceTimersByTimeAsync(10_000);
@@ -433,7 +443,7 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("v3：非 pr checks 子命令（gh pr view 123）exit 1 + stderr 空不判终态，预算内重试", async () => {
+  it("非 pr checks 子命令（gh pr view 123）exit 1 + stderr 空不判终态，预算内重试", async () => {
     const tool = findWait();
     // stdout 构造出 TSV fail 行也会因 argv 不是 pr checks 而不触发 fail-fast
     probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 1, failedCheck));
@@ -444,14 +454,15 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
     expect(result.content[0].text).not.toContain("确认 CI 失败");
   });
 
-  it("gh pr checks transport 错误（stderr 非空）不判终态，预算内重试后可成功", async () => {
+  it.each(["probe fixture: network connection refused", "GraphQL: query failed"])(
+    "gh pr checks 错误 %s 不判终态，预算内重试后可成功", async (error) => {
     const tool = findWait();
     let calls = 0;
     probe.mockImplementation(async (_action, _machine, opts) => {
       calls += 1;
       return calls < 3
-        ? completeProbe(opts, 1, "", "probe fixture: network connection refused")
-        : completeProbe(opts, 0, "check\tpass\t1m\thttps://example.invalid/job/2");
+        ? completeProbe(opts, 1, failedCheck, error)
+        : completeProbe(opts, 0, passedCheck);
     });
     const execPromise = tool.execute("t1", { seconds: 300, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await vi.advanceTimersByTimeAsync(20_000);
@@ -496,18 +507,91 @@ describe("F20261026wfpb（#1623 返修）gh pr checks 业务失败 fail-fast（s
   it("CI pending（gh 约定 exit 8）后在同一次 wait 内重试，第三次成功并返回实际耗时", async () => {
     const tool = findWait();
     // gh pr checks 裸命令三态约定：8 = checks pending（gh ≥2.89 实测语义）
-    mockProbeSequence(8, "pending", "CI green", 2);
+    mockProbeSequence(8, "pending", passedCheck, 2);
     const execPromise = tool.execute("t1", { seconds: 30, machine: MACHINE, until: "gh pr checks 1604", reason: "等 CI 变绿" });
     await vi.advanceTimersByTimeAsync(20_000);
     const result = await execPromise;
     expect(result.content[0].text).toContain("第 3 次探测，已等待 20 秒");
-    expect(result.content[0].text).toContain("CI green");
+    expect(result.content[0].text).toContain(passedCheck.trim());
     const [action, machine] = probe.mock.calls[0]!;
     expect(machine).toBe(MACHINE);
     expect(action).toMatchObject({
       type: "shell.exec", input: { command: ["gh", "pr", "checks", "1604"], conversationId: "conv-1", toolCallId: "t1" },
     });
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("有 pending 与取消同时出现（exit 8）仍重试，之后可通过", async () => {
+    probe.mockImplementationOnce(async (_action, _machine, opts) =>
+      completeProbe(opts, 8, "Build Web\tpending\t0\t\n" + failedCheck));
+    probe.mockImplementationOnce(async (_action, _machine, opts) => completeProbe(opts, 0, passedCheck));
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await resultPromise).content[0].text).toContain("until 条件通过（第 2 次探测，已等待 10 秒）");
+  });
+
+  it("可读取 CRLF、带空格名称及空可选列；pass 加 skipping 仍就绪", async () => {
+    probe.mockImplementation(async (_action, _machine, opts) =>
+      completeProbe(opts, 0, "Build Web Frontend\tpass\t1m2.25s\t\t\r\nDocs build\tskipping\t0\t\r\n"));
+    const result = await findWait().execute("t1", ghUntil);
+    expect(result.content[0].text).toContain("until 条件通过");
+    expect(result.content[0].text).toContain("Docs build\tskipping");
+  });
+
+  it.each([
+    ["空输出", ""],
+    ["全跳过", "Docs build\tskipping\t0\t\t\n"],
+    ["自由文本", "CI green\n"],
+    ["JSON", '[{"name":"check","bucket":"pass"}]\n'],
+    ["TTY 表格", "✓ Build Web Frontend  30s  https://example.invalid/job/2\n"],
+    ["混合未知状态", passedCheck + "Extra\tother\t0\n"],
+    ["混合非表格", passedCheck + "warning: invalid output\n"],
+    ["空检查名", passedCheck + "\tpass\t0\n"],
+    ["无 elapsed", passedCheck + "Extra\tpass\t\n"],
+    ["截尾", passedCheck + "Extra\tpass\t0"],
+    ["与 pending 矛盾", passedCheck + "Extra\tpending\t0\n"],
+  ])("exit 0 但 %s：不把此次探测当就绪", async (_label, stdout) => {
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 0, stdout));
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(25_000);
+    const text = (await resultPromise).content[0].text;
+    expect(text).toContain("until 条件未确认（第 1 次探测");
+    expect(text).not.toContain("until 条件通过");
+  });
+
+  it("exit 1 但只出现 pass 行时不把非零退出当业务失败", async () => {
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, 1, passedCheck));
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(25_000);
+    const text = (await resultPromise).content[0].text;
+    expect(text).toContain("共 3 次探测");
+    expect(text).toContain("条件等待总预算耗尽");
+    expect(text).not.toContain("确认 CI 失败");
+  });
+
+  it("收到省略计数时，即使剩余检查全 pass 也不能报就绪", async () => {
+    probe.mockImplementation(async (_action, _machine, opts) => {
+      opts.onOutput?.(passedCheck, { stream: "stdout", skipped: { bytes: 42, newlines: 1, endsWithNewline: true } });
+      return { exitCode: 0 };
+    });
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect((await resultPromise).content[0].text).toContain("until 条件未确认");
+  });
+
+  it.each(["fail", "cancel"])("在 2 KiB 摘要以外识别并回显 %s 行", async (bucket) => {
+    const stdout = passedCheck.repeat(80) + `Guard macOS\t${bucket}\t0\thttps://example.invalid/job/late\t\n`;
+    probe.mockImplementation(async (_action, _machine, opts) => {
+      opts.onOutput?.(stdout.slice(0, 2048), { stream: "stdout" });
+      return completeProbe(opts, 0, stdout.slice(2048));
+    });
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(25_000);
+    const text = (await resultPromise).content[0].text;
+    expect(text).toContain("until 条件未通过（第 1 次探测");
+    expect(text).toContain(`Guard macOS\t${bucket}`);
+    expect(text).toContain("https://example.invalid/job/late");
+    expect(text).not.toContain(passedCheck.trim());
   });
 
   it("pending（exit 8）重试后转为真实业务失败时，立即终止并报告最后一次探测", async () => {
@@ -583,5 +667,37 @@ describe("条件等待的截止回执", () => {
     expect(result.content[0].text).toContain("exit code 8");
     expect(result.content[0].text).not.toContain("条件未确认");
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("gh pr checks 普通表格的描述与长输出", () => {
+  const ghUntil = { seconds: 25, machine: MACHINE, until: "gh pr checks 1604" };
+
+  it.each([1, 0])("检查描述含 TAB 时，exit %i 仍一次返回未通过及链接", async (exitCode) => {
+    const stdout = "external-check\tfail\t0\thttps://example.invalid/job\tBuild\tfailed\n" + "check\tpass\t1m\thttps://example.invalid/job/2\n";
+    probe.mockImplementation(async (_action, _machine, opts) => completeProbe(opts, exitCode, stdout));
+    const resultPromise = findWait().execute("t1", ghUntil);
+    await vi.advanceTimersByTimeAsync(25_000);
+    const text = (await resultPromise).content[0].text;
+    expect(text).toContain("until 条件未通过（第 1 次探测");
+    expect(text).toContain(exitCode === 1 ? "确认 CI 失败" : "可能取消");
+    expect(text).toContain("external-check\tfail\t0\thttps://example.invalid/job");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("合法长 CI 表格仍就绪，成功回执恰为前 2048 字符", async () => {
+    const stdout = Array.from({ length: 70 }, (_, i) => `Build shard ${i}\tpass\t1s\thttps://example.invalid/job/${i}\n`).join("")
+      + "Docs build\tskipping\t0\t\n";
+    expect(stdout.length).toBeGreaterThan(2048);
+    probe.mockImplementation(async (_action, _machine, opts) => {
+      opts.onOutput?.(stdout.slice(0, 701), { stream: "stdout" });
+      opts.onOutput?.(stdout.slice(701, 2048), { stream: "stdout" });
+      return completeProbe(opts, 0, stdout.slice(2048));
+    });
+    const result = await findWait().execute("t1", ghUntil);
+    const text = result.content[0].text;
+    const prefix = "until 条件通过（第 1 次探测，已等待 0 秒）。\n苏醒检查（gh）输出：";
+    expect(text).toContain(prefix);
+    expect(text.slice(text.indexOf(prefix) + prefix.length)).toBe(stdout.slice(0, 2048));
   });
 });
