@@ -11,11 +11,13 @@ export interface LiveYieldInput {
   yieldEntryId: string;
   mode: "queue" | "interrupt";
   text: string;
+  roomAssignmentKey?: string;
 }
 
 export type LiveYieldDisposition =
   | { state: "not-accepted" }
-  | { state: "accepted" | "unknown"; holderInvokeId: string };
+  | { state: "accepted"; holderInvokeId: string }
+  | { state: "unknown"; holderInvokeId?: string };
 
 /** Only the orchestrator's explicit terminal return-to-trigger branches produce this. */
 export interface FailureReturn {

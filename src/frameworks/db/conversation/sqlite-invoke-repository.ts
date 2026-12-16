@@ -1,3 +1,4 @@
+import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
 import { exactResumeKey } from "@entities/conversation/exact-resume-key";
 import type Database from "better-sqlite3";
 import { TURN_DELTA_TOKEN_USAGE_SEMANTICS } from "@entities/conversation/invoke";
@@ -229,12 +230,14 @@ export class SqliteInvokeRepository implements InvokeRepository {
   ): Promise<void> {
     if (endedAt) {
       this.db.prepare(
-        "UPDATE invokes SET status = ?, ended_at = ? WHERE id = ?",
-      ).run(status, endedAt, invokeId);
+        `UPDATE invokes SET status = ?, ended_at = ? WHERE id = ?
+          AND (json_extract(metadata,'$.roomOrdinaryRestartEligible') IS NULL OR ?<>'running')`,
+      ).run(status, endedAt, invokeId, status);
     } else {
       this.db.prepare(
-        "UPDATE invokes SET status = ? WHERE id = ?",
-      ).run(status, invokeId);
+        `UPDATE invokes SET status = ? WHERE id = ?
+          AND (json_extract(metadata,'$.roomOrdinaryRestartEligible') IS NULL OR ?<>'running')`,
+      ).run(status, invokeId, status);
     }
   }
 
@@ -278,8 +281,15 @@ export class SqliteInvokeRepository implements InvokeRepository {
     metadata: Record<string, unknown>,
   ): Promise<void> {
     this.db.prepare(
-      "UPDATE invokes SET metadata = ? WHERE id = ?",
-    ).run(JSON.stringify(metadata), invokeId);
+      `UPDATE invokes SET metadata = json_patch(
+        CASE WHEN json_extract(metadata,'$.executionMode')=@roomMode
+          THEN json_set(json(@incoming),'$.executionMode',@roomMode) ELSE json(@incoming) END,
+        json_object('roomUserAttempt',json_extract(metadata,'$.roomUserAttempt'),
+          'roomUserYieldCommitted',json_extract(metadata,'$.roomUserYieldCommitted'),
+          'roomOrdinaryRestartEligible',json_extract(metadata,'$.roomOrdinaryRestartEligible'),
+          'roomRestartReviewReason',json_extract(metadata,'$.roomRestartReviewReason')))
+        WHERE id=@invokeId`,
+    ).run({incoming:JSON.stringify(metadata),invokeId,roomMode:ROOM_EXECUTION_MODE});
   }
 
   async getInvokeById(id: string): Promise<Invoke | null> {
@@ -406,11 +416,18 @@ export class SqliteInvokeRepository implements InvokeRepository {
 
   private failRunningAndRestoreUnenteredExact(failedAt: string, where: string, params: unknown[]): unknown[] {
     return this.db.transaction(() => {
-      const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=? ${where}
+      const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=?,
+        metadata=CASE WHEN json_extract(metadata,'$.executionMode')=?
+          AND COALESCE(json_extract(metadata,'$.roomUserYieldCommitted'),0)<>1
+          AND json_extract(metadata,'$.externalProfile') IS NULL
+          AND json_extract(metadata,'$.exactWatermarkKey') IS NULL
+          AND json_extract(metadata,'$.exactSignalKey') IS NULL
+          AND NOT EXISTS(SELECT 1 FROM restart_pending_resumes p WHERE p.invoke_id=invokes.id)
+          THEN json_set(metadata,'$.roomOrdinaryRestartEligible',1) ELSE metadata END ${where}
         RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata,
           CASE WHEN json_extract(metadata,'$.exactSdkEntry') IS NULL
             THEN COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey')) END AS unentered_key`)
-        .all(failedAt, ...params) as Array<{ id: string; unentered_key: string | null }>;
+        .all(failedAt, ROOM_EXECUTION_MODE, ...params) as Array<{ id: string; unentered_key: string | null }>;
       return failed.map(row => row.unentered_key === null ? row : {
         ...row, exactRecovery: reopenUnenteredExact(this.db, row.unentered_key, row.id, failedAt),
       });

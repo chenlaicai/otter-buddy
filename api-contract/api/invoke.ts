@@ -8,6 +8,7 @@ export type InvokeStatusDTO = "running" | "completed" | "failed" | "aborted";
 
 /** invoke 记录 DTO（一次獭行动的完整生命周期） */
 export interface InvokeDTO {
+  recoveryReviewReason?: "restart_provenance_missing";
   id: string;
   conversationId: string;
   otterId: string;

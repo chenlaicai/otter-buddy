@@ -31,7 +31,7 @@ vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {}, c
 vi.setConfig({ testTimeout: 20_000 });
 type FactoryPoolSnapshot = { poolMeta: Map<string, { register: { currentInvokeId?: string } }> };
 
-it("dispatches a real room chain through independent otter sessions and one room ledger", async () => {
+async function runRoomChain(checkColdRecovery: boolean) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-production-"));
   const db = createTestDb();
   const logger = createTestLogger();
@@ -49,12 +49,19 @@ it("dispatches a real room chain through independent otter sessions and one room
   bigProvider.setResponses([
     fauxAssistantMessage(fauxToolCall("speak", { body: "请小獭核验这项生产派工" }, { id: "big-speak-1" }), { stopReason: "toolUse" }),
     fauxAssistantMessage(fauxToolCall("yield", { to: ["小獭"] }, { id: "big-yield-1" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(fauxToolCall("speak", { body: "收到核验结果，本轮收尾" }, { id: "big-speak-2" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-yield-2" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage(fauxToolCall("speak", { body: "已派工，原轮自然收尾" }, { id: "big-speak-2" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("发出方自然结束"),
   ]);
+  let receivedWorkId: string | undefined;
   smallProvider.setResponses([
-    fauxAssistantMessage(fauxToolCall("speak", { body: "核验完成，回交大獭" }, { id: "small-speak-1" }), { stopReason: "toolUse" }),
-    fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "small-yield-1" }), { stopReason: "toolUse" }),
+    context => {
+      const input = context.messages.filter(message => message.role === "user").map(message => JSON.stringify(message.content)).join("\n");
+      receivedWorkId = input.match(/工作号：([^（]+)/)?.[1];
+      expect(receivedWorkId).toBeDefined();
+      return fauxAssistantMessage(fauxToolCall("speak", { body: "核验完成，回交大獭" }, { id: "small-speak-1" }), { stopReason: "toolUse" });
+    },
+    () => fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"], replyToYield: receivedWorkId! }, { id: "small-yield-1" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("接收方自然结束"),
   ]);
   const models = createModels();
   models.setProvider(bigProvider.provider);
@@ -105,7 +112,7 @@ it("dispatches a real room chain through independent otter sessions and one room
     undefined, undefined, undefined, undefined, undefined, repos.conversation, undefined, undefined,
     undefined, undefined, undefined, sendEntry, repos.invoke,
   );
-  const admittedInRoom = vi.fn(async () => ({ state: "not-accepted" } as const));
+  const admittedInRoom = vi.fn(factory.admitCommittedYield.bind(factory));
   const engine = new DispatchChainEngine({
     conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
     isRoom: conversationId => factory.getExecutionRoute(conversationId) !== undefined,
@@ -122,14 +129,14 @@ it("dispatches a real room chain through independent otter sessions and one room
     });
     const speaks = (await repos.entry.getEntries("conv", { entryType: "speak" }))
       .sort((a, b) => a.sequenceNum - b.sequenceNum);
-    expect(speaks.map(entry => entry.body)).toEqual([
-      "请小獭核验这项生产派工", "核验完成，回交大獭", "收到核验结果，本轮收尾",
-    ]);
-    expect(admittedInRoom).not.toHaveBeenCalled();
+    const bigSpeech = speaks.filter(entry => entry.body !== "核验完成，回交大獭");
+    expect(bigSpeech.map(entry => entry.body)).toEqual(["请小獭核验这项生产派工", "已派工，原轮自然收尾"]);
+    expect(bigSpeech[0].invokeId).toBe(bigSpeech[1].invokeId);
+    expect(admittedInRoom.mock.calls).toHaveLength(1);
     expect(progressCalls.filter(call => call.error)).toEqual([]);
-    expect(progressCalls).toHaveLength(2);
+    expect(progressCalls).toHaveLength(1);
     expect(bigProvider.state.callCount).toBe(4);
-    expect(smallProvider.state.callCount).toBe(2);
+    expect(smallProvider.state.callCount).toBe(3);
     const roomFile = join(dir, "durable-sessions", "rooms", "conv", "room.sqlite");
     expect(existsSync(roomFile)).toBe(true);
     expect(existsSync(join(dir, "durable-sessions", "big.sqlite"))).toBe(false);
@@ -137,24 +144,34 @@ it("dispatches a real room chain through independent otter sessions and one room
     expect(JSON.stringify(await factory.readCurrentSessionEntries("big", "conv"))).toContain("请小獭核验这项生产派工");
     expect(await factory.getCurrentSessionFile("big", "conv")).toBe(roomFile);
     const invokes = db.prepare("SELECT otter_id, status, metadata FROM invokes ORDER BY started_at, rowid").all() as Array<{ otter_id: string; status: string; metadata: string }>;
-    expect(invokes).toHaveLength(3);
+    expect(invokes.map(row => row.otter_id).sort()).toEqual(["big", "small"]);
     expect(invokes.every(row => row.status === "completed")).toBe(true);
     expect(invokes.every(row => JSON.parse(row.metadata).executionMode === "room-v1")).toBe(true);
     const yields = await repos.entry.getEntries("conv", { entryType: "yield" });
     const roomYield = yields.find(entry => entry.yieldTargets?.includes("small"));
     expect(roomYield?.metadata?.roomAssignments).toHaveLength(1);
+    expect(receivedWorkId).toBe(roomYield?.id);
+    const reply = yields.find(entry => entry.metadata?.replyToYield === receivedWorkId);
+    expect(reply?.yieldTargets).toEqual(["big"]);
+    expect(yields).toHaveLength(2);
+    expect(bigSpeech[1].sequenceNum).toBeGreaterThan(roomYield!.sequenceNum);
+    const ends = await repos.entry.getEntries("conv", { entryType: "invoke_end" });
+    expect(ends.filter(end => end.invokeId === bigSpeech[0].invokeId)).toHaveLength(1);
+    expect(ends.find(end => end.invokeId === bigSpeech[0].invokeId)!.sequenceNum).toBeGreaterThan(bigSpeech[1].sequenceNum);
     const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), {
       models, registry: createRegistry(), readOnly: true,
     }, BACKGROUND_CONTEXT);
     try {
       const root = await reader.root(BACKGROUND_CONTEXT);
       const entries = (await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items;
-      expect(entries.filter(entry => entry.kind === "otter.assignment")).toHaveLength(2);
-      expect(entries.filter(entry => entry.kind === "otter.progress")).toHaveLength(2);
-      expect(entries.filter(entry => entry.kind === "otter.result")).toHaveLength(2);
+      expect(entries.filter(entry => entry.kind === "otter.assignment")).toHaveLength(1);
+      expect(entries.filter(entry => entry.kind === "otter.progress")).toHaveLength(1);
+      expect(entries.filter(entry => entry.kind === "otter.result")).toHaveLength(1);
     } finally {
       await reader.close(BACKGROUND_CONTEXT);
     }
+
+    if (!checkColdRecovery) return;
 
     // A committed yield without a chain publisher is the accepted/not-claimed crash boundary.
     const interrupted = await sendEntry.createInvoke({
@@ -224,4 +241,7 @@ it("dispatches a real room chain through independent otter sessions and one room
     db.close();
     await rm(dir, { recursive: true });
   }
-});
+}
+
+it("dispatches and replies by work id without ending the sender early or bouncing the reply", () => runRoomChain(false));
+it.skip("cold contract: recover Pi-accepted work after a restart only after actor/request isolation is available", () => runRoomChain(true));

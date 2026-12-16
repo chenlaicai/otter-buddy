@@ -592,7 +592,13 @@ export class AgentInvoker implements AgentTurnPort {
     this.logger.debug('Creating invoke (timeline model)', { otterId, conversationId });
     const otter = invokedOtter;
     const roomRoute = externalProfile ? undefined : this.agentInvoke.getExecutionRoute?.(conversationId);
-    const sourceYield = roomRoute && params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
+    const sourceYield = params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
+    const sourceInvoke = sourceYield?.invokeId ? await this.invokeRepo?.getInvokeById(sourceYield.invokeId) : undefined;
+    const genuineTeamSource = sourceYield?.entryType === "yield" && sourceYield.status === "completed" &&
+      sourceYield.conversationId === conversationId && sourceInvoke?.conversationId === conversationId && sourceInvoke.otterId !== otterId &&
+      !!sourceYield.invokeId && sourceYield.yieldTargets?.includes(otterId) && !sourceYield.metadata?.replyToYield &&
+      !sourceYield.metadata?.assignmentRole && !params.assignmentRole && !externalProfile && !params.requiredExecutionMachineIds?.length &&
+      !exactHandoff && !signalClaim ? sourceYield.id : undefined;
     const roomReceipts = sourceYield?.metadata?.roomAssignments;
     // Why: Pi accept can commit before the application yield projection. Only that
     // cold-recovery gap may use the key carried from Pi; an existing projection must agree.
@@ -649,7 +655,7 @@ export class AgentInvoker implements AgentTurnPort {
 
       // 创建 AttemptDriver 和 TurnCallbacks
       const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, serialYield: params.serialYield, yieldHolderExcluded,
-        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), roomAssignmentKey: assignedRoomKey,
+        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), roomAssignmentKey: assignedRoomKey, teamSourceId: genuineTeamSource,
         markExactSdkEntry,
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
@@ -675,7 +681,7 @@ export class AgentInvoker implements AgentTurnPort {
        * restart + 写 circuit_break 事件 + 全新 invoke（新入口重新 buildDynamicContext，前情摘要随新 session.summary 注入）。
        */
       // 同 invoke 的 attempts 由 orchestrator 累加真实增量；递归重启的各段在下方合并。
-      const retried = await this.handleAutomaticRecoverySignals(turnResult, params, emitEvent);
+      const retried = await this.recoverTurnResult(turnResult, params, emitEvent);
       if (retried) return this.withAdditionalDelta(retried, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false);
 
       /**
@@ -769,7 +775,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; serialYield?: boolean; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; markExactSdkEntry?: (() => void) | null },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; serialYield?: boolean; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; teamSourceId?: string; markExactSdkEntry?: (() => void) | null },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -795,6 +801,7 @@ export class AgentInvoker implements AgentTurnPort {
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
           roomAssignmentKey: opts.roomAssignmentKey,
+          teamSourceId: opts.teamSourceId,
           isHostAborted: () => this.userAbortedMessages.has(input.invokeId),
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,
@@ -834,18 +841,25 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   /** 彻底切换：系统消息唯一落点 = entries（system entry），messages 停写 */
+  private async recoverTurnResult(turnResult: TurnResult, params: Parameters<typeof this.handleAutomaticRecoverySignals>[1], emitEvent: (event: SSEEvent) => void) {
+    if (turnResult.endUnconfirmed) return { ...turnResult, messageId: turnResult.invokeId };
+    return this.handleAutomaticRecoverySignals(turnResult, params, emitEvent);
+  }
+
   /** invoke 持久化回调集（createTurnCallbacks 拆分）：直透 send-entry 用例层 */
   private makeInvokePersistenceCallbacks(): Pick<TurnCallbacks,
     'getInvokeById' | 'updateInvokeStatus' | 'completeYieldedInvoke'
-    | 'updateInvokeTokenUsage' | 'updateInvokeModel' | 'createInvokeEndEntry'
+    | 'updateInvokeTokenUsage' | 'updateInvokeModel' | 'createInvokeEndEntry' | 'completeRoomUserInvoke' | 'markRoomUserEndUnconfirmed'
   > {
     const sendEntry = this.sendEntry!;
     return {
-      completeYieldedInvoke: (input, name) => sendEntry.completeYieldedInvoke(input, name),
+      completeYieldedInvoke: (input, name, attempt) => sendEntry.completeYieldedInvoke(input, name, attempt),
+      markRoomUserEndUnconfirmed: (input,body) => sendEntry.markRoomUserEndUnconfirmed(input,body),
+      completeRoomUserInvoke: (input,name,attempt) => sendEntry.completeRoomUserInvoke(input,name,attempt),
       getInvokeById: async (invokeId: string) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
         if (!invoke) return null;
-        return { status: invoke.status, toolCallCount: invoke.toolCallCount, talkingStonePassedTo: invoke.talkingStonePassedTo };
+        return { status: invoke.status, toolCallCount: invoke.toolCallCount, roomUserYieldCommitted: invoke.metadata?.roomUserYieldCommitted === 1, roomTeamYieldCommitted: typeof invoke.metadata?.roomTeamAttempt === "string", talkingStonePassedTo: invoke.talkingStonePassedTo };
       },
 
       updateInvokeStatus: async (invokeId: string, status: 'completed' | 'failed' | 'aborted') => {

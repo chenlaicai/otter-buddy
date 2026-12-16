@@ -38,6 +38,7 @@ export function yieldScript(input: { to: string[]; reason?: string; expects_part
 export class RecordingGateway {
   /** 每次 LLM 调用的 wire 请求体（parsed JSON） */
   readonly requests: unknown[] = [];
+  beforeReply?: (count: number) => void | Promise<void>;
   private replies: ScriptedReply[] = [];
   private server!: http.Server;
 
@@ -73,10 +74,11 @@ export class RecordingGateway {
       res.statusCode = 500;
       res.end();
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       try {
         const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         this.requests.push(body);
+        await this.beforeReply?.(this.requests.length);
         const reply = this.replies.shift();
         if (!reply) {
           /** 4xx 不触发 SDK 重试（5xx 会引起指数退避重试链，每次重试都会污染录音） */

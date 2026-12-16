@@ -1259,6 +1259,48 @@ function createRestartPendingResumesTable(db: Database.Database): void {
       recovery_invoke_id TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS restart_pending_source_reviews (
+      invoke_id TEXT PRIMARY KEY REFERENCES restart_pending_resumes(invoke_id) ON DELETE CASCADE,
+      reason TEXT NOT NULL CHECK(reason IN ('source_missing','source_mismatch')),
+      created_at TEXT NOT NULL
+    );
+
+    -- The old binary only reads and claims from restart_pending_resumes. This ledger
+    -- deliberately lives outside that table and is not a terminal execution result.
+    CREATE TABLE IF NOT EXISTS restart_pending_held (
+      invoke_id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      otter_id TEXT NOT NULL,
+      trigger_entry_id TEXT,
+      attempts INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      settled_at TEXT,
+      claim_token TEXT,
+      boot_epoch INTEGER,
+      claim_pid INTEGER,
+      recovery_invoke_id TEXT,
+      review_reason TEXT NOT NULL CHECK(review_reason IN ('source_missing','source_mismatch','restart_provenance_missing','route_already_committed')),
+      held_at TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS restart_pending_held_prevent_enqueue
+    BEFORE INSERT ON restart_pending_resumes
+    WHEN EXISTS(SELECT 1 FROM restart_pending_held WHERE invoke_id=NEW.invoke_id)
+    BEGIN SELECT RAISE(IGNORE); END;
+
+    -- Convert the two previously persisted sideband representations before returning
+    -- from schema init. Existing notices already belong to these facts; do not repeat.
+    INSERT INTO restart_pending_held(invoke_id,conversation_id,otter_id,trigger_entry_id,attempts,created_at,
+      settled_at,claim_token,boot_epoch,claim_pid,recovery_invoke_id,review_reason,held_at)
+    SELECT p.invoke_id,p.conversation_id,p.otter_id,p.trigger_entry_id,p.attempts,p.created_at,
+      p.settled_at,p.claim_token,p.boot_epoch,p.claim_pid,p.recovery_invoke_id,
+      COALESCE(r.reason,'restart_provenance_missing'),COALESCE(r.created_at,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    FROM restart_pending_resumes p
+    LEFT JOIN restart_pending_source_reviews r ON r.invoke_id=p.invoke_id
+    LEFT JOIN invokes i ON i.id=p.invoke_id
+    WHERE p.status='pending' AND (r.reason IS NOT NULL OR json_extract(i.metadata,'$.roomRestartReviewReason')='restart_provenance_missing')
+    ON CONFLICT(invoke_id) DO NOTHING;
+    DELETE FROM restart_pending_resumes WHERE invoke_id IN (SELECT invoke_id FROM restart_pending_held);
+
     CREATE INDEX IF NOT EXISTS idx_restart_pending_resumes_status ON restart_pending_resumes(status);
   `);
 }

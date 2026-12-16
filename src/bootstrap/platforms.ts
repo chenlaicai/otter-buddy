@@ -221,6 +221,7 @@ function chainDelivery(gateway?: PiSessionFactory): Partial<ConstructorParameter
 
 export function createDispatchChainEngine(repos: Repositories, uc: UseCases, appConfig: AppConfig, logger: Logger, options?: { agentMetrics?: AgentMetricsPort; agentGateway?: PiSessionFactory; /** 渲染链 resolver 外置注入（全局实例——飞书扫码首号运行时写入 addPartnerId）；缺省内部构造（行为不变） */ partnerResolver?: PartnerResolver }): DispatchChainEngine {
   return new DispatchChainEngine({
+    readCommittedYieldIds: repos.entry.getCommittedYieldIds?.bind(repos.entry),
     conversationRepo: repos.conversation,
     queryOtter: uc.queryOtter,
     logger,
