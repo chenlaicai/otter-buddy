@@ -1,11 +1,11 @@
 ---
-id: F20261215exiso
+id: F20261216exiso
 title: 云端中枢与同机执行任务分离资源组
 summary: ECS 可将同机 connector 交给服务管理器单独托管，避免后台计算的内存和 CPU 争用拖住网页服务。
 change_type: fix
 capability_test: 'n/a: 启动装配、身份预检和 systemd/cgroup 均为确定性 A 类行为，不涉及 LLM 选择或提示词。'
 created_in_conversation: 6af46649-f93f-4c5b-a6d2-245a4ed33e9f
-created_at: '2026-12-15'
+created_at: '2026-12-16'
 intent:
   problem: ECS 的云端中枢直接启动同机 connector，执行任务及其后台后代与网页共享服务资源限额，图片放大后网页探活超时。
   expected_effect: 在 ECS 隔离部署中，同机 connector 与其后代属于独立、有上限的资源组，执行组达到自己的限额时网页仍能响应；保持原有远程注册与工具协议、设备身份和工作区落点；外部托管的配对和凭据恢复由运维显式执行。
