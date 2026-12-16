@@ -536,10 +536,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 统一交接入口回填（otter tool client 延迟绑定）
   agentInvokerRef.current = agentInvoker;
 
-  // Discovery is read-only until the SDK can start only the authorized task tree.
-  void agentGateway.recoverRoomAssignments().then(result => {
-    if (result.held) logger.warn('Room cold-open assignments retained for review; not dispatched', result);
-  }).catch(error => logger.warn('Room cold-open discovery failed', {
+  // Cold-open discovery only resumes accepted assignments that have no attempt.
+  // Claimed work remains on the existing invoke recovery queue, so there is one executor.
+  void agentGateway.recoverRoomAssignments(input => dispatchChainEngine.executeChain({
+    ...input, invokeFn: params => agentInvoker.invokeConversation(params),
+  })).then(result => {
+    if (result.found) logger.info('Room cold-open recovery finished', result);
+  }).catch(error => logger.warn('Room cold-open recovery failed', {
     error: error instanceof Error ? error.message : String(error),
   }));
 

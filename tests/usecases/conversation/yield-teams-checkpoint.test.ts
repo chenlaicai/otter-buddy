@@ -232,7 +232,7 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
       recipientInputs: recipientInputs.map(({id, text}) => ({ id, workIds: [...text.matchAll(/工作号：([^（]+)/g)].map(m => m[1]) })),
     }));
     verifyTeamOutcome({
-      scenario, ordered, committed, bigInvokes, receipts, admissions, starts, requests, placed, modelUserInputs, dispositions,
+      mode, scenario, ordered, committed, bigInvokes, receipts, admissions, starts, requests, placed, modelUserInputs, dispositions, observedRoomResults,
       invokeOwners: (db.prepare("SELECT id, otter_id FROM invokes").all() as Array<{id: string; otter_id: string}>).map(({id, otter_id}) => ({id, otterId: otter_id})),
       readBackModes: readBack.mock.calls.map(([input]) => input.mode),
       wrong: wrong.value, wrongRecipientRejected,

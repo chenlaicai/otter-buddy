@@ -549,7 +549,9 @@ export class PiSessionFactory implements AgentGateway {
     await session.recordRoomProgress(key, input.text, BACKGROUND_CONTEXT);
   }
 
-  async recoverRoomAssignments(_dispatch?: (input: {
+  readonly #roomRecoveryInFlight = new Set<string>();
+
+  async recoverRoomAssignments(dispatch: (input: {
     conversationId: string;
     userMessageContent: string;
     senderId: string;
@@ -559,10 +561,36 @@ export class PiSessionFactory implements AgentGateway {
     initialRoomAssignmentKey: string;
     failOnInvokeError: true;
     triggerSenderType: 'otter';
-  }) => Promise<unknown>): Promise<{ found: number; dispatched: number; failed: number; held: number }> {
+  }) => Promise<unknown>): Promise<{ found: number; dispatched: number; failed: number }> {
     const assignments = await this.roomRuntime.recoverableAssignments();
-    // The pinned SDK cannot resume a single task tree in a shared room. Discovery is read-only.
-    return { found: assignments.length, dispatched: 0, failed: 0, held: assignments.length };
+    let dispatched = 0;
+    let failed = 0;
+    for (const assignment of assignments) {
+      const { conversationId, assigneeOtterId, fromOtterId, yieldEntryId, key, instruction } = assignment;
+      if (!assigneeOtterId || !fromOtterId || !yieldEntryId || this.#roomRecoveryInFlight.has(key)) continue;
+      const active = this.cfg.db.prepare(`SELECT 1 FROM invokes
+        WHERE conversation_id = ? AND otter_id = ? AND status = 'running'
+          AND json_extract(metadata, '$.roomAssignmentKey') = ?`).get(conversationId, assigneeOtterId, key);
+      if (active) continue;
+      this.#roomRecoveryInFlight.add(key);
+      try {
+        await dispatch({
+          conversationId, userMessageContent: instruction, senderId: fromOtterId,
+          initialTargets: [assigneeOtterId], triggerMessageId: yieldEntryId,
+          initialYieldEntryId: yieldEntryId, initialRoomAssignmentKey: key,
+          failOnInvokeError: true, triggerSenderType: 'otter',
+        });
+        dispatched++;
+      } catch (error) {
+        failed++;
+        this.logger.warn('Room assignment cold recovery failed; durable assignment retained', {
+          conversationId, key, error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        this.#roomRecoveryInFlight.delete(key);
+      }
+    }
+    return { found: assignments.length, dispatched, failed };
   }
 
   async close(): Promise<void> {
@@ -1804,11 +1832,13 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   private async settleRoomAssignmentAfterPrompt(session: DurableSession, options: InvokeOptions | undefined, conversationId: string): Promise<void> {
-    if (!options?.roomAssignmentKey || !this.roomRuntime.isRoom(conversationId)) return;
-    const projection = options.teamSourceId
-      ? this.explicitTeamReply(options.currentInvokeId, options.teamSourceId)
-      : this.latestSpeakProjection(options.currentInvokeId);
-    await session.settleRoomAssignment(options.roomAssignmentKey, projection, BACKGROUND_CONTEXT, !!options.teamSourceId);
+    if (!this.roomRuntime.isRoom(conversationId) || !options) return;
+    if (options?.teamSourceId || !options?.roomAssignmentKey) {
+      await session.settleHotRoomAssignments(yieldEntryId => this.explicitTeamReply(options.currentInvokeId, yieldEntryId));
+    }
+    if (options.roomAssignmentKey && !options.teamSourceId) {
+      await session.settleRoomAssignment(options.roomAssignmentKey, this.latestSpeakProjection(options.currentInvokeId));
+    }
   }
 
   private ordinaryRoomDispatch(options: InvokeOptions | undefined, toolContext: ToolContext): boolean {
@@ -2015,19 +2045,21 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
-  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, roomAssignmentKey }: LiveYieldInput): Promise<LiveYieldDisposition> {
+  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, roomAssignmentKey, replyToYield }: LiveYieldInput): Promise<LiveYieldDisposition> {
     const refused = { state: "not-accepted" } as const;
     const holder = this.findCommittedYieldHolder(otterId, conversationId);
     const readBack = async () => await (holder?.session ?? this.poolMeta.get(this.poolKey(otterId, conversationId))?.session)
       ?.readCommittedTeamInput({ yieldEntryId, mode, text, roomAssignmentKey });
     if (!holder) return this.readCommittedYieldWithoutHolder(readBack, refused);
-    if (this.roomRuntime.isRoom(conversationId) !== !!roomAssignmentKey) return { state: "unknown", holderInvokeId: holder.invokeId };
+    if (this.roomRuntime.isRoom(conversationId) !== !!roomAssignmentKey && !replyToYield) return { state: "unknown", holderInvokeId: holder.invokeId };
     const { session, invokeId } = holder;
 
     try {
       // Both SDK methods submit with whenIdle=reject. Unlike the human path, Steer does not wake wait.
       const current = () => this.findCommittedYieldHolder(otterId, conversationId)?.invokeId === invokeId;
-      if (roomAssignmentKey) {
+      if (replyToYield) {
+        await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId }, current);
+      } else if (roomAssignmentKey) {
         const owner = await session.admitHotRoomAssignment({ key: roomAssignmentKey, yieldEntryId, mode, text, invokeId }, current);
         return { state: "accepted", holderInvokeId: owner };
       }

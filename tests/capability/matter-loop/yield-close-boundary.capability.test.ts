@@ -182,3 +182,29 @@ it.each([false,true])('shows a held pre-upgrade recovery through real timeline; 
     console.log(JSON.stringify({upgradeHeld:true,missing,dispatched,requests:gw.requests.length}));
   } finally {ctx?.cleanup();await gw.stop();}
 },60000);
+
+it('a committed team route cannot be retried or made restart eligible', async () => {
+  const gw = await RecordingGateway.start();
+  let ctx: Awaited<ReturnType<typeof bootCapabilityApp>> | undefined;
+  try {
+    ctx = await bootCapabilityApp({ recordingGatewayUrl: gw.url, startRhiWorker: false });
+    const { built } = ctx;
+    const conv = await createConversation(ctx, 'Synthetic committed team recovery');
+    const { ROOM_EXECUTION_MODE } = await import('../../../src/entities/conversation/execution-mode');
+    const { reconcileRunningInvokes } = await import('../../../src/bootstrap/database');
+    const otterId = built.db.prepare('SELECT otter_id FROM conversation_participants WHERE conversation_id=? LIMIT 1').get(conv) as { otter_id: string };
+    built.db.prepare(`INSERT INTO invokes(id,conversation_id,otter_id,status,started_at,metadata)
+      VALUES ('committed-team',?,?,'running','2000-01-01T00:00:00.000Z',?)`)
+      .run(conv, otterId.otter_id, JSON.stringify({ executionMode: ROOM_EXECUTION_MODE, roomTeamAttempt: 'attempt-1' }));
+    await reconcileRunningInvokes(built.db, built.repos, built.logger);
+    const source = await built.repos.invoke.getInvokeById('committed-team');
+    expect(source?.metadata?.roomOrdinaryRestartEligible).toBeUndefined();
+    expect(await built.repos.resumePending.getPendingResumes()).toEqual([]);
+    for (const url of ['/api/invokes/committed-team/retry', `/api/otters/${otterId.otter_id}/retry?conversationId=${conv}`]) {
+      const response = await built.app.request(url, { method: 'POST' });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: 'room_yield_replay_blocked' });
+    }
+    expect(gw.requests).toHaveLength(0);
+  } finally { ctx?.cleanup(); await gw.stop(); }
+}, 60000);

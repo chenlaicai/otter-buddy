@@ -10,7 +10,7 @@ import type Database from "better-sqlite3";
 import type { Logger } from "@usecases/ports/logger";
 import type { Models } from "@earendil-works/pi-ai";
 import { bindRoomSession } from "./room-session-binding";
-import { readColdInventory } from "./room-cold-open";
+import { markColdTask, readColdInventory } from "./room-cold-open";
 import {
   RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
   settleRoomAssignment, type PermissionCheck, type RoomAssignment, type RoomResult,
@@ -27,7 +27,7 @@ export interface RoomSessionAttachment {
   readHot(input: Parameters<typeof readHotRoomAssignment>[2], context: Context): Promise<string | undefined>;
   admitHot(input: Parameters<typeof admitHotRoomAssignment>[2], current: PermissionCheck, context: Context): Promise<string>;
   claim(key: string, content: unknown, context: Context, freshYieldId?: string): Promise<SubmissionId>;
-  settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context, requireReceipt?: boolean): Promise<RoomResult | undefined>;
+  settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context, requireReceipt?: boolean, expectedHotInvokeId?: string): Promise<RoomResult | undefined>;
   progress(key: string, text: string, context: Context): Promise<void>;
   release(): Promise<void>;
 }
@@ -91,9 +91,9 @@ export class RoomRuntimeManager {
           entry.harness.commit(tx => admitHotRoomAssignment(tx, conversation, input, () => current() && owns()), context)),
         claim: (key, content, context, freshYieldId) => this.#run(entry,
           async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, { current, content, freshYieldId }), context)).submissionId),
-        settle: (key, projection, context, requireReceipt) => this.#run(entry, async () => {
+        settle: (key, projection, context, requireReceipt, expectedHotInvokeId) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
-          return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, { current, projection, requireReceipt }), context);
+          return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, { current, projection, requireReceipt, expectedHotInvokeId }), context);
         }),
         progress: (key, text, context) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
@@ -165,7 +165,7 @@ export class RoomRuntimeManager {
     if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error("Room store must be a regular, unaliased file");
     const unknown = stat ? await readColdInventory(canonical, {
       models: this.models, registry,
-    }, input.context, true) : [];
+    }, input.context) : [];
     const storage = await openNodeSqliteStorage(canonical);
     let harness: OpenHarness | undefined;
     try {
@@ -173,6 +173,7 @@ export class RoomRuntimeManager {
         models: this.models, ...input.harness, registry, readOnly: false,
       }, input.context);
       await harness.root(input.context, { agent: input.agent });
+      for (const finding of unknown) await markColdTask(harness, finding, input.context);
       if ((await harness.inspect(input.context)).scheduling !== "paused") {
         throw new Error("Room scheduler started before cold-open verification finished");
       }

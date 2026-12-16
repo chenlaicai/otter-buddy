@@ -5,6 +5,7 @@ import type { ModelInput, PlacedInput } from "./yield-teams-big-responder";
 type BigInvoke = { id: string; status: string; metadata: string };
 type Start = { id: string; source?: string; reviewer?: string; machine?: string[] };
 type Input = {
+  mode: "legacy" | "room";
   scenario: string;
   ordered: Entry[];
   committed: Entry[];
@@ -17,6 +18,7 @@ type Input = {
   placed: PlacedInput[];
   modelUserInputs: ModelInput[];
   dispositions: Array<{ mode: string; state: string }>;
+  observedRoomResults: Array<{ key: string; projectedSpeech?: string; resultEntry?: string }>;
   readBackModes: string[];
   wrong: boolean;
   wrongRecipientRejected: boolean;
@@ -70,9 +72,14 @@ function verifyIdle(input: Input): boolean {
   expect(input.bigInvokes[0].status).toBe("completed");
   expect(input.modelUserInputs.flatMap(p => p.tags)).toEqual([input.tags[0]]);
   if (input.scenario === "idle-reply") {
+    if (input.mode === "room") {
+      expect(input.observedRoomResults).toHaveLength(1);
+      expect(input.observedRoomResults[0].projectedSpeech).toBeDefined();
+      expect(input.observedRoomResults[0].resultEntry).toBeDefined();
+    }
     expect(input.placed.map(p => p.tag)).toEqual([input.tags[0]]);
     expect(input.receipts.map(x => [x.metadata?.replyToYield, x.yieldTargets])).toEqual([[input.committed[0].id, ["small"]]]);
-    expect(input.starts.map(x => x.id)).toEqual(["small", "big"]);
+    expect(input.starts.map(x => x.id)).toEqual(["small", "big", "small"]);
   }
   return true;
 }
@@ -84,11 +91,16 @@ function verifyPair(input: Input): void {
   expect(ordered.filter(e => e.entryType === "invoke_end" && e.invokeId === bigInvokes[0].id)).toHaveLength(1);
   expect(input.placed.every(p => p.invoke === bigInvokes[0].id)).toBe(true);
   expect(input.placed.map(p => p.tag)).toEqual([input.tags[1], input.tags[0]]);
-  expect(input.dispositions.map(p => [p.mode, p.state]).sort()).toEqual([["interrupt", "accepted"], ["queue", "accepted"]]);
+  expect(input.dispositions.map(p => [p.mode, p.state]).sort()).toEqual([["interrupt", "accepted"], ["queue", "accepted"], ["queue", "not-accepted"], ["queue", "not-accepted"]]);
   expect(input.admissions.map(a => a.mode).sort()).toEqual(["interrupt", "queue"]);
   expect(input.readBackModes.filter(mode => mode === "interrupt")).toHaveLength(input.scenario === "unknown" ? 1 : 0);
   expect(input.receipts.map(r => [r.metadata?.replyToYield, r.yieldTargets]).sort()).toEqual(committed.map(c => [c.id, [input.invokeOwners.find(o => o.id === c.invokeId)?.otterId]]).sort());
-  expect(input.starts.map(s => s.id).sort()).toEqual(["big", "other", "small"]);
+  expect(input.starts.map(s => s.id).sort()).toEqual(["big", "other", "other", "small", "small"]);
+  if (input.mode === "room") {
+    expect(input.observedRoomResults).toHaveLength(2);
+    expect(new Set(input.observedRoomResults.map(result => result.key)).size).toBe(2);
+    expect(input.observedRoomResults.every(result => result.projectedSpeech && result.resultEntry)).toBe(true);
+  }
   if (input.scenario === "wrong-reply" || input.scenario === "wrong-work") expect(input.wrong).toBe(true);
   if (input.scenario === "user-first") {
     const partnerYields = ordered.filter(e => e.invokeId === bigInvokes[0].id && e.entryType === "yield" && e.yieldTargets?.includes("user"));

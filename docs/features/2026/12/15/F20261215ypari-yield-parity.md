@@ -120,8 +120,10 @@ chen 12/15 15:07：「两种模式只影响海獭数据模型 映射到pi durabl
 ### 当前机器验证
 
 - `npm run check` 通过：完整构建、全仓 ESLint、schema DDL、全新库与存量库启动冒烟、脚本与端口/otterbar 检查。
-- 定向 Vitest：194 通过、11 个条件跳过；26 个双模式场景全部通过。9 个跳过来自既有环境门控，另 1 个跨版本回退和 1 个冷恢复契约不计通过。
-- `vitest --config vitest.capability.config.ts tests/capability/matter-loop/yield-close-boundary.capability.test.ts`：11/11，无跳过；覆盖双模式同轮继续、显式终止、失败/取消/观察中断及旧恢复项待核。
+- 全量 `npm test`：613 个测试文件通过、2 个条件跳过；7961 个用例通过、14 个条件跳过。30 个双模式场景全部通过；条件跳过仅来自既有环境门控与专用跨版本回退环境。
+- `vitest --config vitest.capability.config.ts tests/capability/matter-loop/yield-close-boundary.capability.test.ts`：12/12，无跳过；覆盖双模式同轮继续、显式终止、失败/取消/观察中断、旧恢复项待核及獭间已提交防重放。
+
+独立首轮发现后补齐：热工作按当前 invoke 逐项结项，显式回执不依赖共享答案；回执使用自己的 yield ID 接纳，`replyToYield` 只作来源证明，派工方活跃时进入原轮、已结束时走独立串行回执；原“已接受、未认领”冷恢复已恢复并复跑通过。重启 reconcile 不再接纳 `roomTeamAttempt`/待投影 fence，两个手动重试入口同样拒绝。
 - `node tests/offline/room-user-ownership.mjs`：自然结束、显式结束、后继 run、observer detach 四组完成；只读检查没有额外模型请求。
 - `node tests/offline/room-yield-process-evidence.mjs`：房间与旧模式跨进程接管均零新增接纳、零新增 invoke、零模型请求；新空房对照只证明首次接纳。
 

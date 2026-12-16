@@ -6,6 +6,7 @@ import type { Logger } from "@usecases/ports/logger";
 import type { ConversationRepository } from "@usecases/conversation/conversation-repository";
 import type { EntryRepository } from "@usecases/conversation/entry-repository";
 import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
+import type { LiveYieldInput } from "@usecases/ports/yield-routing";
 import { PartnerResolver } from "@usecases/im/partner-resolver";
 import type { Message } from "@entities/conversation/message";
 
@@ -240,6 +241,33 @@ it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender", "w
   expect(messages[0]).toContain("本条报告");
   expect(messages[0]).toContain("来自原发言.png");
   expect(messages[0]).not.toContain("原轮的独立任务");
+});
+
+it('回执按原工作号进入活跃派工方，不把新回执 ID 当成原任务', async () => {
+  const m = makeMocks();
+  vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => {
+    if (id === 'original-yield') return ({ id, entryType: 'yield', status: 'completed', conversationId: 'conv-1',
+      metadata: { roomAssignments: [{ target: 'owner-otter', key: 'formal-original' }] } }) as never;
+    if (id === 'speech-reply') return ({ id, entryType: 'speak', status: 'completed', senderType: 'otter', senderId: 'otter-worker',
+      conversationId: 'conv-1', invokeId: 'worker-invoke', body: '原工作已完成', sequenceNum: 2 }) as never;
+    const committed = await m.commits.entry(id);
+    return committed ? ({ ...committed, sequenceNum: 3 } as never) : committed;
+  });
+  const admit = vi.fn(async (input: LiveYieldInput) => {
+    expect(input.conversationId).toBe('conv-1');
+    return { state: 'accepted', holderInvokeId: 'owner-live' } as const;
+  });
+  await new DispatchChainEngine({ ...m, isRoom: () => true, admitCommittedYield: admit }).executeChain({
+    conversationId: 'conv-1', userMessageContent: '房间原任务', senderId: 'owner-otter', initialTargets: ['otter-worker'],
+    invokeFn: async params => {
+      m.commits.publish(params, 'worker-invoke', ['owner-otter'], undefined,
+        { replyToYield: 'original-yield', yieldSpeakEntryId: 'speech-reply' });
+      return { messageId: 'worker-result' };
+    },
+  });
+  expect(admit.mock.calls.map(([input]) => input)).toEqual([expect.objectContaining({
+    yieldEntryId: 'yield-fixture-1', replyToYield: 'original-yield', text: expect.stringContaining('原工作已完成'),
+  })]);
 });
 
 describe("executeChain 同目标 pending 合并：普通回执合并，派工与失败回传独立", () => {

@@ -132,7 +132,7 @@ async function runRoomChain(checkColdRecovery: boolean) {
     const bigSpeech = speaks.filter(entry => entry.body !== "核验完成，回交大獭");
     expect(bigSpeech.map(entry => entry.body)).toEqual(["请小獭核验这项生产派工", "已派工，原轮自然收尾"]);
     expect(bigSpeech[0].invokeId).toBe(bigSpeech[1].invokeId);
-    expect(admittedInRoom.mock.calls).toHaveLength(1);
+    expect(admittedInRoom.mock.calls).toHaveLength(2);
     expect(progressCalls.filter(call => call.error)).toEqual([]);
     expect(progressCalls).toHaveLength(1);
     expect(bigProvider.state.callCount).toBe(4);
@@ -196,10 +196,12 @@ async function runRoomChain(checkColdRecovery: boolean) {
     smallProvider.setResponses([
       fauxAssistantMessage(fauxToolCall("speak", { body: "重启后完成原核验，回交大獭" }, { id: "small-recovery-speak" }), { stopReason: "toolUse" }),
       fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "small-recovery-yield" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("小獭恢复后自然结束"),
     ]);
     bigProvider.setResponses([
       fauxAssistantMessage(fauxToolCall("speak", { body: "原任务已恢复并收尾" }, { id: "big-recovery-speak" }), { stopReason: "toolUse" }),
       fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-recovery-yield" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("大獭恢复后自然结束"),
     ]);
     factory = new PiSessionFactory({
       executionMachines: createTestExecutionMachineRegistry(), db, sessionDir: join(dir, "sessions"),
@@ -244,4 +246,4 @@ async function runRoomChain(checkColdRecovery: boolean) {
 }
 
 it("dispatches and replies by work id without ending the sender early or bouncing the reply", () => runRoomChain(false));
-it.skip("cold contract: recover Pi-accepted work after a restart only after actor/request isolation is available", () => runRoomChain(true));
+it("cold contract: recover Pi-accepted work after a restart only after actor/request isolation is available", () => runRoomChain(true));

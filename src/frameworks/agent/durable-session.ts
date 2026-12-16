@@ -59,6 +59,7 @@ export class DurableSession {
   private ordinaryRoomDispatch = false;
   roomTeamNaturalEnd?: string;
   private currentTeamInputs?: Map<string, { requestId: string; holder: string }>;
+  private teamInputsForSettlement?: Map<string, { requestId: string; holder: string }>;
 
   async verifyPlacedTeamInput(yieldId: string, invokeId: string): Promise<boolean> {
     return verifyPlacedInput(this.teamInputDeps(), yieldId, invokeId, this.currentInvokeId);
@@ -281,6 +282,7 @@ export class DurableSession {
     const waitSteer = new DurableWaitSteer(readInbox, this.options.logger);
     this.waitSteer = waitSteer;
     this.currentTeamInputs = new Map();
+    this.teamInputsForSettlement = undefined;
     this.teamAttempt = randomUUID();
     this.explicitYieldExits = [];
     this.ordinaryRoomDispatch = !!options?.ordinaryRoomDispatch;
@@ -320,6 +322,7 @@ export class DurableSession {
       currentTeamInputs: this.currentTeamInputs!, ordinaryRoomDispatch: this.ordinaryRoomDispatch, teamAttempt: this.teamAttempt,
     });
     this.roomTeamNaturalEnd = outcome.roomTeamNaturalEnd;
+    this.teamInputsForSettlement = new Map(this.currentTeamInputs!);
     return outcome.roomUserAttempt;
   }
 
@@ -381,8 +384,20 @@ export class DurableSession {
     if (!this.roomAttachment) throw new Error("Not attached to a room"); await this.roomAttachment.progress(key, text, context);
   }
 
-  async settleRoomAssignment(key: string, projection: { entryId: string; text: string } | undefined, context: Context = BACKGROUND_CONTEXT, requireReceipt = false): Promise<RoomResult | undefined> {
-    if (!this.roomAttachment) throw new Error("Not attached to a room"); return this.roomAttachment.settle(key, projection, context, requireReceipt);
+  async settleRoomAssignment(key: string, projection: { entryId: string; text: string } | undefined, context: Context = BACKGROUND_CONTEXT, requireReceipt = false, expectedHotInvokeId?: string): Promise<RoomResult | undefined> {
+    if (!this.roomAttachment) throw new Error("Not attached to a room");
+    return this.roomAttachment.settle(key, projection, context, requireReceipt, expectedHotInvokeId);
+  }
+
+  async settleHotRoomAssignments(projection: (yieldEntryId: string) => { entryId: string; text: string } | undefined): Promise<RoomResult[]> {
+    const results: RoomResult[] = [];
+    for (const [yieldEntryId, binding] of this.teamInputsForSettlement ?? []) {
+      if (!binding.requestId.startsWith("otter.formal:")) continue;
+      const key = binding.requestId.slice("otter.formal:".length);
+      const result = await this.settleRoomAssignment(key, projection(yieldEntryId), BACKGROUND_CONTEXT, true, this.currentInvokeId);
+      if (result) results.push(result);
+    }
+    return results;
   }
 
   get roomConversationId(): ConversationId | undefined { return this.roomAttachment?.conversation.id; }

@@ -25,7 +25,7 @@ type Workflow = {
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
 export type PermissionCheck = () => boolean;
 type ClaimOptions = { current?: PermissionCheck; content?: unknown; freshYieldId?: string };
-type SettlementOptions = { current: PermissionCheck; projection?: { entryId: string; text: string }; requireReceipt?: boolean };
+type SettlementOptions = { current: PermissionCheck; projection?: { entryId: string; text: string }; requireReceipt?: boolean; expectedHotInvokeId?: string };
 
 function assertCurrent(check?: PermissionCheck): void {
   if (check && !check()) throw new Error("Current room authorization denied");
@@ -189,8 +189,10 @@ async function resultText(
   actor: ConversationId,
   answer: EntryId,
   projection?: { entryId: string; text: string },
+  explicitHot = false,
 ): Promise<{ natural: boolean; text?: string }> {
-  const natural = await hasNaturalAnswer(tx, actor, answer);
+  // A bound explicit receipt is the result; it need not share a unique SDK answer with other hot work.
+  const natural = explicitHot && projection ? true : await hasNaturalAnswer(tx, actor, answer);
   if (projection) return { natural, text: projection.text };
   return { natural, text: natural ? await savedAnswerText(tx, actor, answer) : undefined };
 }
@@ -198,8 +200,17 @@ async function resultText(
 async function holdMissingReceipt(tx: Tx, anchor: ConversationId, key: string, state: Workflow, current: PermissionCheck): Promise<void> {
   assertCurrent(current);
   state.hold = "needs_review";
-  (await tx.doc(RoomFormalSlot, state.accepted!.assignee)).key = null;
+  if (!state.attempt?.hotInvokeId) (await tx.doc(RoomFormalSlot, state.accepted!.assignee)).key = null;
   await tx.appendEntry(anchor, { kind: "otter.result-held", data: { key, reason: "explicit_receipt_missing" } });
+}
+
+function assertSettlementOwner(state: Workflow, slotKey: string | null, key: string, expectedHotInvokeId?: string): void {
+  const hotInvokeId = state.attempt?.hotInvokeId;
+  if (hotInvokeId) {
+    if (!expectedHotInvokeId || hotInvokeId !== expectedHotInvokeId) throw new Error("Hot result belongs to a different invoke");
+    return;
+  }
+  if (slotKey !== key) throw new Error("Settled submission has no matching formal slot");
 }
 
 function hasProvenText(natural: boolean, text: string | undefined): text is string {
@@ -215,12 +226,12 @@ export async function settleRoomAssignment(tx: Tx, anchor: ConversationId, key: 
   const answer = await settledAnswer(tx, actor, state.attempt);
   if (!answer) return;
   const slot = await tx.doc(RoomFormalSlot, actor);
-  if (slot.key !== key) throw new Error("Settled submission has no matching formal slot");
+  assertSettlementOwner(state, slot.key, key, options.expectedHotInvokeId);
   if (options.requireReceipt && !options.projection) {
     await holdMissingReceipt(tx, anchor, key, state, options.current);
     return;
   }
-  const { natural, text } = await resultText(tx, actor, answer, options.projection);
+  const { natural, text } = await resultText(tx, actor, answer, options.projection, !!state.attempt.hotInvokeId);
   assertCurrent(options.current);
   if (!hasProvenText(natural, text)) {
     state.hold = "needs_review";
@@ -230,7 +241,7 @@ export async function settleRoomAssignment(tx: Tx, anchor: ConversationId, key: 
   const entry = await tx.appendEntry(anchor, { kind: "otter.result", data: { key, answer, text, ...(options.projection ? { applicationEntryId: options.projection.entryId } : {}) } });
   const result = { key, answer, entryId: entry.id, text, projected: options.projection !== undefined };
   state.result = result;
-  slot.key = null;
+  if (!state.attempt.hotInvokeId) slot.key = null;
   return result;
 }
 

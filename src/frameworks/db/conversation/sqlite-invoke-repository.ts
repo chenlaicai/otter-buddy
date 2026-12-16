@@ -419,6 +419,8 @@ export class SqliteInvokeRepository implements InvokeRepository {
       const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=?,
         metadata=CASE WHEN json_extract(metadata,'$.executionMode')=?
           AND COALESCE(json_extract(metadata,'$.roomUserYieldCommitted'),0)<>1
+          AND json_extract(metadata,'$.roomTeamAttempt') IS NULL
+          AND json_extract(metadata,'$.roomYieldFence') IS NULL
           AND json_extract(metadata,'$.externalProfile') IS NULL
           AND json_extract(metadata,'$.exactWatermarkKey') IS NULL
           AND json_extract(metadata,'$.exactSignalKey') IS NULL

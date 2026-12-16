@@ -11,6 +11,8 @@ export interface LiveYieldInput {
   yieldEntryId: string;
   mode: "queue" | "interrupt";
   text: string;
+  /** 回执引用的原工作号；回执接纳使用自己的 yieldEntryId，不复用原接收任务。 */
+  replyToYield?: string;
   roomAssignmentKey?: string;
 }
 

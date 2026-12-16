@@ -15,7 +15,8 @@ function isRestrictedExternalInvoke(invoke: Invoke): boolean {
 }
 
 function roomReplayBlocked(invoke: Invoke): boolean {
-  return invoke.metadata?.roomUserYieldCommitted === 1 || invoke.metadata?.roomRestartReviewReason === "restart_provenance_missing";
+  return invoke.metadata?.roomUserYieldCommitted === 1 || invoke.metadata?.roomRestartReviewReason === "restart_provenance_missing" ||
+    typeof invoke.metadata?.roomTeamAttempt === "string" || invoke.metadata?.roomYieldFence !== undefined;
 }
 
 /**
