@@ -22,7 +22,7 @@ export declare function parseNameStatus(
   text: string,
 ): Array<{ status: "A" | "M" | "D" | "R" | "T"; path: string; oldPath?: string; score?: number }>;
 export declare function checkEntry(
-  entry: { status: "A" | "M" | "D" | "R" | "T"; path: string; oldPath?: string; score?: number },
+  entry: { status: "A" | "M" | "D" | "R" | "T"; path: string; oldPath?: string; score?: number; oldMode?: string; newMode?: string },
   scopes: Array<CompiledScope>,
   getContent: (ref: string, p: string) => string | null,
   preRef: string,

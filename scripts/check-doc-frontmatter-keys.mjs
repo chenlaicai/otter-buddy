@@ -226,6 +226,11 @@ export function checkEntry(entry, scopes, getContent, preRef, postRef) {
     if (entry.status !== scope.operation) {
       violations.push({ reason: "operation-not-allowed", detail: `${p} 只允许 Git ${scope.operation}，实际状态 ${entry.status}` });
     } else if (scope.operation === "M") {
+      const { oldMode, newMode } = entry;
+      if (oldMode !== newMode || (oldMode !== "100644" && oldMode !== "100755")) {
+        violations.push({ reason: "mode-not-allowed", detail: `${p} 只允许普通文件且 Git 模式不变，实际 ${oldMode ?? "未知"} → ${newMode ?? "未知"}` });
+        continue;
+      }
       const content = getContent(postRef, p);
       if (content === null) {
         violations.push({ reason: "read-failed", detail: `${p} @${postRef} 读取失败` });
@@ -341,19 +346,20 @@ export function compileScopes(json) {
 
 /** Full-tree, NUL-separated input keeps both paths of Git-detected renames intact.
  * Only constrained paths use it; legacy Markdown scopes retain the pathspec view. */
-function parseConstrainedStatus(text, paths) {
+function parseConstrainedRaw(text, paths) {
   const fields = text.split("\0");
-  if (fields.pop() !== "") throw new Error("缺少 Git name-status NUL 终止符");
+  if (fields.pop() !== "") throw new Error("缺少 Git raw diff NUL 终止符");
   const entries = [];
   for (let i = 0; i < fields.length;) {
-    const token = fields[i++];
-    const status = token[0];
+    const header = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])[0-9]*$/.exec(fields[i++]);
+    if (!header) throw new Error("Git raw diff 记录格式无效");
+    const [, oldMode, newMode, status] = header;
     const paired = status === "R" || status === "C";
     const first = fields[i++];
     const second = paired ? fields[i++] : undefined;
-    if (!first || (paired && !second)) throw new Error("Git name-status 路径缺失");
+    if (!first || (paired && !second)) throw new Error("Git raw diff 路径缺失");
     if (paths.has(first) || (paired && paths.has(second))) {
-      entries.push(paired ? { status, path: second, oldPath: first } : { status, path: first });
+      entries.push({ status, oldMode, newMode, path: paired ? second : first, ...(paired ? { oldPath: first } : {}) });
     }
   }
   return entries;
@@ -389,7 +395,7 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     const full = tryGit(exec, cwd, args);
     try {
       if (full === null) throw new Error("Git 完整差异读取失败");
-      return entries.concat(parseConstrainedStatus(full, constrained));
+      return entries.concat(parseConstrainedRaw(full, constrained));
     } catch (e) {
       violations.push({ where, reason: "git-failed", detail: e.message });
       return entries;
@@ -410,8 +416,8 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
       continue;
     }
     const fullArgs = isMerge
-      ? ["diff", "--name-status", "-z", "-M", `${sha}^1`, sha, "--"]
-      : ["show", sha, "--name-status", "-z", "--format=", "-M", "--"];
+      ? ["diff", "--raw", "-z", "-M", `${sha}^1`, sha, "--"]
+      : ["show", sha, "--raw", "-z", "--format=", "-M", "--"];
     for (const entry of scopedEntries(ns, fullArgs, sha.slice(0, 9))) {
       candidates++;
       const getContent = (ref, p) => {
@@ -432,7 +438,7 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     if (ns === null) {
       violations.push({ where: "工作区", reason: "git-failed", detail: "git diff HEAD 失败——工作区检查未能执行" });
     } else {
-      wtEntries.push(...scopedEntries(ns, ["diff", "--name-status", "-z", "-M", "HEAD", "--"], "工作区"));
+      wtEntries.push(...scopedEntries(ns, ["diff", "--raw", "-z", "-M", "HEAD", "--"], "工作区"));
     }
   }
   const untrackedRaw = tryGit(exec, cwd, ["ls-files", "--others", "--exclude-standard", "--", "*.md"]);
@@ -445,9 +451,9 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     .filter(Boolean);
   for (const p of untracked) wtEntries.push({ status: "A", path: p });
 
-  // Also check the index independently: an unstaged edit can mask a staged A/D/R or metadata addition.
+  // Also check the index independently: an unstaged edit can mask a staged A/D/R, mode change or metadata addition.
   if (constrained.size > 0) {
-    for (const entry of scopedEntries("", ["diff", "--cached", "--name-status", "-z", "-M", "--"], "暂存区")) {
+    for (const entry of scopedEntries("", ["diff", "--cached", "--raw", "-z", "-M", "--"], "暂存区")) {
       const getContent = (_ref, p) => tryGit(exec, cwd, ["show", `:${p}`]);
       for (const v of checkEntry(entry, scopes, getContent, "HEAD", "INDEX")) {
         violations.push({ where: "暂存区", ...v });

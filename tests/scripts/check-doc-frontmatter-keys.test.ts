@@ -612,6 +612,47 @@ describe("exact-path Git operation authorization", () => {
     expect(check(dir, base).violations.some((v) => v.reason === "operation-not-allowed")).toBe(true);
   }));
 
+  it.each([false, true])("rejects a committed handbook mode change (body changed=%s)", (bodyChanged) => withRepo((dir) => {
+    const file = "deploy/ecs/README.md";
+    const plain = "# Handbook\n";
+    writeDoc(dir, file, plain);
+    commitAll(dir, "original handbook");
+    const base = head(dir);
+    const main = git(dir, ["branch", "--show-current"]).trim();
+    git(dir, ["checkout", "-b", "mode-fixture"]);
+    if (bodyChanged) writeDoc(dir, file, `${plain}Changed body\n`);
+    git(dir, ["add", file]);
+    git(dir, ["update-index", "--chmod=+x", file]);
+    fs.chmodSync(path.join(dir, file), 0o755);
+    git(dir, ["commit", "-qm", "changed handbook mode"]);
+    const changed = head(dir);
+    expect(git(dir, ["rev-parse", `${base}:${file}`]) === git(dir, ["rev-parse", `${changed}:${file}`])).toBe(!bodyChanged);
+    expect(git(dir, ["diff", "--raw", base, changed])).toMatch(/^:100644 100755 .* M\t/);
+    expect(check(dir, base).violations).toContainEqual({ where: changed.slice(0, 9), reason: "mode-not-allowed", detail: expect.stringContaining("100644 → 100755") });
+    git(dir, ["checkout", main]);
+    git(dir, ["merge", "--no-ff", "mode-fixture", "-m", "merge handbook mode change"]);
+    expect(check(dir, base).violations).toContainEqual({ where: head(dir).slice(0, 9), reason: "mode-not-allowed", detail: expect.stringContaining("100644 → 100755") });
+  }));
+
+  it("rejects an index mode change hidden by a normal mode in the worktree", () => withRepo((dir) => {
+    const file = "deploy/ecs/README.md";
+    git(dir, ["config", "core.filemode", "true"]);
+    writeDoc(dir, file, "# Handbook\n");
+    commitAll(dir, "original handbook");
+    const base = head(dir);
+    git(dir, ["update-index", "--chmod=+x", file]);
+    fs.chmodSync(path.join(dir, file), 0o644);
+    expect(git(dir, ["diff", "--raw", "HEAD", "--", file])).toBe("");
+    expect(git(dir, ["diff", "--cached", "--raw", "--", file])).toMatch(/^:100644 100755 .* M\t/);
+    expect(check(dir, base).violations).toMatchObject([{ where: "暂存区", reason: "mode-not-allowed" }]);
+  }));
+
+  it("fails closed for a handbook modification with missing mode evidence", () => {
+    const file = "deploy/ecs/README.md";
+    expect(checkEntry({ status: "M", path: file }, scopes, () => "# Handbook\n", "base", "head"))
+      .toMatchObject([{ reason: "mode-not-allowed" }]);
+  });
+
   it("rejects a cross-extension rename in the workspace and on a merge's first-parent diff", () => withRepo((dir) => {
     const file = retired[1];
     const destination = "package notes.txt";
