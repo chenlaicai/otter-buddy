@@ -37,6 +37,7 @@ import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-
 import { machinePoolSnapshot } from "@usecases/execution/execution-machine-pool";
 import type { ExecutionMachine } from "@usecases/ports/execution-machine";
 import { HubConnectorSupervisor } from "@frameworks/execution/hub-connector-supervisor";
+import { parseHubConnectorMode } from "@frameworks/execution/hub-connector-mode";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
 import { ConnectorWsGateway } from "@frameworks/execution/connector-ws-gateway";
 import { RemoteExecutionMachine } from "@frameworks/execution/remote-execution-machine";
@@ -256,6 +257,8 @@ function createRhiScanWorker(deps: {
 }
 // eslint-disable-next-line max-lines-per-function, max-statements, complexity -- Composition Root 集中装配逻辑
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
+  // Why：部署枚举先于文件、数据库与监听等副作用解析，错误配置不能半启动后静默回退受管模式。
+  const hubConnectorMode = parseHubConnectorMode(process.env.OTTER_HUB_CONNECTOR_MODE);
   const dataDir = options.dataDir ?? "./data";
   const sessionDir = options.sessionDir ?? path.join(dataDir, "sessions");
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
@@ -888,6 +891,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       try {
         const identity = JSON.parse(await fs.promises.readFile(hubConnectorIdentityFile, "utf8")) as { deviceId?: string };
         if (identity.deviceId !== deviceId) return; // 非中枢本机 connector，不告警
+        const externallyManaged = hubConnectorMode === "external";
         await repos.healingEvent.create({
           id: crypto.randomUUID(),
           // 系统级事件：messageId 列语义锚 invoke——无 invoke 上下文用固定占位（TEXT 列无约束）
@@ -896,9 +900,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           otterId: "system",
           errorType: "tool_failure",
           severity: "high",
-          description: `中枢本机 connector 会话下线（reason=${reason}）——统一注册制下中枢机器执行能力受影响（supervisor 自动重启兑底；重启窗口内动作 fail-closed 报错含机器池清单）`,
-          suggestion: "查看中枢日志 hub-connector 段；反复掉线时排查端口可达性/凭据撤销/子进程崩溃原因（连败 ≥5 另有 supervisor 告警）",
-          context: { deviceId, reason, layer: "hub-connector-supervisor" },
+          description: externallyManaged
+            ? `中枢本机 connector 会话下线（reason=${reason}）——统一注册制下中枢机器执行能力受影响（外部 unit 恢复窗口内动作 fail-closed 报错含机器池清单）`
+            : `中枢本机 connector 会话下线（reason=${reason}）——统一注册制下中枢机器执行能力受影响（supervisor 自动重启兑底；重启窗口内动作 fail-closed 报错含机器池清单）`,
+          suggestion: externallyManaged
+            ? "检查外部 connector unit 状态与 journal，排查端口可达性、凭据撤销、协议版本和资源限额；本进程不会拉起受管副本"
+            : "查看中枢日志 hub-connector 段；反复掉线时排查端口可达性/凭据撤销/子进程崩溃原因（连败 ≥5 另有 supervisor 告警）",
+          context: { deviceId, reason, layer: externallyManaged ? "hub-connector-external" : "hub-connector-supervisor" },
           status: "open",
           resolution: null,
           createdAt: new Date().toISOString(),
@@ -1101,9 +1109,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       });
     });
     // 先挂上线重查再拉起受管 connector，避免首次 hello 早于监听器而丢恢复触发。
-    await hubConnectorSupervisor.start().catch((err) => {
-      logger.error("hub connector supervisor start failed (machine pool without hub machine until restart)", err instanceof Error ? err : new Error(String(err)));
-    });
+    if (hubConnectorMode === "managed") {
+      await hubConnectorSupervisor.start().catch((err) => {
+        logger.error("hub connector supervisor start failed (machine pool without hub machine until restart)", err instanceof Error ? err : new Error(String(err)));
+      });
+    } else {
+      logger.info("hub connector is externally managed; supervisor start skipped");
+    }
     resumeService.resume().catch((err) => {
       logger.error("Resume interrupted service failed", err instanceof Error ? err : new Error(String(err)));
     });
@@ -1125,8 +1137,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       disposed = true;
       // 停延迟 reconcile 定时器（防进程退出后回调炸）
       if (delayedReconcileTimer) clearTimeout(delayedReconcileTimer);
-      // 停中枢本机 connector supervisor（级联终止子进程——正常退出路径的孤儿保险）
-      await hubConnectorSupervisor.stop().catch(() => { /* 子进程兜底走 ppid watch */ });
+      // 只停自己拉起的受管子进程；外部 unit 由 systemd 独立管理，Hub 退出不得连带停止。
+      if (hubConnectorMode === "managed") {
+        await hubConnectorSupervisor.stop().catch(() => { /* 子进程兜底走 ppid watch */ });
+      }
       // 关 connector WSS 网关（在途连接 hub-restart 收尾 + 停扫描定时器）
       try { connectorGateway.dispose(); } catch { /* best-effort */ }
       // 停飞书长连接 WSClient（重连机制会阻止退出，根因之四）
