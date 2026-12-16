@@ -1,1 +1,0 @@
-本 PR 触达 merge_pr 与 TransitionMatter 现行职责：仅订正两篇历史特性文档的 frontmatter 验证元数据。F20260922pmgd 补全必需 intent；F20261201mtfcd 将运行时行为验证从 static_only 订正为 behavior_check。正文与设计快照不变。
