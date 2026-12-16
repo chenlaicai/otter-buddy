@@ -499,7 +499,7 @@ describe("run() 候选集与口径", () => {
 });
 
 
-it.each([".github/pull_request_template.md", "docs/README.md", "deploy/ecs/README.md"])("%s allows only existing repository prose", (file) => {
+it.each([".github/pull_request_template.md", "docs/README.md"])("%s allows only existing repository prose", (file) => {
   const dir = initRepo();
   try {
     const scopes = compileScopes(deriveAllowedConfig(truth));
@@ -523,7 +523,7 @@ it.each([".github/pull_request_template.md", "docs/README.md", "deploy/ecs/READM
 });
 
 
-describe("retired README Git-state authorization", () => {
+describe("exact-path Git operation authorization", () => {
   const retired = [
     "extensions/colink-agent-app/README.md",
     "extensions/colink-agent-app/vendor/app-sdk/README.md",
@@ -556,25 +556,25 @@ describe("retired README Git-state authorization", () => {
     commitAll(dir, "original");
     const original = head(dir);
     writeDoc(dir, file, `${plain}more prose\n`);
-    expect(check(dir, original).violations[0]?.reason).toBe("delete-only");
+    expect(check(dir, original).violations[0]?.reason).toBe("operation-not-allowed");
     fs.unlinkSync(path.join(dir, file));
     fs.symlinkSync("README.other", path.join(dir, file));
-    expect(check(dir, original).violations[0]?.reason).toBe("delete-only");
+    expect(check(dir, original).violations[0]?.reason).toBe("operation-not-allowed");
     fs.unlinkSync(path.join(dir, file));
     commitAll(dir, "retire");
     const retiredAt = head(dir);
     writeDoc(dir, file, plain);
-    expect(check(dir, retiredAt).violations[0]?.reason).toBe("delete-only");
+    expect(check(dir, retiredAt).violations[0]?.reason).toBe("operation-not-allowed");
     commitAll(dir, "reintroduce");
     const readdedAt = head(dir);
     git(dir, ["rm", file]);
     commitAll(dir, "hide reintroduction in aggregate diff");
     expect(git(dir, ["diff", "--name-only", retiredAt, "HEAD"])).toBe("");
-    expect(check(dir, retiredAt).violations).toMatchObject([{ where: readdedAt.slice(0, 9), reason: "delete-only" }]);
+    expect(check(dir, retiredAt).violations).toMatchObject([{ where: readdedAt.slice(0, 9), reason: "operation-not-allowed" }]);
   }));
 
   it.each([false, true])("rejects a rename involving the retired path (incoming=%s)", (incoming) => withRepo((dir) => {
-    const active = "deploy/ecs/README.md";
+    const active = "ordinary file.txt";
     const [file] = retired;
     const from = incoming ? active : file;
     const to = incoming ? file : active;
@@ -585,15 +585,74 @@ describe("retired README Git-state authorization", () => {
     git(dir, ["mv", from, to]);
     commitAll(dir, "rename");
     expect(git(dir, ["show", "--name-status", "--format=", "-M"])).toContain("R100");
-    expect(check(dir, base).violations.map((v) => v.reason)).toEqual(["delete-only"]);
+    expect(check(dir, base).violations.map((v) => v.reason)).toEqual(["operation-not-allowed"]);
+  }));
+
+  it("permits only in-place plain-prose edits to the current ECS handbook", () => withRepo((dir) => {
+    const file = "deploy/ecs/README.md";
+    writeDoc(dir, "docs/README.md", "# Unrelated native doc\n");
+    commitAll(dir, "before handbook");
+    const original = head(dir);
+    writeDoc(dir, file, "# Handbook\n");
+    expect(check(dir, original).violations[0]?.reason).toBe("operation-not-allowed");
+    commitAll(dir, "handbook setup");
+    const base = head(dir);
+    writeDoc(dir, file, "# Handbook\nUpdated prose\n");
+    expect(check(dir, base).ok).toBe(true);
+    for (const prefix of ["---\n---\n", "---\n{}\n---\n", "---\ntitle: foo\n---\n", "---\nno closing delimiter\n"]) {
+      writeDoc(dir, file, `${prefix}# Handbook\n`);
+      expect(check(dir, base).violations[0]?.reason).toBe("frontmatter-not-allowed");
+    }
+    git(dir, ["add", file]);
+    writeDoc(dir, file, "# Handbook\n");
+    expect(check(dir, base).violations).toMatchObject([{ where: "暂存区", reason: "frontmatter-not-allowed" }]);
+    fs.unlinkSync(path.join(dir, file));
+    expect(check(dir, base).violations.some((v) => v.reason === "operation-not-allowed")).toBe(true);
+    fs.symlinkSync("README.other", path.join(dir, file));
+    expect(check(dir, base).violations.some((v) => v.reason === "operation-not-allowed")).toBe(true);
+  }));
+
+  it("rejects a cross-extension rename in the workspace and on a merge's first-parent diff", () => withRepo((dir) => {
+    const file = retired[1];
+    const destination = "package notes.txt";
+    writeDoc(dir, file, "# SDK notes\n");
+    commitAll(dir, "before rename");
+    const base = head(dir);
+    const main = git(dir, ["branch", "--show-current"]).trim();
+    git(dir, ["checkout", "-b", "rename-fixture"]);
+    git(dir, ["mv", file, destination]);
+    expect(check(dir, base).violations).toMatchObject([
+      { where: "暂存区", reason: "operation-not-allowed", detail: expect.stringContaining("R") },
+      { where: "工作区", reason: "operation-not-allowed", detail: expect.stringContaining("R") },
+    ]);
+    commitAll(dir, "rename side");
+    git(dir, ["checkout", main]);
+    git(dir, ["merge", "--no-ff", "rename-fixture", "-m", "merge through first parent"]);
+    expect(check(dir, base).violations).toContainEqual({ where: head(dir).slice(0, 9), reason: "operation-not-allowed", detail: expect.stringContaining(file) });
+  }));
+
+  it.each([false, true])("rejects a Git-detected rename of the handbook (incoming=%s)", (incoming) => withRepo((dir) => {
+    const handbook = "deploy/ecs/README.md";
+    const txt = "plain.txt";
+    const [from, to] = incoming ? [txt, handbook] : [handbook, txt];
+    writeDoc(dir, from, "# Handbook\n");
+    commitAll(dir, "fixture base");
+    const base = head(dir);
+    fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true });
+    git(dir, ["mv", from, to]);
+    commitAll(dir, "rename");
+    expect(check(dir, base).violations).toMatchObject([{ reason: "operation-not-allowed", detail: expect.stringContaining("R") }]);
   }));
 
   it("fails closed on wildcard, field-bearing or ambiguous retirement configuration", () => {
     for (const glob of ["extensions/**/*.md", "extensions/readm?.md"]) {
-      expect(() => compileScopes([{ glob, allowed: [], deleteOnly: true }])).toThrow(/deleteOnly/);
+      expect(() => compileScopes([{ glob, allowed: [], operation: "D" }])).toThrow(/operation/);
     }
-    expect(() => compileScopes([{ glob: retired[0], allowed: ["title"], deleteOnly: true }])).toThrow(/deleteOnly/);
-    const duplicate = compileScopes([{ glob: retired[0], allowed: [] }, { glob: retired[0], allowed: [], deleteOnly: true }]);
+    expect(() => compileScopes([{ glob: retired[0], allowed: ["title"], operation: "D" }])).toThrow(/operation/);
+    expect(() => compileScopes([{ glob: retired[0], allowed: [], operation: "A" } as never])).toThrow(/operation/);
+    expect(() => compileScopes([{ glob: retired[0], allowed: [], obsoleteOption: true } as never])).toThrow(/未知/);
+    expect(() => compileScopes([{ glob: "docs/README.txt", allowed: [], operation: "M" }])).toThrow(/operation/);
+    const duplicate = compileScopes([{ glob: retired[0], allowed: [] }, { glob: retired[0], allowed: [], operation: "D" }]);
     expect(selectAllowed(retired[0], duplicate).status).toBe("ambiguous");
   });
 });

@@ -1,5 +1,5 @@
 /** check-doc-frontmatter-keys 类型声明（.mjs 模块供 TS 测试 import，先例 check-pr-evidence.d.mts） */
-interface CompiledScope { glob: string; allowed: Set<string>; deleteOnly: boolean; regex: RegExp; score: number }
+interface CompiledScope { glob: string; allowed: Set<string>; operation?: "D" | "M"; regex: RegExp; score: number }
 export declare function extractFrontmatter(text: string): string | null;
 export declare function parseFrontmatter(text: string): Record<string, unknown> | null;
 export declare function expandDotPaths(
@@ -29,7 +29,7 @@ export declare function checkEntry(
   postRef: string,
 ): Array<{ reason: string; detail: string }>;
 export declare function compileScopes(
-  json: Array<{ glob: string; allowed: string[]; deleteOnly?: boolean }>,
+  json: Array<{ glob: string; allowed: string[]; operation?: "D" | "M" }>,
 ): Array<CompiledScope>;
 export declare function run(opts: {
   cwd: string;

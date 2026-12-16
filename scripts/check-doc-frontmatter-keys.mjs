@@ -16,7 +16,7 @@
  * - 候选集 = 区间内每个提交 --name-status 触及的 .md + 工作区未提交改动；
  *   未触及的原生文档不扫；零候选 → vacuous pass。
  * - 口径：A 全量；M 查所有 + 行（同键改值也判，未出现在 + 行的既有字段不判）；
- *   deleteOnly 作用域必须是精确路径且不允许任何字段，只接受 Git D；
+ *   operation 作用域只接受精确 Markdown 路径、空字段集与指定 Git D/M；
  *   D 只做路径面；R 按新路径选允许集（纯 rename 只做路径面，rename+内容改按 M，
  *   跨作用域 rename 按 A）。
  *
@@ -110,7 +110,7 @@ export function selectAllowed(filePath, scopes) {
   if (matched.length === 0) return { status: "no-match" };
   const best = Math.max(...matched.map((s) => s.score));
   const top = matched.filter((s) => s.score === best);
-  const key = (s) => JSON.stringify([s.deleteOnly, [...s.allowed].sort()]);
+  const key = (s) => JSON.stringify([s.operation, [...s.allowed].sort()]);
   const distinct = new Set(top.map(key));
   if (top.length > 1 && distinct.size > 1) return { status: "ambiguous", entries: top };
   return { status: "ok", entry: top[0] };
@@ -196,18 +196,6 @@ function frontmatterPathsOf(content) {
 export function checkEntry(entry, scopes, getContent, preRef, postRef) {
   const violations = [];
   const scopeOf = (p) => selectAllowed(p, scopes);
-  // A rename is not a deletion, even when its source was retired.
-  if (entry.status !== "D") {
-    const paths = entry.status === "R" ? [entry.oldPath, entry.path] : [entry.path];
-    for (const p of paths) {
-      const scope = scopeOf(p);
-      if ((scope.status === "ok" && scope.entry.deleteOnly) ||
-          (scope.status === "ambiguous" && scope.entries.some((s) => s.deleteOnly))) {
-        violations.push({ reason: "delete-only", detail: `${p} 只允许 Git D，实际状态 ${entry.status}` });
-      }
-    }
-    if (violations.length) return violations;
-  }
   const pathSide = (p) => {
     const s = scopeOf(p);
     if (s.status === "no-match") {
@@ -223,6 +211,30 @@ export function checkEntry(entry, scopes, getContent, preRef, postRef) {
     }
     return s.entry;
   };
+
+  const paths = entry.oldPath ? [entry.oldPath, entry.path] : [entry.path];
+  let constrained = false;
+  for (const p of paths) {
+    if (!scopes.some((scope) => scope.operation && scope.glob === p)) continue;
+    constrained = true;
+    const scope = pathSide(p);
+    if (!scope) continue;
+    if (scope.glob !== p || !scope.operation) {
+      violations.push({ reason: "scope-ambiguous", detail: `${p} 的精确动作规则被其他作用域遮蔽` });
+      continue;
+    }
+    if (entry.status !== scope.operation) {
+      violations.push({ reason: "operation-not-allowed", detail: `${p} 只允许 Git ${scope.operation}，实际状态 ${entry.status}` });
+    } else if (scope.operation === "M") {
+      const content = getContent(postRef, p);
+      if (content === null) {
+        violations.push({ reason: "read-failed", detail: `${p} @${postRef} 读取失败` });
+      } else if (content.split(/\r?\n/, 1)[0] === "---") {
+        violations.push({ reason: "frontmatter-not-allowed", detail: `${p} 只允许正文，不接受 frontmatter` });
+      }
+    }
+  }
+  if (constrained) return violations;
 
   const fullCheck = (p, ref) => {
     const scope = pathSide(p);
@@ -309,20 +321,42 @@ export function compileScopes(json) {
   }
   return json.map((s) => {
     if (!s.glob || !Array.isArray(s.allowed)) throw new Error("每项需 {glob, allowed[]}");
-    if (s.deleteOnly !== undefined && typeof s.deleteOnly !== "boolean") {
-      throw new Error("deleteOnly 必须是布尔值");
+    if (Object.keys(s).some((key) => !["glob", "allowed", "operation"].includes(key))) {
+      throw new Error("未知的字段面作用域配置键");
     }
-    if (s.deleteOnly && (typeof s.glob !== "string" || /[*?]/.test(s.glob) || s.allowed.length !== 0)) {
-      throw new Error("deleteOnly 只接受无通配符的精确路径和空 allowed");
+    if (s.operation !== undefined && (!["D", "M"].includes(s.operation) ||
+        typeof s.glob !== "string" || !/^(?:[\w.-]+\/)*[\w.-]+\.md$/.test(s.glob) ||
+        s.glob.split("/").some((part) => part === "." || part === "..") || s.allowed.length !== 0)) {
+      throw new Error("operation 只接受 D/M、字面 Markdown 路径和空 allowed");
     }
     return {
       glob: s.glob,
-      deleteOnly: s.deleteOnly === true,
+      operation: s.operation,
       allowed: new Set(s.allowed),
       regex: globToRegExp(s.glob),
       score: specificity(s.glob),
     };
   });
+}
+
+/** Full-tree, NUL-separated input keeps both paths of Git-detected renames intact.
+ * Only constrained paths use it; legacy Markdown scopes retain the pathspec view. */
+function parseConstrainedStatus(text, paths) {
+  const fields = text.split("\0");
+  if (fields.pop() !== "") throw new Error("缺少 Git name-status NUL 终止符");
+  const entries = [];
+  for (let i = 0; i < fields.length;) {
+    const token = fields[i++];
+    const status = token[0];
+    const paired = status === "R" || status === "C";
+    const first = fields[i++];
+    const second = paired ? fields[i++] : undefined;
+    if (!first || (paired && !second)) throw new Error("Git name-status 路径缺失");
+    if (paths.has(first) || (paired && paths.has(second))) {
+      entries.push(paired ? { status, path: second, oldPath: first } : { status, path: first });
+    }
+  }
+  return entries;
 }
 
 /** 主流程：range 内逐提交 + 工作区。返回 { ok, violations, candidates, vacuous }。
@@ -347,6 +381,21 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     shas = revList.split("\n").map((s) => s.trim()).filter(Boolean);
   }
 
+  const constrained = new Set(scopes.filter((s) => s.operation).map((s) => s.glob));
+  const usesConstrainedPath = (entry) => constrained.has(entry.path) || constrained.has(entry.oldPath);
+  const scopedEntries = (legacy, args, where) => {
+    const entries = parseNameStatus(legacy).filter((entry) => !usesConstrainedPath(entry));
+    if (constrained.size === 0) return entries;
+    const full = tryGit(exec, cwd, args);
+    try {
+      if (full === null) throw new Error("Git 完整差异读取失败");
+      return entries.concat(parseConstrainedStatus(full, constrained));
+    } catch (e) {
+      violations.push({ where, reason: "git-failed", detail: e.message });
+      return entries;
+    }
+  };
+
   for (const sha of shas) {
     // merge commit 的 git show --name-status 输出 combined-diff 双字母状态（RA/MM），
     // parseNameStatus 按标准格式解析会崩（path-no-match: undefined）且 MM 被静默丢弃——
@@ -360,7 +409,10 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
       violations.push({ where: sha, reason: "git-failed", detail: `git show/diff-tree ${sha} 失败` });
       continue;
     }
-    for (const entry of parseNameStatus(ns)) {
+    const fullArgs = isMerge
+      ? ["diff", "--name-status", "-z", "-M", `${sha}^1`, sha, "--"]
+      : ["show", sha, "--name-status", "-z", "--format=", "-M", "--"];
+    for (const entry of scopedEntries(ns, fullArgs, sha.slice(0, 9))) {
       candidates++;
       const getContent = (ref, p) => {
         const out = tryGit(exec, cwd, ["show", `${ref}:${p}`]);
@@ -380,7 +432,7 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     if (ns === null) {
       violations.push({ where: "工作区", reason: "git-failed", detail: "git diff HEAD 失败——工作区检查未能执行" });
     } else {
-      wtEntries.push(...parseNameStatus(ns));
+      wtEntries.push(...scopedEntries(ns, ["diff", "--name-status", "-z", "-M", "HEAD", "--"], "工作区"));
     }
   }
   const untrackedRaw = tryGit(exec, cwd, ["ls-files", "--others", "--exclude-standard", "--", "*.md"]);
@@ -392,6 +444,16 @@ export function run({ cwd, scopes, range, exec = defaultExec }) {
     .map((s) => s.trim())
     .filter(Boolean);
   for (const p of untracked) wtEntries.push({ status: "A", path: p });
+
+  // Also check the index independently: an unstaged edit can mask a staged A/D/R or metadata addition.
+  if (constrained.size > 0) {
+    for (const entry of scopedEntries("", ["diff", "--cached", "--name-status", "-z", "-M", "--"], "暂存区")) {
+      const getContent = (_ref, p) => tryGit(exec, cwd, ["show", `:${p}`]);
+      for (const v of checkEntry(entry, scopes, getContent, "HEAD", "INDEX")) {
+        violations.push({ where: "暂存区", ...v });
+      }
+    }
+  }
 
   for (const entry of wtEntries) {
     candidates++;

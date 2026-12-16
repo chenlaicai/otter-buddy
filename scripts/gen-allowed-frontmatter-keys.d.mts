@@ -3,4 +3,4 @@ export declare function deriveAllowedConfig(truth: {
   feature: string[];
   research: string[];
   retired: string[];
-}): Array<{ glob: string; allowed: string[]; deleteOnly?: boolean }>;
+}): Array<{ glob: string; allowed: string[]; operation?: "D" | "M" }>;

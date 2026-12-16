@@ -33,10 +33,10 @@ export function deriveAllowedConfig(truth) {
     // Existing repository prose: allow these paths, not any metadata.
     { glob: ".github/pull_request_template.md", allowed: [] },
     { glob: "docs/README.md", allowed: [] },
-    { glob: "deploy/ecs/README.md", allowed: [] },
+    { glob: "deploy/ecs/README.md", allowed: [], operation: "M" },
     // Retired CoLink prose: authorize removal, never (re)introduction.
-    { glob: "extensions/colink-agent-app/README.md", allowed: [], deleteOnly: true },
-    { glob: "extensions/colink-agent-app/vendor/app-sdk/README.md", allowed: [], deleteOnly: true },
+    { glob: "extensions/colink-agent-app/README.md", allowed: [], operation: "D" },
+    { glob: "extensions/colink-agent-app/vendor/app-sdk/README.md", allowed: [], operation: "D" },
     { glob: "prompts/identity/SMALL_OTTER.md", allowed: ["name", "description"] },
     { glob: "prompts/scheduled/daily-ai-radar.md", allowed: ["task_name"] },
     { glob: "prompts/scheduled/daily-health-check.md", allowed: ["task_name", "budget_bytes"] },
