@@ -192,11 +192,15 @@ describe('Matter merge_target 证据与写路径', () => {
 });
 
 describe('Matter merge_target 双选与并发边界', () => {
-  it('卡片回执可用于事后补绑，并回查原卡、会话和 PR 编号', async () => {
+  it('人工核验后可按回执定位补绑，自动登记使用回执则拒绝', async () => {
     const matter = makeMatter();
     await repo.create(matter);
     seedEvidence(SOURCE_ID, 'conv-1', mergeEvidenceBody());
     seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(), 'user', 2);
+    await expect(new RegisterMatter(repo).execute({
+      conversationId: 'conv-1', title: '不允许自动回执绑定', initialState: 'WAITING_PARTNER',
+      mergeTarget: target({ sourceRef: RECEIPT_ID }),
+    })).rejects.toThrow(/人工/);
     const patched = await new TransitionMatter(repo).execute({
       matterId: matter.id, conversationId: 'conv-1', to: matter.state,
       actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
@@ -204,7 +208,20 @@ describe('Matter merge_target 双选与并发边界', () => {
     expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
   });
 
-  it('原卡表达式无法词法识别时，仍能凭真实回执事后补绑', async () => {
+  it('可玩卡在前时，回执卡序号与浏览器 html-card/play 联合编号一致', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    const mixedBody = '先看可玩卡\n\n```html-card-play title="演示"\n<div>demo</div>\n```\n\n' + mergeEvidenceBody();
+    seedEvidence(SOURCE_ID, 'conv-1', mixedBody);
+    seedEvidence(RECEIPT_ID, 'conv-1', cardReceiptBody(`${SOURCE_ID}:1`), 'user', 2);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: RECEIPT_ID }),
+    });
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: RECEIPT_ID }));
+  });
+
+  it('原卡表达式无法词法识别时，人工核验后仍能按回执定位补绑', async () => {
     const matter = makeMatter();
     await repo.create(matter);
     const dynamicBody = mergeEvidenceBody()

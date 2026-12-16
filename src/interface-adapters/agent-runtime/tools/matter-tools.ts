@@ -235,7 +235,7 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
         carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         merge_target: {
           type: "object",
-          description: "同会话同态补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 可填本对话原始 speak（唯一 canonical PR + 固定脚本/按钮 otterCard.submit 字面量，summary/data.pr 同号），或 html-card-reply 用户回执条目（回查原 speak、卡序号、PR 与 pr）；无法词法识别的原卡也可用真实回执补绑。只能原 owner 或搭档补证，不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
+          description: "同会话同态人工补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 可填本对话原始 speak（唯一 canonical PR + 固定脚本/按钮 otterCard.submit 字面量，summary/data.pr 同号），或 html-card-reply 用户回执条目（按浏览器口径联合编号 html-card/html-card-play，回查原 speak、卡序号、PR 与 pr）。回执不能走 RegisterMatter 自动绑定；只能 owner/搭档人工核对点击真伪后显式 transition_matter，系统只校验引用一致性。不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
           properties: {
             host: { type: "string", enum: ["github.com"] },
             repository: { type: "string", description: "owner/name" },

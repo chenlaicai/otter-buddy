@@ -392,7 +392,7 @@ async function resolveYieldMergeTarget(
   const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
   if (!evidence || evidence.conversationId !== ctx.conversationId
     || evidence.entryType !== 'speak' || evidence.body !== body) return null;
-  // Why: URL 与提交载荷必须来自同一条原始 speak，并由同一解析结果证明用途和编号一致。
+  // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
   const target = parseMergePresentationTarget(body, cardFenceValues(body));
   return target ? { ...target, sourceRef } : null;
 }
@@ -434,7 +434,7 @@ async function registerMatterOnTaggedYield(
     const binding = mergeTarget
       ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
       : hasUnboundMergeCard(ctx)
-        ? ' merge_target=未绑定；搭档提交后，用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；sweep 会继续点名未绑定。'
+        ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
     return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}`;
   } catch (err) {

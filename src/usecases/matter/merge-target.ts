@@ -5,7 +5,7 @@ import type { MatterEvidenceEntry, MatterMergeTargetIdentity, MatterRepository }
 
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+\/[a-z0-9._-]+$/;
 const PR_URL_RE = /https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi;
-const CARD_FENCE_RE = /```html-card(?:[ \t][^\n]*)?\n([\s\S]*?)```/g;
+const CARD_FENCE_RE = /```html-card(?:-play)?(?:[ \t][^\n]*)?\n([\s\S]*?)```/g;
 const CARD_REPLY_RE = /```html-card-reply[ \t]+card=["']([^"']+)["'][^\n]*\n([\s\S]*?)```/g;
 const BUTTON_RE = /<button\b([^>]*)>[\s\S]*?<\/button\s*>/gi;
 const ONCLICK_RE = /(?:^|\s)onclick\s*=\s*(["'])([\s\S]*?)\1/i;
@@ -224,7 +224,7 @@ function isTargetIdentity(identity: MatterMergeTargetIdentity | null, target: Ma
   return identity?.number === target.number && identity.repository === target.repository;
 }
 
-async function assertReceiptEvidence(
+async function assertReceiptReference(
   repo: MatterRepository,
   conversationId: string,
   target: MatterMergeTarget,
@@ -244,11 +244,12 @@ async function assertReceiptEvidence(
   }
 }
 
-/** 原始 speak 用于呈递绑定；真实 html-card-reply 用户条目用于事后人工补绑。 */
+/** 原始 speak 用于自动绑定；html-card-reply 只供 owner/搭档人工补绑定位，点击真伪归人。 */
 export async function assertMergeTargetEvidence(
   repo: MatterRepository,
   conversationId: string,
   value: unknown,
+  options: { allowReceipt?: boolean } = {},
 ): Promise<MatterMergeTarget> {
   const target = normalizeMergeTarget(value);
   const evidence = await repo.findEntryEvidence(target.sourceRef);
@@ -256,7 +257,8 @@ export async function assertMergeTargetEvidence(
     throw validationError('sourceRef 必须是同一会话中真实存在的证据条目');
   }
   if (evidence.entryType === 'user') {
-    await assertReceiptEvidence(repo, conversationId, target, evidence);
+    if (!options.allowReceipt) throw validationError('回执只允许 owner/搭档人工 transition_matter 补绑，不能自动登记绑定');
+    await assertReceiptReference(repo, conversationId, target, evidence);
     return target;
   }
   if (evidence.entryType !== 'speak') throw validationError('sourceRef 必须是原始 speak 或 html-card-reply 用户回执');

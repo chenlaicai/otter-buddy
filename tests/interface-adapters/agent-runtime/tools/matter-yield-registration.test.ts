@@ -143,6 +143,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     const text = result.content[0]!.text;
     expect(text).toContain('merge_target=未绑定');
     expect(text).toContain('html-card-reply');
+    expect(text).toContain('人工核对');
     expect(text).toContain('transition_matter');
     expect(text).toContain('source_ref');
     expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();

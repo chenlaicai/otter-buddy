@@ -312,7 +312,7 @@ export class TransitionMatter {
     if (input.actor !== 'partner' && input.actor !== matter.ownerOtterId) {
       throw new DomainError('merge_target 补证只能由原 owner 或搭档执行', 'validation');
     }
-    return assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
+    return assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget, { allowReceipt: true });
   }
 
   /**

@@ -120,7 +120,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 
 - 守卫：同会话短锚/完整 ID 成功，跨会话短锚/完整 ID、缺少或伪造会话全部无写入；验证正常 owner/fact、搭档决策与 UI 链不退化。
 - 证据：同号不同 repo、真实外仓、issue URL、歧义、404/权限/限流、CLOSED 未合入、MERGED 但无完整证据；测试多 Matter 同 PR、外部合入、初次扫漏页重试和失败覆盖统计。`matter_sweep` 运行两次无写入，不重复建项。
-- 写路径：`RegisterMatter`/`TransitionMatter` 的 `mergeTarget` 字段正反向用例（脚本接线/双选卡绑定、真实回执补绑、原卡不可词法识别仍可凭回执补绑、缺 sourceRef/形态非法/跨会话/普通讨论/展示区脚本文本/非 speak/多目标/提交编号矛盾/夹带禁列/与 closureKind 同写全部拒绝）；终态补证与并发旧快照覆写拒绝，关联补证保留并发载体；键集分页四类场景（跨页、同时间戳、翻页中关闭、失败续扫等价性）。
+- 写路径：`RegisterMatter`/`TransitionMatter` 的 `mergeTarget` 字段正反向用例（脚本接线/双选卡绑定、人工回执定位补绑、自动登记使用回执拒绝、原卡不可词法识别仍可人工补绑、html-card/play 混合卡序、缺 sourceRef/形态非法/跨会话/普通讨论/展示区脚本文本/非 speak/多目标/提交编号矛盾/夹带禁列/与 closureKind 同写全部拒绝）；终态补证与并发旧快照覆写拒绝，关联补证保留并发载体；键集分页四类场景（跨页、同时间戳、翻页中关闭、失败续扫等价性）。
 - 闭环路由：`merge_pr` 成功返回含「Matter 处置提示」段（本对话命中/跨对话仅列证据/无命中三态），失败或拒绝路径不出现该段；提示段本身不产生任何 matter 状态写。post-merge-cleanup 新步骤为行为检查：skill 文本含该步骤，处置不了的事项进清理报告未决段不静默跳过。
 - 人工样本：抽查 M-8592c8ff 的 e2e 不被自动结案、真实待搭档未变、字段错配与语义错配分别点名；逐笔核对原事项、授权、接手载体与结果。
 - **2026-12-20 前**按 issue 的取反断言完整复扫：`state=WAITING_PARTNER` 且确认为关联 `state=MERGED` 的计数 >0（含部署后新增），仍有问题；分别列历史/新增、已核验真正需要裁决、未解析/未扫覆盖。若未知未消除，结论为证据不足，不报通过；待办仍可见与「死账为零」不等价。部署后首轮及后续至少一次成功日报比对新增积压。人工清账或变更验收口径由搭档决定，证据交 regression-verify 回查。
@@ -141,8 +141,8 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 ### 实际落点
 
 - **A 归属闸**：`TransitionMatterInput.conversationId` 必填；usecase 读取后、幂等/补证/写 patch 前校验目标归属。不存在、缺会话和跨会话统一 `not_found`，不返回目标标题或状态。工具只传服务端 `ctx.conversationId`，没有新增自由会话参数；UI 仍走 `sendMessage` → owner → 同一工具，无第二写口。
-- **结构化关联**：`matters.merge_target` 为可空 JSON；实体、DTO、SQLite create/transition 全链贯通。自动绑定的 `sourceRef` 必须指向同会话真实 speak，且正文只有唯一 canonical PR，并含唯一固定 `otterCard.submit` 字面量（契约 script 或 button onclick），summary 与 `data.pr` 同号且允许附加 data 字段；合法双选的非合入选项不干扰，注释、字符串和展示区文本不算提交。事后补绑可用同会话 html-card-reply 用户回执，回查原 speak、卡序号、canonical PR 与 pr，即使原卡表达式不可词法识别也可补证。显式清空不是补证。
-- **两个写口**：L2 yield 仅在最后一条呈递发言含唯一完整 PR URL、同条卡片含唯一可识别的固定合入字面量且 source entry 可回查时自动绑定；无法识别时仍在原会话登记，但 yield 回执显式标 `merge_target=未绑定`，说明用 html-card-reply 条目 ID 走 transition_matter 补证，sweep 继续点名。`TransitionMatter` 只许 owner/搭档对非终态事项同态补证，carrier+merge_target 之外禁列不变，禁与 `closureKind` 同写；SQL 只更新显式提交列，补证不改原 `resolvedBy/closedAt`，所有迁移以状态+关联快照做乐观锁。
+- **结构化关联**：`matters.merge_target` 为可空 JSON；实体、DTO、SQLite create/transition 全链贯通。自动绑定的 `sourceRef` 必须指向同会话真实 speak，且正文只有唯一 canonical PR，并含唯一固定 `otterCard.submit` 字面量（契约 script 或 button onclick），summary 与 `data.pr` 同号且允许附加 data 字段；合法双选的非合入选项不干扰，注释、字符串和展示区文本不算提交。事后人工补绑可用同会话 html-card-reply 用户回执定位，按浏览器口径联合编号 html-card/html-card-play，回查原 speak、卡序号、canonical PR 与 pr；原卡表达式不可词法识别也可补证。回执不能走 RegisterMatter 自动绑定，只能 owner/搭档人工核对点击真伪后显式 transition_matter；系统只校验引用一致性，不声称证明亲手点击。显式清空不是补证。
+- **两个写口**：L2 yield 仅在最后一条呈递发言含唯一完整 PR URL、同条卡片含唯一可识别的固定合入字面量且 source entry 可回查时自动绑定；无法识别时仍在原会话登记，但 yield 回执显式标 `merge_target=未绑定`，说明人工核对回执后，用 html-card-reply 条目 ID 走 transition_matter 补证，sweep 继续点名。`TransitionMatter` 只许 owner/搭档对非终态事项同态补证，carrier+merge_target 之外禁列不变，禁与 `closureKind` 同写；SQL 只更新显式提交列，补证不改原 `resolvedBy/closedAt`，所有迁移以状态+关联快照做乐观锁。
 - **全集对账**：`waitingPartnerPage` 以 `(updated_at,id)` 键集分页，默认 100、上限 500；sweep 按 id 去重、同 PR 复用取证，输出本次覆盖分母/页数/起始与续扫游标。只有从零游标读到表尾才置 `fullCoverage=true`；续扫尾段即使 complete 也不得清零。失败条目不计入已分流覆盖分母。MERGED 必须有 URL 身份、mergedAt 与 mergeCommit；OPEN、CLOSED 未合入、未知和未绑定分流。传输/限流中断退回当前页首游标，续扫合并与全量重扫等价；对账两次运行零写。
 - **三层路由**：`merge_pr` 成功附本对话短锚/有权者与跨对话原会话提示；`post-merge-cleanup` 新步骤 7 位于关 issue 与产物状态之间，复用步骤 2 的 URL/mergedAt/mergeCommit，list_matters 截断必须复扫且未决入报告；每日 prompt 强制消费终态段，未知、未扫页和非全集尾段不得报清零。
 - **并发**：开工 fetch 后 main 与分支基线均为 `dd36d47c5`，PR 2225 仍 OPEN，按大獭 21:02 派工预案不重基；PR 描述保留物理重叠与后续重基预案。
@@ -185,10 +185,17 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 | 口径 | 最终实现 |
 |---|---|
 | 契约声明形态必须可识别 | 契约 script 内固定 API 字面量与 button onclick 都识别；data.pr 必须是字面量且允许附加字段，不做通用 JS 分析。 |
-| 不静默 | 未识别的合入决策卡仍登记，yield 工具回执显式 merge_target=未绑定，并列出 get_message→回执条目 ID→transition_matter 的补绑方法；sweep 未绑定分流不变。 |
-| 补绑路径真实存在 | sourceRef 接受 html-card-reply 用户回执；校验同会话、回执 pr/合入摘要、card 指向的原 speak 与卡序号、canonical PR 身份。原卡表达式不可词法识别也能补绑。 |
-| 测试 | 脚本接线按钮与 data 附加字段正例、展示区脚本文本反例、未绑定回执提示、回执补绑正例及编号错配/原卡缺失/跨会话负例。 |
-| 文档措辞 | 自动绑定只称固定字面量提示/词法识别，不称结构化证明；真实回执是事后补证。 |
+| 不静默 | 未识别的合入决策卡仍登记，yield 工具回执显式 merge_target=未绑定，并列出人工核真伪→get_message→回执条目 ID→transition_matter 的补绑方法；sweep 未绑定分流不变。 |
+| 补绑路径真实存在 | sourceRef 接受 html-card-reply 用户回执作人工定位；校验同会话、回执 pr/合入摘要、card 指向的原 speak 与卡序号、canonical PR 身份。原卡表达式不可词法识别也能补绑；点击真伪由人核验。 |
+| 测试 | 脚本接线按钮与 data 附加字段正例、展示区脚本文本反例、未绑定回执提示、自动登记使用回执拒绝、人工补绑正例及编号错配/原卡缺失/跨会话/混合卡序用例。 |
+| 文档措辞 | 自动绑定只称固定字面量提示/词法识别，不称结构化证明；回执只作人工补绑定位，不称系统证明真实点击。 |
+
+D2a/D2b 最终处置：
+
+| 发现 | 最终边界 |
+|---|---|
+| D2a 回执真伪不能机械判定 | RegisterMatter 自动登记使用回执明确拒绝；仅 TransitionMatter 的 owner/搭档人工补绑可用回执定位。工具指引与 Risks 要求人工核对亲手提交，系统只保证引用一致性；机械标记缺口另立项，不在本 PR 伪称托底。 |
+| D2b 浏览器/服务端卡序不一致 | 服务端围栏枚举同时匹配 html-card 与 html-card-play，与 remark-html-card-index 文档顺序一致；可玩卡在前、合入卡在后的回执 cardId=...:1 正例通过。 |
 
 ### 受影响特性文档 intent 审计
 
@@ -208,7 +215,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | 跨会话完整 UUID | `npx vitest run tests/usecases/matter/conversation-scope.test.ts` | 同会话正常迁移；跨会话/缺会话/同态读取均 not_found，DB 原态不变 |
-| merge_target 证据与窄补丁 | `npx vitest run tests/usecases/matter/merge-target.test.ts` | 契约脚本/双选卡绑定；真实回执补绑（含原卡不可词法识别）；伪造、跨会话、展示区文本、编号矛盾、禁列、清空与终态补证全拒；并发旧快照不覆写新关联、载体或闭环留痕 |
+| merge_target 证据与窄补丁 | `npx vitest run tests/usecases/matter/merge-target.test.ts` | 契约脚本/双选卡绑定；自动登记使用回执拒绝；人工回执定位补绑（含原卡不可词法识别与 html-card/play 混合卡序）；伪造、跨会话、展示区文本、编号矛盾、禁列、清空与终态补证全拒；并发旧快照不覆写新关联、载体或闭环留痕 |
 | 键集分页与可空迁移 | `npx vitest run tests/frameworks/db/matter/matter-terminal-repository.test.ts` | 25 条跨 3 页无重复遗漏；同刻按 id 定序；翻页关闭自然出集；幂等 ALTER 保数据/PK/读写 |
 | 终态与失败续扫 | `npx vitest run tests/usecases/matter/terminal-sweep.test.ts` | 五态分流；MERGED 缺证据为未知；失败项不多计分母；续扫标非全集，空尾段也不能清零；两次扫描零写 |
 | L2 自动绑定 | `npx vitest run tests/interface-adapters/agent-runtime/tools/matter-yield-registration.test.ts` | 唯一 URL+合入卡绑定；多目标/纯数字留空且 Matter 登记不受影响 |
@@ -243,6 +250,7 @@ B 机制测试先行亦红：merge_target 7 个用例全败，终态对账 3 个
 - prompt 增量出清：`prompts/scheduled/未闭环扫描.md` 从基线 5091B 降为 4223B，净减 868B；加入 fullCoverage 语义后 `lint:prompt-size` 仍通过。
 - 第二轮 delta 红绿：新增反向用例先得到 5 failed/24 passed（载体覆写、双选登记与 yield、纯 script 误接受、headRefName 漏取，`2226-delta2-red.log`）；修复后同三套件 29/29，相关 16 文件 259/259（`2226-delta2-green.log`）。最终全量 7921 PASS、13 skip，build/lint 通过（`2226-delta2-full.log`）。仍属实现者本地记录，未由检视者独立复跑。
 - D2 五条裁决红绿：契约脚本/回执补绑用例先得到 10 failed/21 passed（`2226-delta3-red.log`）；修复后同两套件 32/32，相关 16 文件 264/264（`2226-delta3-green.log`）。标准 `npm test` 在高并发下出现一个既有文档门 5s timeout（该套件单独 58/58）；显式 `--testTimeout=15000` 的全量最终 615 文件 PASS、1 skip，7926 PASS、13 skip（`2226-delta3-full-timeout15.log`）。浏览器缺失补齐后相关 12/12 通过。以上仍为实现者本地记录，未由检视者独立复跑。
+- D2a/D2b 最终红绿：自动回执登记、混合卡序和人工责任提示先得到 3 failed/30 passed（`2226-delta4-red.log`）；修复后同两套件 33/33，相关 16 文件 265/265（`2226-delta4-green.log`）。显式 `--testTimeout=15000` 全量 615 文件 PASS、1 skip，7927 PASS、13 skip，build/lint 通过（`2226-delta4-full.log`）。仍为实现者本地记录，未由检视者独立复跑。
 
 ## 自检与负向验收
 
