@@ -68,6 +68,20 @@
     "allowed": []
   },
   {
+    "glob": "deploy/ecs/README.md",
+    "allowed": []
+  },
+  {
+    "glob": "extensions/colink-agent-app/README.md",
+    "allowed": [],
+    "deleteOnly": true
+  },
+  {
+    "glob": "extensions/colink-agent-app/vendor/app-sdk/README.md",
+    "allowed": [],
+    "deleteOnly": true
+  },
+  {
     "glob": "prompts/identity/SMALL_OTTER.md",
     "allowed": [
       "name",

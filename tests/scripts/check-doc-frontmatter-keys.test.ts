@@ -499,7 +499,7 @@ describe("run() 候选集与口径", () => {
 });
 
 
-it.each([".github/pull_request_template.md", "docs/README.md"])("%s allows only existing repository prose", (file) => {
+it.each([".github/pull_request_template.md", "docs/README.md", "deploy/ecs/README.md"])("%s allows only existing repository prose", (file) => {
   const dir = initRepo();
   try {
     const scopes = compileScopes(deriveAllowedConfig(truth));
@@ -520,4 +520,80 @@ it.each([".github/pull_request_template.md", "docs/README.md"])("%s allows only 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+
+describe("retired README Git-state authorization", () => {
+  const retired = [
+    "extensions/colink-agent-app/README.md",
+    "extensions/colink-agent-app/vendor/app-sdk/README.md",
+  ];
+  const scopes = compileScopes(deriveAllowedConfig(truth));
+  function withRepo(fn: (dir: string) => void) {
+    const dir = initRepo();
+    try { fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+  const head = (dir: string) => git(dir, ["rev-parse", "HEAD"]).trim();
+  const check = (dir: string, base: string) => run({ cwd: dir, scopes, range: `${base}..HEAD`, exec: git });
+
+  it("permits only the two registered deletions, including in committed history", () => withRepo((dir) => {
+    const unknown = "extensions/colink-agent-app/other.md";
+    for (const file of [...retired, unknown]) writeDoc(dir, file, `# ${file}\n`);
+    commitAll(dir, "before retirement");
+    const base = head(dir);
+    git(dir, ["rm", ...retired]);
+    expect(check(dir, base)).toMatchObject({ ok: true, candidates: 2 });
+    commitAll(dir, "retire exact files");
+    expect(check(dir, base)).toMatchObject({ ok: true, candidates: 2 });
+    git(dir, ["rm", unknown]);
+    expect(check(dir, base).violations.map((v) => v.reason)).toEqual(["path-no-match"]);
+  }));
+
+  it("rejects modification, type change, (re)addition, and A→D history", () => withRepo((dir) => {
+    const [file] = retired;
+    const plain = "# Existing prose\n";
+    writeDoc(dir, file, plain);
+    commitAll(dir, "original");
+    const original = head(dir);
+    writeDoc(dir, file, `${plain}more prose\n`);
+    expect(check(dir, original).violations[0]?.reason).toBe("delete-only");
+    fs.unlinkSync(path.join(dir, file));
+    fs.symlinkSync("README.other", path.join(dir, file));
+    expect(check(dir, original).violations[0]?.reason).toBe("delete-only");
+    fs.unlinkSync(path.join(dir, file));
+    commitAll(dir, "retire");
+    const retiredAt = head(dir);
+    writeDoc(dir, file, plain);
+    expect(check(dir, retiredAt).violations[0]?.reason).toBe("delete-only");
+    commitAll(dir, "reintroduce");
+    const readdedAt = head(dir);
+    git(dir, ["rm", file]);
+    commitAll(dir, "hide reintroduction in aggregate diff");
+    expect(git(dir, ["diff", "--name-only", retiredAt, "HEAD"])).toBe("");
+    expect(check(dir, retiredAt).violations).toMatchObject([{ where: readdedAt.slice(0, 9), reason: "delete-only" }]);
+  }));
+
+  it.each([false, true])("rejects a rename involving the retired path (incoming=%s)", (incoming) => withRepo((dir) => {
+    const active = "deploy/ecs/README.md";
+    const [file] = retired;
+    const from = incoming ? active : file;
+    const to = incoming ? file : active;
+    writeDoc(dir, from, "# Body to rename\n");
+    commitAll(dir, "native doc");
+    const base = head(dir);
+    fs.mkdirSync(path.dirname(path.join(dir, to)), { recursive: true });
+    git(dir, ["mv", from, to]);
+    commitAll(dir, "rename");
+    expect(git(dir, ["show", "--name-status", "--format=", "-M"])).toContain("R100");
+    expect(check(dir, base).violations.map((v) => v.reason)).toEqual(["delete-only"]);
+  }));
+
+  it("fails closed on wildcard, field-bearing or ambiguous retirement configuration", () => {
+    for (const glob of ["extensions/**/*.md", "extensions/readm?.md"]) {
+      expect(() => compileScopes([{ glob, allowed: [], deleteOnly: true }])).toThrow(/deleteOnly/);
+    }
+    expect(() => compileScopes([{ glob: retired[0], allowed: ["title"], deleteOnly: true }])).toThrow(/deleteOnly/);
+    const duplicate = compileScopes([{ glob: retired[0], allowed: [] }, { glob: retired[0], allowed: [], deleteOnly: true }]);
+    expect(selectAllowed(retired[0], duplicate).status).toBe("ambiguous");
+  });
 });

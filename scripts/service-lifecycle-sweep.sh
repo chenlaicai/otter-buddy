@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# L2: 跨项目服务生命周期全局兜底扫描工具
-# 扫描多个项目的「无锁文件 + cwd 属于已删 worktree」的孤儿实例
+# L2: 海獭服务生命周期兜底扫描工具
+# 扫描海獭「无锁文件 + cwd 属于已删 worktree」的孤儿实例
 #
 # Usage:
 #   scripts/service-lifecycle-sweep.sh [--kill] [--project <name>]
@@ -149,7 +149,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# 扫描项目列表（默认扫当前目录 + 已知项目）
+# 默认和显式模式都只扫描海獭。
 PROJECTS=()
 if [ -n "$PROJECT_FILTER" ]; then
   # 单项目模式：从已知项目根找匹配项目
@@ -157,20 +157,16 @@ if [ -n "$PROJECT_FILTER" ]; then
     otter-buddy)
       [ -d "/Users/orca/ai/otter-buddy" ] && PROJECTS+=("/Users/orca/ai/otter-buddy:otter-buddy")
       ;;
-    colink)
-      [ -d "/Users/orca/ai/others/colink" ] && PROJECTS+=("/Users/orca/ai/others/colink:colink")
-      ;;
     *)
-      die "Unknown project: $PROJECT_FILTER (known: otter-buddy, colink)"
+      die "Unknown project: $PROJECT_FILTER (known: otter-buddy)"
       ;;
   esac
   if [ ${#PROJECTS[@]} -eq 0 ]; then
     die "Project $PROJECT_FILTER not found"
   fi
 else
-  # 多项目模式：扫已知项目根（otter-buddy + colink）
+  # 未指定项目：默认扫海獭。
   [ -d "/Users/orca/ai/otter-buddy" ] && PROJECTS+=("/Users/orca/ai/otter-buddy:otter-buddy")
-  [ -d "/Users/orca/ai/others/colink" ] && PROJECTS+=("/Users/orca/ai/others/colink:colink")
 fi
 
 # 执行扫描
@@ -186,7 +182,7 @@ done
 # 汇总
 if [ ${#ALL_ORPHANS[@]} -eq 0 ]; then
   echo "" >&2
-  echo "No orphaned instances found across all projects." >&2
+  echo "No orphaned OtterBuddy instances found." >&2
   exit 0
 fi
 

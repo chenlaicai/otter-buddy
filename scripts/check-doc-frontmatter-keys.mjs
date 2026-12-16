@@ -16,6 +16,7 @@
  * - 候选集 = 区间内每个提交 --name-status 触及的 .md + 工作区未提交改动；
  *   未触及的原生文档不扫；零候选 → vacuous pass。
  * - 口径：A 全量；M 查所有 + 行（同键改值也判，未出现在 + 行的既有字段不判）；
+ *   deleteOnly 作用域必须是精确路径且不允许任何字段，只接受 Git D；
  *   D 只做路径面；R 按新路径选允许集（纯 rename 只做路径面，rename+内容改按 M，
  *   跨作用域 rename 按 A）。
  *
@@ -109,7 +110,7 @@ export function selectAllowed(filePath, scopes) {
   if (matched.length === 0) return { status: "no-match" };
   const best = Math.max(...matched.map((s) => s.score));
   const top = matched.filter((s) => s.score === best);
-  const key = (s) => JSON.stringify([...s.allowed].sort());
+  const key = (s) => JSON.stringify([s.deleteOnly, [...s.allowed].sort()]);
   const distinct = new Set(top.map(key));
   if (top.length > 1 && distinct.size > 1) return { status: "ambiguous", entries: top };
   return { status: "ok", entry: top[0] };
@@ -166,7 +167,7 @@ export function parseNameStatus(text) {
       if (newPath?.endsWith(".md") || oldPath?.endsWith(".md")) {
         out.push({ status: "R", score: parseInt(st.slice(1), 10), oldPath, path: newPath });
       }
-    } else if (["A", "M", "D"].includes(st)) {
+    } else if (["A", "M", "D", "T"].includes(st)) {
       if (parts[1]?.endsWith(".md")) out.push({ status: st, path: parts[1] });
     }
   }
@@ -195,6 +196,18 @@ function frontmatterPathsOf(content) {
 export function checkEntry(entry, scopes, getContent, preRef, postRef) {
   const violations = [];
   const scopeOf = (p) => selectAllowed(p, scopes);
+  // A rename is not a deletion, even when its source was retired.
+  if (entry.status !== "D") {
+    const paths = entry.status === "R" ? [entry.oldPath, entry.path] : [entry.path];
+    for (const p of paths) {
+      const scope = scopeOf(p);
+      if ((scope.status === "ok" && scope.entry.deleteOnly) ||
+          (scope.status === "ambiguous" && scope.entries.some((s) => s.deleteOnly))) {
+        violations.push({ reason: "delete-only", detail: `${p} 只允许 Git D，实际状态 ${entry.status}` });
+      }
+    }
+    if (violations.length) return violations;
+  }
   const pathSide = (p) => {
     const s = scopeOf(p);
     if (s.status === "no-match") {
@@ -296,8 +309,15 @@ export function compileScopes(json) {
   }
   return json.map((s) => {
     if (!s.glob || !Array.isArray(s.allowed)) throw new Error("每项需 {glob, allowed[]}");
+    if (s.deleteOnly !== undefined && typeof s.deleteOnly !== "boolean") {
+      throw new Error("deleteOnly 必须是布尔值");
+    }
+    if (s.deleteOnly && (typeof s.glob !== "string" || /[*?]/.test(s.glob) || s.allowed.length !== 0)) {
+      throw new Error("deleteOnly 只接受无通配符的精确路径和空 allowed");
+    }
     return {
       glob: s.glob,
+      deleteOnly: s.deleteOnly === true,
       allowed: new Set(s.allowed),
       regex: globToRegExp(s.glob),
       score: specificity(s.glob),

@@ -513,7 +513,7 @@ cmd_stop() {
 
 # L3 全局兜底扫描：找「无锁文件、worktree 已删或锁文件被删」的孤儿实例。
 # 默认只报告不杀；--kill 才执行清理。
-# 本命令委托给跨项目通用工具 service-lifecycle-sweep.sh（吃自己的狗粮）。
+# 本命令委托给海獭的 service-lifecycle-sweep.sh。
 cmd_sweep() {
   local kill_flag=""
   while [ $# -gt 0 ]; do
@@ -531,7 +531,7 @@ cmd_sweep() {
     die "service-lifecycle-sweep.sh not found at $script"
   fi
 
-  # 委托给通用工具（单项目模式：只扫本仓）
+  # 委托给扫描脚本（只扫本仓）
   "$script" $kill_flag --project "$(basename "$main")"
 }
 

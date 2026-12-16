@@ -1,8 +1,0 @@
-{
-  "package": "@colink/app-sdk",
-  "version": "0.28.1",
-  "integrity": "sha512-nbXyyW8qVDzjzcidKgv3UYmJnyS4xkRfjAEx1r15EXNi6L1HbxsdGLzVDtNipZkWOKCMlmMGHKr4A6OeRaCwAQ==",
-  "builtFrom": "dev/app-toolkit/distribution/build.mjs",
-  "sourceCommit": "a2e4c18f009e1d58d1a6cc6d4d15510db67db269",
-  "note": "由 npm run prepare:sdk 生成，勿手改；升级 SDK 时重跑并同步适配插件代码"
-}
