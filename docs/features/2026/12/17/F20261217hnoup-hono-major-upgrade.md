@@ -63,10 +63,10 @@ Dependabot #2218 发出 hono 4.13.23 → 5.0.2 主版本信号。按主版本纪
 | runtime adapters 移至 `@hono/*`；`hono/cloudflare-pages` 删除 | **否** | 生产与测试均从 `@hono/node-server` / `@hono/node-server/serve-static` 导入；没有 `hono/bun`、`hono/cloudflare-*` 等旧 adapter import |
 | `c.req.json()` 从 `any` 改为 `unknown` | **是（调用面），无需适配** | `inbound-controller.ts` 原本就以 `unknown` 接收并走 DTO 校验；`parse-json-body.ts` 与其余 controller 在读取字段前显式断言请求形状。升级后 `npm run build` 零类型错误；JSON null/非法 body 既有回归通过 |
 | 无 key 的 `c.req.query()` / `queries()` 值可为 `undefined` | **否** | 全仓没有无 key 的 `.req.query()` / `.req.queries()` 调用；现有调用均按 key 读取，本来就可能缺值并做 `??` 或显式校验 |
-| 请求 body 统一缓存来源；重复 `json()` 返回同一对象；重建 bytes 时可能移除旧 Content-Length | **否（未依赖旧差异）** | 没有依赖重复解析得到不同对象或手工重建带 BOM body 的代码；现有 inbound、JSON null 与附件/API 测试通过 |
+| 官方 Migration 称请求 body 统一缓存来源、重复 `json()` 返回同一对象；5.0.2 实测缓存 text/bytes 但每次重新 `JSON.parse`，返回不同对象；重建 bytes 时可能移除旧 Content-Length | **否（未依赖缓存/引用差异）** | `node_modules/hono/dist/request.js:56-67` 与双调探针证实 `sameRef:false`；本仓每个 handler 只调用一次 `json()`，没有跨调用共享可变对象或手工重建带 BOM body 的依赖；现有 inbound、JSON null 与附件/API 测试通过 |
 | `c.json()` 对 undefined/function/symbol 等不可序列化值抛 TypeError | **否（未发现此类调用）** | 调用点返回对象、数组或已存在 DTO；未发现 `c.json(undefined)`。类型构建与全量 API 测试通过；对象内可选 undefined 字段仍按 JSON 语义省略，不是本项顶层不可序列化输入 |
 | handler/middleware 抛非 Error 值会进入 `onError` 并包装为 Error | **否（无显式非 Error throw），错误语义更稳** | HTTP 层显式抛出的是 `Error` / `DomainError` / `HttpError`；`server.ts` 的 `app.onError` 已统一返回 500 JSON 与 requestId。v5 只把意外非 Error throw 也送入该既有兜底，无需修改 |
-| wildcard 匹配统一：段尾 `*` 可匹配空；段中 `*` 不是 wildcard；单独 `*` 匹配一个非空段 | **是（路由调用面），目标行为保持** | 仅使用 `app.use('*')`、`app.use('/*')`、`app.get('*')` 与 `/mahjong/assets/*`；没有段中 wildcard。`server-static-routes.test.ts` 16 条覆盖静态资源、SPA fallback、API 404 与麻将页，全部通过 |
+| 官方 Migration 称段尾 `*` 可匹配空、段中 `*` 不是 wildcard、独立 `*` 段匹配一个非空段；5.0.2 实测整条 `app.get('*')` 是特例，仍匹配任意深度 | **是（路由调用面），目标行为保持** | RegExpRouter/TrieRouter 双测：`app.get('*')` 对 `/`、`/im`、`/im/settings`、`/a/b/c/d` 均 200；中间独立段 `/abc/*/def` 仅匹配单个非空段。仅使用 `app.use('*')`、`app.use('/*')`、`app.get('*')` 与 `/mahjong/assets/*`；没有段中 wildcard。SPA 深链接仍由 fallback 接住，16 条静态路由测试通过 |
 | wildcard 后可选参数（如 `/files/*/:name?`）不再支持 | **否** | 路由注册扫描无此形态 |
 | v5.0.1：LinearRouter 拒绝 regex 参数后文字后缀；RegExpRouter/PatternRouter 拒绝以 `^` 开头的 regex 参数 | **否** | 未直接实例化这些 router，也无 regex 参数路由 |
 | v5.0.2：拒绝 named group/backreference regex 参数；所有 router 拒绝 `__proto__` 参数名 | **否** | 路由仅使用普通命名参数与上述 wildcard；无 regex 参数或 `__proto__` 参数 |
@@ -107,6 +107,7 @@ Dependabot #2218 发出 hono 4.13.23 → 5.0.2 主版本信号。按主版本纪
 - `npm run build`：✅ exit 0（含 `tsc`、`tsc-alias`、connector closure、connector/app 打包）。
 - `npm test`：✅ **609 passed + 1 skipped files；7881 passed + 13 skipped tests**，248.55s，无失败。
 - HTTP 专项：✅ 3 files / **26 tests** 全通过（静态路由 16、错误处理 8、SSE 2）。
+- v5.0.2 行为探针：✅ 整条 `*` 在 RegExpRouter/TrieRouter 下均匹配任意深度；中间独立 `*` 段仅匹配单个非空段；同请求双调 `json()` 值相等但 `sameRef:false`。输出存于 `data/evidence/F20261217hnoup-review1-*probe*.log`。
 - `npm run lint`：✅ exit 0。
 - `npm run lint:docs` / `npm run lint:intent`：✅ exit 0；本期文档 intent 与 verify_by 声明率均 1/1。
 - `node scripts/golden-gate-policy.mjs`：`disabled`；Golden Gate 按仓库策略未执行，不记为通过。
