@@ -5,6 +5,8 @@ import { SqliteMemoryRepository } from "@frameworks/db/memory/sqlite-memory-repo
 import { SearchMemory } from "@usecases/memory/search-memory";
 import { SearchEngine } from "@usecases/memory/search-engine";
 import type { EmbeddingGateway } from "@usecases/memory/embedding-gateway";
+import { EmbedQueryError } from "@usecases/memory/embedding-gateway";
+import type { EmbeddingQueryFailureReason } from "@usecases/memory/embedding-query-observability";
 import type { MemoryEntry } from "@entities/memory/memory-entry";
 import { hashEntryProjectionContent } from "@usecases/memory/entry-projection-policy";
 
@@ -82,6 +84,27 @@ describe("vec 检索状态与降级", () => {
       const result = await search.search({ query: "vectorstatemarker", limit: 5 });
       expect(result.entries.map((entry) => entry.id)).toContain("entry-1");
       expect(result.vecState).toBe("disabled");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("嵌入失败按结构化原因记原始降级，不改公开 vecState", async () => {
+    const failures: Array<{ reason: EmbeddingQueryFailureReason; circuitOpen?: boolean }> = [];
+    const embedding: EmbeddingGateway = {
+      available: false,
+      embed: async () => { throw new EmbedQueryError("queue_full", "full"); },
+      queryObservability: {
+        beginQuery: () => "query-1",
+        recordHolder: () => {}, recordSent: () => {}, recordHolderSettled: () => {}, recordTerminal: () => {},
+        recordEmbedFailed: (reason, options) => { failures.push({ reason, circuitOpen: options?.circuitOpen }); },
+      },
+    };
+    const { db, search } = await setup(embedding);
+    try {
+      const result = await search.search({ query: "vectorstatemarker", limit: 5 });
+      expect(result.vecState).toBe("embed_failed");
+      expect(failures).toEqual([{ reason: "queue_full", circuitOpen: false }]);
     } finally {
       db.close();
     }
