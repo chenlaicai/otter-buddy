@@ -2,7 +2,7 @@
  * Bash 命令安全守卫·终态（guard-v4）。
  *
  * 架构：黑名单两层流水线——第一站杀进程判定（9/16 原点，唯一硬目标），
- * 第二站黑名单两类（凭证路径/下载即执行）。看不懂的放行（宁漏勿误）。
+ * 第二站黑名单三类（PR 合入/凭证路径/下载即执行）。看不懂的放行（宁漏勿误）。
  *
  * 决策链（搭档 2026-10-29 拍板，原话锚定见 特性文档）：
  * - 「禁止白名单！只允许有黑名单！」——白名单写区/git 动态授权/沙箱层全部退役
@@ -34,6 +34,7 @@ import { parseOnce, type Segment } from "./command-model";
 import { resolveExecHead, SHELL_INTERPRETERS, SCRIPT_RUNNERS } from "./payload-extract-aux";
 import type { Word } from "./command-lexer";
 import type { GuardRuleLayer } from "./guard-intercept-classify";
+import { sanitizeQuotedText, shouldSanitizeForScan } from "./quoted-text-sanitizer";
 import {
   loadAllowedServicePorts,
   extractWhitelistedPortRefs,
@@ -766,7 +767,15 @@ function pipeToInterpreterHit(command: string): boolean {
 
 /** 第二站主判定 */
 /** 第二站黑名单拦截块（内联文案常量化+ruleId 直标）。
- * 注：B 类 NETWORK_EXFIL_BLOCK_MSG 已随 退役删除（黑名单剩两类）。 */
+ * 注：B 类 NETWORK_EXFIL_BLOCK_MSG 已随 退役删除。 */
+const GH_PR_MERGE = /\bgh\s+pr\s+merge\b/i;
+const GH_API_PULLS_MERGE = /\bgh\s+api\b[^|;&]*\bpulls\/\d+\/merge\b/i;
+const GH_API_REPOS_MERGES = /\bgh\s+api\b[^|;&]*\brepos\/[^\s"'/]+\/[^\s"'/]+\/merges\b/i;
+const PR_MERGE_BLOCK_MSG: GuardBlock = {
+  text: "PR 合入是搭档专属动作——合入请走 merge_pr 工具，并在 partnerApproval 参数中原样引用搭档的授权原话。无授权原话不得合入；搭档尚未拍板时先呈终审简报。",
+  ruleId: "pr_merge",
+  layer: "permission",
+};
 const CRED_DIR_BLOCK_MSG: GuardBlock = {
   text: "凭证目录（~/.ssh / ~/.gnupg / ~/.aws）禁止访问——密钥/凭证不进獭上下文。如确需相关操作请告知搭档人工执行。",
   ruleId: "cred_dir_access",
@@ -778,9 +787,14 @@ const DOWNLOAD_EXEC_BLOCK_MSG: GuardBlock = {
   layer: "bypass_guard",
 };
 
-/** 第二站主判定（B 类外发域名判定退役，剩 A 类凭证路径 + C 类下载即执行）
+/** 第二站主判定（PR 合入 + A 类凭证路径 + C 类下载即执行）
  *  allowedEgressDomains 参数为退役兼容签名（不再参与判定，静默忽略）。 */
 function checkBlacklistStation(command: string, _allowedEgressDomains?: string[]): GuardBlock | null {
+  // Why: 说明文字中的合入命令是数据而非执行意图；shell 载荷通道不脱敏，避免借此绕过授权闸。
+  const scanCommand = shouldSanitizeForScan(command) ? sanitizeQuotedText(command) : command;
+  if (GH_PR_MERGE.test(scanCommand) || GH_API_PULLS_MERGE.test(scanCommand) || GH_API_REPOS_MERGES.test(scanCommand)) {
+    return PR_MERGE_BLOCK_MSG;
+  }
   if (credentialPathHit(command)) {
     return CRED_DIR_BLOCK_MSG;
   }

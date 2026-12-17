@@ -42,7 +42,7 @@ WHERE error_type='guard_intercept'
   AND (
     json_extract(context,'$.ruleId') LIKE 'file-tool-guard%'
     OR json_extract(context,'$.ruleId') IN (
-      'self_kill_main','self_kill_byname','self_kill_process_group',
+      'self_kill_main','self_kill_byname','self_kill_process_group','pr_merge',
       'cred_dir_access','download_exec'
     )
   )
@@ -51,7 +51,7 @@ GROUP BY rule_id,layer,assurance
 ORDER BY hits DESC;
 ```
 
-上面的 SQL 已限定**当前活跃规则**：file-tool-guard*（结构化前缀族）+ self_kill_main / self_kill_byname / self_kill_process_group / cred_dir_access / download_exec（guard-v4 六条）。查询结果只进入本节当前候选统计，不放进历史归因。活跃清单与 `src/frameworks/agent/guard-intercept-classify.ts` 的 FINGERPRINTS 同 PR 维护。
+上面的 SQL 已限定**当前活跃规则**：file-tool-guard*（结构化前缀族）+ self_kill_main / self_kill_byname / self_kill_process_group / pr_merge / cred_dir_access / download_exec（guard-v4 七条）。查询结果只进入本节当前候选统计，不放进历史归因。活跃清单与 `src/frameworks/agent/guard-intercept-classify.ts` 的 FINGERPRINTS 同 PR 维护。
 
 新增或解冻 bash 规则族必须呈搭档 L2 裁决，普通 PR 不得自批。已知缺口和超边界样本只记录核销，不自动转成新规则。
 

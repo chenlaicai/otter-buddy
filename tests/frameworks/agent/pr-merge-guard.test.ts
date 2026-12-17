@@ -1,0 +1,80 @@
+import { describe, expect, it } from "vitest";
+import { checkBashCommandSafety } from "@frameworks/agent/bash-safety-guard";
+import { bashGuardGate } from "@frameworks/agent/model-runtime-registry";
+
+const PROJECT_ROOT = "/tmp/otter-pr-merge-guard-test";
+const PROCESS_PROBE = { whoListens: () => null, identity: () => null };
+
+function judge(command: string, mainPid: number | null = 12345) {
+  return checkBashCommandSafety(command, mainPid, undefined, {
+    projectRoot: PROJECT_ROOT,
+    processProbe: PROCESS_PROBE,
+  });
+}
+
+describe("PR 合入 bash 授权闸", () => {
+  it.each([
+    "gh pr merge 2165 --squash",
+    "gh pr merge --auto 2165",
+    "gh pr merge --merge 2165",
+    "gh pr merge https://github.com/chenlaicai/otter-buddy/pull/2165 --rebase",
+  ])("拦截合入变体并引导 merge_pr：%s", (command) => {
+    const block = judge(command);
+    expect(block).toMatchObject({ ruleId: "pr_merge", layer: "permission" });
+    expect(block?.text).toContain("合入请走 merge_pr 工具");
+    expect(block?.text).toContain("partnerApproval");
+  });
+
+  it.each([
+    "gh api repos/chenlaicai/otter-buddy/pulls/2165/merge -X PUT",
+    "gh api repos/chenlaicai/otter-buddy/merges -X POST -f base=main -f head=feat/guard",
+  ])("拦截等价 REST 合入旁路：%s", (command) => {
+    expect(judge(command)).toMatchObject({ ruleId: "pr_merge", layer: "permission" });
+  });
+
+  it("主进程 PID 不可读时仍拦截合入", () => {
+    expect(judge("gh pr merge 2165 --squash", null)).toMatchObject({ ruleId: "pr_merge" });
+  });
+
+  it.each([
+    "gh pr view 2165 --json state",
+    "gh pr checks 2165",
+    "gh pr list --state open",
+  ])("只读 PR 命令不误伤：%s", (command) => {
+    expect(judge(command)).toBeNull();
+  });
+
+  it("引号内的合入说明文本不按执行命令拦截", () => {
+    expect(judge("echo '合入请执行 gh pr merge 2165 --squash'")).toBeNull();
+  });
+});
+
+describe("PR 合入 bash 工具门", () => {
+  it("在执行前返回 block 和可执行路径，并记录稳定归因", () => {
+    const events: unknown[] = [];
+    const store = {
+      guardProjectRoot: PROJECT_ROOT,
+      guardOnIntercept: (event: unknown) => events.push(event),
+    } as unknown as Parameters<typeof bashGuardGate>[0];
+
+    const result = bashGuardGate(store, "bash", { command: "gh pr merge 2165 --squash" });
+
+    expect(result?.block).toBe(true);
+    expect(result?.reason).toContain("命令未执行");
+    expect(result?.reason).toContain("合入请走 merge_pr 工具");
+    expect(events).toEqual([
+      expect.objectContaining({ ruleId: "pr_merge", ruleLayer: "permission" }),
+    ]);
+  });
+
+  it("不接管 merge_pr 工具自己的授权合入路径", () => {
+    const events: unknown[] = [];
+    const store = {
+      guardProjectRoot: PROJECT_ROOT,
+      guardOnIntercept: (event: unknown) => events.push(event),
+    } as unknown as Parameters<typeof bashGuardGate>[0];
+
+    expect(bashGuardGate(store, "merge_pr", { prNumber: 2165 })).toBeUndefined();
+    expect(events).toEqual([]);
+  });
+});
