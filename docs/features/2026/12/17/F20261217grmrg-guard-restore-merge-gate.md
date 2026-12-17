@@ -37,7 +37,7 @@ intent:
 
 候选路径：①只拦 `gh pr merge`，实现面最窄但 REST 旁路仍绕过同一授权闸，否决；②恢复原三种合入形态并复用命令模型、归一化、工具门和分类器，根因覆盖完整，采用；③改由 GitHub 仓库权限禁止 token 合入，会改变搭档人工合入和现有部署权限，超出本 issue 且影响不可逆操作面，否决。
 
-代价与边界：恢复一条高杠杆黑名单规则后，需要持续同步守卫文案、指纹、月度活跃清单和宪法分层表。独立审视发现全文正则会把只读检索中的 REST 文本误判为合入，且未完整恢复旧静态归一化复检；修订后复用 `parseOnce` / `resolveExecHead`，只在真实 gh 命令段及递归执行载荷中判定，REST 只认 endpoint 参数，并对 `normalizeForDetection` 结果再跑一次同一结构判定。动态求值词仍按「看不懂放行」处理，不声称覆盖运行时构造或别名。
+代价与边界：恢复一条高杠杆黑名单规则后，需要持续同步守卫文案、指纹、月度活跃清单和宪法分层表。独立审视发现全文正则会把只读检索中的 REST 文本误判为合入，且未完整恢复旧静态归一化复检；修订后复用 `parseOnce` / `resolveExecHead`，只在真实 gh 命令段及递归执行载荷中判定，REST 只认 endpoint 参数与有效 HTTP 写方法的组合，并对 `normalizeForDetection` 结果再跑一次同一结构判定。默认或显式 GET 是查询；显式写方法、字段触发自动 POST 以及已知合入 endpoint 的方法不可知情形拦截。其他动态求值词仍按「看不懂放行」处理，不声称覆盖运行时构造或别名。
 
 守卫宪法三问：
 
@@ -56,6 +56,7 @@ intent:
 | REST 旁路 | 调用 pulls merge PUT 与 repos merges POST 探针 | 同样被 pr_merge 拦截 |
 | 只读与文本边界 | 调用 view/checks/list、git log 检索、gh issue/comment body 中提及 REST 合入路径 | 非合入数据语境全部放行，不落 pr_merge 违规统计 |
 | 静态词法复检 | 全词引号、空引号拼接、字母反斜杠、wrapper、命令分隔与执行嵌套 | 原文与 normalizeForDetection 归一化结果共用结构判定，真实合入均拦截 |
+| REST 读写方法分治 | 同一 pulls/N/merge 与 repos/merges endpoint 分别使用默认/显式 GET、PUT/POST/PATCH/DELETE、字段自动 POST | GET 放行且零落账；写入与方法不可知继续 pr_merge；显式 GET 携带字段时尊重方法覆盖 |
 | 守卫宪法维护入口 | 精确登记 constitution 为既有纯文本产物并订正 L3 行 | 正文可改；新增 frontmatter 和相似未登记路径仍拒绝 |
 | bash 工具门 | 以 bash 输入调用 `bashGuardGate` | 返回 block，明确「命令未执行」和 merge_pr 可执行路径，落账归因 pr_merge |
 | merge_pr 正道 | 运行既有 `merge-pr-tool.test.ts`，并检查非 bash 工具不被该门接管 | 工具测试全绿；merge_pr 不被 bashGuardGate 误拦 |
@@ -66,11 +67,12 @@ intent:
 - **修复前失败证据**：基线未改实现时运行 `npx vitest run tests/frameworks/agent/pr-merge-guard.test.ts tests/frameworks/agent/guard-intercept-classify.test.ts`，结果为 2 文件失败、9 用例失败 / 33 通过。4 种 CLI 变体、2 种 REST 旁路、PID 缺失和 bash 工具门均因未拦截失败；分类器探针同样因未拦截失败。只读 view/checks/list、引号文本和 merge_pr 门隔离在基线即通过。
 - **修复后对照**：同一测试断言未改，加入实现与归因同步后运行 `npx vitest run tests/frameworks/agent/pr-merge-guard.test.ts tests/frameworks/agent/guard-intercept-classify.test.ts tests/interface-adapters/agent-runtime/tools/merge-pr-tool.test.ts`，3 文件 105 用例全绿，其中 merge_pr 既有 63 用例全绿。
 - **首轮审视红绿证据**：加入 S1/S2/A1 回归后、未改实现时运行 pr-merge-guard 与 check-doc-frontmatter-keys，8 失败 / 75 通过；S1 三个非合入数据样本误报 pr_merge，S2 四个静态词法变体漏报，A1 精确文档路径被 path-no-match 拒绝。结构化判定、归一化复检和精确路径登记后，同一批 83/83 通过。
+- **D1 读写方法红绿证据**：在 `793b6f4ad` 未改实现时加入同 endpoint 方法回归，6 失败 / 28 通过；默认 GET、显式 GET、带字段显式 GET 与 GET 零落账均误报，写方法和自动 POST 未回归。按有效方法修订后 35/35 通过，动态 method 样本也保持拦截。
 - **修订周边回归**：guard-intercept-classify、merge-pr-tool、guard replay、command-model、quoted-text-sanitizer 共 413/413 通过。
 - **守卫全量回放**：`npx vitest run tests/guard/replay/replay.test.ts` → 288/288 通过；既有回放无需改判。
-- **生产工具门行为探针**：`npm run build` 后用 Node 导入 `dist/src/frameworks/agent/model-runtime-registry.js`，向真实 `bashGuardGate` 输入 `gh pr merge 2165 --squash`，返回 `decision=block`，理由含「命令未执行」「合入请走 merge_pr 工具」，事件为 `ruleId=pr_merge / ruleLayer=permission`；同次探针 view/checks/list 均为 allow，`merge_pr` 的 `interceptedByBashGate=false`。审视修订后再次直调：S1 三个非合入数据样本均 allow，四个静态词法变体和标准合入均 block，且只给真实合入落 pr_merge。探针只调用守卫门，不执行真实合入。
+- **生产工具门行为探针**：`npm run build` 后用 Node 导入 `dist/src/frameworks/agent/model-runtime-registry.js`，向真实 `bashGuardGate` 输入 `gh pr merge 2165 --squash`，返回 `decision=block`，理由含「命令未执行」「合入请走 merge_pr 工具」，事件为 `ruleId=pr_merge / ruleLayer=permission`；同次探针 view/checks/list 均为 allow，`merge_pr` 的 `interceptedByBashGate=false`。首轮修订后再次直调：S1 三个非合入数据样本均 allow，四个静态词法变体和标准合入均 block，且只给真实合入落 pr_merge。D1 修订后直调同 endpoint：默认 GET 与带字段显式 GET 均 allow、新增事件 0；PUT、字段自动 POST、--input、DELETE 和动态 method 均 block，事件均为 pr_merge/permission。探针只调用守卫门，不执行真实合入或 API 请求。
 - **完整检查**：`npm run check` 通过，含 TypeScript 构建、全仓 ESLint、schema lint、全新/存量库装配冒烟、脚本参数/端口身份/OtterBar 探针。
-- **全量测试**：首轮 `npm test` → 620 文件通过、2 跳过，8024 用例通过、14 跳过；审视修订后同命令 → 620 文件通过、2 跳过，8036 用例通过、14 跳过，无失败。
+- **全量测试**：首轮 `npm test` → 620 文件通过、2 跳过，8024 用例通过、14 跳过；首轮修订后同命令 → 620 文件通过、2 跳过，8036 用例通过、14 跳过；D1 修订后 → 620 文件通过、2 跳过，8047 用例通过、14 跳过，无失败。
 - **文档与测试 lint**：`npm run lint:intent`、`npm run lint:docs`、`npm run lint:capability`、`npm run lint:tests` 均退出 0；新文档本期 intent/verify_by 为 1/1，输出中的既有存量警告未扩大。
 - **静态检查**：`git diff --check` 与四个改动 TypeScript 文件的定向 ESLint 均通过。
 - **负面向验收**：本次有意破坏的旧行为只有「未经 merge_pr 的 bash/API 合入可执行」；只读 PR 命令、引号说明文本、merge_pr 工具与其他守卫规则均有正向通过证据，未以删除或放宽既有保护换取通过。
@@ -84,6 +86,7 @@ intent:
 | S1 非合入数据语境误报 | 接受；修复让系统更好。改为解析真实 gh 执行段，REST 仅检查 endpoint，不再对整段文本或 body 正则命中。 | 三个样本先误报，修订后均 allow；生产工具门仍对真实合入 block。 |
 | S2 静态归一化复检缺失 | 接受；恢复旧覆盖让系统更好。接回 normalizeForDetection，并与原文共用 parseOnce / resolveExecHead / 递归 payload 判定。 | 四个静态变体先 allow，修订后均 pr_merge；wrapper、分隔、cmdsub、bash -c 同时保持拦截。 |
 | A1 宪法 L3 表过期 | 接受；维护入口指向真实现状更好。按既有生成器精确登记该文件为 `allowed: []`，运行生成器派生产物并订正 L3，不通配扩容。 | 修订前 path-no-match；修订后 59 项文档闸测试通过，新增 frontmatter 与相似路径仍拒绝。 |
+| D1 共享 endpoint 的 GET 误报 | 接受；按实际操作而非路径归类更好。解析显式 method、参数自动 POST 和方法覆盖，GET 不落账；已知合入 endpoint 的方法不可知仍保守拦截。 | 修复前五种 GET 及 GET 零落账共 6 项失败；修复后 35/35，PUT/POST/PATCH/DELETE、字段自动 POST 与动态 method 均拦截。 |
 
 ## 未决问题 / 衍生发现
 

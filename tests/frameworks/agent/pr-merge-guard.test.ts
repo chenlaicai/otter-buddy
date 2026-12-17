@@ -57,6 +57,26 @@ describe("PR 合入 bash 授权闸", () => {
   });
 
   it.each([
+    "gh api repos/example/project/pulls/2165/merge",
+    "gh api repos/example/project/pulls/2165/merge -X GET",
+    "gh api repos/example/project/pulls/2165/merge --method=GET --paginate",
+    "gh api repos/example/project/pulls/2165/merge --method GET -f include=true",
+    "gh api repos/example/project/merges --method GET",
+  ])("共享 endpoint 的只读 GET 不按合入拦截：%s", (command) => {
+    expect(judge(command)).toBeNull();
+  });
+
+  it.each([
+    "gh api repos/example/project/pulls/2165/merge --method=PATCH",
+    "gh api repos/example/project/pulls/2165/merge -f merge_method=squash",
+    "gh api repos/example/project/pulls/2165/merge --input payload.json",
+    "gh api repos/example/project/merges -X DELETE",
+    "gh api repos/example/project/pulls/2165/merge -X \"$METHOD\"",
+  ])("共享 endpoint 的写方法、自动 POST 与未知方法继续拦截：%s", (command) => {
+    expect(judge(command)).toMatchObject({ ruleId: "pr_merge", layer: "permission" });
+  });
+
+  it.each([
     "'gh' 'pr' 'merge' 2165 --squash",
     "gh pr me''rge 2165 --squash",
     "g\\h p\\r m\\erge 2165 --squash",
@@ -83,6 +103,24 @@ describe("PR 合入 bash 工具门", () => {
     expect(result?.block).toBe(true);
     expect(result?.reason).toContain("命令未执行");
     expect(result?.reason).toContain("合入请走 merge_pr 工具");
+    expect(events).toEqual([
+      expect.objectContaining({ ruleId: "pr_merge", ruleLayer: "permission" }),
+    ]);
+  });
+
+  it("同一 pulls merge 路径 GET 零落账而 PUT 落 pr_merge", () => {
+    const events: unknown[] = [];
+    const store = {
+      guardProjectRoot: PROJECT_ROOT,
+      guardOnIntercept: (event: unknown) => events.push(event),
+    } as unknown as Parameters<typeof bashGuardGate>[0];
+    const endpoint = "repos/example/project/pulls/2165/merge";
+
+    expect(bashGuardGate(store, "bash", { command: `gh api ${endpoint} --method GET` })).toBeUndefined();
+    expect(events).toEqual([]);
+
+    const write = bashGuardGate(store, "bash", { command: `gh api ${endpoint} --method PUT` });
+    expect(write?.block).toBe(true);
     expect(events).toEqual([
       expect.objectContaining({ ruleId: "pr_merge", ruleLayer: "permission" }),
     ]);
