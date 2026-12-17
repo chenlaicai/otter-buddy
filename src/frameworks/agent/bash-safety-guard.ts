@@ -34,7 +34,6 @@ import { parseOnce, type Segment } from "./command-model";
 import { resolveExecHead, SHELL_INTERPRETERS, SCRIPT_RUNNERS } from "./payload-extract-aux";
 import type { Word } from "./command-lexer";
 import type { GuardRuleLayer } from "./guard-intercept-classify";
-import { sanitizeQuotedText, shouldSanitizeForScan } from "./quoted-text-sanitizer";
 import {
   loadAllowedServicePorts,
   extractWhitelistedPortRefs,
@@ -768,9 +767,13 @@ function pipeToInterpreterHit(command: string): boolean {
 /** 第二站主判定 */
 /** 第二站黑名单拦截块（内联文案常量化+ruleId 直标）。
  * 注：B 类 NETWORK_EXFIL_BLOCK_MSG 已随 退役删除。 */
-const GH_PR_MERGE = /\bgh\s+pr\s+merge\b/i;
-const GH_API_PULLS_MERGE = /\bgh\s+api\b[^|;&]*\bpulls\/\d+\/merge\b/i;
-const GH_API_REPOS_MERGES = /\bgh\s+api\b[^|;&]*\brepos\/[^\s"'/]+\/[^\s"'/]+\/merges\b/i;
+const GH_API_PULLS_MERGE_ENDPOINT = /(?:^|\/)pulls\/\d+\/merge\/?$/i;
+const GH_API_REPOS_MERGES_ENDPOINT = /(?:^|\/)repos\/[^/]+\/[^/]+\/merges\/?$/i;
+const GH_API_VALUE_FLAGS = new Set([
+  "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
+  "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
+  "-t", "--template",
+]);
 const PR_MERGE_BLOCK_MSG: GuardBlock = {
   text: "PR 合入是搭档专属动作——合入请走 merge_pr 工具，并在 partnerApproval 参数中原样引用搭档的授权原话。无授权原话不得合入；搭档尚未拍板时先呈终审简报。",
   ruleId: "pr_merge",
@@ -787,14 +790,55 @@ const DOWNLOAD_EXEC_BLOCK_MSG: GuardBlock = {
   layer: "bypass_guard",
 };
 
+/** 检测专用静态归一化：空引号拼接、全词引号与字母前反斜杠不改变 shell 命令语义。 */
+export function normalizeForDetection(command: string): string {
+  const stripped = command.replace(/''/g, "").replace(/""/g, "");
+  const deEscaped = stripped.replace(/(?<=[a-zA-Z])\\(?=[a-zA-Z])/g, "");
+  return deEscaped
+    .replace(/(["'])([a-zA-Z][a-zA-Z0-9]*)\1/g, "$2")
+    .replace(/\\(?=[a-zA-Z])/g, "");
+}
+
+/** gh api 的第一个位置参数才是 endpoint；旗标值、field 与 body 文本不能冒充合入路径。 */
+function ghApiEndpoint(words: Word[], startIndex: number): string | null {
+  for (let i = startIndex; i < words.length; i++) {
+    const token = words[i]?.evaluated ?? null;
+    if (token === null) return null;
+    if (token === "--") return words[i + 1]?.evaluated ?? null;
+    if (GH_API_VALUE_FLAGS.has(token)) { i++; continue; }
+    if (token.startsWith("-")) continue;
+    return token;
+  }
+  return null;
+}
+
+function segmentHitsPrMerge(seg: Segment): boolean {
+  const head = resolveExecHead(seg);
+  if (head?.name !== "gh") return false;
+  const subcommand = seg.words[head.headIndex + 1]?.evaluated ?? null;
+  const operation = seg.words[head.headIndex + 2]?.evaluated ?? null;
+  if (subcommand === "pr") return operation === "merge";
+  if (subcommand !== "api") return false;
+  const endpoint = ghApiEndpoint(seg.words, head.headIndex + 2);
+  return endpoint !== null
+    && (GH_API_PULLS_MERGE_ENDPOINT.test(endpoint) || GH_API_REPOS_MERGES_ENDPOINT.test(endpoint));
+}
+
+function modelHitsPrMerge(model: ReturnType<typeof parseOnce>): boolean {
+  if (model.segments.some(segmentHitsPrMerge)) return true;
+  return model.payloads.some(payload => payload.model !== null && modelHitsPrMerge(payload.model));
+}
+
+function checkPrMergeCommand(command: string): boolean {
+  if (modelHitsPrMerge(parseOnce(command))) return true;
+  const normalized = normalizeForDetection(command);
+  return normalized !== command && modelHitsPrMerge(parseOnce(normalized));
+}
+
 /** 第二站主判定（PR 合入 + A 类凭证路径 + C 类下载即执行）
  *  allowedEgressDomains 参数为退役兼容签名（不再参与判定，静默忽略）。 */
 function checkBlacklistStation(command: string, _allowedEgressDomains?: string[]): GuardBlock | null {
-  // Why: 说明文字中的合入命令是数据而非执行意图；shell 载荷通道不脱敏，避免借此绕过授权闸。
-  const scanCommand = shouldSanitizeForScan(command) ? sanitizeQuotedText(command) : command;
-  if (GH_PR_MERGE.test(scanCommand) || GH_API_PULLS_MERGE.test(scanCommand) || GH_API_REPOS_MERGES.test(scanCommand)) {
-    return PR_MERGE_BLOCK_MSG;
-  }
+  if (checkPrMergeCommand(command)) return PR_MERGE_BLOCK_MSG;
   if (credentialPathHit(command)) {
     return CRED_DIR_BLOCK_MSG;
   }

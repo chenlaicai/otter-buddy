@@ -33,6 +33,7 @@ export function deriveAllowedConfig(truth) {
     // Existing repository prose: allow these paths, not any metadata.
     { glob: ".github/pull_request_template.md", allowed: [] },
     { glob: "docs/README.md", allowed: [] },
+    { glob: "docs/designs/bash-guard-constitution.md", allowed: [] },
     { glob: "deploy/ecs/README.md", allowed: [], operation: "M" },
     // Retired CoLink prose: authorize removal, never (re)introduction.
     { glob: "extensions/colink-agent-app/README.md", allowed: [], operation: "D" },

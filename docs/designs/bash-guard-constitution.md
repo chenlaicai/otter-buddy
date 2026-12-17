@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | L1 防自杀 | `self_kill` | **不可逆**：主进程死亡 = 全场急停，所有会话上下文丢失 | 实时拦，宁可误拦；变体翻转策略（非字面量保守拦） | self_kill_main（三查/PID 文件段内引用/stop 脚本）/ nonliteral / byname / process_group |
 | L2 R1 闸门 | `r1_gate` | **高但可逆**：主仓写受 git 保护（可 reset），data/ 破坏部分可逆 | 实时拦，误报治理走 #1207 路径（cwd 感知持续精化） | file-tool-guard（结构化前缀通道，按 operation 细分） |
-| L3 权限边界 | `permission` | **制度不可逆**：PR 合入是对外动作，合了就是合了 | 实时拦（机械闸，partnerApproval 原话校验） | （无守卫拦截规则；PR 合入闸在 merge_pr 工具层，非 bash 守卫） |
+| L3 权限边界 | `permission` | **制度不可逆**：PR 合入是对外动作，合了就是合了 | 实时拦（bash 引导 merge_pr，工具内 partnerApproval 原话校验） | pr_merge（真实 gh pr merge 与等价 gh api REST 合入 endpoint） |
 | L4 防绕过 | `bypass_guard` | **守卫完整性**：绕过面 = 上述所有层失效；凭证/数据不进獭上下文同属边界完整性 | 实时拦，脚本文件执行必须拆解 | download_exec / cred_dir_access / network_exfil（v4 黑名单三类） |
 | L5 习惯 | `habit` | **无损害**：感知问题非安全问题 | （拦截已随 v4 退役，软约束化） | （空——sleep_block 随拦截退役） |
 

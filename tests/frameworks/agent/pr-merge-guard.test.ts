@@ -47,6 +47,27 @@ describe("PR 合入 bash 授权闸", () => {
   it("引号内的合入说明文本不按执行命令拦截", () => {
     expect(judge("echo '合入请执行 gh pr merge 2165 --squash'")).toBeNull();
   });
+
+  it.each([
+    "git log --grep='Example: gh api repos/example/project/merges'",
+    "gh api repos/example/project/issues -f body='see repos/example/project/merges'",
+    "gh pr comment 2165 --body 'use gh api repos/example/project/merges'",
+  ])("非合入命令中的 REST 文本不按执行 endpoint 拦截：%s", (command) => {
+    expect(judge(command)).toBeNull();
+  });
+
+  it.each([
+    "'gh' 'pr' 'merge' 2165 --squash",
+    "gh pr me''rge 2165 --squash",
+    "g\\h p\\r m\\erge 2165 --squash",
+    "gh a''pi repos/example/project/merges -X POST",
+    "env gh pr merge 2165 --squash",
+    "printf ok && gh pr merge 2165 --squash",
+    "echo $(gh pr merge 2165 --squash)",
+    "bash -c 'gh pr merge 2165 --squash'",
+  ])("静态词法变体与真实执行嵌套保持合入拦截：%s", (command) => {
+    expect(judge(command)).toMatchObject({ ruleId: "pr_merge", layer: "permission" });
+  });
 });
 
 describe("PR 合入 bash 工具门", () => {

@@ -499,7 +499,7 @@ describe("run() 候选集与口径", () => {
 });
 
 
-it.each([".github/pull_request_template.md", "docs/README.md"])("%s allows only existing repository prose", (file) => {
+it.each([".github/pull_request_template.md", "docs/README.md", "docs/designs/bash-guard-constitution.md"])("%s allows only existing repository prose", (file) => {
   const dir = initRepo();
   try {
     const scopes = compileScopes(deriveAllowedConfig(truth));
