@@ -107,6 +107,11 @@ describe("vec 检索状态与降级", () => {
       expect(similar.similarityUnavailable).toBeUndefined();
       expect(similar.vecState).toBe("ok");
       expect((await search.search(query)).vecCoverage).toMatchObject({ total: 2, withVec: 1, ratio: 0.5 });
+    } finally {
+      db.close();
+    }
+  });
+
   it("嵌入失败按结构化原因记原始降级，不改公开 vecState", async () => {
     const failures: Array<{ reason: EmbeddingQueryFailureReason; circuitOpen?: boolean }> = [];
     const embedding: EmbeddingGateway = {

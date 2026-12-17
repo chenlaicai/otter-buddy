@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EmbeddingQueryObservabilityImpl } from "../../../src/frameworks/embedding/embedding-query-observability";
 import { replayEmbeddingQueryWait } from "../../../src/frameworks/embedding/embedding-query-replay";
 import { createTestLogger } from "../../helpers/logger";
+import pino from "pino";
+import { PinoLogger } from "@frameworks/logger";
+import { runWithTrace } from "@usecases/ports/trace-context";
 
 function setup(options: { recordCapacity?: number } = {}) {
   let now = 0;
@@ -66,6 +69,43 @@ describe("查询脱敏观测独立真值", () => {
       queueAheadMs: queryId => queryId === snapshot.records[2].queryId ? 100 : 0,
     });
     expect(withQueue.recoverable).toBe(1);
+  });
+
+  it("明细驱逐后独立终态账仍完整且只结算一次", () => {
+    const { observability } = setup({ recordCapacity: 1 });
+    const first = begin(observability);
+    const second = begin(observability);
+    observability.recordTerminal(first, "ok");
+    observability.recordTerminal(first, "ok");
+    observability.recordTerminal(second, "queue_full");
+    expect(observability.snapshot()).toMatchObject({
+      entered: 2, completed: 2, succeeded: 1, failed: 1, dropped: 1,
+    });
+    observability.dispose();
+  });
+
+  it("授权窗口到期清逐次明细，晚到事件不复活，独立终态继续计数", () => {
+    let now = 0;
+    const observability = new EmbeddingQueryObservabilityImpl(createTestLogger(), {
+      now: () => now, collectionWindowMs: 100,
+    });
+    const first = begin(observability);
+    observability.recordHolder(first, {
+      key: "boot:1:1", category: "query", elapsedMs: 1,
+      abandoned: false, writeQueueDepth: 0, writePriorityBucket: "none",
+    });
+    now = 101;
+    const second = begin(observability);
+    observability.recordHolder(second, {
+      key: "boot:1:2", category: "query", elapsedMs: 1,
+      abandoned: false, writeQueueDepth: 0, writePriorityBucket: "none",
+    });
+    observability.recordTerminal(first, "ok");
+    observability.recordTerminal(second, "queue_full");
+    expect(observability.snapshot()).toMatchObject({
+      entered: 2, completed: 2, succeeded: 1, failed: 1, collectionRetired: true, records: [],
+    });
+    observability.dispose();
   });
 
   it("逐次缓冲溢出暴露 dropped，入口分母不缩水", () => {
@@ -139,6 +179,45 @@ describe("查询降级告警聚合", () => {
     expect(alerts.map(alert => alert.reasonGroup)).toEqual(["capacity", "fault"]);
     expect(alerts.every(alert => alert.severity === "medium")).toBe(true);
     expect(observability.snapshot().failedByReason.model_ipc).toBe(2);
+    observability.dispose();
+  });
+
+  it("未到阈值的旧小时桶也退役，后续故障首发仍可见", () => {
+    let wallNow = new Date("2026-12-17T06:30:00Z");
+    const logs: Array<Record<string, unknown>> = [];
+    const logger = {
+      info: () => {}, debug: () => {}, error: () => {},
+      warn: (_message: string, context?: Record<string, unknown>) => { if (context) logs.push(context); },
+      child: () => logger,
+    };
+    const observability = new EmbeddingQueryObservabilityImpl(logger, { wallNow: () => wallNow });
+    for (let hour = 6; hour < 10; hour++) {
+      wallNow = new Date(`2026-12-17T0${hour}:30:00Z`);
+      observability.recordEmbedFailed("queue_full");
+    }
+    wallNow = new Date("2026-12-17T10:30:00Z");
+    observability.recordEmbedFailed("model_ipc");
+    expect(logs.filter(context => context.action === "embedding_query_alert")).toHaveLength(1);
+    expect(logs[0]).toMatchObject({ action: "embedding_query_degraded" });
+    expect(observability.snapshot().alertDropped).toBe(0);
+    observability.dispose();
+  });
+
+  it("真实 Pino sink 在 trace scope 中也不附 traceId/messageId", async () => {
+    const lines: string[] = [];
+    const stream = { write: (line: string) => { lines.push(line); }, flushSync: () => {} };
+    const logger = new PinoLogger(pino({ level: "info" }, stream as unknown as NodeJS.WriteStream));
+    const observability = new EmbeddingQueryObservabilityImpl(logger);
+    await runWithTrace({ traceId: "trace-canary", messageId: "message-canary", source: "chain" }, async () => {
+      for (let index = 0; index < 3; index++) observability.recordEmbedFailed("queue_full");
+      observability.recordEmbedFailed("model_ipc");
+    });
+    const events = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(event => String(event.family ?? "") === "embedding_query_degraded");
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every(event => event.traceId === undefined && event.messageId === undefined)).toBe(true);
+    expect(lines.join("")).not.toContain("trace-canary");
+    expect(lines.join("")).not.toContain("message-canary");
     observability.dispose();
   });
 

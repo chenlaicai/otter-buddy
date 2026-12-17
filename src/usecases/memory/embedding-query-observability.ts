@@ -63,6 +63,7 @@ export interface EmbeddingQueryObservationSnapshot {
   readonly alertWriteFailures: number;
   readonly alertWriteDurationsMs: readonly number[];
   readonly alertTimerLagMs: readonly number[];
+  readonly collectionRetired: boolean;
   readonly records: readonly EmbeddingQueryRecord[];
 }
 
