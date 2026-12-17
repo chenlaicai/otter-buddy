@@ -115,6 +115,26 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     });
   });
 
+  it('新 yield 链提交后上下文物前移，仍按 committedCtx 原会话与原 speak 绑定', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const body = mergePresentationBody([url]);
+    seedSpeakEvidence(body);
+    const { ctx } = makeCtx(repo);
+    ctx.speakBodiesThisTurn = [body];
+    ctx.reviewClosureChecker = async () => null;
+    ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    const mutableCtx = ctx as unknown as { currentInvokeId?: string; conversationId: string };
+    ctx.onYieldCommitted = () => {
+      mutableCtx.currentInvokeId = 'invoke-after-commit';
+      mutableCtx.conversationId = 'conv-after-commit';
+    };
+    await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
+    const matters = await repo.findByConversation('conv-1');
+    expect(matters).toHaveLength(1);
+    expect(matters[0]?.mergeTarget).toMatchObject({ number: 2128, sourceRef: 'speak-entry-1' });
+    expect(await repo.findByConversation('conv-after-commit')).toHaveLength(0);
+  });
+
   it('契约脚本接线的真实按钮可绑定，data 允许附加 choice', async () => {
     const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
     const body = mergePresentationBody([url]);

@@ -203,6 +203,8 @@ D2a/D2b 最终处置：
 
 合入定稿记录：代码 head `87b4bc353` 已通过独立 delta（0 严重/0 建议）且同 head CI 成功。实际合入日被定稿编号日期闸 fail-closed 拦截后，仅将 PR 标题、特性文档路径与 frontmatter 三处顺延为 `F20261217mtrcn`；不改写历史、不改代码，新文档 head 仍须独立 delta 与 CI。
 
+并发重基记录：#2225 合入 main `740020373` 后，本分支九个提交重基到该基线。`publishYieldPresentation` 唯一冲突合并为 `externalRestricted || replyToYield` 时跳过副作用，普通终结交棒仍向 `finalizeYieldSideEffects` 传 `origin.speakEntryId`；因此 replyToYield 回复工作不登记，普通 committed yield 使用 committedCtx 的原会话/invoke 和原 speak 绑定。新增提交后 context 前移回归，matter 仍落原会话且 sourceRef 不变。新旧 yield/双模式/多交棒/committed dispatch 专项 123/123，后端全量 8010 PASS、14 skip，web 894/894；重基后的最终 head 仍需独立 delta 与 CI。
+
 ### 受影响特性文档 intent 审计
 
 派工提到六件受影响档案，但审定正文未列 ID；按实际行为面审计以下六件，不扩大回写范围：
@@ -258,6 +260,7 @@ B 机制测试先行亦红：merge_target 7 个用例全败，终态对账 3 个
 - D2 五条裁决红绿：契约脚本/回执补绑用例先得到 10 failed/21 passed（`2226-delta3-red.log`）；修复后同两套件 32/32，相关 16 文件 264/264（`2226-delta3-green.log`）。标准 `npm test` 在高并发下出现一个既有文档门 5s timeout（该套件单独 58/58）；显式 `--testTimeout=15000` 的全量最终 615 文件 PASS、1 skip，7926 PASS、13 skip（`2226-delta3-full-timeout15.log`）。浏览器缺失补齐后相关 12/12 通过。以上仍为实现者本地记录，未由检视者独立复跑。
 - D2a/D2b 最终红绿：自动回执登记、混合卡序和人工责任提示先得到 3 failed/30 passed（`2226-delta4-red.log`）；修复后同两套件 33/33，相关 16 文件 265/265（`2226-delta4-green.log`）。显式 `--testTimeout=15000` 全量 615 文件 PASS、1 skip，7927 PASS、13 skip，build/lint 通过（最终实际管线回执版本见 `2226-delta4-final-full.log`）。仍为实现者本地记录，未由检视者独立复跑。
 - D2b AST 末轮：源码展示偏移与波浪线真卡先得到 2 failed/16 passed（`2226-delta5-red.log`）；共享 AST 后 merge-target 18/18，相关后端 16 文件 267/267（`2226-delta5-green.log`）。后端全量 615 文件 PASS、1 skip，7929 PASS、13 skip（`2226-delta5-full.log`）；web 全量 92 文件 894/894（`2226-delta5-web-full.log`），web 卡片 27/27、两端 build/lint/tsc 通过。仍为实现者本地记录，未由检视者独立复跑。
+- #2225 重基：绑定时机与新旧 yield 专项 123/123；显式 `--testTimeout=15000` 后端全量 619 文件 PASS、2 skip，8010 PASS、14 skip（`2226-rebase-full.log`），web 全量 894/894（`2226-rebase-web-full.log`），build/lint/tsc 通过。实现者本地记录，未由检视者独立复跑。
 
 ## 自检与负向验收
 
