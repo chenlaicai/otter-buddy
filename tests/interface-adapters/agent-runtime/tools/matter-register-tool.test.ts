@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { initSchema } from '@frameworks/db/schema';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
-import { createRegisterMatterTool } from '@interface-adapters/agent-runtime/tools/matter-tools';
+import { createListMattersTool, createRegisterMatterTool } from '@interface-adapters/agent-runtime/tools/matter-tools';
 import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
 import type { ToolContext } from '@usecases/ports/agent-tools';
 import type { MatterRepository } from '@usecases/matter/matter-repository';
@@ -105,6 +105,19 @@ describe('register_matter 工具（F20261006mlp2 严重1——「+」登记入�
     await tool.execute('call-4', { title: '指定 owner 事项', owner_otter_id: 'otter-other-9', carrier_kind: 'issue', carrier_ref: '#1' });
     const rows = await repo.findByConversation('conv-reg', undefined, 10);
     expect(rows[0].ownerOtterId).toBe('otter-other-9');
+  });
+
+  it('list_matters 达到上限时显式标截断，不能让清理流程把未读尾段当成无关联', async () => {
+    const register = createRegisterMatterTool(makeCtx(repo), repo);
+    await register.execute('seed-1', { title: '第一件', carrier_kind: 'issue', carrier_ref: '#1' });
+    await register.execute('seed-2', { title: '第二件', carrier_kind: 'issue', carrier_ref: '#2' });
+    const list = createListMattersTool(makeCtx(repo), repo);
+
+    const truncated = await list.execute('list-1', { limit: 1 });
+    expect(truncated.content[0]!.text).toContain('清单截断');
+    expect(truncated.content[0]!.text).toContain('禁止据此判定无关联');
+    const complete = await list.execute('list-2', { limit: 2 });
+    expect(complete.content[0]!.text).not.toContain('清单截断');
   });
 
   it('tool-factory 装配：matterRepo 注入时 register_matter 进工具面（严重1 死链的正面锁）', () => {

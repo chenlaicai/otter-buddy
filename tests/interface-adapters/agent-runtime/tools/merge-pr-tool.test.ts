@@ -20,6 +20,10 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { ToolContext } from '@usecases/ports/agent-tools';
 import type { Logger } from '@usecases/ports/logger';
+import type { MatterRepository } from '@usecases/matter/matter-repository';
+import type { Matter } from '@entities/matter/matter';
+import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
+import { createTestDb } from '../../../helpers/db';
 
 // execFile mock：promisify(execFile) 的回调形态（cmd, args, opts, cb(err, {stdout, stderr}))
 const execFileMock = vi.fn();
@@ -59,6 +63,7 @@ const DEFAULT_USER_ENTRIES = [
 function makeCtx(
   linkMock = vi.fn().mockResolvedValue({ id: 'res-1' }),
   getEntriesMock: ReturnType<typeof vi.fn> = vi.fn().mockResolvedValue(DEFAULT_USER_ENTRIES),
+  matterRepo?: MatterRepository,
 ): ToolContext {
   return {
     client: {
@@ -68,6 +73,7 @@ function makeCtx(
     otterId: 'otter-big',
     conversationId: 'conv-1',
     currentMessageId: 'msg-1',
+    matterRepo,
   } as unknown as ToolContext;
 }
 
@@ -660,6 +666,89 @@ describe('F20261031mrajd（#1440）拒绝路径审计双通道', () => {
     const linkArg = linkMock.mock.calls[0]![0];
     expect(linkArg.title).toBe('PR #1095 合入授权记录'); // 成功路径标题不带「拒绝」
     expect(linkArg.content).not.toContain('AUTHORIZATION_REJECTED');
+  });
+});
+
+describe('merge_pr 成功后的 Matter 处置提示', () => {
+  const mergeTarget = {
+    host: 'github.com' as const, repository: 'chenlaicai/otter-buddy', number: 1095, sourceRef: 'speak-1',
+  };
+  function matter(conversationId: string): Matter {
+    return {
+      id: crypto.randomUUID(), conversationId, title: '合入后待处置', originMessageId: null,
+      ownerOtterId: 'otter-owner', level: 'L2', closureKind: 'fact', carrierKind: 'partner_board', carrierRef: null,
+      mergeTarget, state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: '合入后确认', payload: null,
+      resolution: null, resolvedBy: null, createdAt: '2026-12-16T00:00:00.000Z',
+      updatedAt: '2026-12-16T00:00:00.000Z', closedAt: null,
+    };
+  }
+  function stubMergedEvidence(): void {
+    execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
+      if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
+        cb(null, { stdout: '✅ 检视闭环', stderr: '' });
+      } else if (cmd === 'gh' && args[1] === 'view' && args.includes('number,state,mergedAt,mergeCommit,url')) {
+        cb(null, { stdout: JSON.stringify({
+          number: 1095, state: 'MERGED', mergedAt: '2026-12-16T06:00:00.000Z',
+          mergeCommit: { oid: 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456' },
+          url: 'https://github.com/chenlaicai/otter-buddy/pull/1095',
+        }), stderr: '' });
+      } else if (cmd === 'gh' && args[1] === 'view' && args.includes('title')) {
+        cb(null, { stdout: JSON.stringify({ title: 'chore: no feature id' }), stderr: '' });
+      } else if (cmd === 'gh' && args[1] === 'view') {
+        cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT }), stderr: '' });
+      } else if (cmd === 'gh' && args[1] === 'merge') {
+        cb(null, { stdout: 'Merged PR #1095\n', stderr: '' });
+      } else {
+        cb(new Error(`unexpected args: ${cmd} ${args.join(' ')}`));
+      }
+    });
+  }
+
+  beforeEach(() => {
+    execFileMock.mockReset();
+  });
+
+  it('本对话列短锚和有权者；跨对话仅列证据与原对话，提示本身零状态写', async () => {
+    const db = createTestDb();
+    const repo = new SqliteMatterRepository(db);
+    const local = matter('conv-1');
+    const remote = matter('conv-other');
+    await repo.create(local);
+    await repo.create(remote);
+    stubMergedEvidence();
+    const tool = findMergePr(makeCtx(vi.fn().mockResolvedValue({ id: 'res-1' }), undefined, repo));
+    const result = await tool.execute('matter-hint', { prNumber: 1095, partnerApproval: '1095合入，你更新下' });
+    const text = result.content[0].text;
+    expect(text).toContain('Matter 处置提示（只读，不自动关账）');
+    expect(text).toContain(`M-${local.id.slice(0, 8)}`);
+    expect(text).toContain('mergedAt=2026-12-16T06:00:00.000Z');
+    expect(text).toContain('mergeCommit=a1b2c3d4e5f60718293a4b5c6d7e8f90123456');
+    expect(text).toContain('原对话=conv-other');
+    expect(text).not.toContain(`M-${remote.id.slice(0, 8)}`);
+    expect((await repo.findById(local.id))!.state).toBe('WAITING_PARTNER');
+    expect((await repo.findById(remote.id))!.state).toBe('WAITING_PARTNER');
+    db.close();
+  });
+
+  it('无命中仍返回明确三态中的无关联提示', async () => {
+    const db = createTestDb();
+    const repo = new SqliteMatterRepository(db);
+    stubMergedEvidence();
+    const tool = findMergePr(makeCtx(vi.fn().mockResolvedValue({ id: 'res-1' }), undefined, repo));
+    const result = await tool.execute('matter-empty', { prNumber: 1095, partnerApproval: '1095合入，你更新下' });
+    expect(result.content[0].text).toContain('无 merge_target 命中');
+    db.close();
+  });
+
+  it('授权拒绝或合入失败路径不出现成功提示', async () => {
+    const db = createTestDb();
+    const repo = new SqliteMatterRepository(db);
+    stubGh('OPEN');
+    const tool = findMergePr(makeCtx(vi.fn().mockResolvedValue({ id: 'res-1' }), undefined, repo));
+    const result = await tool.execute('matter-reject', { prNumber: 1095, partnerApproval: '这是我编的授权' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toContain('Matter 处置提示');
+    db.close();
   });
 });
 

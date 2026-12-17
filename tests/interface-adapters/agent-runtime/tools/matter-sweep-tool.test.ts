@@ -173,6 +173,35 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     expect(text).toContain('无载体 OPEN 待处置：无');
   });
 
+  it('执行面：终态对账段展示 MERGED 证据、原对话有权者与覆盖计数', async () => {
+    seedMatter(repo, {
+      id: '99999999-0000-4000-8000-000000000009', title: '合入后待关账',
+      state: 'WAITING_PARTNER', updatedAt: NOW,
+    });
+    const mergeTarget = {
+      host: 'github.com' as const, repository: 'chenlaicai/otter-buddy', number: 2128, sourceRef: 'entry-1',
+    };
+    db.prepare('UPDATE matters SET merge_target=? WHERE id=?').run(
+      JSON.stringify(mergeTarget), '99999999-0000-4000-8000-000000000009',
+    );
+    const tool = createMatterSweepTool(makeCtx(repo), repo, {
+      read: async () => ({ status: 'ok', evidence: {
+        ...mergeTarget, state: 'MERGED', mergedAt: '2026-12-16T06:00:00.000Z',
+        mergeCommit: 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456',
+        url: 'https://github.com/chenlaicai/otter-buddy/pull/2128',
+      } }),
+    });
+    const res = await tool.execute('call-terminal', { now: NOW, terminal_batch_size: 1 });
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    expect(text).toContain('终态对账：本次覆盖 1 件 WAITING_PARTNER');
+    expect(text).toContain('全集扫描完整');
+    expect(text).toContain('MERGED 且仍 WAITING_PARTNER = 1');
+    expect(text).toContain('mergedAt=2026-12-16T06:00:00.000Z');
+    expect(text).toContain('M-99999999');
+    expect(text).toContain('原对话: conv-1');
+    expect(text).toContain('跨对话不可代签');
+  });
+
   it('参数校验：now 非法时间戳报错', async () => {
     const tool = createMatterSweepTool(makeCtx(repo), repo);
     const res = await tool.execute('call-4', { now: 'not-a-date' });

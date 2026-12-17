@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
-import type { Matter, MatterQueryFilter } from '@entities/matter/matter';
-import type { MatterRepository } from '@usecases/matter/matter-repository';
+import type { Matter, MatterMergeTarget, MatterQueryFilter } from '@entities/matter/matter';
+import type { MatterEvidenceEntry, MatterMergeTargetIdentity, MatterPage, MatterPageCursor, MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterSweepStall, MatterSweepStalledRow } from '@usecases/matter/matter-sweep';
 
 /**
@@ -18,6 +18,7 @@ export interface MatterRow {
   closure_kind: string | null;
   carrier_kind: string | null;
   carrier_ref: string | null;
+  merge_target: string | null;
   state: string;
   waiting_on: string | null;
   waiting_for: string | null;
@@ -27,6 +28,16 @@ export interface MatterRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+}
+
+function parseMergeTarget(raw: string | null): MatterMergeTarget | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as MatterMergeTarget;
+  } catch {
+    // Why: 单行坏 JSON 不应让整个只读台账崩溃；坏关联按未绑定进入人工核验，不能参与自动对账。
+    return null;
+  }
 }
 
 /** DB Row -> Entity */
@@ -41,6 +52,7 @@ export function rowToMatter(row: MatterRow): Matter {
     closureKind: (row.closure_kind as Matter['closureKind']) ?? null,
     carrierKind: (row.carrier_kind as Matter['carrierKind']) ?? null,
     carrierRef: row.carrier_ref ?? null,
+    mergeTarget: parseMergeTarget(row.merge_target),
     state: row.state as Matter['state'],
     waitingOn: row.waiting_on,
     waitingFor: row.waiting_for,
@@ -54,8 +66,8 @@ export function rowToMatter(row: MatterRow): Matter {
 }
 
 /** nullable patch 值归一（拆出控 transition 复杂度——patch 由 usecase 兑底最终值，undefined 仅防御） */
-function orNull<T>(v: T | null | undefined): T | null {
-  return v ?? null;
+function optionalNull<T>(v: T | null | undefined): T | null | undefined {
+  return v === undefined ? undefined : v ?? null;
 }
 
 /** 查询过滤 WHERE 片段（AND 拼接，参数数组同步返回） */
@@ -81,9 +93,9 @@ export class SqliteMatterRepository implements MatterRepository {
     this.db.prepare(`
       INSERT INTO matters (
         id, conversation_id, title, origin_message_id, owner_otter_id,
-        level, closure_kind, carrier_kind, carrier_ref, state, waiting_on, waiting_for, payload, resolution, resolved_by,
+        level, closure_kind, carrier_kind, carrier_ref, merge_target, state, waiting_on, waiting_for, payload, resolution, resolved_by,
         created_at, updated_at, closed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       matter.id,
       matter.conversationId,
@@ -94,6 +106,7 @@ export class SqliteMatterRepository implements MatterRepository {
       matter.closureKind,
       matter.carrierKind,
       matter.carrierRef,
+      matter.mergeTarget ? JSON.stringify(matter.mergeTarget) : null,
       matter.state,
       matter.waitingOn,
       matter.waitingFor,
@@ -111,6 +124,43 @@ export class SqliteMatterRepository implements MatterRepository {
     return row ? rowToMatter(row) : null;
   }
 
+  async findEntryEvidence(id: string): Promise<MatterEvidenceEntry | null> {
+    const row = this.db.prepare('SELECT id, conversation_id, entry_type, body FROM entries WHERE id = ?').get(id) as {
+      id: string; conversation_id: string; entry_type: string; body: string | null;
+    } | undefined;
+    return row ? { id: row.id, conversationId: row.conversation_id, entryType: row.entry_type, body: row.body } : null;
+  }
+
+  async findByMergeTarget(target: MatterMergeTargetIdentity): Promise<Matter[]> {
+    const rows = this.db.prepare(`
+      SELECT * FROM matters WHERE merge_target IS NOT NULL ORDER BY updated_at ASC, id ASC
+    `).all() as MatterRow[];
+    const repository = target.repository.toLowerCase();
+    return rows.map(rowToMatter).filter(matter => matter.mergeTarget
+      && matter.mergeTarget.host === target.host
+      && matter.mergeTarget.repository.toLowerCase() === repository
+      && matter.mergeTarget.number === target.number);
+  }
+
+  async waitingPartnerPage(after?: MatterPageCursor, limit = 100): Promise<MatterPage> {
+    const pageSize = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const cursorClause = after ? 'AND (updated_at, id) > (?, ?)' : '';
+    const params = after ? [after.updatedAt, after.id, pageSize + 1] : [pageSize + 1];
+    const rows = this.db.prepare(`
+      SELECT * FROM matters
+      WHERE state = 'WAITING_PARTNER' ${cursorClause}
+      ORDER BY updated_at ASC, id ASC
+      LIMIT ?
+    `).all(...params) as MatterRow[];
+    const pageRows = rows.slice(0, pageSize).map(rowToMatter);
+    const last = pageRows.at(-1);
+    return {
+      rows: pageRows,
+      hasMore: rows.length > pageSize,
+      nextCursor: last ? { updatedAt: last.updatedAt, id: last.id } : null,
+    };
+  }
+
   async findByConversation(conversationId: string, filter?: MatterQueryFilter, limit = 50): Promise<Matter[]> {
     const { clause, params } = buildMatterFilterClause(filter);
     const rows = this.db.prepare(
@@ -119,33 +169,42 @@ export class SqliteMatterRepository implements MatterRepository {
     return rows.map(rowToMatter);
   }
 
-  /** 条件更新（乐观锁：WHERE state = ?）——并发迁移只有一方成功，另一方走幂等/冲突语义 */
+  /** 条件更新同时锁定状态和关联快照，防止同态补证被基于旧值的迁移覆盖。 */
   async transition(
     id: string,
     fromState: Matter['state'],
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef'>> & { updatedAt: string; closedAt?: string | null },
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
+    expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null> {
+    const columns = [
+      ['state', patch.state],
+      ['waiting_on', optionalNull(patch.waitingOn)],
+      ['waiting_for', optionalNull(patch.waitingFor)],
+      ['payload', optionalNull(patch.payload)],
+      ['resolution', optionalNull(patch.resolution)],
+      ['resolved_by', optionalNull(patch.resolvedBy)],
+      ['closure_kind', optionalNull(patch.closureKind)],
+      ['carrier_kind', optionalNull(patch.carrierKind)],
+      ['carrier_ref', optionalNull(patch.carrierRef)],
+      ['merge_target', patch.mergeTarget === undefined ? undefined : patch.mergeTarget ? JSON.stringify(patch.mergeTarget) : null],
+      ['closed_at', patch.closedAt],
+      ['updated_at', patch.updatedAt],
+    ] as const;
+    const assignments: string[] = [];
+    const values: Array<string | null> = [];
+    for (const [column, value] of columns) {
+      if (value === undefined) continue;
+      assignments.push(`${column} = ?`);
+      values.push(value);
+    }
     const result = this.db.prepare(`
-      UPDATE matters SET
-        state = ?, waiting_on = ?, waiting_for = ?, payload = ?,
-        resolution = ?, resolved_by = ?, closure_kind = COALESCE(?, closure_kind),
-        carrier_kind = ?, carrier_ref = ?,
-        updated_at = ?, closed_at = ?
-      WHERE id = ? AND state = ?
+      UPDATE matters SET ${assignments.join(', ')}
+      WHERE id = ? AND state = ? AND merge_target IS ?
     `).run(
-      patch.state!,
-      orNull(patch.waitingOn),
-      orNull(patch.waitingFor),
-      orNull(patch.payload),
-      orNull(patch.resolution),
-      orNull(patch.resolvedBy),
-      orNull(patch.closureKind),
-      orNull(patch.carrierKind),
-      orNull(patch.carrierRef),
-      patch.updatedAt,
-      patch.closedAt !== undefined ? patch.closedAt : null,
+      ...values,
       id,
       fromState,
+      expectedMergeTarget ? JSON.stringify(expectedMergeTarget) : null,
     );
     if (result.changes === 0) {
       const row = await this.findById(id);

@@ -141,9 +141,9 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(await repos.matter.findByConversation('conv')).toHaveLength(1);
 
     const transition = new TransitionMatter(repos.matter);
-    await transition.execute({ matterId: matter!.id, actor: 'partner', to: 'DONE_PENDING_CONFIRM', resolution: '同意。' });
+    await transition.execute({ matterId: matter!.id, conversationId: 'conv', actor: 'partner', to: 'DONE_PENDING_CONFIRM', resolution: '同意。' });
     expect(await status()).toBe('awaiting_user');
-    await transition.execute({ matterId: matter!.id, actor: 'partner', to: 'CLOSED', resolution: '确认闭环。' });
+    await transition.execute({ matterId: matter!.id, conversationId: 'conv', actor: 'partner', to: 'CLOSED', resolution: '确认闭环。' });
     expect(await status()).toBe('idle');
   });
 
