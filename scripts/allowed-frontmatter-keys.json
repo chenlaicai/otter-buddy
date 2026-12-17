@@ -68,6 +68,10 @@
     "allowed": []
   },
   {
+    "glob": "docs/designs/bash-guard-constitution.md",
+    "allowed": []
+  },
+  {
     "glob": "deploy/ecs/README.md",
     "allowed": [],
     "operation": "M"
