@@ -1,10 +1,10 @@
 ---
-id: F20261216mtrcn
+id: F20261217mtrcn
 title: Matter 终态对账：校验会话归属，合入取证与裁决分离
 summary: 修复 Matter 状态迁移的会话归属检查；用结构化 PR 关联和既有每日 sweep 查明终态，原对话的 owner 或搭档按既有权限逐件处理。
 change_type: bugfix
 tags: [matters, reconciliation, authorization]
-created_at: 2026-12-16
+created_at: 2026-12-17
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 causal_links: [F20261201mtfcd, F20261210mtcar]
 modules:
@@ -181,7 +181,7 @@ P0：不以自动巡检替人裁决或盯风险、不做智能预审或跳过同
 | D1 关联补证覆写并发载体 | 同态 patch 只含显式提交的 carrier 或 merge_target 列，SQLite 按 patch 动态生成 SET；并发载体先提交后，旧快照补证成功且新载体保持不变。 |
 | D2 词法脚本误判与双选漏绑 | 当时先修 button onclick 双选；后续五条裁决发现这与契约 script 口径不一致，已由下节最终方案取代。 |
 | D3 证据层标签不命中守卫 | PR 正文使用守卫原词「agent 陈述（未复验）」，实时正文本地运行 check-pr-evidence 通过后再推送。 |
-| D4 交付身份分叉 | 最终 PR 标题、文档路径/frontmatter、后续提交统一回 F20261216mtrcn；不改写已有提交历史，合入呈递使用同一编号。 |
+| D4 交付身份分叉 | 中段曾统一回 F20261216mtrcn；最终合入日闸要求顺延 F20261217mtrcn，以本节末尾定稿记录为准。 |
 | 建议：清理分支来源 | gh pr view 恢复 headRefName，与终态证据一次取回，供步骤 3–5 确定性定位分支。 |
 
 最终 D2 五条验收口径及实现：
@@ -200,6 +200,8 @@ D2a/D2b 最终处置：
 |---|---|
 | D2a 回执真伪不能机械判定 | RegisterMatter 自动登记使用回执明确拒绝；仅 TransitionMatter 的 owner/搭档人工补绑可用回执定位。正例通过 buildCardReplyBody + SendEntry.sendUserEntry + SqliteEntryRepository 生成实际管线回执，不直接种普通 user 条目；工具指引与未决问题记录系统级既有缺口，机械标记另立项。 |
 | D2b 浏览器/服务端卡序不一致 | 新增实体层共享 Markdown AST 模块，浏览器 remarkHtmlCardIndex、web html-card 工具和后端 sourceRef 定位共用同一遍历；只数真实 code 节点，html-card/play 共享文档序号，外层源码展示不计，反引号/波浪线及容器嵌套一致。被引用序号必须落在 html-card；源码展示偏移、混合 play、错号、伪造与跨会话负例拒绝。 |
+
+合入定稿记录：代码 head `87b4bc353` 已通过独立 delta（0 严重/0 建议）且同 head CI 成功。实际合入日被定稿编号日期闸 fail-closed 拦截后，仅将 PR 标题、特性文档路径与 frontmatter 三处顺延为 `F20261217mtrcn`；不改写历史、不改代码，新文档 head 仍须独立 delta 与 CI。
 
 ### 受影响特性文档 intent 审计
 
