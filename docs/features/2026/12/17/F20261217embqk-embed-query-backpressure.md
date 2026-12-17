@@ -185,6 +185,7 @@ R8.5 三问：①**变更的决策者：无**，试验授权、上线、风险�
 - 修复前红：`npx vitest run tests/frameworks/embedding/embedding-env-config.test.ts` → `TypeError: resolveEmbedQueryWait is not a function`；五路核心夹具在 off 基线 → `EmbedBackpressureError: ... 1 in-flight requests exceed limit 1`。
 - 修复后绿：候位/生命周期/观测/真实 SQLite/SearchMemory 定向测试全过；`npm run lint`、`npm run lint:tests`、`npm run lint:intent`（0 error，存量 warning）、`npm run check:doc-frontmatter` 全过。
 - `npm run build` 通过。构建后 `npm test`：**625 files passed / 8068 tests passed / 14 skipped**。首轮未构建时 5 个 dist 缺失失败，构建后同命令复跑全绿，未把首轮标为通过。
+- 测试改动声明（方向：收紧）：`embedding-env-config.test.ts` 的唯一删除行是被替换的 import 声明，没有删除测试或断言；新增用例要求缺省/off/非法值全部关闭，仅精确 `on` 放行。
 - Golden Gate：`node scripts/golden-gate-policy.mjs` 输出 `disabled`，未执行 capability gate。
 
 ### 真实 bge-m3 隔离负载（本机 hub-orca-mbp.local，Q8）
