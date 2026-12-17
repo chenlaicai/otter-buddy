@@ -165,6 +165,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
   private readonly dispatchQueue: ScheduledEmbeddingRequest[] = [];
   private readonly queryDeadlines = new Map<string, number>();
   private preferQueryNext = false;
+  private dispatching = false;
   private replacementScheduled = false;
   /** 最近一次 worker 活动（send / 任何响应 / ready / 重建）时间戳 */
   private lastWorkerActivityAt = Date.now();
@@ -820,10 +821,14 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
       await this.waitForReady();
     }
     const runOpts = { ...opts, waitSlot: false, queryWait: false };
+    const queryServiceEstimateMs = opts?.requestKind === "query" && queryLengthBucket(text.length) === "xs"
+      ? EmbeddingServiceImpl.QUERY_SERVICE_ESTIMATE_MS
+      : undefined;
     return this.scheduleEmbedding(
       opts?.requestKind === "query" ? "query" : "write",
       () => this.embedBaseline(text, runOpts, true),
       opts,
+      queryServiceEstimateMs,
     );
   }
 
@@ -1064,12 +1069,13 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     kind: "query" | "write",
     run: () => Promise<T>,
     opts?: EmbedCallOptions | EmbedBatchCallOptions,
+    queryServiceEstimateMs?: number,
   ): Promise<T> {
     const queryOpts = kind === "query" ? opts as EmbedCallOptions : undefined;
     const queryId = queryOpts?.queryObservationId;
     this.observeQueryHolder(queryOpts);
     const busy = this.inFlightCount() > 0 || this.dispatchQueue.some(entry => entry.state === "queued");
-    this.assertScheduleAdmission(kind, busy, opts, queryOpts, queryId);
+    this.assertScheduleAdmission(kind, busy, opts, queryServiceEstimateMs);
     return new Promise<T>((resolve, reject) => {
       const entry: ScheduledEmbeddingRequest = {
         kind,
@@ -1090,16 +1096,24 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     kind: "query" | "write",
     busy: boolean,
     opts: EmbedCallOptions | EmbedBatchCallOptions | undefined,
-    queryOpts: EmbedCallOptions | undefined,
-    queryId: string | undefined,
+    queryServiceEstimateMs: number | undefined,
   ): void {
     if (!busy) return;
     if (kind === "write" && !opts?.waitSlot) {
       throw new EmbedBackpressureError("Embedding backpressure: live worker is busy");
     }
     if (kind === "write") return;
+    this.assertQueryAdmission(opts as EmbedCallOptions | undefined, queryServiceEstimateMs);
+  }
+
+  private assertQueryAdmission(queryOpts: EmbedCallOptions | undefined, queryServiceEstimateMs?: number): void {
+    const queryId = queryOpts?.queryObservationId;
     if (!queryOpts?.queryWait) {
       throw new EmbedBackpressureError("Embedding query wait was not requested by the caller");
+    }
+    // 冻结的 100ms 估算只覆盖 xs 短查询；其余长度在忙槽没有证据，直接 FTS。
+    if (queryServiceEstimateMs === undefined) {
+      throw new EmbedQueryError("unknown_holder", "Embedding query has no calibrated busy-slot service estimate");
     }
     if (this.queryWaitingCount() >= EmbeddingServiceImpl.QUERY_WAIT_CAPACITY) {
       throw new EmbedQueryError("queue_full", "Embedding query wait capacity is full");
@@ -1132,19 +1146,30 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
   }
 
   private dispatchNext(): void {
-    if (!this.canDispatchNow()) return;
-    const now = this.now();
-    this.expireOverdueQueries(now);
-    const writes = this.queuedWrites();
-    const query = this.dispatchQueue.find(entry => entry.kind === "query" && entry.state === "queued");
-    if (!query && writes.length === 0) return;
-    if (query && !this.canDispatchQuery(query, now)) {
-      this.expireScheduledQuery(query);
-      this.dispatchNext();
-      return;
+    // 过期结算会再次调用 dispatchNext；重入会让外层在真槽已授出后再授一次。
+    // 内层直接返回，由最外层循环在同一同步栈完成唯一一次选择→登记→send。
+    if (this.dispatching) return;
+    this.dispatching = true;
+    try {
+      while (this.canDispatchNow()) {
+        const now = this.now();
+        this.expireOverdueQueries(now);
+        if (!this.canDispatchNow()) return;
+        const writes = this.queuedWrites();
+        const query = this.dispatchQueue.find(entry => entry.kind === "query" && entry.state === "queued");
+        if (!query && writes.length === 0) return;
+        if (query && !this.canDispatchQuery(query, now)) {
+          this.expireScheduledQuery(query);
+          continue;
+        }
+        const entry = this.selectDispatchEntry(query, writes);
+        if (!entry) return;
+        this.startScheduled(entry);
+        return;
+      }
+    } finally {
+      this.dispatching = false;
     }
-    const entry = this.selectDispatchEntry(query, writes);
-    if (entry) this.startScheduled(entry);
   }
 
   private canDispatchNow(): boolean {
