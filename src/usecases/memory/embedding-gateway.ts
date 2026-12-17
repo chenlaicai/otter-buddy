@@ -1,4 +1,6 @@
 /** Embedding 模型元信息（版本锚用） */
+import type { EmbeddingQueryFailureReason, EmbeddingQueryObservability } from "./embedding-query-observability";
+
 export interface EmbedModelMeta {
   /** 模型标识，如 "Xenova/bge-m3" */
   modelId: string;
@@ -62,6 +64,17 @@ export class EmbedSlotTimeoutError extends EmbedTransientError {
   }
 }
 
+/** 查询候位的机器可读降级原因；文本只用于日志，分类以 reason 为准。 */
+export class EmbedQueryError extends Error {
+  constructor(
+    readonly reason: EmbeddingQueryFailureReason,
+    message: string,
+  ) {
+    super(message);
+    this.name = "EmbedQueryError";
+  }
+}
+
 /**
  * embed 调用选项。
  *
@@ -71,6 +84,12 @@ export class EmbedSlotTimeoutError extends EmbedTransientError {
  * - worker 晚到的结果不丢弃：若提供 salvage 回调则交给调用方持久化（如 storeEmbedding）。
  */
 export interface EmbedCallOptions {
+  /** 检索文本查询的内部标记；只有它能进入可选短候位。 */
+  requestKind?: "query";
+  /** 调用方生成的脱敏观测关联 id，不携带查询内容。 */
+  queryObservationId?: string;
+  /** 查询方声明可短候位；服务仍须由独立启动开关授权。 */
+  queryWait?: boolean;
   /**
    * 槽满时挂起排队而非 reject（写路径软限流用）。
    * 默认 false：查询路径必须 fail-fast 走 FTS5 降级，不该排队。
@@ -157,6 +176,8 @@ export interface EmbeddingLaneFailure {
 export interface EmbeddingGateway {
   /** 模型是否已就绪可用来生成 embedding */
   readonly available: boolean;
+  /** 可选查询观测端口；mock 与禁用服务可不提供。 */
+  readonly queryObservability?: EmbeddingQueryObservability;
   embed(text: string, opts?: EmbedCallOptions): Promise<Float32Array>;
   /**
    * RAM 侧在飞/等待深度快照（可观测性）。

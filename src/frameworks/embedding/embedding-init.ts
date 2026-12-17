@@ -12,7 +12,8 @@ import type { Logger } from "@usecases/ports/logger";
 import { EmbeddingServiceImpl, type WorkerFactory } from "./embedding-service";
 import { deriveIntraOpThreads, detectPhysicalCores } from "./embedding-thread-plan";
 import type { EmbeddingLaneName } from "@usecases/memory/embedding-gateway";
-import { resolveEmbeddingDtype } from "./embedding-env-config";
+import { resolveEmbeddingDtype, resolveEmbedQueryWait } from "./embedding-env-config";
+import { EmbeddingQueryObservabilityImpl } from "./embedding-query-observability";
 
 export interface EmbeddingConfig {
   /** 模型标识：local 模式下为 localModelPath 下的目录名；remote 模式下为 HF repo id */
@@ -72,9 +73,23 @@ export async function initEmbeddingService(
     },
     serialization: "advanced",
   });
+  const queryWaitEnabled = resolveEmbedQueryWait(process.env.OTTER_EMBED_QUERY_WAIT);
+  (logger || noopLogger).info("Embedding query wait configuration", {
+    action: "embedding_query_wait_config",
+    enabled: queryWaitEnabled,
+    capacity: 4,
+    deadlineMs: 650,
+  });
   const makeService = (lane: EmbeddingLaneName): EmbeddingServiceImpl => {
     const factory = makeFactory(lane);
-    return new EmbeddingServiceImpl(factory(), logger || noopLogger, factory, { lane });
+    const queryObservability = lane === "live"
+      ? new EmbeddingQueryObservabilityImpl(logger || noopLogger)
+      : undefined;
+    return new EmbeddingServiceImpl(factory(), logger || noopLogger, factory, {
+      lane,
+      queryWaitEnabled: lane === "live" && queryWaitEnabled,
+      queryObservability,
+    });
   };
   const liveService = makeService("live");
   const backfillService = makeService("backfill");
