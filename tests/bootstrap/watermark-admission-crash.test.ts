@@ -64,7 +64,7 @@ test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode.starts
   if (mode !== 'boot') {
   db.prepare("INSERT INTO otters (id,name,type,created_at) VALUES ('otter','Fixture','big',?)").run(t);
   db.prepare("INSERT INTO conversations (id,title,status,created_at,updated_at) VALUES ('conv','Fixture','active',?,?)").run(t,t);
-  db.prepare("INSERT INTO invokes (id,conversation_id,otter_id,status,started_at,ended_at,tool_call_count) VALUES ('prior','conv','otter','completed',?,?,3)").run(t,t);
+  db.prepare("INSERT INTO invokes (id,conversation_id,otter_id,status,started_at,ended_at,tool_call_count) VALUES ('prior','conv','otter','running',?,?,3)").run(t,t);
   db.prepare(`INSERT INTO entries (id,conversation_id,sequence_num,entry_type,sender_type,sender_id,status,created_at)
     VALUES ('chain-origin','conv',1,'user','user','partner','completed',?)`).run(t);
   db.prepare("INSERT INTO conversation_participants (id,conversation_id,otter_id) VALUES ('participant','conv','otter')").run();
@@ -74,6 +74,8 @@ test.skipIf(!process.env.REPRO_MODE || mode.endsWith('-dispatch') || mode.starts
     const { entry } = await sendEntry.createSpeakEntry({ conversationId: 'conv', otterId: 'otter', invokeId: 'prior', body: 'original fixture work' });
     const { yieldEntry } = await sendEntry.createYieldEntry({ conversationId: 'conv', otterId: 'otter', invokeId: 'prior', speakEntryId: entry.id, yieldTargets: ['otter'] });
     expect(yieldEntry.senderId).toBeNull();
+    // An old-format yield must be committed while the source is live, before its terminal CAS.
+    expect(await sendEntry.completeYieldedInvoke({conversationId:'conv',otterId:'otter',invokeId:'prior'},'Fixture')).not.toBeNull();
   }
   const trigger = triggerId(db);
   const halt = (point: string): never => {

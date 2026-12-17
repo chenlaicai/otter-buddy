@@ -63,34 +63,61 @@ const YIELD_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @convers
       )`;
 
 /** 普通交棒只更新路由。房间交回 user 才一并终结；事务内复核模式与发言新鲜度。 */
-export function claimYieldCommit(db: Database.Database, { endEntry, otterId, speakEntryId, yieldEntry }: YieldCommit) {
+export function claimYieldCommit(db: Database.Database, { endEntry, otterId, speakEntryId, yieldEntry, roomUserAttempt, previousRoomUserAttempt, roomTeamAttempt }: YieldCommit) {
   const row = db.prepare(`
     UPDATE invokes AS i SET status = CASE WHEN @now IS NULL THEN status ELSE 'completed' END,
       ended_at = COALESCE(@now, ended_at), talking_stone_passed_to = @targets,
-      metadata = CASE WHEN @role IS NULL THEN json_remove(metadata, '$.yieldAssignmentRole')
+      metadata = CASE WHEN @team IS NOT NULL AND @role IS NOT NULL THEN json_set(COALESCE(metadata, '{}'), '$.roomTeamAttempt', @team, '$.yieldAssignmentRole', @role)
+        WHEN @team IS NOT NULL THEN json_set(json_remove(metadata, '$.yieldAssignmentRole'), '$.roomTeamAttempt', @team)
+        WHEN @attempt IS NOT NULL THEN json_set(json_remove(metadata, '$.yieldAssignmentRole'), '$.roomUserYieldCommitted', 1, '$.roomUserAttempt', json(@attempt))
+        WHEN @role IS NULL THEN json_remove(metadata, '$.yieldAssignmentRole')
         ELSE json_set(COALESCE(metadata, '{}'), '$.yieldAssignmentRole', @role) END
     ${YIELD_WHERE}
-      AND ((@now IS NULL AND i.status = 'running' AND json_extract(i.metadata, '$.executionMode') IS NOT @roomMode)
-        OR (@now IS NOT NULL AND json_extract(i.metadata, '$.executionMode') = @roomMode))
+      AND (@reply IS NULL OR (@now IS NULL AND @role IS NULL AND i.status='running'
+        AND json_extract(i.metadata,'$.externalProfile') IS NULL
+        AND EXISTS (SELECT 1 FROM entries y JOIN invokes source ON source.id=y.invoke_id
+          WHERE y.id=@reply AND y.conversation_id=i.conversation_id AND y.entry_type='yield' AND y.status='completed'
+            AND source.conversation_id=i.conversation_id AND @targets=json_array(source.otter_id)
+            AND json_extract(y.metadata,'$.replyToYield') IS NULL AND json_extract(y.metadata,'$.assignmentRole') IS NULL
+            AND EXISTS (SELECT 1 FROM json_each(y.yield_targets) WHERE value=i.otter_id))
+        AND NOT EXISTS (SELECT 1 FROM entries prior JOIN invokes receiver ON receiver.id=prior.invoke_id
+          WHERE prior.conversation_id=i.conversation_id AND receiver.otter_id=i.otter_id
+            AND prior.entry_type='yield' AND json_extract(prior.metadata,'$.replyToYield')=@reply)))
+      AND ((@team IS NOT NULL AND @now IS NULL AND i.status='running' AND json_extract(i.metadata, '$.executionMode')=@roomMode AND json_extract(i.metadata, '$.externalProfile') IS NULL)
+        OR (@reply IS NOT NULL AND @now IS NULL)
+        OR (@attempt IS NULL AND @now IS NULL AND i.status = 'running' AND json_extract(i.metadata, '$.executionMode') IS NOT @roomMode)
+        OR (@attempt IS NULL AND @now IS NOT NULL AND json_extract(i.metadata, '$.executionMode') = @roomMode)
+        OR (@now IS NULL AND @attempt IS NOT NULL AND @targets='["user"]' AND @role IS NULL AND i.status='running'
+          AND json_extract(i.metadata, '$.executionMode')=@roomMode
+          AND (json_extract(i.metadata, '$.roomUserAttempt')=@attempt OR json_extract(i.metadata, '$.roomUserAttempt') IS @previousAttempt)
+          AND json_extract(i.metadata, '$.roomAssignmentKey') IS NULL
+          AND json_extract(i.metadata, '$.assignmentRole') IS NULL
+          AND json_extract(i.metadata, '$.roomOrdinaryRestartEligible') IS NULL
+          AND json_extract(i.metadata, '$.roomYieldFence') IS NULL
+          AND json_extract(i.metadata, '$.externalProfile') IS NULL))
       AND (json_extract(i.metadata, '$.roomYieldFence') IS NULL OR EXISTS (
         SELECT 1 FROM entries y WHERE y.invoke_id = i.id AND y.entry_type = 'yield'
           AND json_extract(y.metadata, '$.roomAssignments') IS NOT NULL))
     RETURNING *
   `).get({
-    now: endEntry?.createdAt ?? null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId, speakEntryId,
+    team: roomTeamAttempt ?? null, reply: yieldEntry.metadata?.replyToYield ?? null, now: endEntry?.createdAt ?? null, attempt: roomUserAttempt ? JSON.stringify(roomUserAttempt) : null, previousAttempt: previousRoomUserAttempt ? JSON.stringify(previousRoomUserAttempt) : null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId, speakEntryId,
     ...routingBindings(yieldEntry),
   }) as InvokeRow | undefined;
   return row ? rowToInvoke(row) : null;
 }
 
 /** 不看末次 speak：交棒后仍可发言。running CAS 保证重复收尾或取消后不能补写成功。 */
-export function claimYieldedInvokeEnd(db: Database.Database, end: Entry, otterId: string): boolean {
+export function claimYieldedInvokeEnd(db: Database.Database, end: Entry, otterId: string, team?: string): boolean {
   return !!db.prepare(`UPDATE invokes AS i SET status = 'completed', ended_at = @now
     WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
-      AND i.status = 'running' AND json_extract(i.metadata, '$.executionMode') IS NOT @roomMode
+      AND i.status = 'running' AND (json_extract(i.metadata, '$.executionMode') IS NOT @roomMode
+        OR (@team IS NOT NULL AND json_extract(i.metadata, '$.roomTeamAttempt')=@team
+          AND json_extract(i.metadata, '$.roomUserYieldCommitted') IS NULL
+          AND json_extract(i.metadata, '$.externalProfile') IS NULL
+          AND json_extract(i.metadata, '$.roomYieldFence') IS NULL))
       AND EXISTS (SELECT 1 FROM entries y WHERE y.invoke_id = i.id AND y.conversation_id = i.conversation_id
         AND y.entry_type = 'yield' AND y.status = 'completed')
-  `).run({ now: end.createdAt, invokeId: end.invokeId, conversationId: end.conversationId, otterId, roomMode: ROOM_EXECUTION_MODE }).changes;
+  `).run({ team: team ?? null, now: end.createdAt, invokeId: end.invokeId, conversationId: end.conversationId, otterId, roomMode: ROOM_EXECUTION_MODE }).changes;
 }
 
 function sameTargets(left: readonly string[] | null, right: readonly string[] | null): boolean {
@@ -100,7 +127,8 @@ function sameTargets(left: readonly string[] | null, right: readonly string[] | 
 function matchesRoomYieldReservation(fence: RoomYieldFence, input: RoomYieldReservation): boolean {
   return fence.key === input.key && fence.speakEntryId === input.speakEntryId
     && sameTargets(fence.yieldEntry.yieldTargets, input.yieldEntry.yieldTargets)
-    && fence.yieldEntry.metadata?.assignmentRole === input.yieldEntry.metadata?.assignmentRole;
+    && fence.yieldEntry.metadata?.assignmentRole === input.yieldEntry.metadata?.assignmentRole
+    && fence.roomTeamAttempt === input.roomTeamAttempt;
 }
 
 /** Reserve business authorization before the room commit; no visible yield is written yet. */
@@ -129,6 +157,7 @@ export function reserveRoomYield(db: Database.Database, input: RoomYieldReservat
       ${YIELD_WHERE}
       AND json_extract(i.metadata, '$.externalProfile') IS NOT 'restricted'
       AND json_extract(i.metadata, '$.executionMode') = @roomMode
+      AND (@team IS NULL OR i.status='running')
       AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = i.conversation_id AND c.status = 'active' AND c.kind = 'normal')
       AND (SELECT COUNT(*) FROM conversation_participants p JOIN otters o ON o.id = p.otter_id
         WHERE p.conversation_id = i.conversation_id AND p.otter_id IN (${participants.map((_, index) => `@participant${index}`).join(',')})
@@ -136,7 +165,7 @@ export function reserveRoomYield(db: Database.Database, input: RoomYieldReservat
       RETURNING id`).get({
       invokeId: endEntry.invokeId, conversationId: endEntry.conversationId, otterId, speakEntryId,
       ...routingBindings(yieldEntry), roomMode: ROOM_EXECUTION_MODE, fence: JSON.stringify(fence),
-      participantCount: participants.length, ...participantBindings,
+      team: input.roomTeamAttempt ?? null, participantCount: participants.length, ...participantBindings,
     });
     return won ? fence : null;
   }).immediate();
@@ -162,9 +191,16 @@ export function projectRoomYield(db: Database.Database, fence: RoomYieldFence, r
       if (JSON.stringify(previous.metadata?.roomAssignments) !== JSON.stringify(receipt.assignments)) {
         throw new Error("Room assignment projection conflicts with prior receipt");
       }
-      return { invoke: rowToInvoke(row), yieldEntry: previous, invokeEndEntry: io.read(endEntry.id)! };
+      return { invoke: rowToInvoke(row), yieldEntry: previous, ...(fence.roomTeamAttempt ? {} : { invokeEndEntry: io.read(endEntry.id)! }) };
     }
-    io.insert({ ...yieldEntry, metadata: { ...yieldEntry.metadata, roomAssignments: receipt.assignments } });
+    io.insert({ ...yieldEntry, metadata: { ...yieldEntry.metadata, yieldSpeakEntryId: fence.speakEntryId, roomAssignments: receipt.assignments } });
+    if (fence.roomTeamAttempt) {
+      const live = db.prepare(`UPDATE invokes SET metadata=json_set(json_remove(metadata,'$.roomYieldFence','$.yieldAssignmentRole'), '$.roomTeamAttempt', ?),
+        talking_stone_passed_to=? WHERE id=? AND status='running' RETURNING *`)
+        .get(fence.roomTeamAttempt, JSON.stringify(yieldEntry.yieldTargets), endEntry.invokeId) as InvokeRow | undefined;
+      if (!live) throw new Error("Room dispatch no longer owns its live invoke");
+      return { invoke: rowToInvoke(live), yieldEntry: io.read(yieldEntry.id)! };
+    }
     io.insert(endEntry);
     const updated = db.prepare(`UPDATE invokes SET status = 'completed', ended_at = ?, talking_stone_passed_to = ?
       WHERE id = ? RETURNING *`).get(endEntry.createdAt, JSON.stringify(yieldEntry.yieldTargets), endEntry.invokeId) as InvokeRow;

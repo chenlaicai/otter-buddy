@@ -823,7 +823,7 @@ describe("ResumeInterruptedService 原执行机恢复衔接", () => {
     expect((await h.resumeRepo.getByInvokeId(invokeId))?.attempts).toBe(0);
   });
 
-  it("当前 invoke 记录缺失：恢复证据不完整，保持 pending", async () => {
+  it("当前 invoke 记录缺失：恢复证据不完整，持久待核", async () => {
     const invokeId = await h.seedInterrupted();
     h.db.prepare("DELETE FROM invokes WHERE id = ?").run(invokeId);
     const chain = stubChainEngine();
@@ -832,7 +832,7 @@ describe("ResumeInterruptedService 原执行机恢复衔接", () => {
     });
     await service.resume();
     expect(chain.calls).toHaveLength(0);
-    expect(h.queueStatus(invokeId)).toBe("pending");
+    expect((await h.resumeRepo.getByInvokeId(invokeId))?.status).toBe("held");
   });
 
   it("祖先 invoke 与入口记录同时缺失：当前无动作也不得点火或注入空约束", async () => {
@@ -846,7 +846,7 @@ describe("ResumeInterruptedService 原执行机恢复衔接", () => {
     await service.resume();
 
     expect(chain.calls).toHaveLength(0);
-    expect(h.queueStatus(invokeId)).toBe("pending");
+    expect((await h.resumeRepo.getByInvokeId(invokeId))?.status).toBe("held");
     expect((await h.resumeRepo.getByInvokeId(invokeId))?.attempts).toBe(0);
   });
 });

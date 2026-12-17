@@ -117,6 +117,7 @@ export interface InvokeOptions {
   onYieldCommitted?: YieldCommitted;
   /** Host-issued assignment from a committed room yield. */
   roomAssignmentKey?: string;
+  teamSourceId?: string;
   /** 宿主按本 invoke 记录的取消；SDK signal 可能尚未同步。 */
   isHostAborted?: () => boolean;
 }

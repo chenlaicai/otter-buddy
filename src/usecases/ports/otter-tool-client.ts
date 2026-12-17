@@ -83,6 +83,8 @@ export interface OtterToolClient {
         otterId: string;
         speakEntryId: string;
         yieldTargets: string[];
+        replyToYield?: string;
+        terminate?: true;
         assignmentRole?: "reviewer";
         /** 投递方式：interrupt=标急打断（随 entry metadata 传给链引擎）；缺省 queue 排队 */
         yieldMode?: "interrupt";

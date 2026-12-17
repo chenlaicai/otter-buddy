@@ -130,6 +130,12 @@ export class AgentTurnOrchestrator {
         if (driver.isUserAborted(currentInput.invokeId)) reason = { kind: 'user_abort', toolCallCount };
       }
 
+      const committed = reason.kind === 'user_abort' ? undefined : await callbacks.getInvokeById(currentInput.invokeId);
+      if (committed?.roomUserYieldCommitted || committed?.roomTeamYieldCommitted) {
+        // The route is already durable. Missing proof or guard/SDK error cannot replay the model or the yield.
+        return this.settleRoomUserEndUnconfirmed(currentInput,callbacks,startTime,tokenUsageDelta,tokenUsageComplete);
+      }
+
       // user_abort 且 err 通道无底层错误时，查 retry 观测窗——429 backoff 期间
       // abort 的 errorMessage 被 SDK retry 层抹掉，但 auto_retry_start 事件留有原文。
       // 有值即确证「abort 发生在 retry backoff 等待中」，归因文案主路径恢复可达。
@@ -189,6 +195,26 @@ export class AgentTurnOrchestrator {
     }
   }
 
+  private async completeRunningAttempt(
+    input: TurnInput,
+    result: InvokeResultShape,
+    invoke: NonNullable<Awaited<ReturnType<TurnCallbacks["getInvokeById"]>>>,
+    otter: Awaited<ReturnType<TurnCallbacks["getOtterById"]>>,
+    ctx: { callbacks: TurnCallbacks; startTime: number; tokenUsageComplete: boolean; tokenUsageDelta: TurnResult["tokenUsageDelta"] },
+  ): Promise<{ end?: Awaited<ReturnType<TurnCallbacks["completeYieldedInvoke"]>>; early?: TurnResult | Promise<TurnResult> }> {
+    try {
+      const end = invoke.roomUserYieldCommitted
+        ? (result.roomUserNaturalEnd && ctx.callbacks.completeRoomUserInvoke?.(input, otter?.name ?? input.otterId, result.roomUserNaturalEnd))
+        : await ctx.callbacks.completeYieldedInvoke(input, otter?.name ?? input.otterId, result.roomTeamNaturalEnd);
+      return { end: end || undefined };
+    } catch (error) {
+      // 写入失败不等于没交棒。不能因此重跑模型、重派工作或发布假终态。
+      this.warnTerminalWrite(input.invokeId, error);
+      if (invoke.roomUserYieldCommitted) return { early: this.settleRoomUserEndUnconfirmed(input,ctx.callbacks,ctx.startTime,ctx.tokenUsageDelta,ctx.tokenUsageComplete) };
+      return { early: { invokeId: input.invokeId, duration: Date.now() - ctx.startTime, tokenUsageDelta: ctx.tokenUsageDelta, tokenUsageComplete: ctx.tokenUsageComplete } };
+    }
+  }
+
   /** 末次交棒后的尾随发言无需再交棒。已完成的房间移交不重复写终态。 */
   private async tryCompleteInvoke(
     input: TurnInput,
@@ -203,14 +229,10 @@ export class AgentTurnOrchestrator {
     if (driver.isUserAborted(input.invokeId)) return undefined;
     let end;
     if (invoke.status === "running") {
-      try {
-        end = await ctx.callbacks.completeYieldedInvoke(input, otter?.name ?? input.otterId);
-        if (!end) return undefined;
-      } catch (error) {
-        // 写入失败不等于没交棒。不能因此重跑模型、重派工作或发布假终态。
-        this.warnTerminalWrite(input.invokeId, error);
-        return { invokeId: input.invokeId, duration: Date.now() - ctx.startTime, tokenUsageDelta, tokenUsageComplete: ctx.tokenUsageComplete };
-      }
+      const completion = await this.completeRunningAttempt(input, result, invoke, otter, { ...ctx, tokenUsageDelta });
+      if (completion.early) return completion.early;
+      if (!completion.end) return undefined;
+      end = completion.end;
     }
 
     try {
@@ -1266,6 +1288,32 @@ export class AgentTurnOrchestrator {
       }
     } catch (error) { this.warnTerminalWrite(invokeId, error); }
     return { invokeId, duration: Date.now() - startTime };
+  }
+
+  private async settleRoomUserEndUnconfirmed(input: TurnInput, callbacks: TurnCallbacks, startTime: number,
+    tokenUsageDelta: TurnResult['tokenUsageDelta'], tokenUsageComplete: boolean): Promise<TurnResult> {
+    const body='交棒已提交，但未确认结束；没有自动重跑。请先核实已产生的效果，不要直接重放。';
+    const duration=Date.now()-startTime;
+    let persisted=false;
+    try {
+      const failure=await callbacks.createInvokeEndEntry(input.invokeId,'failed',body);
+      if (failure) {
+        persisted=true;
+        try { callbacks.emitInvokeEnd(input.invokeId,'failed',duration,{invokeEndEntryId:failure.entryId,endBody:failure.body}); } catch { /* DB is authoritative. */ }
+      }
+    } catch (error) {
+      this.warnTerminalWrite(input.invokeId,error);
+      // An entry-specific failure must not leave the source running if a system notice can still be written.
+      try {
+        const notice=callbacks.markRoomUserEndUnconfirmed?.(input,body);
+        if (notice) {
+          persisted=true;
+          try { callbacks.emitInvokeEnd(input.invokeId,'failed',duration,{endBody:body}); } catch { /* DB is authoritative. */ }
+        }
+      } catch (second) { this.warnTerminalWrite(input.invokeId,second); }
+    }
+    if (!persisted) this.safeEmitEvent(callbacks,{event:'turn.error',data:{error:body+'未能确认故障记录已落库。'}});
+    return {invokeId:input.invokeId,duration,tokenUsageDelta,tokenUsageComplete,endUnconfirmed:{persisted,message:body}};
   }
 
   /** No terminal event can stand in for a rolled-back terminal transaction. */

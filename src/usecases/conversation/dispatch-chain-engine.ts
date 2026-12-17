@@ -100,6 +100,8 @@ interface ChainHop {
   otterId: string;
   depth: number;
   yieldEntryId?: string;
+  /** 回执引用的原工作号；接纳使用自己的 yieldEntryId，不占用原接收任务。 */
+  replyToYield?: string;
   roomAssignmentKey?: string;
   roomLedgerYield?: boolean;
   assignmentRole?: "reviewer";
@@ -195,6 +197,7 @@ export class DispatchChainEngine {
       healingRepo?: HealingEventRepository;
       /** 生产装配必注入：未读上下文及已提交交棒的校验来源。 */
       entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & { createdAt?: string | null }) | null>; getLegacyYieldSpeech?(conversationId: string, invokeId: string, yieldSequence: number): Promise<CommittedYieldRow | null> };
+      readCommittedYieldIds?: (conversationId: string, invokeId: string) => Promise<string[]>;
       invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; conversationId?: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null> };
       /** 专用决定性记录读取：透明条目不消耗有限证据窗口；旧适配器降级通用读取。 */
       selfYieldEntryRepo?: {
@@ -263,13 +266,7 @@ export class DispatchChainEngine {
     const input = { ...params, externalProfile: params.externalProfile ?? (await this.isExternalConversation(conversationId) ? "restricted" as const : undefined) };
     const reminder = this.buildStopWordReminder(input);
     const inbox = new ChainInbox();
-    const pending: ChainHop[] = [...new Set(input.initialTargets)].map(otterId => ({
-      otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
-      serialYield: input.initialSerialYield,
-    }));
-    const running = new Set<string>();
-    const seen = new Set<string>();
-    const observation = { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as Error | undefined };
+    const { pending, running, seen, observation } = this.createChainState(input);
 
     while (pending.length || running.size) {
       // One slot per target for starting invokes, not for admitting input to that invoke.
@@ -283,6 +280,7 @@ export class DispatchChainEngine {
         continue;
       }
       const { hop, result } = event;
+      await this.reconcileCommittedRoutes(input, hop, result, seen, pending);
       running.delete(hop.otterId);
       const settlement = await this.settleHop(input, hop, result);
       if (settlement.next) pending.push(settlement.next);
@@ -293,6 +291,42 @@ export class DispatchChainEngine {
     this.recordChainObservation(conversationId, depth, tokens, telemetryGap, []);
     if (wiringError) throw wiringError;
     return { otterReply: undefined };
+  }
+
+  private createChainState(input: ChainInput) {
+    return {
+      pending: this.initialHops(input),
+      running: new Set<string>(),
+      seen: new Set<string>(),
+      observation: { tokens: emptyTokenUsage(), depth: 0, telemetryGap: false, wiringError: undefined as Error | undefined },
+    };
+  }
+
+  private initialHops(input: ChainInput): ChainHop[] {
+    return [...new Set(input.initialTargets)].map(otterId => ({
+      otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
+      serialYield: input.initialSerialYield,
+    }));
+  }
+
+  private async reconcileCommittedRoutes(
+    input: ChainInput,
+    hop: ChainHop,
+    result: PromiseSettledResult<InvokeFnResult>,
+    seen: Set<string>,
+    pending: ChainHop[],
+  ): Promise<void> {
+    // The committed row is authoritative when the in-process notification was lost.
+    if (result.status !== "fulfilled" || !result.value.messageId || !this.deps.readCommittedYieldIds) return;
+    try {
+      const invokeId = result.value.messageId;
+      for (const entryId of await this.deps.readCommittedYieldIds(input.conversationId, invokeId)) {
+        await this.acceptCommittedRoutes(input, { type: "yield", hop, entryId, invokeId }, seen, pending);
+      }
+    } catch (error) {
+      hop.yieldVerificationFailed = true;
+      this.deps.logger.warn("Committed yield reconciliation failed", { conversationId: input.conversationId, error: String(error) });
+    }
   }
 
   private observeSettlement(
@@ -358,7 +392,7 @@ export class DispatchChainEngine {
   private async acceptCommittedRoutes(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, seen: Set<string>, pending: ChainHop[]): Promise<void> {
     const routes = await this.routeCommittedYield(input, event, seen);
     for (const hop of routes) {
-      if (hop.roomLedgerYield) { pending.push(hop); continue; }
+      if (hop.roomLedgerYield && !hop.committedText) { pending.push(hop); continue; }
       if (!hop.committedText) {
         this.pushCoalesced(pending, [hop]);
         continue;
@@ -370,10 +404,11 @@ export class DispatchChainEngine {
   }
 
   private async admitLiveYield(conversationId: string, hop: ChainHop): Promise<boolean> {
-    const { otterId, yieldEntryId, yieldMode, committedText } = hop;
+    const { otterId, yieldEntryId, replyToYield, yieldMode, committedText, roomAssignmentKey } = hop;
     let result: LiveYieldDisposition | undefined;
     try {
-      result = await this.deps.admitCommittedYield!({ conversationId, otterId, yieldEntryId: yieldEntryId!, mode: yieldMode ?? "queue", text: committedText! });
+      result = await this.deps.admitCommittedYield!({ conversationId, otterId, yieldEntryId: yieldEntryId!, mode: yieldMode ?? "queue", text: committedText!,
+        ...(replyToYield ? { replyToYield } : roomAssignmentKey ? { roomAssignmentKey } : {}) });
     } catch (error) {
       // Port bugs also cannot establish non-admission.
       this.deps.logger.warn("Committed yield admission could not be verified", { conversationId, otterId, yieldEntryId, error: String(error) });
@@ -407,19 +442,25 @@ export class DispatchChainEngine {
     return this.mapCommittedTargets(input, event, entry);
   }
 
+  private replyWorkId(entry: CommittedYieldRow): string | undefined {
+    return typeof entry.metadata?.replyToYield === "string" ? entry.metadata.replyToYield : undefined;
+  }
+
   private async mapCommittedTargets(input: ChainInput, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow): Promise<ChainHop[]> {
     const { hop, entryId } = event;
     const targets = [...new Set(entry.yieldTargets)].filter(id => id !== "user");
     const reviewer = entry.metadata?.assignmentRole === "reviewer";
     const roomLedgerYield = this.isRoomLedgerYield(input, entry);
-    const protectedRoute = roomLedgerYield || this.isProtectedAssignment(input, entry);
-    const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute && targets.some(id => id !== hop.otterId);
+    const protectedRoute = this.isProtectedAssignment(input, entry);
+    const replySource = await this.readReplySource(entry);
+    const liveRoute = !!this.deps.admitCommittedYield && !protectedRoute && this.hasLiveTarget(targets, hop, entry, roomLedgerYield, replySource);
     const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry) : undefined;
     const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
       : { aborted: false };
     const common: Omit<ChainHop, "otterId"> = {
       depth: hop.depth + 1, yieldEntryId: entryId, fromOtterId: hop.otterId, roomLedgerYield,
+      replyToYield: this.replyWorkId(entry),
       assignmentRole: reviewer ? "reviewer" : undefined,
       yieldMode: entry.metadata?.yieldMode === "interrupt" ? "interrupt" : undefined,
       yieldReason: typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason : undefined,
@@ -427,8 +468,38 @@ export class DispatchChainEngine {
     return targets.flatMap<ChainHop>(otterId => {
       if (otterId === hop.otterId) return self.aborted ? [] : [{ ...common, otterId, serialYield: protectedRoute, steerText: self.steerText }];
       if (liveRoute && !source) return [];
-      return [{ ...common, otterId, serialYield: protectedRoute || liveRoute, committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined }];
+      const roomAssignmentKey = this.roomAssignmentKeyForTarget(entry, otterId, replySource);
+      if (this.hasMissingRoomReceipt(entry, roomAssignmentKey, roomLedgerYield)) return [];
+      if (this.isLegacySerialRoomTarget(entry, roomAssignmentKey, roomLedgerYield)) return [{ ...common, otterId, serialYield: true }];
+      return [{ ...common, otterId, roomAssignmentKey, serialYield: roomLedgerYield || protectedRoute || liveRoute,
+        committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined }];
     });
+  }
+
+  private hasLiveTarget(targets: string[], hop: ChainHop, entry: CommittedYieldRow, roomLedgerYield: boolean, replySource?: CommittedYieldRow): boolean {
+    if (entry.metadata?.replyToYield) return targets.some(id => id !== hop.otterId && !!replySource);
+    return targets.some(id => id !== hop.otterId && (!roomLedgerYield || this.roomAssignmentKeyForTarget(entry, id, replySource)));
+  }
+
+  private async readReplySource(entry: CommittedYieldRow): Promise<CommittedYieldRow | undefined> {
+    const id = entry.metadata?.replyToYield;
+    if (typeof id !== "string") return undefined;
+    const source = await this.deps.entryRepo?.getEntryById?.(id);
+    return source?.entryType === "yield" && source.status === "completed" && source.conversationId === entry.conversationId ? source : undefined;
+  }
+
+  private roomAssignmentKeyForTarget(entry: CommittedYieldRow, otterId: string, replySource?: CommittedYieldRow): string | undefined {
+    const receipts = entry.metadata?.roomAssignments ?? replySource?.metadata?.roomAssignments;
+    const matches = Array.isArray(receipts) ? receipts.filter(r => r?.target === otterId && typeof r.key === "string") : [];
+    return matches.length === 1 ? matches[0].key as string : undefined;
+  }
+
+  private hasMissingRoomReceipt(entry: CommittedYieldRow, key: string | undefined, roomLedgerYield: boolean): boolean {
+    return roomLedgerYield && !!entry.metadata?.roomAssignments && !key;
+  }
+
+  private isLegacySerialRoomTarget(entry: CommittedYieldRow, key: string | undefined, roomLedgerYield: boolean): boolean {
+    return roomLedgerYield && !key && !entry.metadata?.replyToYield;
   }
 
   private isProtectedAssignment(input: ChainInput, entry: CommittedYieldRow): boolean {
@@ -475,7 +546,8 @@ export class DispatchChainEngine {
     const reason = mode === "标急打断" ? `\n打断理由：${safeReason}` : "";
     const from = speak.senderName ?? speak.senderId;
     // 只投递归因与原话引用，不注入行为命令——回传被命令"再交还来源"会让收发双方互认对方为新派工方，形成自续环
-    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
+    const workId = typeof entry.metadata?.replyToYield === "string" ? entry.metadata.replyToYield : entry.id;
+    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n工作号：${workId}（回复此项时填 replyToYield）\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {
@@ -556,7 +628,7 @@ export class DispatchChainEngine {
     if (hop.committedText) {
       return input.invokeFn({
         otterId, conversationId, senderId, userMessageContent: hop.committedText, externalProfile,
-        triggerMessageId, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
+        triggerMessageId, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
       });
     }
     const roster = await this.buildRoster(conversationId, senderId);

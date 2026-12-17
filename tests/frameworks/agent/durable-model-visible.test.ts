@@ -21,9 +21,9 @@ describe("durable 模型可见身份与 skills（录音网关）", () => {
     gateway = await RecordingGateway.start();
     gateway.queue([
       speakScript("第一轮固定答复"),
-      yieldScript(),
+      yieldScript({ to: ["user"], terminate: true }),
       speakScript("第二轮固定答复"),
-      yieldScript(),
+      yieldScript({ to: ["user"], terminate: true }),
     ]);
     ctx = await bootCapabilityApp({ recordingGatewayUrl: gateway.url });
   }, 300_000);
@@ -65,11 +65,11 @@ describe("durable 模型可见身份与 skills（录音网关）", () => {
     for (const text of ["冷启动", "复用"]) {
       gateway.queue([
         speakScript(`${text}发给同伴`),
-        yieldScript({ to: [peer.name] }),
+        yieldScript({ to: [peer.name], terminate: true }),
         speakScript(`${text}接到棒`),
-        yieldScript({ to: [hostName] }),
+        yieldScript({ to: [hostName], terminate: true }),
         speakScript(`${text}收悉`),
-        yieldScript(),
+        yieldScript({ to: ["user"], terminate: true }),
       ]);
       await sendUserMessage(ctx, convId, `${text}任务`, { talkingStonePassedTo: [host.otterId] });
       await vi.waitFor(async () => {

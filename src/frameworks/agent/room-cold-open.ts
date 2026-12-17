@@ -36,7 +36,12 @@ function ownsRun(record: Record, generation: TaskId, chain: ReadonlyMap<TaskId, 
   return false;
 }
 
-export async function readColdInventory(file: string, { models, registry }: Pick<HarnessOptions, "models" | "registry">, context: Context): Promise<Finding[]> {
+function isRootWorkflowTask(record: Record, rootId: Record["conversationId"]): boolean {
+  return record.conversationId === rootId && !!record.background && !record.owner &&
+    record.kind === RoomWorkflowTask.definition.name && record.version === RoomWorkflowTask.definition.version;
+}
+
+export async function readColdInventory(file: string, { models, registry }: Pick<HarnessOptions, "models" | "registry">, context: Context, requireIdle = false): Promise<Finding[]> {
   const storage = await openExistingDurableStorageReadOnly(file);
   const reader = await Harness.open(storage, { models, registry, readOnly: true }, context).catch(async error => {
     await storage.close(BACKGROUND_CONTEXT);
@@ -49,10 +54,12 @@ export async function readColdInventory(file: string, { models, registry }: Pick
     const chain = new Map(inventory.tasks.map(({ record }) => [record.id, record]));
     const findings: Finding[] = [];
     for (const record of chain.values()) {
-      if (record.conversationId === root.id && record.background && !record.owner
-        && record.kind === RoomWorkflowTask.definition.name && record.version === RoomWorkflowTask.definition.version) continue;
+      if (isRootWorkflowTask(record, root.id)) continue;
       const key = await boundWorkflow(reader, record, inventory, chain, context);
       findings.push({ taskId: record.id, classification: key ? "owned_effect_unknown" : "ownership_unknown", key });
+    }
+    if (requireIdle && (findings.length || inventory.submissions.length)) {
+      throw new Error("Room cold work needs review; the shared scheduler was not opened");
     }
     return findings;
   } finally {

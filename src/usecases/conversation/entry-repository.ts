@@ -8,7 +8,18 @@ import type {
 } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
 
+/** Host-only identity; never supplied by a tool argument or public RPC. */
+export interface RoomUserAttempt {
+  token: string;
+  sdkActor: string;
+  submission: string;
+  run: string;
+}
+
 export interface YieldCommit {
+  roomTeamAttempt?: string;
+  roomUserAttempt?: RoomUserAttempt;
+  previousRoomUserAttempt?: RoomUserAttempt | null;
   /** 仅房间交棒同时终结。 */
   endEntry?: Entry;
   otterId: string;
@@ -20,7 +31,7 @@ export type RoomYieldReservation = YieldCommit & { key: string; endEntry: Entry 
 export type RoomYieldFence = RoomYieldReservation & { instruction: string };
 export type RoomAssignmentReceipt = { key: string; taskId: string; entryId: string; target: string };
 export type RoomYieldReceipt = { key: string; assignments: RoomAssignmentReceipt[] };
-export type RoomYieldProjection = { invoke: Invoke; invokeEndEntry: Entry; yieldEntry: Entry };
+export type RoomYieldProjection = { invoke: Invoke; invokeEndEntry?: Entry; yieldEntry: Entry };
 
 export interface GetEntriesOptions {
   limit?: number;
@@ -57,7 +68,9 @@ export interface EntryRepository {
   /** 交棒与目标原子提交；仅房间同时写结束条目。 */
   commitYieldAtomic(input: YieldCommit): Promise<{ invoke: Invoke; invokeEndEntry?: Entry; yieldEntry: Entry } | null>;
   /** 普通回合自然退出：在同一事务中查交棒、更新 running 并写结束条目。 */
-  completeYieldedInvokeAtomic(end: Entry, otterId: string): Promise<Entry | null>;
+  markRoomUserEndUnconfirmed?(notice: Entry, otterId: string): boolean;
+  completeRoomUserAttempt?(end: Entry, actorId: string, verified: RoomUserAttempt): boolean;
+  completeYieldedInvokeAtomic(end: Entry, otterId: string, roomTeamAttempt?: string): Promise<Entry | null>;
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
   endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;
   /** 停止入口最后一次查证；调用者必须同步接着记录取消，不能跨 await。 */
@@ -73,6 +86,7 @@ export interface EntryRepository {
   updateEntryInvokeId(entryId: string, invokeId: string): Promise<void>;
 
   // Entry 查询
+  getCommittedYieldIds?(conversationId: string, invokeId: string): Promise<string[]>;
   getEntryById(id: string): Promise<Entry | null>;
   /** 仅在指定对话内解析前缀；歧义时不返回任何条目。 */
   getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null>;

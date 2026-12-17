@@ -203,13 +203,17 @@ export class ResumeInterruptedService {
    * 认领 token 在此生成并全程传递（并行恢复下不能走实例字段），
    * 持有者终态收口用 settleResumeHeld（token 校验）。
    */
+  private async resumeExactItem(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
+    if (trigger?.deviceOnline) return "skipped";
+    if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
+    if (!this.deps.exactWatermark) return "skipped";
+    return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
+  }
+
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
-    if (isExactResumeKey(item.invokeId)) {
-      if (trigger?.deviceOnline) return "skipped";
-      if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
-      if (!this.deps.exactWatermark) return "skipped";
-      return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
-    }
+    if (isExactResumeKey(item.invokeId)) return this.resumeExactItem(item, trigger);
+    // Close/hold unproven old room rows before any routing or execution-device wait.
+    if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
     const claimToken = randomUUID();
     const routingDeps = {
       invokeRepo: this.deps.invokeRepo,
@@ -276,6 +280,24 @@ export class ResumeInterruptedService {
     }
   }
 
+  private async reportResumeExhausted(item: ResumeQueueItem, attempts: number): Promise<void> {
+    if (!this.deps.healingRepo) return;
+    try {
+      await this.deps.healingRepo.create({
+        id: randomUUID(), messageId: "", conversationId: item.conversationId, otterId: item.otterId,
+        errorType: "other", severity: "high",
+        description: `恢复链已达 ${String(attempts)} 次上限，invoke ${item.invokeId} 已标记 exhausted，停止自动恢复`,
+        suggestion: "人工核查该恢复链的原始错误与 unknown 动作；确认前禁止自动重放 unsafe 动作",
+        context: { invokeId: item.invokeId, attempts, reason: "resume-chain-attempts-exhausted" },
+        status: "open", resolution: null, createdAt: new Date().toISOString(), resolvedAt: null,
+      });
+    } catch (err) {
+      this.deps.logger.warn("resume attempts exhausted healing write failed", {
+        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
   /** 安全标记 failed（可手动重试）+ 失败文案——收尾异常不逃逸 */
   private async markFailedSafe(item: ResumeQueueItem, claimToken: string, originalErr: unknown): Promise<void> {
     try {
@@ -318,12 +340,13 @@ export class ResumeInterruptedService {
     // 认领绑定 claim token + 本进程 boot 纪元——同 boot 内拒重认领，
     // 恢复者自身崩溃的旧纪元残留可被新开机重认领（attempts 继续累加，上限不放松）；
     // 认领同时写 pid（供后续开机做死活预检）。
-    const claimed = await this.deps.resumePendingRepo.claimPendingResume(item.invokeId, {
+    const claimed = await this.deps.resumePendingRepo.claimPendingResumeResult(item.invokeId, {
       token: claimToken,
       bootEpoch: this.bootEpoch,
       pid: this.deps.pid ?? process.pid,
     });
-    if (claimed) return "claimed";
+    if (claimed === "claimed") return "claimed";
+    if (claimed === "source-not-eligible") return "skipped";
 
     // 认领失败三类：① attempts 达上限（pending 残留，跨重启无限重试守卫触发）→
     // exhausted 闭环；② 已终态（status 非 pending）→ 保持现状（那已是正确终态）；
@@ -340,22 +363,7 @@ export class ResumeInterruptedService {
         this.deps.logger.warn("resume chain attempts exhausted", {
           invokeId: item.invokeId, conversationId: item.conversationId, attempts: row.attempts,
         });
-        if (this.deps.healingRepo) {
-          try {
-            await this.deps.healingRepo.create({
-              id: randomUUID(), messageId: "", conversationId: item.conversationId, otterId: item.otterId,
-              errorType: "other", severity: "high",
-              description: `恢复链已达 ${String(row.attempts)} 次上限，invoke ${item.invokeId} 已标记 exhausted，停止自动恢复`,
-              suggestion: "人工核查该恢复链的原始错误与 unknown 动作；确认前禁止自动重放 unsafe 动作",
-              context: { invokeId: item.invokeId, attempts: row.attempts, reason: "resume-chain-attempts-exhausted" },
-              status: "open", resolution: null, createdAt: new Date().toISOString(), resolvedAt: null,
-            });
-          } catch (err) {
-            this.deps.logger.warn("resume attempts exhausted healing write failed", {
-              invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
+        await this.reportResumeExhausted(item, row.attempts);
       } else {
         // claim_token 值消费——跳过时记录持有者令牌前缀（可观测：排查谁持有）
         this.deps.logger.warn("claim rejected: same-boot holder exists", {
