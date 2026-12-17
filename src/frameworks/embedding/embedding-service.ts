@@ -13,6 +13,8 @@
 
 import type { ChildProcess } from "child_process";
 import os from "node:os";
+import { performance } from "node:perf_hooks";
+import { randomUUID } from "node:crypto";
 
 import type {
   EmbeddingGateway,
@@ -23,7 +25,12 @@ import type {
   EmbeddingLaneName,
   EmbeddingServiceStats,
 } from "@usecases/memory/embedding-gateway";
-import { EmbedTimeoutError, EmbedBackpressureError, EmbedTransientError, EmbedSlotTimeoutError } from "@usecases/memory/embedding-gateway";
+import { EmbedTimeoutError, EmbedBackpressureError, EmbedTransientError, EmbedSlotTimeoutError, EmbedQueryError } from "@usecases/memory/embedding-gateway";
+import type {
+  EmbeddingQueryFailureReason,
+  EmbeddingQueryHolderObservation,
+  EmbeddingQueryObservability,
+} from "@usecases/memory/embedding-query-observability";
 import type { Logger } from "@usecases/ports/logger";
 
 
@@ -45,6 +52,37 @@ import { resolveReadyTimeoutMs } from "./embedding-env-config";
 
 export interface EmbeddingServiceOptions {
   lane?: EmbeddingLaneName;
+  queryWaitEnabled?: boolean;
+  queryObservability?: EmbeddingQueryObservability;
+  now?: () => number;
+}
+
+type ScheduledEmbeddingRequest = {
+  kind: "query" | "write";
+  priority: number;
+  state: "queued" | "sent" | "done";
+  run: () => Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer?: ReturnType<typeof setTimeout>;
+  deadlineAt?: number;
+  queryObservationId?: string;
+};
+
+function queryLanguageBucket(text: string): "cjk" | "latin" | "mixed" | "other" {
+  const cjk = (text.match(/[\u3400-\u9fff]/gu) ?? []).length;
+  const latin = (text.match(/[a-z]/giu) ?? []).length;
+  if (cjk > 0 && latin > 0) return "mixed";
+  if (cjk > 0) return "cjk";
+  if (latin > 0) return "latin";
+  return "other";
+}
+
+function queryLengthBucket(length: number): "xs" | "s" | "m" | "l" {
+  if (length <= 64) return "xs";
+  if (length <= 256) return "s";
+  if (length <= 1024) return "m";
+  return "l";
 }
 
 export class EmbeddingServiceImpl implements EmbeddingGateway {
@@ -116,6 +154,18 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    * 60s 用于限制实时等待，不让挂起积累成不可观测黑洞；backfill 由专属 lane 串行消费。
    */
   private static readonly WAIT_SLOT_DEFAULT_TIMEOUT_MS = 60_000;
+  private static readonly QUERY_WAIT_CAPACITY = 4;
+  private static readonly QUERY_DEADLINE_MS = 650;
+  private static readonly QUERY_SERVICE_ESTIMATE_MS = 100;
+  private static readonly QUERY_SCHEDULING_MARGIN_MS = 25;
+  private readonly queryWaitEnabled: boolean;
+  private readonly now: () => number;
+  readonly queryObservability?: EmbeddingQueryObservability;
+  private readonly observationInstanceId = randomUUID();
+  private readonly dispatchQueue: ScheduledEmbeddingRequest[] = [];
+  private readonly queryDeadlines = new Map<string, number>();
+  private preferQueryNext = false;
+  private replacementScheduled = false;
   /** 最近一次 worker 活动（send / 任何响应 / ready / 重建）时间戳 */
   private lastWorkerActivityAt = Date.now();
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -200,7 +250,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
       lane: this.lane,
       state: laneState({ ready: this.readyState.ready, circuitBroken: this.circuitBroken, inFlight }),
       inFlight,
-      pendingWaiters: this.slotWaiters.length,
+      pendingWaiters: this.slotWaiters.length + this.dispatchQueue.filter(entry => entry.state === "queued").length,
       attempts: this.restartTimestamps.length,
       lastProgressAt: this.lastProgressAt,
       unreadySince: this.readyState.ready ? null : this.unreadySince,
@@ -218,6 +268,9 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     options: EmbeddingServiceOptions = {},
   ) {
     this.lane = options.lane ?? "live";
+    this.queryWaitEnabled = options.queryWaitEnabled === true && this.lane === "live";
+    this.now = options.now ?? (() => performance.now());
+    this.queryObservability = options.queryObservability;
     this.setupHandlers();
     this.startWatchdog();
   }
@@ -293,13 +346,13 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    */
   private restartWorker(reason: string): void {
     if (!this.workerFactory) return; // 无工厂（旧构造路径）不自愈，保持现状
-    if (this.circuitBroken) return;
+    if (this.circuitBroken || this.replacementScheduled) return;
 
     const restartsInWindow = this.recordRestartAndCheckCircuit(reason);
     if (restartsInWindow === null) return; // 熔断已打开，降级 FTS5-only
 
-    this.killAndResetOldWorker(reason);
-    this.spawnReplacementWorker();
+    const waitForOldExit = this.killAndResetOldWorker(reason);
+    if (!waitForOldExit) this.spawnReplacementWorker();
   }
 
   /**
@@ -312,7 +365,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    */
   private attemptRespawn(reason: string): void {
     if (!this.workerFactory) return;
-    if (this.circuitBroken) return;
+    if (this.circuitBroken || this.replacementScheduled) return;
 
     const restartsInWindow = this.recordRestartAndCheckCircuit(reason);
     if (restartsInWindow === null) return;
@@ -345,6 +398,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    * loadError 置 null——重建是恢复动作，waitForReady 重新挂起等新 worker ready。
    */
   private spawnReplacementWorker(): void {
+    this.replacementScheduled = false;
     this.workerGeneration++; // 旧 worker 滞后事件（exit/error 晚到）按代际丢弃
     this.worker = this.workerFactory!();
     this.setupHandlers();
@@ -366,10 +420,19 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    * 先摘监听器再 kill——防止 exit/error 滞后回调把新 worker 的 readyState 打回未就绪。
    * SIGKILL 不跑析构/N-API teardown（terminate 在此路径抛 Napi::Error abort 主进程）。
    */
-  private killAndResetOldWorker(reason: string): void {
+  private killAndResetOldWorker(reason: string): boolean {
     const oldWorker = this.worker;
     this.workerGeneration++;
     oldWorker.removeAllListeners();
+    // Why: 查询候位开启时，旧进程确认退出前不创建新代，杜绝旧 IPC 与新代并发持槽。
+    const waitForOldExit = this.queryWaitEnabled && oldWorker.exitCode === null && oldWorker.signalCode === null;
+    if (waitForOldExit) {
+      this.replacementScheduled = true;
+      oldWorker.once("exit", () => {
+        this.replacementScheduled = false;
+        if (!this.disposed && !this.circuitBroken) this.spawnReplacementWorker();
+      });
+    }
     oldWorker.kill("SIGKILL");
 
     this.cachedMeta = null;
@@ -380,6 +443,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     this.rejectAllPending(new EmbedTransientError(`Embedding worker restarting (${reason})`));
     // 放行槽位 waiter——挂起的 sync 循环恢复后由新 worker 的 embed 正常处理
     this.drainSlotWaiters();
+    return waitForOldExit;
   }
 
   /** 熔断打开（从 restartWorker 拆出，压 max-statements） */
@@ -405,6 +469,9 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    * worker 死亡路径放行是为了不永久悬挂，非授予槽位）
    */
   private drainSlotWaiters(): void {
+    if (this.queryWaitEnabled) {
+      this.rejectDispatchQueue(this.readyState.loadError ?? new EmbedTransientError("Embedding worker is unavailable"));
+    }
     while (this.slotWaiters.length > 0) {
       const waiter = this.slotWaiters.shift()!;
       if (waiter.timer) clearTimeout(waiter.timer);
@@ -508,6 +575,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
       this.readyState.waiters.forEach(w => w.resolve());
       this.readyState.waiters.length = 0;
       this.logger.info(`Embedding model loaded: ${msg.meta.modelId} rev=${msg.meta.modelRev} dim=${msg.meta.dim}`);
+      if (this.queryWaitEnabled) this.dispatchNext();
       return;
     }
     if (msg.type === "error" && msg.id === -1) {
@@ -538,27 +606,50 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     const pending = this.pendingRequests.get(msg.id);
     if (!pending) return;
     this.pendingRequests.delete(msg.id);
-    this.releaseSlot();
-    if (msg.type === "error") {
-      if (!pending.abandoned) pending.reject(new Error(msg.error));
-      return;
+    this.queryObservability?.recordHolderSettled(pending.holderKey);
+    if (!this.expireSingleResponse(pending)) {
+      if (msg.type === "error") this.handleSingleError(pending, msg.error);
+      else this.handleSingleSuccess(msg.id, pending, msg.embedding, msg.durationMs);
     }
+    if (pending.queryObservationId) this.queryDeadlines.delete(pending.queryObservationId);
+    this.releaseSlot();
+  }
+
+  private expireSingleResponse(pending: PendingRequest): boolean {
+    const queryId = pending.queryObservationId;
+    if (!queryId || pending.abandoned || pending.queryDeadlineAt === undefined || this.now() < pending.queryDeadlineAt) {
+      return false;
+    }
+    pending.abandoned = true;
+    pending.reject(new EmbedQueryError("send_timeout", "Embedding query response arrived at or after its absolute deadline"));
+    this.queryObservability?.recordTerminal(queryId, "send_timeout");
+    return true;
+  }
+
+  private handleSingleError(pending: PendingRequest, message: string): void {
+    if (pending.queryObservationId) this.queryObservability?.recordTerminal(pending.queryObservationId, "model_ipc");
+    if (!pending.abandoned) pending.reject(new Error(message));
+  }
+
+  private handleSingleSuccess(id: number, pending: PendingRequest, embedding: Float32Array, durationMs?: number): void {
     this.workerEmbedSucceeded++;
-    this.recordProgress(pending.startedAt, pending.estimatedTokens, msg.durationMs);
-    if (pending.abandoned) this.salvageLateResult(msg.id, pending.salvage, msg.embedding);
-    else pending.resolve(msg.embedding);
+    this.recordProgress(pending.startedAt, pending.estimatedTokens, durationMs);
+    if (pending.queryObservationId) this.queryObservability?.recordTerminal(pending.queryObservationId, "ok");
+    if (pending.abandoned) this.salvageLateResult(id, pending.salvage, embedding);
+    else pending.resolve(embedding);
   }
 
   private handleBatchResult(msg: Extract<EmbedResponse, { type: "batch-result" }>): void {
     const pending = this.pendingBatchRequests.get(msg.id);
     if (!pending) return;
     this.pendingBatchRequests.delete(msg.id);
-    this.releaseSlot();
+    this.queryObservability?.recordHolderSettled(pending.holderKey);
     this.workerEmbedSucceeded++;
     this.lastProgressAt = Date.now();
     this.recordLegacyBatchMetrics(msg, pending);
     if (pending.abandoned) this.salvageLateResult(msg.id, pending.salvage, msg.embeddings);
     else pending.resolve(msg.embeddings);
+    this.releaseSlot();
   }
 
   private recordLegacyBatchMetrics(
@@ -574,9 +665,10 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     const pending = this.pendingBatchRequests.get(msg.id);
     if (!pending) return;
     this.pendingBatchRequests.delete(msg.id);
-    this.releaseSlot();
+    this.queryObservability?.recordHolderSettled(pending.holderKey);
     this.salvagePartialBatch(msg.id, pending);
     if (!pending.abandoned) pending.reject(new Error(msg.error));
+    this.releaseSlot();
   }
 
   private handleBatchProgress(msg: Extract<EmbedResponse, { type: "batch-progress" }>): void {
@@ -630,6 +722,10 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    * 在 waiter 数量级（实时短通道，有限）下代价可忽，不引入堆结构。
    */
   private releaseSlot(): void {
+    if (this.queryWaitEnabled) {
+      this.dispatchNext();
+      return;
+    }
     let best = -1;
     for (let i = 0; i < this.slotWaiters.length; i++) {
       if (best === -1 || this.slotWaiters[i].priority < this.slotWaiters[best].priority) best = i;
@@ -681,7 +777,13 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
 
   /** 拒绝所有 pending 请求（单条 + 批量） */
   private rejectAllPending(err: Error): void {
-    this.pendingRequests.forEach(({ reject }) => reject(err));
+    this.pendingRequests.forEach(({ reject, queryObservationId }) => {
+      if (queryObservationId) {
+        this.queryObservability?.recordTerminal(queryObservationId, "model_ipc");
+        this.queryDeadlines.delete(queryObservationId);
+      }
+      reject(err);
+    });
     this.pendingRequests.clear();
     this.pendingBatchRequests.forEach((pending, id) => {
       this.salvagePartialBatch(id, pending);
@@ -699,18 +801,48 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
   }
 
   async embed(text: string, opts?: EmbedCallOptions): Promise<Float32Array> {
+    const effectiveOpts = this.withQueryObservation(text, opts);
+    try {
+      if (this.queryWaitEnabled) return await this.embedScheduled(text, effectiveOpts);
+      return await this.embedBaseline(text, effectiveOpts);
+    } catch (error) {
+      this.recordQueryFailure(effectiveOpts, error);
+      throw error;
+    }
+  }
+
+  private async embedScheduled(text: string, opts?: EmbedCallOptions): Promise<Float32Array> {
+    if (opts?.requestKind === "query") {
+      if (!this.readyState.ready || this.readyState.loadError || this.circuitBroken) {
+        throw new EmbedQueryError("not_ready", "Embedding query worker is not ready; use FTS without a ready waiter");
+      }
+    } else if (!this.readyState.ready) {
+      await this.waitForReady();
+    }
+    const runOpts = { ...opts, waitSlot: false, queryWait: false };
+    return this.scheduleEmbedding(
+      opts?.requestKind === "query" ? "query" : "write",
+      () => this.embedBaseline(text, runOpts, true),
+      opts,
+    );
+  }
+
+  private async embedBaseline(text: string, opts?: EmbedCallOptions, readyAtDispatch = false): Promise<Float32Array> {
     if (this.disposed) throw new Error("EmbeddingService has been disposed");
     // 单条入口同受闸门收口——超预算文本直接
     // reject 而非透传（调用方截断链是兜底不是闸门，「靠调用方纪律」正是前 6 轮的失败
     // 模式）。单条不可拆（拆文本破坏语义），无豁免路径——真巨文本应先截断（store-memory
     // EMBED_MAX_CHARS=6000 已做）。主不变量由此完整：embedBatch 入口拆批、embed 入口拒收。
-    const budget = EmbeddingServiceImpl.testBatchTokenBudgetOverride ?? resolveBatchTokenBudget();
+    const budget = this.batchTokenBudget();
     if (estimateTokens(text) > budget) {
       throw new Error(
         `Embedding single text exceeds batch token budget (${estimateTokens(text)} > ${budget} tokens); truncate before embed`,
       );
     }
-    await this.waitForReady();
+    if (readyAtDispatch) this.assertEmbeddingReady(false);
+    else await this.waitForReady();
+
+    this.observeQueryHolder(opts);
 
     // waitSlot 有界等待（见 waitSlotWithBounds）
     if (opts?.waitSlot) {
@@ -729,27 +861,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     }
 
     const id = ++this.requestId;
-
-    const embedPromise = new Promise<Float32Array>((resolve, reject) => {
-      this.pendingRequests.set(id, {
-        resolve, reject, salvage: opts?.salvage, startedAt: Date.now(), estimatedTokens: estimateTokens(text),
-      });
-      const request: EmbedRequest = { type: "embed", text, id };
-      // channel 已关时 send 可能同步 throw 而非返回 false——
-      // 不捕获会把条目泄漏在 map 里（in-flight 永久 =1，lane 堵死且看门狗不介入）
-      try {
-        if (!this.worker.send(request)) {
-          this.pendingRequests.delete(id);
-          reject(new EmbedTransientError("Embedding worker IPC channel closed"));
-        } else {
-          this.lastWorkerActivityAt = Date.now();
-          this.lastProgressAt = Date.now();
-        }
-      } catch (sendErr) {
-        this.pendingRequests.delete(id);
-        reject(new EmbedTransientError(`Embedding worker send failed: ${sendErr}`));
-      }
-    });
+    const embedPromise = this.createSingleRequest(id, text, opts);
 
     // Why: 回填只剩一条时也不允许墙钟超时触发重算；活性由 progress/exit 看门狗判定。
     if (this.lane === "backfill") return embedPromise;
@@ -820,15 +932,30 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
    * fallback 逻辑不需要感知分片存在。
    */
   async embedBatch(texts: string[], opts?: EmbedBatchCallOptions): Promise<Float32Array[]> {
+    if (texts.length > 0) {
+      const budget = this.batchTokenBudget();
+      const batches = splitBatchByTokenBudget(texts, budget);
+      if (batches.length > 1) return this.embedBatchSharded(batches, texts.length, budget, opts);
+    }
+    if (this.queryWaitEnabled) {
+      if (!this.readyState.ready) await this.waitForReady();
+      const runOpts = { ...opts, waitSlot: false };
+      return this.scheduleEmbedding("write", () => this.embedBatchBaseline(texts, runOpts, true), opts);
+    }
+    return this.embedBatchBaseline(texts, opts);
+  }
+
+  private async embedBatchBaseline(texts: string[], opts?: EmbedBatchCallOptions, readyAtDispatch = false): Promise<Float32Array[]> {
     if (this.disposed) throw new Error("EmbeddingService has been disposed");
     if (texts.length === 0) return [];
 
     // 分片闸门：所有生产者共用的唯一收口点，巨批在这里被拆小
-    const budget = EmbeddingServiceImpl.testBatchTokenBudgetOverride ?? resolveBatchTokenBudget();
+    const budget = this.batchTokenBudget();
     const batches = splitBatchByTokenBudget(texts, budget);
     if (batches.length > 1) return this.embedBatchSharded(batches, texts.length, budget, opts);
 
-    await this.waitForReady();
+    if (readyAtDispatch) this.assertEmbeddingReady(true);
+    else await this.waitForReady();
 
     // waitSlot 有界等待（同 embed()，见 waitSlotWithBounds）
     if (opts?.waitSlot) {
@@ -844,27 +971,7 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     }
 
     const id = ++this.requestId;
-
-    const batchPromise = new Promise<Float32Array[]>((resolve, reject) => {
-      this.pendingBatchRequests.set(id, {
-        resolve, reject, salvage: opts?.salvage, startedAt: Date.now(),
-        estimatedTokens: texts.map(estimateTokens), partialEmbeddings: new Map(),
-      });
-      const request: EmbedBatchRequest = { type: "embed-batch", texts, id };
-      // 同 embed() 的 send 同步 throw 防护
-      try {
-        if (!this.worker.send(request)) {
-          this.pendingBatchRequests.delete(id);
-          reject(new EmbedTransientError("Embedding worker IPC channel closed"));
-        } else {
-          this.lastWorkerActivityAt = Date.now();
-          this.lastProgressAt = Date.now();
-        }
-      } catch (sendErr) {
-        this.pendingBatchRequests.delete(id);
-        reject(new EmbedTransientError(`Embedding worker send failed: ${sendErr}`));
-      }
-    });
+    const batchPromise = this.createBatchRequest(id, texts, opts);
 
     // Why: backfill 的完成时限由逐条 progress 看门狗判定；健康慢批没有墙钟死线，
     // 因此结果无论多晚都只计算、采纳一次。live/query 保留 fail-fast 降级路径。
@@ -896,6 +1003,323 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
     });
   }
 
+  private assertEmbeddingReady(batch: boolean): void {
+    if (this.readyState.ready && !this.readyState.loadError && !this.disposed) return;
+    if (batch) throw new EmbedTransientError("Embedding worker changed state before batch dispatch");
+    throw new EmbedQueryError("not_ready", "Embedding worker changed state before dispatch");
+  }
+
+  private createSingleRequest(id: number, text: string, opts?: EmbedCallOptions): Promise<Float32Array> {
+    return new Promise<Float32Array>((resolve, reject) => {
+      this.pendingRequests.set(id, {
+        resolve, reject, salvage: opts?.salvage, startedAt: Date.now(), monotonicStartedAt: this.now(),
+        holderKey: this.holderKey(id), queryObservationId: opts?.queryObservationId,
+        queryDeadlineAt: opts?.queryObservationId ? this.queryDeadlines.get(opts.queryObservationId) : undefined,
+        estimatedTokens: estimateTokens(text),
+      });
+      if (opts?.queryObservationId) this.queryObservability?.recordSent(opts.queryObservationId);
+      this.sendRequest({ type: "embed", text, id }, id, false, reject);
+    });
+  }
+
+  private createBatchRequest(id: number, texts: string[], opts?: EmbedBatchCallOptions): Promise<Float32Array[]> {
+    return new Promise<Float32Array[]>((resolve, reject) => {
+      this.pendingBatchRequests.set(id, {
+        resolve, reject, salvage: opts?.salvage, startedAt: Date.now(), monotonicStartedAt: this.now(),
+        holderKey: this.holderKey(id), estimatedTokens: texts.map(estimateTokens), partialEmbeddings: new Map(),
+      });
+      this.sendRequest({ type: "embed-batch", texts, id }, id, true, reject);
+    });
+  }
+
+  private sendRequest(
+    request: EmbedRequest | EmbedBatchRequest,
+    id: number,
+    batch: boolean,
+    reject: (error: Error) => void,
+  ): void {
+    try {
+      if (this.worker.send(request)) {
+        this.lastWorkerActivityAt = Date.now();
+        this.lastProgressAt = Date.now();
+        return;
+      }
+      this.settleUncertainSend(id, batch, new EmbedTransientError("Embedding worker IPC channel closed"), reject);
+    } catch (sendErr) {
+      this.settleUncertainSend(id, batch, new EmbedTransientError(`Embedding worker send failed: ${sendErr}`), reject);
+    }
+  }
+
+  private settleUncertainSend(id: number, batch: boolean, error: Error, reject: (error: Error) => void): void {
+    const pending = batch ? this.pendingBatchRequests.get(id) : this.pendingRequests.get(id);
+    // Why: send=false/throw 不能证明未送达；候位开启时保留真槽，等真实终态或看门狗回收。
+    if (this.queryWaitEnabled) {
+      if (pending) pending.abandoned = true;
+    } else if (batch) this.pendingBatchRequests.delete(id);
+    else this.pendingRequests.delete(id);
+    reject(error);
+  }
+
+  private scheduleEmbedding<T>(
+    kind: "query" | "write",
+    run: () => Promise<T>,
+    opts?: EmbedCallOptions | EmbedBatchCallOptions,
+  ): Promise<T> {
+    const queryOpts = kind === "query" ? opts as EmbedCallOptions : undefined;
+    const queryId = queryOpts?.queryObservationId;
+    this.observeQueryHolder(queryOpts);
+    const busy = this.inFlightCount() > 0 || this.dispatchQueue.some(entry => entry.state === "queued");
+    this.assertScheduleAdmission(kind, busy, opts, queryOpts, queryId);
+    return new Promise<T>((resolve, reject) => {
+      const entry: ScheduledEmbeddingRequest = {
+        kind,
+        priority: opts?.priority ?? 1,
+        state: "queued",
+        run: run as () => Promise<unknown>,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+        queryObservationId: queryId,
+      };
+      this.armScheduledEntry(entry, busy, opts?.waitTimeoutMs);
+      this.dispatchQueue.push(entry);
+      this.dispatchNext();
+    });
+  }
+
+  private assertScheduleAdmission(
+    kind: "query" | "write",
+    busy: boolean,
+    opts: EmbedCallOptions | EmbedBatchCallOptions | undefined,
+    queryOpts: EmbedCallOptions | undefined,
+    queryId: string | undefined,
+  ): void {
+    if (!busy) return;
+    if (kind === "write" && !opts?.waitSlot) {
+      throw new EmbedBackpressureError("Embedding backpressure: live worker is busy");
+    }
+    if (kind === "write") return;
+    if (!queryOpts?.queryWait) {
+      throw new EmbedBackpressureError("Embedding query wait was not requested by the caller");
+    }
+    if (this.queryWaitingCount() >= EmbeddingServiceImpl.QUERY_WAIT_CAPACITY) {
+      throw new EmbedQueryError("queue_full", "Embedding query wait capacity is full");
+    }
+    if (!this.canQueryWait(queryId)) {
+      throw new EmbedQueryError("unknown_holder", "Embedding query cannot prove the occupied slot is recoverable within its deadline");
+    }
+  }
+
+  private armScheduledEntry(entry: ScheduledEmbeddingRequest, busy: boolean, waitTimeoutMs?: number): void {
+    if (entry.kind === "query") {
+      const queryId = entry.queryObservationId;
+      entry.deadlineAt = queryId
+        ? this.queryDeadlines.get(queryId) ?? this.now() + EmbeddingServiceImpl.QUERY_DEADLINE_MS
+        : this.now() + EmbeddingServiceImpl.QUERY_DEADLINE_MS;
+      if (queryId) this.queryDeadlines.set(queryId, entry.deadlineAt);
+      entry.timer = setTimeout(
+        () => this.expireScheduledQuery(entry),
+        Math.max(0, entry.deadlineAt - this.now()),
+      );
+    } else if (busy) {
+      const waitTimeout = waitTimeoutMs ?? EmbeddingServiceImpl.WAIT_SLOT_DEFAULT_TIMEOUT_MS;
+      entry.timer = setTimeout(() => {
+        if (entry.state !== "queued") return;
+        this.removeScheduled(entry);
+        this.settleScheduled(entry, new EmbedSlotTimeoutError(`Embedding slot wait timeout after ${waitTimeout}ms`));
+      }, waitTimeout);
+    }
+    entry.timer?.unref?.();
+  }
+
+  private dispatchNext(): void {
+    if (!this.canDispatchNow()) return;
+    const now = this.now();
+    this.expireOverdueQueries(now);
+    const writes = this.queuedWrites();
+    const query = this.dispatchQueue.find(entry => entry.kind === "query" && entry.state === "queued");
+    if (!query && writes.length === 0) return;
+    if (query && !this.canDispatchQuery(query, now)) {
+      this.expireScheduledQuery(query);
+      this.dispatchNext();
+      return;
+    }
+    const entry = this.selectDispatchEntry(query, writes);
+    if (entry) this.startScheduled(entry);
+  }
+
+  private canDispatchNow(): boolean {
+    return !this.disposed && this.readyState.ready && !this.readyState.loadError && this.inFlightCount() === 0;
+  }
+
+  private expireOverdueQueries(now: number): void {
+    for (const entry of [...this.dispatchQueue]) {
+      if (entry.kind === "query" && entry.state === "queued" && now >= (entry.deadlineAt ?? 0)) {
+        this.expireScheduledQuery(entry);
+      }
+    }
+  }
+
+  private queuedWrites(): ScheduledEmbeddingRequest[] {
+    return this.dispatchQueue
+      .filter(entry => entry.kind === "write" && entry.state === "queued")
+      .sort((a, b) => a.priority - b.priority);
+  }
+
+  private selectDispatchEntry(
+    query: ScheduledEmbeddingRequest | undefined,
+    writes: ScheduledEmbeddingRequest[],
+  ): ScheduledEmbeddingRequest | undefined {
+    if (query && (writes.length === 0 || this.preferQueryNext)) return query;
+    return writes[0] ?? query;
+  }
+
+  private startScheduled(entry: ScheduledEmbeddingRequest): void {
+    this.removeScheduled(entry);
+    entry.state = "sent";
+    if (entry.kind === "write" && entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    this.preferQueryNext = entry.kind === "write";
+    void entry.run().then(
+      value => this.settleScheduled(entry, undefined, value),
+      error => this.settleScheduled(entry, error instanceof Error ? error : new Error(String(error))),
+    );
+  }
+
+  private settleScheduled(entry: ScheduledEmbeddingRequest, error?: Error, value?: unknown): void {
+    if (entry.state === "done") return;
+    entry.state = "done";
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    if (entry.queryObservationId) this.queryDeadlines.delete(entry.queryObservationId);
+    if (error) entry.reject(error);
+    else entry.resolve(value);
+    this.dispatchNext();
+  }
+
+  private expireScheduledQuery(entry: ScheduledEmbeddingRequest): void {
+    if (entry.state === "done") return;
+    const error = new EmbedQueryError(
+      entry.state === "sent" ? "send_timeout" : "wait_timeout",
+      "Embedding query exceeded its 650ms absolute deadline",
+    );
+    if (entry.state === "sent") {
+      const pending = this.findPendingQuery(entry.queryObservationId);
+      if (pending) {
+        pending.abandoned = true;
+        pending.reject(error);
+      }
+    } else {
+      this.removeScheduled(entry);
+    }
+    this.settleScheduled(entry, error);
+  }
+
+  private removeScheduled(entry: ScheduledEmbeddingRequest): void {
+    const index = this.dispatchQueue.indexOf(entry);
+    if (index >= 0) this.dispatchQueue.splice(index, 1);
+  }
+
+  private canQueryWait(queryId?: string): boolean {
+    if (this.dispatchQueue.some(entry => entry.kind === "write" && entry.state === "queued")) return false;
+    const holder = this.currentHolder();
+    if (!holder || holder.category !== "query" || holder.abandoned) return false;
+    const remaining = Math.max(0, EmbeddingServiceImpl.QUERY_SERVICE_ESTIMATE_MS - holder.elapsedMs);
+    const ahead = this.queryWaitingCount() * EmbeddingServiceImpl.QUERY_SERVICE_ESTIMATE_MS;
+    const required = remaining + ahead + EmbeddingServiceImpl.QUERY_SERVICE_ESTIMATE_MS
+      + EmbeddingServiceImpl.QUERY_SCHEDULING_MARGIN_MS;
+    const deadlineRemaining = queryId
+      ? (this.queryDeadlines.get(queryId) ?? this.now() + EmbeddingServiceImpl.QUERY_DEADLINE_MS) - this.now()
+      : EmbeddingServiceImpl.QUERY_DEADLINE_MS;
+    return required <= deadlineRemaining;
+  }
+
+  private canDispatchQuery(entry: ScheduledEmbeddingRequest, now: number): boolean {
+    return now + EmbeddingServiceImpl.QUERY_SERVICE_ESTIMATE_MS
+      + EmbeddingServiceImpl.QUERY_SCHEDULING_MARGIN_MS < (entry.deadlineAt ?? 0);
+  }
+
+  private queryWaitingCount(): number {
+    return this.dispatchQueue.filter(entry => entry.kind === "query" && entry.state === "queued").length;
+  }
+
+  private inFlightCount(): number {
+    return this.pendingRequests.size + this.pendingBatchRequests.size;
+  }
+
+  private batchTokenBudget(): number {
+    return EmbeddingServiceImpl.testBatchTokenBudgetOverride ?? resolveBatchTokenBudget();
+  }
+
+  private withQueryObservation(text: string, opts?: EmbedCallOptions): EmbedCallOptions | undefined {
+    if (opts?.requestKind !== "query" || opts.queryObservationId) return opts;
+    const languageBucket = queryLanguageBucket(text);
+    const lengthBucket = queryLengthBucket(text.length);
+    const queryObservationId = this.queryObservability?.beginQuery({
+      source: "search_memory", lengthBucket, languageBucket,
+    }) ?? `${this.observationInstanceId}:query:${randomUUID()}`;
+    if (this.queryWaitEnabled) {
+      this.queryDeadlines.set(queryObservationId, this.now() + EmbeddingServiceImpl.QUERY_DEADLINE_MS);
+    }
+    return { ...opts, queryObservationId };
+  }
+
+  private observeQueryHolder(opts?: EmbedCallOptions): EmbeddingQueryHolderObservation | null {
+    if (opts?.requestKind !== "query") return null;
+    const holder = this.currentHolder();
+    if (holder && opts.queryObservationId) this.queryObservability?.recordHolder(opts.queryObservationId, holder);
+    return holder;
+  }
+
+  private currentHolder(): EmbeddingQueryHolderObservation | null {
+    const single = this.pendingRequests.values().next().value as PendingRequest | undefined;
+    const batch = this.pendingBatchRequests.values().next().value as PendingBatchRequest | undefined;
+    const pending = single ?? batch;
+    if (!pending) return null;
+    const writePriorities = this.dispatchQueue
+      .filter(entry => entry.kind === "write" && entry.state === "queued")
+      .map(entry => entry.priority)
+      .concat(this.slotWaiters.map(waiter => waiter.priority));
+    const highestPriority = writePriorities.length > 0 ? Math.min(...writePriorities) : undefined;
+    return {
+      key: pending.holderKey,
+      category: single?.queryObservationId ? "query" : single ? "live_single" : "live_batch",
+      elapsedMs: Math.max(0, this.now() - pending.monotonicStartedAt),
+      abandoned: pending.abandoned === true,
+      writeQueueDepth: writePriorities.length,
+      writePriorityBucket: highestPriority === undefined ? "none" : highestPriority === 0 ? "high" : highestPriority === 1 ? "normal" : "low",
+    };
+  }
+
+  private holderKey(id: number): string {
+    return `${this.observationInstanceId}:${this.workerGeneration}:${id}`;
+  }
+
+  private findPendingQuery(queryId?: string): PendingRequest | undefined {
+    if (!queryId) return undefined;
+    return Array.from(this.pendingRequests.values()).find(pending => pending.queryObservationId === queryId);
+  }
+
+  private recordQueryFailure(opts: EmbedCallOptions | undefined, error: unknown): void {
+    if (!opts?.queryObservationId) return;
+    let reason: EmbeddingQueryFailureReason = "unknown";
+    if (error instanceof EmbedQueryError) reason = error.reason;
+    else if (error instanceof EmbedBackpressureError || error instanceof EmbedSlotTimeoutError) reason = "queue_full";
+    else if (error instanceof EmbedTimeoutError) reason = "send_timeout";
+    else if (error instanceof EmbedTransientError) reason = "model_ipc";
+    this.queryObservability?.recordTerminal(opts.queryObservationId, reason);
+    this.queryDeadlines.delete(opts.queryObservationId);
+  }
+
+  private rejectDispatchQueue(error: Error): void {
+    for (const entry of [...this.dispatchQueue]) {
+      this.removeScheduled(entry);
+      this.settleScheduled(entry, error);
+    }
+    this.preferQueryNext = false;
+  }
+
   /** batch 超时预算计算（从 embedBatch 拆出压函数行数） */
   private batchTimeoutBudgetMs(texts: string[]): number {
     return EmbeddingServiceImpl.testTimeoutOverride ?? Math.min(
@@ -917,6 +1341,8 @@ export class EmbeddingServiceImpl implements EmbeddingGateway {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.queryDeadlines.clear();
+    this.queryObservability?.dispose?.();
     // 停看门狗（unref 已保证不阻退出，显式清更干净）
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
