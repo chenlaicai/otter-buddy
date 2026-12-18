@@ -35,7 +35,8 @@ describe("SqliteMemoryRepository - F20260811mrpy Part 1 暗化/覆盖率", () =>
         conversation_id, granularity, content, metadata, created_at)
       VALUES
         ('e1', 'working', 'message', 's1', 'messages', NULL, 'fine', 'content-1', NULL, '2026-08-11T00:00:00Z'),
-        ('e2', 'working', 'message', 's2', 'messages', NULL, 'fine', 'content-2', NULL, '2026-08-11T00:00:00Z')
+        ('e2', 'working', 'fact', 's2', 'messages', NULL, 'fine', 'content-2', NULL, '2026-08-11T00:00:00Z'),
+        ('e3', 'working', 'message', 's3', 'messages', NULL, 'fine', 'content-3', NULL, '2026-08-11T00:00:00Z')
     `).run();
     db.prepare(`
       INSERT INTO memory_vec (memory_entry_id, embedding)
@@ -47,21 +48,21 @@ describe("SqliteMemoryRepository - F20260811mrpy Part 1 暗化/覆盖率", () =>
     expect(result.get("e2")).toBe(false);
   });
 
-  it("scanDarkEntries 返回无 vec 索引的条目", async () => {
+  it("scanDarkEntries 仅返回预期有 vec 而实际缺失的条目", async () => {
     const result = await repo.scanDarkEntries();
     expect(result.total).toBe(1);
     expect(result.entries[0].entryId).toBe("e2");
     expect(result.vecDisabled).toBe(false);
   });
 
-  it("scanDarkEntries 在 disableVec 后清表并返回全表暗化 vecDisabled=true", async () => {
+  it("scanDarkEntries 在 disableVec 后仍排除 message 并报告 vecDisabled=true", async () => {
     // disableVec 同步清 memory_vec 表；
     // scanDarkEntries 用 vecTableExists 守卫（不受 hasVec 影响），仍能检测全表暗化。
     repo.disableVec();
     const result = await repo.scanDarkEntries();
-    // 清表后 e1 也失去 vec，加上原本无 vec 的 e2，共 2 条暗化
-    expect(result.entries).toHaveLength(2);
-    expect(result.total).toBe(2);
+    // e1 清掉向量之后也是策略排除，只有 e2 仍算暗化。
+    expect(result.entries.map(entry => entry.entryId)).toEqual(["e2"]);
+    expect(result.total).toBe(1);
     expect(result.vecDisabled).toBe(true);
   });
 

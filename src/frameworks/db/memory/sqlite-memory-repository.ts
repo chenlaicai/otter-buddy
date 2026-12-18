@@ -15,6 +15,7 @@ import type {
 import type { MemoryRepository } from "@usecases/memory/memory-repository";
 import type { MemoryReader } from "@usecases/memory/memory-reader";
 import type { MemoryWriter } from "@usecases/memory/memory-writer";
+import { FTS_ONLY_CONTENT_TYPE } from "@usecases/memory/memory-vector-policy";
 import type { MemoryQueue } from "@usecases/memory/memory-queue";
 import type { EntryProjectionStore } from "@usecases/memory/entry-memory-projector";
 import { FID_READ_ANCHOR_REGEX } from "@entities/document/fid-format";
@@ -43,6 +44,7 @@ import {
   claimPendingTasks,
   pendingTaskCount,
   pendingTaskStats,
+  deadTaskCount,
   markTaskDone,
   markTaskAttemptFailed,
   resetPendingAttempts,
@@ -838,14 +840,14 @@ export class SqliteMemoryRepository implements MemoryRepository, MemoryReader, M
       const rows = this.db.prepare(`
         SELECT me.id, me.content_type, me.source_id, me.created_at
         FROM memory_entries me
-        WHERE NOT EXISTS (
+        WHERE me.content_type != ? AND NOT EXISTS (
           SELECT 1 FROM memory_vec mv WHERE mv.memory_entry_id = me.id
         )
         ${deadFilter}
         ${ghostFilter}
         ORDER BY me.created_at DESC
         LIMIT 1000
-      `).all() as Array<{ id: string; content_type: string; source_id: string; created_at: string }>;
+      `).all(FTS_ONLY_CONTENT_TYPE) as Array<{ id: string; content_type: string; source_id: string; created_at: string }>;
       const entries: DarkEntry[] = rows.map(r => ({
         entryId: r.id,
         contentType: r.content_type,
@@ -885,8 +887,7 @@ export class SqliteMemoryRepository implements MemoryRepository, MemoryReader, M
   /** 队列健康与单次检索的 topK 覆盖率分开读取，互不充当对方真值。 */
   async getEmbeddingQueueHealth(): Promise<EmbeddingQueueHealth> {
     const stats = await this.pendingTaskStats();
-    const dead = this.db.prepare("SELECT COUNT(*) AS n FROM embedding_tasks WHERE status = 'dead'").get() as { n: number };
-    return { pending: stats.pending, dead: dead.n, oldestAgeSeconds: stats.oldestAgeSeconds };
+    return { pending: stats.pending, dead: deadTaskCount(this.db), oldestAgeSeconds: stats.oldestAgeSeconds };
   }
 
   /** embedding 失败入队重试（拆至 embedding-task-queue） */

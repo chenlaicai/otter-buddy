@@ -117,10 +117,10 @@ describe("发现 2：retry 优先级跨层闭合（claim → embed 透传）", (
     db.prepare(`
       INSERT INTO memory_entries (id, layer, content_type, source_id, source_table,
         conversation_id, granularity, content, metadata, created_at)
-      VALUES ('live-retry-1', 'working', 'message', 'live-retry-1', 'messages',
-        NULL, 'fine', 'live message content', NULL, datetime('now'))
+      VALUES ('live-retry-1', 'working', 'fact', 'live-retry-1', 'messages',
+        NULL, 'fine', 'live fact content', NULL, datetime('now'))
     `).run();
-    db.prepare(`INSERT INTO memory_fts_jieba (memory_entry_id, content) VALUES ('live-retry-1', 'live message content')`).run();
+    db.prepare(`INSERT INTO memory_fts_jieba (memory_entry_id, content) VALUES ('live-retry-1', 'live fact content')`).run();
     db.prepare(`
       INSERT INTO embedding_tasks (entry_id, next_retry_at, status, created_at, priority)
       VALUES ('live-retry-1', datetime('now', '-10 minutes'), 'pending', datetime('now'), 0)
@@ -141,7 +141,7 @@ describe("发现 2：retry 优先级跨层闭合（claim → embed 透传）", (
     await worker.tickNow();
 
     // live 任务的 embed 调用携带 priority=0（而非默认 1/丢失）
-    const liveCall = embedCalls.find(c => c.text.includes("live message"));
+    const liveCall = embedCalls.find(c => c.text.includes("live fact"));
     expect(liveCall).toBeDefined();
     expect(liveCall!.priority).toBe(EMBED_TASK_PRIORITY.live);
   });

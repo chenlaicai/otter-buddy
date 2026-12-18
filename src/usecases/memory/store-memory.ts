@@ -4,6 +4,8 @@ import type {
   RetrievalGranularity,
   MemoryEntry,
 } from "@entities/memory/memory-entry";
+import type { EntryProjectionApplyResult } from "./entry-memory-projector";
+import { shouldGenerateMemoryVector } from "./memory-vector-policy";
 import type { MemoryWriter } from "./memory-writer";
 import type { MemoryQueue } from "./memory-queue";
 import type { EmbeddingGeneration } from "./memory-types";
@@ -88,9 +90,8 @@ export class StoreMemory {
      * 降级：嵌入失败时该条目仅可通过 FTS5 检索，不阻塞
      * 截断防超长 body OOM worker
      * 失败入 embedding_tasks 队列，retry worker 兜底
-     * live 优先级（0）——消息投影是用户在场等检索的路径，
-     *  积压泄洪期间插队（槽位与队列两层） */
-    this.fireAndForgetEmbed(id, input.content, EMBED_TASK_PRIORITY.live, generation);
+     * live 优先级（0）保留给仍需向量的实时写入（message 在统一入口跳过） */
+    this.fireAndForgetEmbed(input.contentType, id, input.content, EMBED_TASK_PRIORITY.live, generation);
 
     return id;
   }
@@ -117,7 +118,7 @@ export class StoreMemory {
    * 实时路径（execute/replaceBySource）专用——后台批量路径已改为直接落库（见 replaceChunksBySource）。
    *
    * 
-   * - waitSlot——活消息不再弹回 retry 队列等 1h tick，而是 FIFO 排队，
+   * - waitSlot——需向量的实时条目不再弹回 retry 队列等 1h tick，而是 FIFO 排队，
    *   由 worker 真实吞吐节流（回填泄洪期间活消息也能及时 embedding）。
    * - salvage 双轨——超时只是「不再等」：enqueueRetry 兜底入队，同时 worker
    *   晚到的向量经 salvage 落库 + markTaskDone 去重。窗口内可能重算一次，
@@ -125,18 +126,19 @@ export class StoreMemory {
    *   注：晚到 salvage 可能给已删 entry 写孤儿 vec 行——searchVec 有
    *   JOIN memory_entries 守卫，孤儿永不浮现，惰性垃圾接受（窗口现状即存在）。
    *
-   * priority 参数化——execute/replaceBySource（消息/fact）传 live(0)/normal(1)。
+   * priority 参数化——execute/replaceBySource分别传 live(0)/normal(1)。
    *
    * waitTimeoutMs 上界（service 默认 60s）——实时短通道同样有界，
    * 失败即入 retry 队列（bulk 优先级），不会无限挂起。至此本方法是 RAM 侧唯一
-   * 合法的批量等待入口，每次最多挂 1 条文本（实时消息粒度）。
+   * 合法的批量等待入口，每次最多挂 1 条文本（实时单条粒度）。
    */
   /** EntryMemoryProjector 已持久化后调度实时 embedding；content 已由统一政策脱敏。 */
-  embedEntryProjection(entryId: string, content: string, generation: EmbeddingGeneration): void {
-    this.fireAndForgetEmbed(entryId, content, EMBED_TASK_PRIORITY.live, generation);
+  embedEntryProjection(result: Extract<EntryProjectionApplyResult, { kind: "projected" }>): void {
+    this.fireAndForgetEmbed(result.contentType, result.entryId, result.content, EMBED_TASK_PRIORITY.live, result);
   }
 
   private fireAndForgetEmbed(
+    contentType: MemoryContentType,
     entryId: string,
     content: string,
     priority: number,
@@ -146,7 +148,7 @@ export class StoreMemory {
     // 避免每条写入积一条永不消费的 retry 任务。注意判据是显式 env 而非
     // gateway.available——后者是 worker ready 的时序快照（启动窗口恒 false），
     // 会被误判为禁用导致正常模式下启动期消息丢向量。
-    if (this.embeddingExplicitlyDisabled) return;
+    if (this.embeddingExplicitlyDisabled || !shouldGenerateMemoryVector(contentType)) return;
     this.embeddingGateway
       .embed(this.truncateForEmbed(content), {
         waitSlot: true,
@@ -202,7 +204,7 @@ export class StoreMemory {
     // fact 类走 normal（1）——量小价值密度高，不与 bulk 重算同档
     // 复活轮 summary content 未变且 vec 已存在时保留向量，零重算。
     if (!embeddingKept) {
-      this.fireAndForgetEmbed(id, input.content, EMBED_TASK_PRIORITY.normal, { generation, contentHash });
+      this.fireAndForgetEmbed(input.contentType, id, input.content, EMBED_TASK_PRIORITY.normal, { generation, contentHash });
     }
 
     return id;
@@ -278,7 +280,7 @@ export class StoreMemory {
     // 从未被 enqueueRetry 的 ON CONFLICT 拦住：entry id 每次全新，幂等键形同虚设）。
     for (const { entry } of planned) {
       // 以 repository 事务内核实后的实际复用集为准；stale 规划降级 INSERT 后必须登记。
-      if (reusedEntryIds.has(entry.id)) continue;
+      if (reusedEntryIds.has(entry.id) || !shouldGenerateMemoryVector(entry.contentType)) continue;
       await this.queue.enqueueRetry(
         entry.id,
         new Error("doc chunk pending embed (F20261109epqst unified queue)"),

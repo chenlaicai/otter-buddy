@@ -135,6 +135,7 @@ export class MemoryController {
         entries: result.entries.map((e) => toMemoryEntryDTO(e, e.score, e.source)),
         total: result.total,
         vecCoverage: result.vecCoverage,
+        similarityUnavailable: result.similarityUnavailable,
       });
     } catch (err) {
       return handleError(c, err, this.deps.logger);
