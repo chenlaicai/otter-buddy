@@ -10,10 +10,15 @@ describe('Matter 终态处置路由（软代码静态契约）', () => {
     const skill = readFileSync(join(root, '.pi/skills/post-merge-cleanup/SKILL.md'), 'utf8');
     const closeIssue = skill.indexOf('6. **关闭源头 issue**');
     const matter = skill.indexOf('7. **处置关联 Matter');
-    const artifacts = skill.indexOf('8. **更新产物状态**');
+    const archiveList = skill.indexOf('8. **建立本轮正向归档名单（只读）**');
+    const artifacts = skill.indexOf('10. **关键资源状态流转**');
     expect(closeIssue).toBeGreaterThan(-1);
     expect(matter).toBeGreaterThan(closeIssue);
-    expect(artifacts).toBeGreaterThan(matter);
+    expect(archiveList).toBeGreaterThan(matter);
+    expect(artifacts).toBeGreaterThan(archiveList);
+    expect(skill.slice(archiveList, artifacts)).toContain('不在本步流转');
+    const artifactStep = skill.slice(artifacts).split('\n\n')[0];
+    expect(artifactStep).toContain('只逐 ID 流转第 8 步名单内仍为 active 的资源');
     expect(skill).toContain('PR 已合入不等于残余义务消失');
     expect(skill).toContain('跨对话命中只列证据和原对话');
     expect(skill).toContain('Matter 未决');
