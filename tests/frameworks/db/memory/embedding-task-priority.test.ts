@@ -39,7 +39,7 @@ afterAll(() => {
 
 function seedEntry(id: string): void {
   db.prepare(
-    "INSERT INTO memory_entries (id, layer, content_type, source_id, source_table, granularity, content, created_at) VALUES (?, 'conversation', 'message', ?, 'messages', 'entry', ?, datetime('now'))",
+    "INSERT INTO memory_entries (id, layer, content_type, source_id, source_table, granularity, content, created_at) VALUES (?, 'conversation', 'fact', ?, 'messages', 'entry', ?, datetime('now'))",
   ).run(id, id, `content-${id}`);
 }
 

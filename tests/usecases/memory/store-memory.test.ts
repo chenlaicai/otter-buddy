@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { StoreMemory } from "@usecases/memory/store-memory";
 import type { MemoryEntryInput } from "@usecases/memory/store-memory";
 import type { MemoryWriter } from "@usecases/memory/memory-writer";
@@ -90,6 +90,22 @@ const SAMPLE_INPUT: MemoryEntryInput = {
 };
 
 describe("StoreMemory.execute()", () => {
+  it("message 通用写入、替换、投影与批写均不请求 embedding 或登记任务", async () => {
+    const repo = statefulRepo();
+    const embed = vi.fn(async () => new Float32Array([0.1]));
+    const store = new StoreMemory(repo, repo, { available: true, embed }, createTestLogger(), false);
+    const entryId = await store.execute(SAMPLE_INPUT);
+    await store.replaceBySource(SAMPLE_INPUT);
+    store.embedEntryProjection({
+      kind: "projected", entryId, content: SAMPLE_INPUT.content, contentType: "message",
+      generation: 1, contentHash: "test-content-hash",
+    });
+    await store.replaceChunksBySource([{ ...SAMPLE_INPUT, content: "batch message written to FTS only" }]);
+    expect(repo.storedEntries[0].contentType).toBe("message");
+    expect(embed).not.toHaveBeenCalled();
+    expect(repo.storedEmbeddings).toEqual([]);
+    expect(repo.enqueuedRetryIds).toEqual([]);
+  });
   it("存入条目后返回 id（F20260915midu 后 = source_id）", async () => {
     const repo = statefulRepo();
     const embedding: EmbeddingGateway = {
@@ -202,7 +218,7 @@ describe("StoreMemory.execute()", () => {
 
     const store = new StoreMemory(repo, repo, embedding, createTestLogger());
 
-    const id = await store.execute(SAMPLE_INPUT);
+    const id = await store.execute({ ...SAMPLE_INPUT, contentType: "fact" });
 
     // execute 已返回，但嵌入尚未完成
     expect(id).toBeTruthy();
@@ -232,7 +248,7 @@ describe("StoreMemory.execute()", () => {
     const store = new StoreMemory(repo, repo, embedding, createTestLogger());
 
     // 即使嵌入失败，execute 也应正常返回
-    const id = await store.execute(SAMPLE_INPUT);
+    const id = await store.execute({ ...SAMPLE_INPUT, contentType: "fact" });
     expect(id).toBeTruthy();
     expect(repo.storedEntries).toHaveLength(1);
     expect(repo.storedEntries[0].id).toBe(id);
@@ -257,7 +273,7 @@ describe("StoreMemory - F20260803fbit embedding 截断", () => {
     const embedding = capturingEmbedGateway();
     const store = new StoreMemory(repo, repo, embedding, createTestLogger());
     const shortContent = "短文本";
-    await store.execute({ ...SAMPLE_INPUT, content: shortContent });
+    await store.execute({ ...SAMPLE_INPUT, contentType: "fact", content: shortContent });
     // fire-and-forget，等微任务
     await new Promise(r => setTimeout(r, 10));
     expect(embedding.receivedContents[0]).toBe(shortContent);
@@ -268,7 +284,7 @@ describe("StoreMemory - F20260803fbit embedding 截断", () => {
     const embedding = capturingEmbedGateway();
     const store = new StoreMemory(repo, repo, embedding, createTestLogger());
     const longContent = "x".repeat(10000);
-    await store.execute({ ...SAMPLE_INPUT, content: longContent });
+    await store.execute({ ...SAMPLE_INPUT, contentType: "fact", content: longContent });
     await new Promise(r => setTimeout(r, 10));
     expect(embedding.receivedContents[0].length).toBe(6000);
   });
@@ -278,7 +294,7 @@ describe("StoreMemory - F20260803fbit embedding 截断", () => {
     const embedding = capturingEmbedGateway();
     const store = new StoreMemory(repo, repo, embedding, createTestLogger());
     const longContent = "y".repeat(10000);
-    await store.replaceBySource({ ...SAMPLE_INPUT, content: longContent });
+    await store.replaceBySource({ ...SAMPLE_INPUT, contentType: "fact", content: longContent });
     await new Promise(r => setTimeout(r, 10));
     expect(embedding.receivedContents[0].length).toBe(6000);
   });
@@ -315,7 +331,7 @@ describe("StoreMemory - F20260821scrt secrets 脱敏", () => {
     const store = new StoreMemory(repo, repo, embedding, createTestLogger());
 
     await store.execute({
-      ...SAMPLE_INPUT,
+      ...SAMPLE_INPUT, contentType: "fact",
       content: "用户贴了 OpenAI key：sk-abcdefghij1234567890abcdefghij1234",
     });
     await new Promise(r => setTimeout(r, 10));

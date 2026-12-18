@@ -40,7 +40,7 @@ export class MemoryIndexAdapter implements MemoryIndexGateway {
   async indexEntry(input: EntryProjectionInput): Promise<void> {
     const result = this.entryProjector.apply(decideEntryProjection(input), input.entry.createdAt);
     if (result.kind === "projected") {
-      this.storeMemory.embedEntryProjection(result.entryId, result.content, result);
+      this.storeMemory.embedEntryProjection(result);
     }
   }
 
@@ -186,7 +186,7 @@ export async function syncDocuments(
 /** 源投影无独立时钟：新 entry 弱触发，启动与 PatrolWorker 调 reconcileNow 兜底。 */
 export function createEntryProjectionWorker(
   db: Database.Database,
-  repos: Repositories,
+  repos: Pick<Repositories, "memoryWriter" | "memoryQueue" | "entryProjection">,
   embeddingService: EmbeddingGateway,
   logger: Logger,
 ) {
@@ -196,7 +196,7 @@ export function createEntryProjectionWorker(
     outbox,
     readSource: (task) => readEntryProjectionInput(db, task.entryId, task.attachmentIntentIds),
     projector: new EntryMemoryProjector(repos.entryProjection),
-    onProjected: (result) => storeMemory.embedEntryProjection(result.entryId, result.content, result),
+    onProjected: (result) => storeMemory.embedEntryProjection(result),
     logger,
   });
   return {

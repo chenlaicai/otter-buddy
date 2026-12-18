@@ -5,6 +5,7 @@
 import { EMBED_TASK_PRIORITY } from "../../../usecases/memory/memory-queue";
 import { hashEntryProjectionContent } from "../../../usecases/memory/entry-projection-policy";
 import type { EmbeddingGeneration } from "../../../usecases/memory/memory-types";
+import { FTS_ONLY_CONTENT_TYPE } from "../../../usecases/memory/memory-vector-policy";
 import { estimateTokens } from "../../embedding/embed-batch-sharding";
 import { percentile } from "../../embedding/embedding-lane-stats";
 
@@ -39,9 +40,9 @@ export function enqueueRetry(
   priority: number = EMBED_TASK_PRIORITY.normal,
 ): void {
   const row = db.prepare(
-    "SELECT length(trim(content)) AS len, generation, content_hash FROM memory_entries WHERE id = ?",
-  ).get(entryId) as { len: number | null; generation: number; content_hash: string } | undefined;
-  if (!row || row.len === 0) return; // entry 不存在或 content 空：不入队，杜幽灵任务源头
+    "SELECT length(trim(content)) AS len, generation, content_hash FROM memory_entries WHERE id = ? AND content_type != ?",
+  ).get(entryId, FTS_ONLY_CONTENT_TYPE) as { len: number | null; generation: number; content_hash: string } | undefined;
+  if (!row || row.len === 0) return; // 排除 FTS-only、幽灵任务、空内容
   const contentHash = row.content_hash || hashEntryProjectionContent(
     (db.prepare("SELECT content FROM memory_entries WHERE id = ?").get(entryId) as { content: string }).content,
   );
@@ -71,6 +72,13 @@ export function enqueueRetry(
       -- 防低优先级生产者（bulk 重算）后到覆盖已在队的高优先级任务（live 消息）
   `).run(entryId, errMsg, priority, row.generation, contentHash);
 }
+
+/** 旧 message 任务保留供回滚，但不计入健康或启动 attempts 重置。
+ * 幽灵任务原有处置不变（查不到 entry 时仍会被消费并标 dead）。 */
+const ELIGIBLE_TASK_SQL = `NOT EXISTS (
+  SELECT 1 FROM memory_entries me
+  WHERE me.id = embedding_tasks.entry_id AND me.content_type = '${FTS_ONLY_CONTENT_TYPE}'
+)`;
 
 /**
  * 原子认领 pending 任务（SQLite 3.35+ RETURNING）。
@@ -111,6 +119,7 @@ function claimTaskRows(db: Database.Database, limit: number): ClaimedTaskRow[] {
           OR EXISTS (
             SELECT 1 FROM memory_entries me
             WHERE me.id = embedding_tasks.entry_id
+              AND me.content_type != ?
               AND me.generation = embedding_tasks.generation
               AND me.content_hash = embedding_tasks.content_hash
           )
@@ -119,7 +128,7 @@ function claimTaskRows(db: Database.Database, limit: number): ClaimedTaskRow[] {
       LIMIT ?
     )
     RETURNING entry_id, attempts, last_attempt_at, created_at, priority, generation, content_hash
-  `).all(limit) as ClaimedTaskRow[];
+  `).all(FTS_ONLY_CONTENT_TYPE, limit) as ClaimedTaskRow[];
 }
 
 export function claimPendingTasks(
@@ -168,11 +177,11 @@ function countTasksWithinTokenBudget(db: Database.Database, limit: number, budge
     WHERE et.status = 'pending' AND et.next_retry_at <= datetime('now')
       AND (
         me.id IS NULL
-        OR (me.generation = et.generation AND me.content_hash = et.content_hash)
+        OR (me.content_type != ? AND me.generation = et.generation AND me.content_hash = et.content_hash)
       )
     ORDER BY et.priority ASC, et.next_retry_at ASC, et.entry_id ASC
     LIMIT ?
-  `).all(limit) as Array<{ entry_id: string; content: string | null }>;
+  `).all(FTS_ONLY_CONTENT_TYPE, limit) as Array<{ entry_id: string; content: string | null }>;
   let count = 0;
   let tokens = 0;
   for (const candidate of candidates) {
@@ -185,6 +194,12 @@ function countTasksWithinTokenBudget(db: Database.Database, limit: number, budge
   return count;
 }
 
+export function deadTaskCount(db: Database.Database): number {
+  const row = db.prepare(`SELECT COUNT(*) AS n FROM embedding_tasks
+    WHERE status = 'dead' AND ${ELIGIBLE_TASK_SQL}`).get() as { n: number };
+  return row.n;
+}
+
 /**
  * 当前 pending 任务总数——生产端水位闸门的判据。
  * 判据单一（队列深度），无时间/增速维度：机械可测、行为可预期，
@@ -193,7 +208,8 @@ function countTasksWithinTokenBudget(db: Database.Database, limit: number, budge
  */
 export function pendingTaskCount(db: Database.Database): number {
   const row = db.prepare(
-    "SELECT COUNT(*) AS n FROM embedding_tasks WHERE status = 'pending'",
+    `SELECT COUNT(*) AS n FROM embedding_tasks
+     WHERE status = 'pending' AND ${ELIGIBLE_TASK_SQL}`,
   ).get() as { n: number };
   return row.n;
 }
@@ -216,15 +232,17 @@ export function pendingTaskStats(db: Database.Database): {
            MIN(CASE WHEN status = 'pending' THEN created_at END) AS oldest,
            MIN(CASE WHEN status = 'pending' THEN next_retry_at END) AS earliest_next
     FROM embedding_tasks
+    WHERE ${ELIGIBLE_TASK_SQL}
   `).get() as { n: number; oldest: string | null; earliest_next: string | null };
   const prioRows = db.prepare(`
     SELECT priority, COUNT(*) AS n FROM embedding_tasks
-    WHERE status = 'pending' GROUP BY priority
+    WHERE status = 'pending' AND ${ELIGIBLE_TASK_SQL} GROUP BY priority
   `).all() as Array<{ priority: number; n: number }>;
   const byPriority: Record<number, number> = {};
   for (const r of prioRows) byPriority[r.priority] = r.n;
   const createdRows = db.prepare(`
-    SELECT created_at FROM embedding_tasks WHERE status = 'pending'
+    SELECT created_at FROM embedding_tasks
+    WHERE status = 'pending' AND ${ELIGIBLE_TASK_SQL}
   `).all() as Array<{ created_at: string }>;
   const ages = createdRows.map(r => {
     const createdMs = Date.parse(r.created_at.replace(" ", "T") + "Z");
@@ -283,7 +301,7 @@ export function resetPendingAttempts(db: Database.Database): number {
   const result = db.prepare(`
     UPDATE embedding_tasks
     SET attempts = 0, next_retry_at = datetime('now')
-    WHERE status = 'pending' AND attempts > 0
+    WHERE status = 'pending' AND attempts > 0 AND ${ELIGIBLE_TASK_SQL}
   `).run();
   return result.changes;
 }

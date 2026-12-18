@@ -440,7 +440,13 @@ export default function MemorySearchPage() {
     try {
       const result = await api.searchSimilar(id)
       if (myId !== similarRequestIdRef.current) return
-      setSimilarResults(result.entries)
+      if (result.similarityUnavailable === 'source_vector_missing') {
+        setSimilarError('该条目没有语义向量，无法按相似度查找。')
+      } else if (result.vecCoverage.vecDisabled) {
+        setSimilarError('语义检索当前不可用。')
+      } else {
+        setSimilarResults(result.entries)
+      }
     } catch (err) {
       console.error('Failed to search similar:', err)
       if (myId !== similarRequestIdRef.current) return

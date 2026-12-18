@@ -38,7 +38,7 @@ afterAll(() => {
 function insertEntry(id: string, content: string): void {
   db.prepare(`
     INSERT INTO memory_entries (id, layer, content_type, source_id, source_table, granularity, content, created_at)
-    VALUES (?, 'raw', 'message', ?, 'message', 'conversation', ?, datetime('now'))
+    VALUES (?, 'raw', 'fact', ?, 'fact', 'conversation', ?, datetime('now'))
   `).run(id, `src-${id}`, content);
 }
 
