@@ -39,7 +39,7 @@ esac
     expect(remote).toContain('/var/lib/otter-buddy/config.yaml');
     expect(remote).toContain('npm ci --omit=dev');
     expect(remote.match(/systemctl restart [\w-]+/g)).toEqual(['systemctl restart otter-buddy']);
-    expect(remote).toContain('http://127.0.0.1:3000/api/ping');
+    expect(remote).toMatch(/check-spa\.mjs probe '[a-f0-9]{64}:\/assets\/main\.js'/);
     expect(remote).not.toMatch(/colink|31130|31131|manifest\.json/i);
   } finally {
     rmSync(dir, { recursive: true, force: true });

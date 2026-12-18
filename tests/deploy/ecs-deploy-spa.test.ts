@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 import { expect, test } from 'vitest';
 
 const run = promisify(execFile);
+const validJs = 'export const fixture = 1; throw new Error("must never execute");';
+const invalidJs = 'export const = ;';
 const validHtml = '<!doctype html><div id="root"></div><script type="module" crossorigin src="/assets/main-A.js"></script>';
 
 function reply(response: ServerResponse, status: number, type: string, body: string) {
@@ -14,16 +16,27 @@ function reply(response: ServerResponse, status: number, type: string, body: str
   response.end(body);
 }
 
+function replyPing(response: ServerResponse, mode: string) {
+  if (mode === 'api302') {
+    response.writeHead(302, { location: '/never-fetch' });
+    return response.end();
+  }
+  if (mode === 'api-false') return reply(response, 200, 'application/json', '{"ok":"true"}');
+  if (mode === 'api-html') return reply(response, 200, 'text/html', '{"ok":true}');
+  return reply(response, 200, 'application/json', '{"ok":true}');
+}
+
 function serveFixture(mode: string, requests: string[]) {
   return createServer((request, response) => {
     const path = request.url ?? '';
     requests.push(path);
-    if (path === '/api/ping') return reply(response, 200, 'application/json', '{"ok":true}');
+    if (path === '/api/ping') return replyPing(response, mode);
     if (path === '/' && mode === 'home404') return reply(response, 404, 'text/html', validHtml);
     if (path === '/' && mode === 'arbitrary200') return reply(response, 200, 'text/html', '<h1>placeholder</h1>');
     if (path === '/' && mode === 'external') {
       return reply(response, 200, 'text/html', validHtml.replace('/assets/main-A.js', '//127.0.0.1:1/assets/main-A.js'));
     }
+    if (path === '/' && mode === 'old-entry') return reply(response, 200, 'text/html', validHtml.replace('main-A.js', 'older.js'));
     if (path === '/') return reply(response, 200, 'text/html', validHtml);
     if (mode === 'asset404') return reply(response, 404, 'text/plain', 'missing');
     if (mode === 'fallback') return reply(response, 200, 'text/html', validHtml);
@@ -32,7 +45,8 @@ function serveFixture(mode: string, requests: string[]) {
       response.writeHead(302, { location: '/never-fetch' });
       return response.end();
     }
-    return reply(response, 200, 'text/javascript', 'console.log("fixture");');
+    const body = mode === 'bad-remote-js' ? invalidJs : mode === 'old-bytes' ? 'export const previous = 1;' : validJs;
+    return reply(response, 200, 'text/javascript', body);
   });
 }
 
@@ -41,8 +55,12 @@ function createFixture(dir: string, origin: string, mode: string) {
   mkdirSync(join(dir, 'web/dist/assets'), { recursive: true });
   copyFileSync('deploy/ecs/deploy.sh', join(dir, 'deploy/ecs/deploy.sh'));
   const probe = readFileSync('deploy/ecs/check-spa.mjs', 'utf8');
-  writeFileSync(join(dir, 'deploy/ecs/check-spa.mjs'), probe.replace('http://127.0.0.1:3000', origin));
+  const fixtureProbe = mode === 'invalid-fingerprint'
+    ? `console.log(${JSON.stringify('a'.repeat(64) + ":/assets/main-A.js' unexpected")})`
+    : probe.replace('http://127.0.0.1:3000', origin);
+  writeFileSync(join(dir, 'deploy/ecs/check-spa.mjs'), fixtureProbe);
   writeFileSync(join(dir, 'index.fixture'), validHtml);
+  writeFileSync(join(dir, 'js.fixture'), mode === 'bad-local-js' ? invalidJs : validJs);
   if (mode === 'stale') {
     writeFileSync(join(dir, 'web/dist/index.html'), validHtml);
     writeFileSync(join(dir, 'web/dist/assets/main-A.js'), 'stale');
@@ -57,7 +75,7 @@ case "$*" in
     mkdir -p web/dist/assets
     if [ "$MODE" = empty ]; then : > web/dist/index.html; exit 0; fi
     cp index.fixture web/dist/index.html
-    if [ "$MODE" != missing-js ]; then echo 'fresh js' > web/dist/assets/main-A.js; fi ;;
+    if [ "$MODE" != missing-js ]; then cp js.fixture web/dist/assets/main-A.js; fi ;;
   *) exit 98 ;;
 esac`);
   stub('tar', `echo 'tar' >> trace
@@ -75,10 +93,7 @@ if [ -f web/dist/assets/main-A.js ]; then cat web/dist/assets/main-A.js; fi`);
     exec bash -c "$tail" ;;
   *) exit 96 ;;
 esac`);
-  stub('curl', `case "$*" in
-  '-fsS --max-time 2 http://127.0.0.1:3000/api/ping') exec /usr/bin/curl -fsS --max-time 2 "$ORIGIN/api/ping" ;;
-  *) exit 93 ;;
-esac`);
+  stub('curl', 'exit 93');
   stub('ssh', 'exit 95');
   stub('sudo', 'exit 94');
   return { ...process.env, PATH: `${dir}:${process.env.PATH}`, DEPLOY_KEY: join(dir, 'helper'), ORIGIN: origin, MODE: mode };
@@ -91,6 +106,14 @@ test.each([
   ['stale', false, 'local'],
   ['empty', false, 'local'],
   ['missing-js', false, 'local'],
+  ['invalid-fingerprint', false, 'local'],
+  ['bad-local-js', false, 'local'],
+  ['api302', false, 'api'],
+  ['api-false', false, 'api'],
+  ['api-html', false, 'api'],
+  ['old-entry', false, 'home'],
+  ['bad-remote-js', false, 'asset'],
+  ['old-bytes', false, 'asset'],
   ['home404', false, 'home'],
   ['arbitrary200', false, 'home'],
   ['external', false, 'home'],
@@ -111,7 +134,7 @@ test.each([
     const deployment = run('bash', [resolve(dir, 'deploy/ecs/deploy.sh')], { cwd: dir, env, timeout: 12_000 });
     if (success) {
       expect((await deployment).stdout).toContain('中枢回环就绪');
-      expect(readFileSync(join(dir, 'transferred'), 'utf8')).toBe('fresh js\n');
+      expect(readFileSync(join(dir, 'transferred'), 'utf8')).toBe(validJs);
     } else {
       await expect(deployment).rejects.toMatchObject({
         code: mode === 'failed' ? 19 : 1, stdout: expect.not.stringContaining('中枢回环就绪'),
@@ -124,7 +147,7 @@ test.each([
       expect(requests).toEqual([]);
     } else {
       expect(trace).toMatch(/npm --prefix web run build\n(?:tar\ntransfer|transfer\ntar)/);
-      expect(requests).toEqual(phase === 'home' ? ['/api/ping', '/'] : ['/api/ping', '/', '/assets/main-A.js']);
+      expect(requests).toEqual(phase === 'api' ? ['/api/ping'] : phase === 'home' ? ['/api/ping', '/'] : ['/api/ping', '/', '/assets/main-A.js']);
     }
   } finally {
     server.closeAllConnections();

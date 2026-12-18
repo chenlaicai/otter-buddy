@@ -70,7 +70,12 @@ npm run build
 npm --prefix web ci --include=dev
 node -e "require('node:fs').rmSync('web/dist', { recursive: true, force: true })"
 npm --prefix web run build
-node deploy/ecs/check-spa.mjs artifact
+SPA_FINGERPRINT=$(node deploy/ecs/check-spa.mjs artifact)
+# Only this restricted token can cross the existing quoted remote command.
+if [[ ! "$SPA_FINGERPRINT" =~ ^[a-f0-9]{64}:/assets/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.js$ ]]; then
+  echo 'invalid SPA build fingerprint' >&2
+  exit 1
+fi
 
 # 打包（排除本地数据/依赖/模型/密钥目录、本地 config 与 macOS 垃圾文件）→ ssh 管道 → 远端原子换装
 tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='./models' \
@@ -129,8 +134,8 @@ $SSH "cd ${REMOTE_CODE} \
   && deadline=\$((\$(date +%s) + 90)) \
   && for i in \$(seq 1 45); do \
        [ \$(date +%s) -lt \$deadline ] || break; \
-       curl -fsS --max-time 2 http://127.0.0.1:3000/api/ping \
-       && /opt/node24/bin/node deploy/ecs/check-spa.mjs probe && echo && exit 0; sleep 2; done \
+       /opt/node24/bin/node deploy/ecs/check-spa.mjs probe '${SPA_FINGERPRINT}' \
+       && exit 0; sleep 2; done \
   && echo 'health check failed: /api/ping or SPA entry/assets not ready within startup retry window (90s / 45 attempts); release may already be installed, see rollback runbook' >&2; exit 1"
 
 echo "== 中枢回环就绪（/api/ping + SPA 首页和入口 JS）"
