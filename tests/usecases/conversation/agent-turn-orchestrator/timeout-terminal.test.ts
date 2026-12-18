@@ -7,11 +7,13 @@ import { makeInvokeEndEntry } from '@usecases/conversation/invoke-end-entry';
 import { createTestDb } from '../../../helpers/db';
 import { createTestLogger } from '../../../helpers/logger';
 
-it.each(['recover', 'exhaust', 'interrupt'] as const)('%s: one linked public terminal without waiting for a separate notice', async mode => {
+it.each(['recover', 'exhaust', 'interrupt', 'write-fails', 'emit-fails', 'l3-hangs', 'l3-rejects', 'l3-throws'] as const)('%s: one linked public terminal without waiting for a separate notice', async mode => {
   const db = createTestDb();
   vi.useFakeTimers();
   try {
     const logger = createTestLogger();
+    const errors: unknown[] = [];
+    logger.error = (...entry) => { errors.push(entry); };
     const start = Date.now();
     const input: TurnInput = { otterId: 'fixture', conversationId: 'room', invokeId: 'original', userMessageContent: 'work',
       originalUserMessage: 'work', senderId: 'user', retryCount: 0, manualRetry: false, attemptStartTime: start };
@@ -20,6 +22,7 @@ it.each(['recover', 'exhaust', 'interrupt'] as const)('%s: one linked public ter
       INSERT INTO invokes (id,conversation_id,otter_id,status,started_at) VALUES ('original','room','fixture','running','now');`);
     const repo = new SqliteEntryRepository(db);
     const ends: Array<{ id: string; status: string; body: string }> = [];
+    const emissionAttempts: string[] = [];
     const emitted: Array<{ id: string; status: string; body?: string }> = [];
     const publicNotices: string[] = [];
     const healing: HealingEventInput[] = [];
@@ -35,6 +38,7 @@ it.each(['recover', 'exhaust', 'interrupt'] as const)('%s: one linked public ter
       updateInvokeStatus: noop,
       completeYieldedInvoke: async (attempt: TurnInput) => { await writeEnd(attempt.invokeId, 'completed', 'done'); return { id: 'end', body: 'done' }; },
       createInvokeEndEntry: async (invokeId: string, status: 'aborted' | 'failed', body: string) => {
+        if (mode === 'write-fails') throw new Error('fixture terminal write failed');
         const end = makeInvokeEndEntry({ conversationId: input.conversationId, otterId: input.otterId, invokeId, status, body }, 'fixture', new Date().toISOString());
         const row = await repo.endInvokeAbnormallyAtomic(end, input.otterId, status);
         if (!row) return null;
@@ -42,6 +46,8 @@ it.each(['recover', 'exhaust', 'interrupt'] as const)('%s: one linked public ter
         return { entryId: row.id, body: row.body };
       },
       emitInvokeEnd: (id: string, status: string, _duration: number, details: { endBody?: string }) => {
+        emissionAttempts.push(id);
+        if (mode === 'emit-fails') throw new Error('fixture publish failed');
         emitted.push({ id, status, body: details.endBody });
       },
       sendSystem: async (_room: string, body: string) => {
@@ -49,7 +55,15 @@ it.each(['recover', 'exhaust', 'interrupt'] as const)('%s: one linked public ter
         if (body.includes('自动重试后仍未恢复')) await new Promise(resolve => setTimeout(resolve, 60_000));
         return { id: 'status', body, sequenceNum: 1, createdAt: new Date().toISOString() };
       },
-      recordHealingEvent: async (event: HealingEventInput) => { healing.push(event); },
+      recordHealingEvent: (event: HealingEventInput) => {
+        healing.push(event);
+        if (event.errorType === 'timeout_retry_exhausted') {
+          if (mode === 'l3-hangs') return new Promise(() => {});
+          if (mode === 'l3-rejects') return Promise.reject(new Error('fixture diagnosis rejected'));
+          if (mode === 'l3-throws') throw new Error('fixture diagnosis threw');
+        }
+        return Promise.resolve();
+      },
       getRecentGuardBounces: async () => 0, isSessionCircuitBreakCreated: async () => false,
       isCircuitBreakerEnabled: () => false, getOtterById: async () => null,
       getPartnerLabel: async () => '搭档', emitEvent: () => {}, getInvokeCount: async () => 1, logger,
@@ -64,27 +78,36 @@ it.each(['recover', 'exhaust', 'interrupt'] as const)('%s: one linked public ter
       },
       abort: () => {}, getInternalAbortReason: () => undefined, isUserAborted: () => mode === 'interrupt',
     };
-    const promise = new AgentTurnOrchestrator(logger).executeTurn(input, driver, callbacks);
+    let settled = false;
+    const promise = new AgentTurnOrchestrator(logger).executeTurn(input, driver, callbacks)
+      .then(result => { settled = true; return result; });
     await vi.advanceTimersByTimeAsync(mode === 'interrupt' ? 1 : timeout * 2);
+    expect(settled).toBe(true);
+    await promise;
     const status = mode === 'recover' ? 'completed' : 'aborted';
-    expect(ends).toEqual([{ id: input.invokeId, status, body: expect.any(String) }]);
-    expect(emitted).toEqual([{ id: input.invokeId, status, body: ends[0].body }]);
+    const writeFails = mode === 'write-fails';
+    expect(ends).toEqual(writeFails ? [] : [{ id: input.invokeId, status, body: expect.any(String) }]);
+    expect(emissionAttempts).toEqual(writeFails ? [] : [input.invokeId]);
+    expect(emitted).toEqual(writeFails || mode === 'emit-fails' ? [] : [{ id: input.invokeId, status, body: ends[0].body }]);
     expect(attempts.map(a => [a.invokeId, a.retryCount, a.manualRetry])).toEqual(mode === 'interrupt'
       ? [[input.invokeId, 0, false]] : [[input.invokeId, 0, false], [input.invokeId, 1, false]]);
     expect(publicNotices.filter(body => body.includes('自动重试后仍未恢复'))).toEqual([]);
     const escalation = healing.filter(event => event.errorType === 'timeout_retry_exhausted');
-    if (mode === 'exhaust') {
-      expect(ends[0].body).toContain('自动重试后仍未恢复');
-      expect(escalation).toMatchObject([{ invokeId: input.invokeId, conversationId: input.conversationId }]);
-    } else {
+    if (mode === 'recover' || mode === 'interrupt') {
       expect(escalation).toEqual([]);
       expect(ends[0].body).not.toContain('自动重试后仍未恢复');
+    } else {
+      expect(escalation).toMatchObject([{ invokeId: input.invokeId, conversationId: input.conversationId, otterId: input.otterId }]);
+      if (!writeFails) expect(ends[0].body).toContain('自动重试后仍未恢复');
     }
-    await promise;
+    if (mode === 'l3-rejects' || mode === 'l3-throws') {
+      expect(errors).toContainEqual([expect.stringContaining('timeout_retry_exhausted'), expect.any(Error),
+        expect.objectContaining({ invokeId: input.invokeId })]);
+    }
     if (status === 'aborted') {
-      expect(db.prepare('SELECT status FROM invokes WHERE id=?').get(input.invokeId)).toEqual({ status });
+      expect(db.prepare('SELECT status FROM invokes WHERE id=?').get(input.invokeId)).toEqual({ status: writeFails ? 'running' : status });
       expect(db.prepare("SELECT invoke_id, body FROM entries WHERE entry_type='invoke_end'").all())
-        .toEqual([{ invoke_id: input.invokeId, body: ends[0].body }]);
+        .toEqual(writeFails ? [] : [{ invoke_id: input.invokeId, body: ends[0].body }]);
     }
   } finally { vi.useRealTimers(); db.close(); }
 });
