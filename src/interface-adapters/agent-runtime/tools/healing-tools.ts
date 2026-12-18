@@ -191,7 +191,55 @@ export function persistHealingIssues(issues: HealingIssueParam[], ctx: ToolConte
 function isValidIsoTimestamp(value: unknown): value is string {
   if (typeof value !== 'string') return false;
   // Why: Date.parse 对宽松格式（如 "2026-8-1"）也返回有效值，用正则锁定 yyyy-MM-ddTHH:mm:ss 格式
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?Z?$/.test(value) && !isNaN(Date.parse(value));
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?Z?$/.test(value) || !Number.isFinite(Date.parse(value))) return false;
+  const day = value.slice(0, 10);
+  return !value.includes('T24:') && new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) === day;
+}
+
+type BatchAction = 'batch_resolve' | 'batch_bind';
+
+const nonBlank = (v: unknown) => typeof v === 'string' && v.length > 0 && v === v.trim();
+const positiveIssue = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
+const isBoolean = (v: unknown) => typeof v === 'boolean';
+const isString = (v: unknown) => typeof v === 'string';
+const oneOf = (...values: string[]) => (v: unknown) => typeof v === 'string' && values.includes(v);
+const commonBatchFields = {
+  action: isString, dryRun: isBoolean,
+  filterErrorType: (v: unknown) => typeof v === 'string' && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(v),
+  filterRuleId: nonBlank,
+  filterCreatedBefore: isValidIsoTimestamp, filterCreatedAfter: isValidIsoTimestamp,
+};
+const batchFields: Record<BatchAction, Record<string, (v: unknown) => boolean>> = {
+  batch_resolve: {
+    ...commonBatchFields,
+    filterStatus: oneOf('open', 'resolved', 'dismissed'), filterBoundIssue: positiveIssue,
+    resolutionAction: oneOf('prompt_updated', 'memory_added', 'tool_fixed', 'config_changed', 'no_action', 'deferred'),
+    resolutionNotes: isString,
+  },
+  batch_bind: {
+    ...commonBatchFields,
+    issueNumber: positiveIssue, filterSeverity: oneOf('low', 'medium', 'high'),
+  },
+};
+
+/** 在参数转成仓库过滤之前拒绝被忽略的键和值；预览和写入口共用。 */
+function validateBatchParams(action: BatchAction, params: Record<string, unknown>): string | null {
+  const fields = batchFields[action];
+  for (const [key, value] of Object.entries(params)) {
+    if (key === 'errorType') return `${action} 不接受 errorType；请用 filterErrorType`;
+    if (!Object.hasOwn(fields, key)) return `${action} 不接受参数 ${key}`;
+    if (fields[key](value)) continue;
+    if (key === 'filterCreatedBefore' || key === 'filterCreatedAfter') {
+      return `${key} 必须是 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${String(value)}`;
+    }
+    return key === 'issueNumber' ? 'issueNumber 必填且必须是正整数（GitHub issue 编号）' : `${key} 的值非法`;
+  }
+  if (action === 'batch_bind' && !Object.hasOwn(params, 'issueNumber')) return 'issueNumber 必填且必须是正整数（GitHub issue 编号）';
+  const scope = action === 'batch_bind'
+    ? ['filterErrorType', 'filterRuleId', 'filterSeverity']
+    : ['filterErrorType', 'filterRuleId', 'filterBoundIssue', 'filterCreatedBefore', 'filterCreatedAfter'];
+  if (!scope.some(key => Object.hasOwn(params, key))) return `${action} 需要至少一个过滤条件（${scope.join(' / ')}）`;
+  return null;
 }
 
 /** 创建 healing event 管理工具 */
@@ -199,13 +247,8 @@ async function handleBatchResolve(
   params: Record<string, unknown>,
   healingRepo: HealingEventRepository,
 ): Promise<ToolResponse> {
-  // Why: 日期参数格式校验——非法输入会静默参与字典序比较导致语义意外
-  for (const key of ['filterCreatedBefore', 'filterCreatedAfter']) {
-    const val = params[key];
-    if (val !== undefined && !isValidIsoTimestamp(val)) {
-      return errorResponse(`[错误] ${key} 必须是 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${val}`);
-    }
-  }
+  const error = validateBatchParams('batch_resolve', params);
+  if (error) return errorResponse(`[错误] ${error}`);
   const filter: HealingEventBatchFilter = {
     status: (params.filterStatus as string as HealingEventStatus) ?? 'open',
     errorType: params.filterErrorType as HealingErrorType | undefined,
@@ -218,7 +261,7 @@ async function handleBatchResolve(
     // 终结——bind≠resolve 生命周期被后门击穿（已归口事件必须走显式 filterBoundIssue=N
     // 收尾，收尾动作本身就是「修复合入已验证」的声明）
     ruleId: params.filterRuleId as string | undefined,
-    boundIssue: (params.filterBoundIssue as number | null | undefined) ?? null,
+    boundIssue: (params.filterBoundIssue as number | undefined) ?? null,
   };
   const resolution = {
     action: ((params.resolutionAction as string) ?? 'no_action') as HealingResolutionAction,
@@ -246,7 +289,7 @@ async function handleBatchResolve(
   // 结构化跟踪面（层3 的预期路径），修复合入后 batch_resolve + filterBoundIssue
   // 是它的设计内收尾环；禁它批量终结 = high 事件族永久堆积（正是 要治的病）。
   // 用户显式传 filterBoundIssue=N 时更新面已限定在已归口域（bound_issue=N 与 IS NULL
-  // 矛盾 → 探测面必空），直接跳过探测；不传或传 null 时叠加 IS NULL 数未归口 high。
+  // 矛盾 → 探测面必空），直接跳过探测；不传时叠加 IS NULL 数未归口 high。
   // 未归口 high 仍然全量拦截——闸的本体语义不变。
   const highCount = filter.boundIssue != null
     ? 0
@@ -280,24 +323,9 @@ async function handleBatchBind(
   healingRepo: HealingEventRepository,
   checkIssueBinding: CheckIssueBinding,
 ): Promise<ToolResponse> {
-  const issueNumber = params.issueNumber as number | undefined;
-  if (typeof issueNumber !== 'number' || !Number.isInteger(issueNumber) || issueNumber <= 0) {
-    return errorResponse('[错误] issueNumber 必填且必须是正整数（GitHub issue 编号）');
-  }
-  // 防异质归口：至少一个过滤条件（对齐 RHI batch_bind 的最低门槛）。
-  // guard_intercept 事件族标准归口法：filterErrorType=guard_intercept + filterRuleId=<指纹>
-  if (!params.filterErrorType && !params.filterRuleId && !params.filterSeverity) {
-    return errorResponse(
-      '[错误] batch_bind 需要至少一个过滤条件（filterErrorType / filterRuleId / filterSeverity）——防异质归口。' +
-      'guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<ruleId 指纹> 分组归口',
-    );
-  }
-  for (const key of ['filterCreatedBefore', 'filterCreatedAfter']) {
-    const val = params[key];
-    if (val !== undefined && !isValidIsoTimestamp(val)) {
-      return errorResponse(`[错误] ${key} 必须是 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${val}`);
-    }
-  }
+  const error = validateBatchParams('batch_bind', params);
+  if (error) return errorResponse(`[错误] ${error}`);
+  const issueNumber = params.issueNumber as number;
   const filter: HealingEventBatchFilter = {
     // bind 只作用 open——归口已处置事件无意义；repo 层双保险强制
     status: 'open',
@@ -389,7 +417,7 @@ export function createManageHealingEventsTool(
   };
   return {
     name: "manage_healing_events",
-    description: "查询和管理 healing events（系统自愈问题记录）. When: 查看自愈检测到的问题 / 标记已解决或忽略 / 同族事件批量归口到 issue. Not for: 主动注入 healing 标记 → 走 speak 的 healing 参数（结构化字段，勿在 body 文本里写标签）. Output: 问题列表或处置确认（action: query/resolve/dismiss/batch_resolve/batch_bind）. query 默认过滤健康探针心跳事件（includeProbe: true 可含，仅诊断用）. batch_resolve: 按 filter 批量处置（filterStatus/filterErrorType/filterRuleId/filterBoundIssue/filterCreatedBefore/filterCreatedAfter 替代 eventIds），单批上限 100，建议先 dryRun 预览再真实执行；响应含 truncated=true 时需再次执行处理剩余批次. ⚠️批量闸：未归口 high 事件禁批量静默——先 batch_bind 归口（high 的推荐路径）或逐条处置；已归口（bound）high 可随 issue 收尾批量 resolve（filterBoundIssue=N）. batch_bind：按 filter 批量归口到 GitHub issue（bind≠resolve，事件保持 open 直到修复合入后收尾）——issueNumber 必填且必须为 OPEN（CLOSED/不存在/状态查询失败均拒绝且不写库；幻觉编号会使后续 filterBoundIssue 收尾静默终结 high）+ 至少一个过滤条件（防异质归口），guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<指纹> 分组归口；high 不设闸（归口是结构化认领非静默，恰是 high 的推荐去向）；只作用未归口 open 事件；单批 100，truncated=true 需再次执行. GOTCHA: resolve/dismiss 的 eventIds 接受完整 UUID 或唯一前缀短锚（如处置简报样本行的前 8 位）——非完整 UUID 形态按前缀匹配展开，命中多条=歧义报错并列候选，零命中=不存在报错；解析失败与执行失败合并列明（部分失败语义不变）. resolve/dismiss 对不存在或已终态（非 open）的 eventId 返回 isError 并列明失败 ID（fail-closed——假成功曾致回执与库状态不一致；dismiss 仅作用 open 态——已终态的再 dismiss 同样报错，防重复处置静默吞）；部分失败时同样返回 isError——需检查响应中失败计数.",
+    description: "查询和管理 healing events（系统自愈问题记录）. When: 查看自愈检测到的问题 / 标记已解决或忽略 / 同族事件批量归口到 issue. Not for: 主动注入 healing 标记 → 走 speak 的 healing 参数（结构化字段，勿在 body 文本里写标签）. Output: 问题列表或处置确认（action: query/resolve/dismiss/batch_resolve/batch_bind）. query 默认过滤健康探针心跳事件（includeProbe: true 可含，仅诊断用）. batch_resolve: 按 filter 批量处置（filterErrorType/filterRuleId/filterBoundIssue/filterCreatedBefore/filterCreatedAfter 至少一项；filterStatus 不能单独限定范围；不接受 query 的 errorType），单批上限 100，建议先 dryRun 预览再真实执行；响应含 truncated=true 时需再次执行处理剩余批次. ⚠️批量闸：未归口 high 事件禁批量静默——先 batch_bind 归口（high 的推荐路径）或逐条处置；已归口（bound）high 可随 issue 收尾批量 resolve（filterBoundIssue=N）. batch_bind：按 filter 批量归口到 GitHub issue（bind≠resolve，事件保持 open 直到修复合入后收尾）——issueNumber 必填且必须为 OPEN（CLOSED/不存在/状态查询失败均拒绝且不写库；幻觉编号会使后续 filterBoundIssue 收尾静默终结 high）+ 至少一个过滤条件（防异质归口），guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<指纹> 分组归口；high 不设闸（归口是结构化认领非静默，恰是 high 的推荐去向）；只作用未归口 open 事件；单批 100，truncated=true 需再次执行. GOTCHA: resolve/dismiss 的 eventIds 接受完整 UUID 或唯一前缀短锚（如处置简报样本行的前 8 位）——非完整 UUID 形态按前缀匹配展开，命中多条=歧义报错并列候选，零命中=不存在报错；解析失败与执行失败合并列明（部分失败语义不变）. resolve/dismiss 对不存在或已终态（非 open）的 eventId 返回 isError 并列明失败 ID（fail-closed——假成功曾致回执与库状态不一致；dismiss 仅作用 open 态——已终态的再 dismiss 同样报错，防重复处置静默吞）；部分失败时同样返回 isError——需检查响应中失败计数.",
     parameters: {
       type: "object",
       properties: {
@@ -400,7 +428,7 @@ export function createManageHealingEventsTool(
         eventIds: { type: "array", items: { type: "string" }, description: "event ID 列表（完整 UUID 或唯一前缀短锚均可——歧义/不存在 fail-closed 报错）" },
         resolutionAction: { type: "string", enum: ["prompt_updated", "memory_added", "tool_fixed", "config_changed", "no_action", "deferred"], description: "修复行动" },
         resolutionNotes: { type: "string", description: "解决方式说明" },
-        filterStatus: { type: "string", enum: ["open", "resolved", "dismissed"], description: "[batch_resolve] 按状态筛选，默认 open" },
+        filterStatus: { type: "string", enum: ["open", "resolved", "dismissed"], description: "[batch_resolve] 按状态筛选，默认 open；不能单独使用" },
         filterErrorType: { type: "string", description: "[batch_resolve/batch_bind] 按错误类型筛选。guard_intercept 归口用 filterErrorType=guard_intercept" },
         filterRuleId: { type: "string", description: "[batch_resolve/batch_bind] 按 context.ruleId 筛选（guard_intercept 指纹分类器字段）——同 ruleId = 同根因事件族，归口/收尾按此分组" },
         filterSeverity: { type: "string", enum: ["low", "medium", "high"], description: "[batch_bind] 按 severity 筛选" },
