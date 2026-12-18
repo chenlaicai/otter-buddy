@@ -1156,14 +1156,12 @@ export class AgentTurnOrchestrator {
       this.recordGuardBounceTerminal(invokeId, otterId, ctx);
     }
 
-    // 超时类自动重试耗尽终态 → L3 升级上报（healing 落账 + 会话内可见提示）
-    // 梯度对齐：L1 自动重试（软提示）→ L2 硬中断 → L3 上报；此前 L3 缺失，用户只见中断不知是重试失败终态
-    if (this.isTimeoutRetryExhaustedTerminal(ctx)) {
-      await this.escalateTimeoutRetryExhausted(ctx);
-    }
-
+    const exhaustedTimeout = this.isTimeoutRetryExhaustedTerminal(ctx);
     const actualToolCallCount = ctx.toolCallCount || 0;
-    const body = await this.buildAbortBody(ctx, actualToolCallCount);
+    // The linked invoke_end is the only public terminal, not a separate system notice.
+    const body = exhaustedTimeout
+      ? buildTimeoutRetryExhaustedMsg(ctx.guardReason ?? 'unknown')
+      : await this.buildAbortBody(ctx, actualToolCallCount);
 
     let endEntry;
     try {
@@ -1178,6 +1176,8 @@ export class AgentTurnOrchestrator {
       this.warnTerminalWrite(invokeId, error);
       return { invokeId, duration: Date.now() - ctx.startTime };
     }
+
+    if (exhaustedTimeout) this.recordTimeoutRetryExhausted(ctx);
 
     // 终态事件补 otter 身份（前端 aborted 气泡 upsert 占位用）
     const abortOtter = await ctx.callbacks.getOtterById(otterId).catch(() => null);
@@ -1212,8 +1212,8 @@ export class AgentTurnOrchestrator {
       && !ctx.input.manualRetry;
   }
 
-  /** 超时重试耗尽 L3 升级——healing medium 落账 + 会话内用户可见提示（均非致命，不阻断终态） */
-  private async escalateTimeoutRetryExhausted(ctx: TerminalContext): Promise<void> {
+  /** 超时重试耗尽 L3：正式终态提交后记录诊断，不等待观测写入。 */
+  private recordTimeoutRetryExhausted(ctx: TerminalContext): void {
     const guardReason = ctx.guardReason ?? 'unknown';
     ctx.callbacks.recordHealingEvent({
       invokeId: ctx.input.invokeId,
@@ -1232,14 +1232,6 @@ export class AgentTurnOrchestrator {
       );
     });
 
-    try {
-      await ctx.callbacks.sendSystem(ctx.input.conversationId, buildTimeoutRetryExhaustedMsg(guardReason));
-    } catch (err) {
-      this.logger.error('sendSystem failed during timeout-retry-exhausted escalation (non-fatal)',
-        err instanceof Error ? err : new Error(String(err)),
-        { component: 'AgentTurnOrchestrator', otterId: ctx.input.otterId, invokeId: ctx.input.invokeId, guardReason },
-      );
-    }
   }
 
   /** abort body 构造（自 abortTerminal 拆出控复杂度）：guard 原因 / 用户中断 */
