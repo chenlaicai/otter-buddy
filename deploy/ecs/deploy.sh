@@ -66,6 +66,16 @@ $SSH 'set -eu
 
 # 本地构建（dist/ 生成；模型下载失败不阻断——云端嵌入走 off 开关）
 npm run build
+# Vite 来自 web 的 npm lock。每次重建，旧 dist 即使完整也不能放行。
+npm --prefix web ci --include=dev
+node -e "require('node:fs').rmSync('web/dist', { recursive: true, force: true })"
+npm --prefix web run build
+SPA_FINGERPRINT=$(node deploy/ecs/check-spa.mjs artifact)
+# Only this restricted token can cross the existing quoted remote command.
+if [[ ! "$SPA_FINGERPRINT" =~ ^[a-f0-9]{64}:[a-f0-9]{64}:/assets/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.js$ ]]; then
+  echo 'invalid SPA build fingerprint' >&2
+  exit 1
+fi
 
 # 打包（排除本地数据/依赖/模型/密钥目录、本地 config 与 macOS 垃圾文件）→ ssh 管道 → 远端原子换装
 tar --exclude='./.git' --exclude='./node_modules' --exclude='./data' --exclude='./models' \
@@ -121,7 +131,11 @@ $SSH "cd ${REMOTE_CODE} \
        && sudo systemctl show otter-buddy -p ExecStart --value | grep -Eq 'argv\[\]=[^;]*main\.js --config /var/lib/otter-buddy/config\.yaml ;'; } \
   || { echo 'FATAL: unit 安装/daemon-reload 失败，或 ExecStart 未指向 /var/lib/otter-buddy/config.yaml（会出现「部署成功但设置仍 500」）' >&2; exit 1; } \
   && sudo systemctl restart otter-buddy \
-  && for i in \$(seq 1 45); do curl -fsS http://127.0.0.1:3000/api/ping && echo && exit 0; sleep 2; done \
-  && echo 'health check failed: /api/ping not ready in 90s' >&2; exit 1"
+  && deadline=\$((\$(date +%s) + 90)) \
+  && for i in \$(seq 1 45); do \
+       [ \$(date +%s) -lt \$deadline ] || break; \
+       /opt/node24/bin/node deploy/ecs/check-spa.mjs probe '${SPA_FINGERPRINT}' \
+       && exit 0; sleep 2; done \
+  && echo 'health check failed: /api/ping or SPA entry/assets not ready within startup retry window (90s / 45 attempts); release may already be installed, see rollback runbook' >&2; exit 1"
 
-echo "== 中枢就绪（/api/ping ok）"
+echo "== 中枢回环就绪（/api/ping + SPA 首页和入口 JS）"
