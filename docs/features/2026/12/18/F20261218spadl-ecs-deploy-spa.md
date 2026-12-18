@@ -32,3 +32,9 @@ intent:
 - 如果构建或本地产物校验失败，远端只发生只读 preflight；如果重启后探活失败，远端可能已经换装，按 `deploy/ecs/README.md` 的回退节人工恢复。未做生产发布。
 
 `Modification-Class: narrow-fix`：在既有发布流程补构建和验收的缺口。共用一个零依赖检查脚本，不增服务、状态或外部探测目标。
+
+### Linux CI 夹具兼容修正
+
+预期与实际一致：失败发生在 mock helper 进入回环探活前，而不是生产探活逻辑拒绝响应。`229dd4ca` 同头的 CI jobs `154978120835`、`154978122102` 都报 `helper: 12: export: Illegal option -f`，各有 16 例失败。正式入口用 `sh` 调 helper；GitHub Ubuntu 的 `sh` 不支持夹具依赖的 Bash `export -f`，其 shebang 在显式 `sh` 调用下不生效。
+
+用 CI 同版 Node `v22.24.0` 的 Debian Linux/dash 容器，修前复制原测试复现同一 stderr 和 16/24 失败。将夹具的单次重试和免等待改为临时 PATH 下的 `seq`、`sleep` stub，仍走原命令、真实回环、实际文件及所有请求/退出断言；Linux 和本机部署回归各 47 项通过。不改发布脚本、探活逻辑或 CI 配置。

@@ -94,12 +94,12 @@ if [ -f web/dist/assets/main-A.js ]; then cat web/dist/assets/main-A.js; fi`);
     # Never run the remote installation or restart prefix. Execute only its readiness loop.
     case "$1" in *'deadline='*) tail="deadline=\${1#*deadline=}" ;; *) exit 97 ;; esac
     tail="$(printf '%s' "$tail" | sed -e 's|/opt/node24/bin/node|node|g')"
-    seq() { echo 1; } # one attempt in the fixture, same probe logic
-    sleep() { :; }
-    export -f seq sleep
     exec bash -c "$tail" ;;
   *) exit 96 ;;
 esac`);
+  // Inject one-attempt timing through PATH; the helper is invoked with POSIX sh.
+  stub('seq', `test "$*" = '1 45'; printf '%s\\n' 1`);
+  stub('sleep', 'test "$*" = 2');
   stub('curl', 'exit 93');
   stub('ssh', 'exit 95');
   stub('sudo', 'exit 94');
