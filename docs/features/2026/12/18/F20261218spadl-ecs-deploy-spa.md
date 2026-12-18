@@ -1,0 +1,34 @@
+---
+id: F20261218spadl
+title: ECS 发布成功必须包含 SPA 可用
+summary: 正式 ECS 发布显式从前端 npm lock 安装并重建 SPA，传输前校验本次产物；重启后以真实回环 HTTP 验证 API、首页及 JS 入口。
+doc_type: feature
+change_type: bugfix
+created_at: 2026-12-18
+created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
+tags: [deployment, ecs, spa]
+modules: [deploy/ecs/deploy.sh, deploy/ecs/check-spa.mjs, deploy/ecs/README.md]
+intent:
+  problem: ECS 发布只构建中枢且只探测 API 存活，首页或静态 JS 缺失时仍可能报成功。
+  expected_effect: 产物缺失时不上传；API 正常而首页或入口 JS 不可用，发布也不报成功。
+  verify_by:
+    type: behavior_check
+---
+
+## 根因与边界
+
+12 月 17 日的发布恢复记录 `b96df5f2`：补建前端后首页和静态 JS 恢复。基线 `e8ca5b31` 的正式入口 `deploy/ecs/deploy.sh` 只跑中枢 `npm run build`；`web/package.json` 才提供 Vite 构建。旧脚本打包时未检查 `web/dist`，重启后 `/api/ping` 通过即可退出。问题和修复范围见 #2237。
+
+1. 保留只读 preflight；本地中枢构建后，按 `web/package-lock.json` 用 `npm ci --include=dev` 安装 SPA 构建依赖。清空旧 `web/dist`，只校验当次 build 的 `index.html` 和该页引用的同源 `/assets/*.js` 模块。缺失、空或非法产物不会进入 tar/SSH 换装。
+2. 保留原 API 探活，在同一重试轮次加远端回环首页和模块资源 GET；要求 200、正确响应类型和非空非 HTML JS 内容。按生成页的 `#root` 和 Vite 模块入口判定，不把任意 200 当 SPA；资源只允许预期同源路径，不跟随重定向。保留 45 次、两秒间隔，限制不在约 90 秒启动窗后发起新探活轮次；单轮 HTTP 有超时。
+3. 不改目标主机、Nginx、systemd、灰度或 connector 发布、不引入自动回滚。这是 `127.0.0.1:3000` 检验，不代表公网 Nginx/TLS 可达，也不执行浏览器 JS 或逐个校验懒加载分块。
+
+## 验收、影响与回滚
+
+- 隔离夹具用 stub npm/tar/SSH；只执行实际的探活循环，临时回环端口运行 HTTP fixture。不连接远端，不执行 sudo/restart。
+- 启动前拦：lock 安装或构建失败，构建未生成任何新产物但存在旧 dist，空首页或缺模块。成功时确实把当次产物交给上传管道。
+- 启动后拦：API 200 而首页 404/任意 200、非法外部 URL；模块 404、返回 SPA fallback、伪标 JS 的 HTML 或 302。既有 preflight 和 SSH 字符串转义测试继续约束原链路。
+- 影响：正式发布首次构建需能从现有 npm registry 或缓存拿到锁定依赖；非预期 Vite 输出或 HTTP 类型失败时不声明发布成功。部署端消费者仍走原始脚本和服务单元。
+- 如果构建或本地产物校验失败，远端只发生只读 preflight；如果重启后探活失败，远端可能已经换装，按 `deploy/ecs/README.md` 的回退节人工恢复。未做生产发布。
+
+`Modification-Class: narrow-fix`：在既有发布流程补构建和验收的缺口。共用一个零依赖检查脚本，不增服务、状态或外部探测目标。

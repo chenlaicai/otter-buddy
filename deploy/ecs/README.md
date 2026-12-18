@@ -38,11 +38,11 @@
      跨主机或经反代的通用外部集成通过 `Authorization: Bearer` 使用 `OTTER_SERVICE_TOKEN`。声明式身份头（`X-Otter-User-*`）仅允许本机直连。
 3. **systemd 单元**：首次可用 `sudo cp deploy/ecs/otter-buddy.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable otter-buddy`；此后每次 `deploy.sh` 都会重新 install 该文件并 `daemon-reload`，并校验生效的 `ExecStart` 指向 `/var/lib/otter-buddy/config.yaml`（不指向即部署失败）
 4. **TLS**：先装 nginx-otter.conf 的 80 段（或整文件）→ `sudo bash deploy/ecs/setup-tls.sh` → 确认证书路径 → reload nginx
-5. **代码部署**：前置——本机仓 `.otter/deploy-keys/ecs-ssh.sh`（免密 helper，私钥同目录、已 gitignore）与远端 `/opt/node24` 就绪。然后本机仓库根 `bash deploy/ecs/deploy.sh`（build → tar+ssh 管道 → 远端 npm ci → restart → 探活；传输统一走 ecs-ssh.sh 单一身份 admin）
+5. **代码部署**：前置——本机仓 `.otter/deploy-keys/ecs-ssh.sh`（免密 helper，私钥同目录、已 gitignore）与远端 `/opt/node24` 就绪。然后本机仓库根 `bash deploy/ecs/deploy.sh`（中枢 build → `npm --prefix web ci --include=dev` → 清空旧 `web/dist` 后构建并校验 SPA → tar+ssh 管道 → 远端 npm ci → restart → 探活；传输统一走 ecs-ssh.sh 单一身份 admin）
    - 打包排除 macOS resource fork（`._*`）与 `.DS_Store`：这类文件不是内容，带上线会让文档同步整片报 `Missing frontmatter`（2026-11-19 实证 7914 个）。
-   - **成功判据**：中枢生产依赖闭包完整、unit 的 `ExecStart` 指向预期配置、重启后 `/api/ping` 成功。`/api/ping` 证明进程存活，不核对代码版本。
-   - 若磁盘已换装但探活失败，先查 `otter-buddy` 日志和生效的 unit；按下文「回退」节恢复上一版。
-   - **中枢 `npm ci` 失败时的回退**：这台机 `onnxruntime-node` 安装脚本要下载二进制、源不可达（云端 `OTTER_EMBEDDING=off`）。脚本先试 `npm ci`，失败退回「按 lock 就地安装 + 跳过安装脚本」，随后仍做依赖闭包校验 + `/api/ping` 探活。
+   - **成功判据**：中枢生产依赖闭包完整、unit 的 `ExecStart` 指向预期配置、重启后远端回环 `/api/ping`、SPA 首页与该页引用的同源 `/assets/*.js` 模块入口均成功。不接受 HTML fallback 作为 JS。只证明回环入口可用，不核对代码版本，也不替代公网 Nginx/TLS 检查。
+   - 探活失败时磁盘可能已经换装（不自动回滚）。先查 `otter-buddy` 日志和生效的 unit；按下文「回退」节恢复上一版。
+   - **中枢 `npm ci` 失败时的回退**：这台机 `onnxruntime-node` 安装脚本要下载二进制、源不可达（云端 `OTTER_EMBEDDING=off`）。脚本先试 `npm ci`，失败退回「按 lock 就地安装 + 跳过安装脚本」，随后仍做依赖闭包校验和回环探活。
 6. **验证**：
    - **先判入口是否存在**：`curl -sk -o /dev/null -w '%{http_code}' https://<中枢域名>/api/ping`——
      `404` 或证书错误时先排查中枢站点未装或未正确配置（如 nginx 落到默认 server），不要直接
