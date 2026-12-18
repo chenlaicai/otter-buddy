@@ -1,3 +1,4 @@
+import { parseHealingTimestamp } from "@entities/healing/healing-timestamp";
 /**
  * Healing 相关工具：speak healing 参数校验/落账和 healing event 管理。
  */
@@ -187,15 +188,6 @@ export function persistHealingIssues(issues: HealingIssueParam[], ctx: ToolConte
   }
 }
 
-/** ISO 8601 日期校验——非法格式静默参与字典序比较会语义意外（检视獭-454 发现 3） */
-function isValidIsoTimestamp(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  // Why: Date.parse 对宽松格式（如 "2026-8-1"）也返回有效值，用正则锁定 yyyy-MM-ddTHH:mm:ss 格式
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?Z?$/.test(value) || !Number.isFinite(Date.parse(value))) return false;
-  const day = value.slice(0, 10);
-  return !value.includes('T24:') && new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) === day;
-}
-
 type BatchAction = 'batch_resolve' | 'batch_bind';
 
 const nonBlank = (v: unknown) => typeof v === 'string' && v.length > 0 && v === v.trim();
@@ -203,11 +195,12 @@ const positiveIssue = (v: unknown) => typeof v === 'number' && Number.isSafeInte
 const isBoolean = (v: unknown) => typeof v === 'boolean';
 const isString = (v: unknown) => typeof v === 'string';
 const oneOf = (...values: string[]) => (v: unknown) => typeof v === 'string' && values.includes(v);
+const hasValidCutoff = (v: unknown) => parseHealingTimestamp(v) !== null;
 const commonBatchFields = {
   action: isString, dryRun: isBoolean,
   filterErrorType: (v: unknown) => typeof v === 'string' && /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(v),
   filterRuleId: nonBlank,
-  filterCreatedBefore: isValidIsoTimestamp, filterCreatedAfter: isValidIsoTimestamp,
+  filterCreatedBefore: hasValidCutoff, filterCreatedAfter: hasValidCutoff,
 };
 const batchFields: Record<BatchAction, Record<string, (v: unknown) => boolean>> = {
   batch_resolve: {
@@ -230,7 +223,7 @@ function validateBatchParams(action: BatchAction, params: Record<string, unknown
     if (!Object.hasOwn(fields, key)) return `${action} 不接受参数 ${key}`;
     if (fields[key](value)) continue;
     if (key === 'filterCreatedBefore' || key === 'filterCreatedAfter') {
-      return `${key} 必须是 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${String(value)}`;
+      return `${key} 必须是带明确时区、最多三位小数的 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${String(value)}`;
     }
     return key === 'issueNumber' ? 'issueNumber 必填且必须是正整数（GitHub issue 编号）' : `${key} 的值非法`;
   }
@@ -433,8 +426,8 @@ export function createManageHealingEventsTool(
         filterRuleId: { type: "string", description: "[batch_resolve/batch_bind] 按 context.ruleId 筛选（guard_intercept 指纹分类器字段）——同 ruleId = 同根因事件族，归口/收尾按此分组" },
         filterSeverity: { type: "string", enum: ["low", "medium", "high"], description: "[batch_bind] 按 severity 筛选" },
         filterBoundIssue: { type: "number", description: "[batch_resolve] 按归口 issue 编号筛选——修复合入后 batch_resolve + filterBoundIssue=<N> 收尾该 issue 归口的事件族" },
-        filterCreatedBefore: { type: "string", description: "[batch_resolve/batch_bind] ISO 时间戳，筛选 created_at < 此值的事件" },
-        filterCreatedAfter: { type: "string", description: "[batch_resolve/batch_bind] ISO 时间戳，筛选 created_at > 此值的事件" },
+        filterCreatedBefore: { type: "string", description: "[batch_resolve/batch_bind] ISO 时间戳（带 Z 或明确偏移、最多三位小数），筛选 created_at < 此值的事件" },
+        filterCreatedAfter: { type: "string", description: "[batch_resolve/batch_bind] ISO 时间戳（带 Z 或明确偏移、最多三位小数），筛选 created_at > 此值的事件" },
         issueNumber: { type: "number", description: "[batch_bind] 必填。归口目标 GitHub OPEN issue 编号（其他状态或查询失败拒绝）" },
         dryRun: { type: "boolean", description: "[batch_resolve/batch_bind] true 时只返回匹配事件数，不执行" },
       },

@@ -7,7 +7,7 @@ change_type: bugfix
 created_at: 2026-12-18
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 tags: [healing, batch, validation]
-modules: [src/interface-adapters/agent-runtime/tools/healing-tools.ts]
+modules: [src/interface-adapters/agent-runtime/tools/healing-tools.ts, src/frameworks/db/healing/sqlite-healing-event-repository.ts, src/entities/healing/healing-timestamp.ts]
 intent:
   problem: 批量入口可能静默忽略查询字段或拼错的过滤条件，使实际预览和写入超出调用者想处理的范围。
   expected_effect: 非法或无范围的请求在仓库与 GitHub 调用前被拒绝；有效请求仅作用于明确筛选的事件，原有安全闸不变。
@@ -24,6 +24,12 @@ intent:
 - `batch_resolve` 必须给出 `filterErrorType`、`filterRuleId`、`filterBoundIssue` 或日期范围字段之一。默认/显式 `filterStatus: open` 仅限定状态，不能单独界定范围；其他状态也不能单独界定范围。
 - `batch_bind` 原门槛不变：类型、规则指纹或严重度至少一项；日期只能附加。GitHub issue 仍必须是 OPEN，合法预览不查外部状态、不写仓库。
 - 无效请求在预览和真实执行中都不访问仓库批量入口或 GitHub OPEN 核验。规则不改 query、单条动作、RHI、数据库字段或工具协议。
+
+## 日期窗口契约
+
+- 输入接受显式 `Z` 或 `±HH:MM` 偏移（`-00:00` 表示未知偏移，拒绝）。秒可以省略；带秒时可省略小数或给 1–3 位。不接受无时区、超过毫秒精度、无效日历日或 `24:00`；不会按服务器本地时区补全。
+- 仓库共用谓词以整数毫秒进行严格 `<` / `>` 比较：预览、真实写入和高危预检都排除等于边界的行。存量兼容带/不带小数、显式偏移和 SQLite `datetime('now')` 生成的空格分隔 UTC 秒格式；无法可靠解析或精度超限的行对日期窗口不匹配，无日期过滤的行为不变。无需重写存量记录。
+- 隔离库通过两个真实工具入口验证 before/after：边界前后各 1 ms、四种同一时点表示、非法行；预览零写入、真实操作仅命中预期行，并验证未归口 high 在窗口内仍拦整批，在边界上不会误拦。拒绝规则在 GitHub OPEN 验证前执行。
 
 ## 验收与影响
 
