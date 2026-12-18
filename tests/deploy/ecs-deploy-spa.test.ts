@@ -9,7 +9,8 @@ import { expect, test } from 'vitest';
 const run = promisify(execFile);
 const validJs = 'export const fixture = 1; throw new Error("must never execute");';
 const invalidJs = 'export const = ;';
-const validHtml = '<!doctype html><div id="root"></div><script type="module" crossorigin src="/assets/main-A.js"></script>';
+const validHtml = readFileSync('tests/deploy/ecs-spa-index.fixture.html', 'utf8');
+const inertHtml = validHtml.replace(/<script type="module"[^<]*<\/script>/, '<template>$&</template>');
 
 function reply(response: ServerResponse, status: number, type: string, body: string) {
   response.writeHead(status, { 'content-type': type });
@@ -26,18 +27,24 @@ function replyPing(response: ServerResponse, mode: string) {
   return reply(response, 200, 'application/json', '{"ok":true}');
 }
 
+function replyHome(response: ServerResponse, mode: string) {
+  if (mode === 'home404') return reply(response, 404, 'text/html', validHtml);
+  if (mode === 'arbitrary200') return reply(response, 200, 'text/html', '<h1>placeholder</h1>');
+  if (mode === 'external') {
+    return reply(response, 200, 'text/html', validHtml.replace('/assets/main-A.js', '//127.0.0.1:1/assets/main-A.js'));
+  }
+  if (mode === 'inert-remote') return reply(response, 200, 'text/html', inertHtml);
+  if (mode === 'altered-html') return reply(response, 200, 'text/html', `${validHtml}\n`);
+  if (mode === 'old-entry') return reply(response, 200, 'text/html', validHtml.replace('main-A.js', 'older.js'));
+  return reply(response, 200, 'text/html', validHtml);
+}
+
 function serveFixture(mode: string, requests: string[]) {
   return createServer((request, response) => {
     const path = request.url ?? '';
     requests.push(path);
     if (path === '/api/ping') return replyPing(response, mode);
-    if (path === '/' && mode === 'home404') return reply(response, 404, 'text/html', validHtml);
-    if (path === '/' && mode === 'arbitrary200') return reply(response, 200, 'text/html', '<h1>placeholder</h1>');
-    if (path === '/' && mode === 'external') {
-      return reply(response, 200, 'text/html', validHtml.replace('/assets/main-A.js', '//127.0.0.1:1/assets/main-A.js'));
-    }
-    if (path === '/' && mode === 'old-entry') return reply(response, 200, 'text/html', validHtml.replace('main-A.js', 'older.js'));
-    if (path === '/') return reply(response, 200, 'text/html', validHtml);
+    if (path === '/') return replyHome(response, mode);
     if (mode === 'asset404') return reply(response, 404, 'text/plain', 'missing');
     if (mode === 'fallback') return reply(response, 200, 'text/html', validHtml);
     if (mode === 'wrong-body') return reply(response, 200, 'text/javascript', validHtml);
@@ -56,10 +63,10 @@ function createFixture(dir: string, origin: string, mode: string) {
   copyFileSync('deploy/ecs/deploy.sh', join(dir, 'deploy/ecs/deploy.sh'));
   const probe = readFileSync('deploy/ecs/check-spa.mjs', 'utf8');
   const fixtureProbe = mode === 'invalid-fingerprint'
-    ? `console.log(${JSON.stringify('a'.repeat(64) + ":/assets/main-A.js' unexpected")})`
+    ? `console.log(${JSON.stringify(`${'a'.repeat(64)}:${'b'.repeat(64)}` + ":/assets/main-A.js' unexpected")})`
     : probe.replace('http://127.0.0.1:3000', origin);
   writeFileSync(join(dir, 'deploy/ecs/check-spa.mjs'), fixtureProbe);
-  writeFileSync(join(dir, 'index.fixture'), validHtml);
+  writeFileSync(join(dir, 'index.fixture'), mode === 'inert-local' ? inertHtml : validHtml);
   writeFileSync(join(dir, 'js.fixture'), mode === 'bad-local-js' ? invalidJs : validJs);
   if (mode === 'stale') {
     writeFileSync(join(dir, 'web/dist/index.html'), validHtml);
@@ -111,6 +118,9 @@ test.each([
   ['api302', false, 'api'],
   ['api-false', false, 'api'],
   ['api-html', false, 'api'],
+  ['inert-local', false, 'local'],
+  ['inert-remote', false, 'home'],
+  ['altered-html', false, 'home'],
   ['old-entry', false, 'home'],
   ['bad-remote-js', false, 'asset'],
   ['old-bytes', false, 'asset'],

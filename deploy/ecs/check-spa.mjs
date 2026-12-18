@@ -9,18 +9,24 @@ import process from 'node:process';
 const loopback = 'http://127.0.0.1:3000';
 const entryPath = /^\/assets\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.js$/;
 
+// This is a closed grammar for the generated Vite document, not an HTML parser.
+// Consume the entire document in order. Only the listed head children and a
+// single body mount are supported, so an entry cannot appear in another context.
+const indexContract = [
+  /<!DOCTYPE html>/, /<html lang="zh-CN">/, /<head>/,
+  /<meta charset="UTF-8">/, /<meta name="viewport" content="width=device-width, initial-scale=1.0">/,
+  /<script>(?:[^<]|<=)*<\/script>/, /<link rel="icon" type="image\/png" href="\/otter-icon\.png">/,
+  /<title>[^<&]*<\/title>/,
+  /<script type="module" crossorigin src="(\/assets\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.js)"><\/script>/,
+  /<link rel="stylesheet" crossorigin href="\/assets\/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.css">/,
+  /<\/head>/, /<body class="[A-Za-z0-9 -]+">/, /<div id="root"><\/div>/, /<\/body>/, /<\/html>/,
+];
+const indexPattern = new RegExp('^[ \\t\\r\\n]*' + indexContract.map(part => part.source).join('[ \\t\\r\\n]*') + '[ \\t\\r\\n]*$', 'i');
+
 function entryAsset(html) {
-  // Match the generated index contract, not general-purpose HTML. Strip comments and
-  // match complete script elements so inline script text can't supply a src attribute.
-  const markup = html.replace(/<!--[\s\S]*?-->/g, '');
-  if (!/<div\s+id=["']root["']\s*>/i.test(markup)) throw new Error('SPA #root mount missing');
-  for (const [, attrs] of markup.matchAll(/<script\b([^>]*)>[\s\S]*?<\/script\s*>/gi)) {
-    const attributes = [...attrs.matchAll(/\s+([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g)];
-    const attribute = name => attributes.find(([, key]) => key.toLowerCase() === name)?.slice(2).find(value => value !== undefined);
-    const src = attribute('src');
-    if (attribute('type') === 'module' && src && entryPath.test(src)) return src;
-  }
-  throw new Error('SPA module entry missing (expected /assets/*.js)');
+  const src = indexPattern.exec(html)?.[1];
+  if (!src || !entryPath.test(src)) throw new Error('SPA index does not match the generated Vite document contract');
+  return src;
 }
 
 function checkScript(bytes) {
@@ -38,10 +44,11 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 function artifact() {
   const root = resolve(realpathSync('.'), 'web/dist');
-  const src = entryAsset(readRegularFile(`${root}/index.html`).toString('utf8'));
+  const html = readRegularFile(`${root}/index.html`);
+  const src = entryAsset(html.toString('utf8'));
   const bytes = readRegularFile(`${root}${src}`);
   checkScript(bytes);
-  console.log(`${digest(bytes)}:${src}`);
+  console.log(`${digest(html)}:${digest(bytes)}:${src}`);
 }
 
 function readRegularFile(path) {
@@ -59,17 +66,16 @@ async function get(path, contentType, signal) {
 }
 
 async function probe(fingerprint) {
-  const [expectedDigest, expectedSrc, extra] = (fingerprint ?? '').split(':');
-  if (!/^[a-f0-9]{64}$/.test(expectedDigest) || !entryPath.test(expectedSrc ?? '') || extra !== undefined) {
+  const [expectedHtml, expectedDigest, expectedSrc, extra] = (fingerprint ?? '').split(':');
+  if (!/^[a-f0-9]{64}$/.test(expectedHtml) || !/^[a-f0-9]{64}$/.test(expectedDigest ?? '') || !entryPath.test(expectedSrc ?? '') || extra !== undefined) {
     throw new Error('Invalid expected SPA fingerprint');
   }
   const signal = globalThis.AbortSignal.timeout(3_500);
   const ping = await get('/api/ping', /^application\/json(?:\s*;|$)/i, signal);
   if (JSON.parse(ping.toString('utf8'))?.ok !== true) throw new Error('/api/ping: expected JSON ok === true');
   const html = await get('/', /^text\/html(?:\s*;|$)/i, signal);
-  const src = entryAsset(html.toString('utf8'));
-  if (src !== expectedSrc) throw new Error('SPA module path differs from this build');
-  const bytes = await get(src, /^(?:text|application)\/(?:java|ecma)script(?:\s*;|$)/i, signal);
+  if (digest(html) !== expectedHtml) throw new Error('SPA index SHA-256 differs from this build');
+  const bytes = await get(expectedSrc, /^(?:text|application)\/(?:java|ecma)script(?:\s*;|$)/i, signal);
   checkScript(bytes);
   if (digest(bytes) !== expectedDigest) throw new Error('SPA module SHA-256 differs from this build');
 }

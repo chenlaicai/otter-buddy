@@ -40,7 +40,7 @@
 4. **TLS**：先装 nginx-otter.conf 的 80 段（或整文件）→ `sudo bash deploy/ecs/setup-tls.sh` → 确认证书路径 → reload nginx
 5. **代码部署**：前置——本机 Node（见根 `package.json` engines，建议和远端一样用 Node 24），本机仓 `.otter/deploy-keys/ecs-ssh.sh`（免密 helper，私钥同目录、已 gitignore）与远端 `/opt/node24` 就绪。然后本机仓库根 `bash deploy/ecs/deploy.sh`（中枢 build → `npm --prefix web ci --include=dev` → 清空旧 `web/dist` 后构建并校验 SPA → tar+ssh 管道 → 远端 npm ci → restart → 探活；传输统一走 ecs-ssh.sh 单一身份 admin）
    - 打包排除 macOS resource fork（`._*`）与 `.DS_Store`：这类文件不是内容，带上线会让文档同步整片报 `Missing frontmatter`（2026-11-19 实证 7914 个）。
-   - **成功判据**：中枢生产依赖闭包完整、unit 的 `ExecStart` 指向预期配置、重启后远端回环 `/api/ping`、SPA 首页与该页引用的同源 `/assets/*.js` 模块入口均成功。API 必须返回 HTTP 200、JSON 且 `ok === true`，不接受重定向。远端首页入口路径和 JS 字节 SHA-256 必须等于本次本地构建；两端均只解析 ESM 语法、不执行。只证明回环入口与本次构建一致，不核对整个版本，也不替代浏览器端到端或公网 Nginx/TLS 检查。
+   - **成功判据**：中枢生产依赖闭包完整、unit 的 `ExecStart` 指向预期配置、重启后远端回环 `/api/ping`、SPA 首页与该页引用的同源 `/assets/*.js` 模块入口均成功。API 必须返回 HTTP 200、JSON 且 `ok === true`，不接受重定向。本地先校验完整 Vite 生成页结构（位于 `head` 的模块入口和 `body` 的挂载点）；远端必须原样返回本次构建的首页及其入口 JS，两者完整响应正文的 SHA-256 都必须与本地一致；两端均只解析 ESM 语法、不执行。只证明回环入口与本次构建一致，不核对整个版本，也不替代浏览器端到端或公网 Nginx/TLS 检查。
    - 探活失败时磁盘可能已经换装（不自动回滚）。先查 `otter-buddy` 日志和生效的 unit；按下文「回退」节恢复上一版。
    - **中枢 `npm ci` 失败时的回退**：这台机 `onnxruntime-node` 安装脚本要下载二进制、源不可达（云端 `OTTER_EMBEDDING=off`）。脚本先试 `npm ci`，失败退回「按 lock 就地安装 + 跳过安装脚本」，随后仍做依赖闭包校验和回环探活。
 6. **验证**：

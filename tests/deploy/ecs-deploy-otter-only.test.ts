@@ -15,14 +15,15 @@ case "$1" in 'cat > '*) cat >/dev/null ;; esac
 `);
     mkdirSync(join(dir, 'deploy/ecs'), { recursive: true });
     copyFileSync('deploy/ecs/check-spa.mjs', join(dir, 'deploy/ecs/check-spa.mjs'));
+    copyFileSync('tests/deploy/ecs-spa-index.fixture.html', join(dir, 'index.fixture'));
     writeFileSync(join(dir, 'npm'), `#!/bin/sh
 set -eu
 case "$*" in
   'run build'|'--prefix web ci --include=dev') ;;
   '--prefix web run build')
     mkdir -p web/dist/assets
-    echo '<div id="root"></div><script type="module" src="/assets/main.js"></script>' > web/dist/index.html
-    echo 'console.log("fixture")' > web/dist/assets/main.js ;;
+    cp index.fixture web/dist/index.html
+    echo 'console.log("fixture")' > web/dist/assets/main-A.js ;;
   *) exit 99 ;;
 esac
 `, { mode: 0o700 });
@@ -39,7 +40,7 @@ esac
     expect(remote).toContain('/var/lib/otter-buddy/config.yaml');
     expect(remote).toContain('npm ci --omit=dev');
     expect(remote.match(/systemctl restart [\w-]+/g)).toEqual(['systemctl restart otter-buddy']);
-    expect(remote).toMatch(/check-spa\.mjs probe '[a-f0-9]{64}:\/assets\/main\.js'/);
+    expect(remote).toMatch(/check-spa\.mjs probe '[a-f0-9]{64}:[a-f0-9]{64}:\/assets\/main-A\.js'/);
     expect(remote).not.toMatch(/colink|31130|31131|manifest\.json/i);
   } finally {
     rmSync(dir, { recursive: true, force: true });

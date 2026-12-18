@@ -72,7 +72,7 @@ node -e "require('node:fs').rmSync('web/dist', { recursive: true, force: true })
 npm --prefix web run build
 SPA_FINGERPRINT=$(node deploy/ecs/check-spa.mjs artifact)
 # Only this restricted token can cross the existing quoted remote command.
-if [[ ! "$SPA_FINGERPRINT" =~ ^[a-f0-9]{64}:/assets/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.js$ ]]; then
+if [[ ! "$SPA_FINGERPRINT" =~ ^[a-f0-9]{64}:[a-f0-9]{64}:/assets/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}\.js$ ]]; then
   echo 'invalid SPA build fingerprint' >&2
   exit 1
 fi
