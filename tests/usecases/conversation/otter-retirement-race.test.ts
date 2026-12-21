@@ -78,14 +78,17 @@ function fixture(mode: Mode, dir: string) {
   const project = latch<void>();
   const send = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, { logger,
     acceptRoomYield: async (fence) => {
-      const from = await bind(source);
-      const to = await bind(target);
-      const key = roomAssignmentKey(fence.key, target);
-      const receipt = await from.accept({ key, assignee: to.conversation.id, instruction: fence.instruction,
-        fromOtterId: source, assigneeOtterId: target, recipientId: source, yieldEntryId: fence.yieldEntry.id }, context) as { taskId: unknown; entryId: unknown };
-      committed.release(fence);
-      await project.wait;
-      return { key: fence.key, assignments: [{ key, taskId: String(receipt.taskId), entryId: String(receipt.entryId), target }] };
+      const from = await bind(fence.otterId);
+      const assignments = [];
+      for (const recipient of fence.yieldEntry.yieldTargets?.filter(id => id !== "user") ?? []) {
+        const to = await bind(recipient);
+        const key = roomAssignmentKey(fence.key, recipient);
+        const receipt = await from.accept({ key, assignee: to.conversation.id, instruction: fence.instruction,
+          fromOtterId: fence.otterId, assigneeOtterId: recipient, recipientId: fence.otterId, yieldEntryId: fence.yieldEntry.id }, context) as { taskId: unknown; entryId: unknown };
+        assignments.push({ key, taskId: String(receipt.taskId), entryId: String(receipt.entryId), target: recipient });
+      }
+      if (fence.otterId === source) { committed.release(fence); await project.wait; }
+      return { key: fence.key, assignments };
     },
   });
   async function makeDispatch() {
@@ -164,7 +167,7 @@ async function projectRoom(f: ReturnType<typeof fixture>) {
   return { projected, fence, key: roomAssignmentKey(fence.key, target) };
 }
 
-async function deliverRoom(f: ReturnType<typeof fixture>, { projected, fence, key }: Awaited<ReturnType<typeof projectRoom>>) {
+async function deliverRoom(f: ReturnType<typeof fixture>, { projected, fence, key }: Awaited<ReturnType<typeof projectRoom>>, handBack = true) {
   const roomActor = await f.bindTarget();
   const submissionId = await roomActor.claim(key, fence.instruction, context, projected.yieldEntry.id);
   const submission = await roomActor.harness.submission(submissionId, context);
@@ -174,6 +177,11 @@ async function deliverRoom(f: ReturnType<typeof fixture>, { projected, fence, ke
   const { entry } = await f.send.createSpeakEntry({ conversationId, otterId: target, invokeId: invoke.id, body: "校对结果已交付" });
   const result = await roomActor.settle(key, { entryId: entry.id, text: entry.body! }, context);
   expect(result).toMatchObject({ key, projected: true });
+  if (handBack) {
+    const returned = await f.send.createYieldEntry({ conversationId, otterId: target, invokeId: invoke.id,
+      speakEntryId: entry.id, yieldTargets: [source] });
+    expect(returned.yieldEntry.yieldTargets).toEqual([source]);
+  }
   await f.repos.invoke.updateInvokeStatus(invoke.id, "completed", new Date().toISOString());
 }
 
@@ -306,6 +314,15 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
     expect((await f.retire()).isError).not.toBe(true);
     expect(await f.repos.otter.getSessionById(generation)).toMatchObject({ status: "archived", archiveReason: "dissolve" });
     expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toEqual([source]);
+  }));
+
+  it("房间有投影、且预填收件人，但只有发言没有回交：保留小獭", () => withFixture("room", async f => {
+    const projected = await projectRoom(f);
+    await deliverRoom(f, projected, false);
+    expect(countYields(f)).toBe(1);
+    expect(await f.accepted(projected.fence)).toMatchObject({ accepted: { recipientId: source }, result: { projected: true } });
+    expect((await f.retire()).isError).toBe(true);
+    await expectPreserved(f);
   }));
 
   it("异步房间回读后新写入的定向任务在最终写事务内阻止退场", () => withFixture("room", async f => {
