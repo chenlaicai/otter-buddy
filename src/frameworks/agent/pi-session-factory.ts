@@ -1881,11 +1881,11 @@ export class PiSessionFactory implements AgentGateway {
     return getOtterToolNamesForType(otterType, registeredTools.map(t => t.name), process.cwd(), this.logger);
   }
 
-  private async createSessionMcp(workspaceCwd: string, external: boolean) {
+  private async createSessionMcp(workspaceCwd: string, external: boolean, readOnly?: boolean) {
     const { DurableMcpBridge, readSessionMcpConfig } = await import("./durable-mcp");
     const mcpPath = (await import("node:path")).default;
     const entries = await readSessionMcpConfig(workspaceCwd, mcpPath.resolve(this.cfg.sessionDir, "mcp.json"), external ? "restricted" : undefined);
-    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, { allowResources: !external }) : undefined;
+    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, { allowResources: !external, oauthSessionDir: external ? undefined : this.cfg.sessionDir, readOnly }) : undefined;
   }
 
   private _resolveModelForOtter(otterId: string) {
@@ -1934,7 +1934,7 @@ export class PiSessionFactory implements AgentGateway {
     });
 
     const workspaceCwd = resolveSessionCwd(conversationId, this.cfg.dataDir ?? "./data");
-    const mcp = await this.createSessionMcp(workspaceCwd, external);
+    const mcp = await this.createSessionMcp(workspaceCwd, external, readOnly);
     const room = external ? undefined : this.roomRuntime.route(conversationId);
     const sessionFile = room ? this.durableRoomFile(conversationId) : this.durableFile(otterId, options?.externalProfile, conversationId);
     if (!room) this.legacySessionOtters.add(otterId);
