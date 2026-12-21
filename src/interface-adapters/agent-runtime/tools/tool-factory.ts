@@ -42,6 +42,7 @@ import { findKillSegments } from "@frameworks/agent/kill-segment-finder";
 import type { ManageScheduledTask } from "@usecases/scheduled-task/manage-scheduled-task";
 // 工具契约类型自本文件上移 @usecases/ports/agent-tools（消除 frameworks 反向依赖此文件）
 import type { AgentTool, ToolContext, ToolModelPool, ToolResponse } from "@usecases/ports/agent-tools";
+import { collectMarkdownCodeNodes } from "@entities/conversation/html-card-markdown";
 import { stripHtmlCardFences } from "@entities/conversation/message-body-projection";
 import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
@@ -1338,17 +1339,28 @@ function isNegatedHit(hay: string, needle: string): boolean {
   return '不别勿没莫非未'.includes(prevChar);
 }
 
+function hasCardReplyFence(body: string | null): boolean {
+  return !!body && /html-card-reply/i.test(body)
+    && collectMarkdownCodeNodes(body).some(node => node.lang?.toLowerCase() === 'html-card-reply');
+}
+
+function matchesCardApproval(card: { host: string; repository: string; number: number }, target: { number: number; repo?: string }, needle: string): boolean {
+  return card.host === 'github.com' && card.repository === target.repo?.toLowerCase()
+    && card.number === target.number && needle === `${card.number}合入`;
+}
+
 /** merge_pr 原话校验闸——partnerApproval 必须逐字命中搭档（user）历史消息。
  *  事故锚：2026-09-29 一次合入把自我推理文本塞进 partnerApproval，零校验照单全收
  *  （v1 特性文档预留的升级条件「出现伪造授权原话事故即升级真伪校验」被命中）。
  *  匹配粒度：连续子串（规范化后）——搭档授权常是长句中的短语，整条强制会把合法引用拒掉；
  *  拼接两段话术的攻击在连续子串下无法命中。查询失败 fail-closed（授权闸宁可误拒不放）。
- *  卡片回执也是 user 消息（摘要 + html-card-reply 围栏），天然进入匹配面——按钮拍板通道自动覆盖。
+ *  卡片只接受服务端绑定的结构化确认；旧摘要不进入原话匹配。
  *  limit 500：拉最近 500 条 user entries；授权语义天然新鲜（旧授权不该再用于新合入），
  *  超深历史的授权视为过期（宁可误拒）。返回命中 entry（含锚点）或拒绝文案。 */
 async function verifyPartnerApproval(
   ctx: ToolContext,
   partnerApproval: string,
+  target: { number: number; repo?: string },
 ): Promise<{ hit: { id: string; sequenceNum: number; createdAt: string; body: string } } | { error: ToolResponse }> {
   let entries: unknown;
   try {
@@ -1376,10 +1388,12 @@ async function verifyPartnerApproval(
       ),
     };
   }
-  // 匹配面：卡片回执的人类可读摘要可作授权源；html-card-reply 围栏内 data JSON 是
-  // agent 构造的交互载荷（摘要文本由 agent 撰写、data 由 agent 塞）——围栏整体剔除，
-  // 防 agent 借自构 JSON 文本自我授权。
-  const hit = (entries as Array<{ id: string; sequenceNum: number; createdAt: string; body: string | null }>).find(e => {
+  // A card response is never text approval; only the server's bound target counts.
+  const hit = (entries as Array<{ id: string; sequenceNum: number; createdAt: string; body: string | null;
+    metadata?: { verifiedMergeCard?: { host: string; repository: string; number: number } } }>).find(e => {
+    const card = e.metadata?.verifiedMergeCard;
+    if (card) return matchesCardApproval(card, target, needle);
+    if (hasCardReplyFence(e.body)) return false;
     const stripped = stripHtmlCardFences(e.body ?? '');
     const hay = normalizeApprovalText(stripped);
     if (hay.length === 0 || !hasSubstantiveChars(hay)) return false;
@@ -1794,7 +1808,7 @@ function resolveMergeTarget(params: Record<string, unknown>, prNumber: number): 
 function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
   return {
     name: "merge_pr",
-    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR——partnerApproval 必须原样引用搭档的授权原话（如「1095合入」「1431合入」；通用短话术如「合入了」「继续」须带目标 PR 号才算精确授权），不得转述/概括/编造. When: PR 审视通过且搭档已拍板合入时. Not for: 搭档尚未拍板 → 先呈终审简报（决策简报卡），不得调用本工具. Output: 合入结果（mergedAt/mergeCommit）+ 审计记录确认（含原话命中锚点）. GOTCHA: 原话经机械校验——partnerApproval 必须逐字命中当前对话中搭档（user）历史消息的连续片段（容忍空白/引号形态差异；短引用不足4实义字须整条等值，防否定句断章；纯标点拒绝），未命中直接拒绝合入（无原话不允许使用）；时间维度：命中消息的 createdAt 必须严格晚于 PR 创建时间，过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝；通用短话术（实义字 <6）不含目标 PR 号同样拒绝并引导带 PR 号重试. 卡片回执的人类可读摘要（otterCard.submit 后搭档过目的文本）也是搭档消息，属合法来源，但回执内 html-card-reply 围栏的 data JSON 是 agent 构造载荷，不作授权源. 授权原话落审计双通道（linked_resources + 日志，附命中锚点），伪造留痕可追责.",
+    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR——partnerApproval 必须原样引用搭档的授权原话（如「1095合入」「1431合入」；通用短话术如「合入了」「继续」须带目标 PR 号才算精确授权），不得转述/概括/编造. When: PR 审视通过且搭档已拍板合入时. Not for: 搭档尚未拍板 → 先呈终审简报（决策简报卡），不得调用本工具. Output: 合入结果（mergedAt/mergeCommit）+ 审计记录确认（含原话命中锚点）. GOTCHA: 原话经机械校验——partnerApproval 必须逐字命中当前对话中搭档（user）历史消息的连续片段（容忍空白/引号形态差异；短引用不足4实义字须整条等值，防否定句断章；纯标点拒绝），未命中直接拒绝合入（无原话不允许使用）；时间维度：命中消息的 createdAt 必须严格晚于 PR 创建时间，过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝；通用短话术（实义字 <6）不含目标 PR 号同样拒绝并引导带 PR 号重试. 卡片确认必须有服务端来源且绑定准确 repo 和 PR；引用确认显示的「编号合入」，并显式传 repo。仅有回执正文不作授权源. 授权原话落审计双通道（linked_resources + 日志，附命中锚点），伪造留痕可追责.",
     parameters: {
       type: "object",
       properties: {
@@ -1822,7 +1836,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
       if ("terminal" in gate) return gate.terminal;
       // 原话校验闸（物理闸）——逐字命中搭档历史消息才放行，否则拒绝；
       // 位于 PR 状态门之后、审计/执行之前——未命中不执行 merge；起拒绝也落审计（REJECTED approval_not_found）+ warn 日志。
-      const approvalCheck = await verifyPartnerApproval(ctx, partnerApproval);
+      const approvalCheck = await verifyPartnerApproval(ctx, partnerApproval, { number: prNumber, repo });
       if ("error" in approvalCheck) {
         logger?.warn(`[merge_pr] AUTHORIZATION_REJECTED approval_not_found prNumber=${prNumber} otter=${ctx.otterId} partnerApproval=${JSON.stringify(partnerApproval)}`);
         // 拒绝补审计（判定不变）；子形态由 userMessage 区分，审计码统一

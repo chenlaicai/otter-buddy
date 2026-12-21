@@ -36,6 +36,8 @@ import { triggerUnfurlPrefetch } from "./send-entry-unfurl-scan";
 
 /** 用户发送条目输入 */
 export interface SendUserEntryInput {
+  /** Server-generated idempotency key for a verified card confirmation. */
+  entryId?: string;
   conversationId: string;
   senderId: string;
   body: string;
@@ -171,13 +173,13 @@ export class SendEntry {
    * 彻底切换：user 消息唯一落点（messages 表不再写入）。
    * 未预解析目标时在此解析（默认派发 / @提及），路由点火方消费返回的 talkingStonePassedTo。
    */
-  async sendUserEntry(input: SendUserEntryInput): Promise<{ entry: Entry; talkingStonePassedTo: string[]; mentionFeedback?: string }> {
+  async sendUserEntry(input: SendUserEntryInput): Promise<{ entry: Entry; talkingStonePassedTo: string[]; mentionFeedback?: string; created?: boolean }> {
     /** 目标解析：显式目标直用；空则走默认派发链（resolveDeps 未注入时空数组——入口必须预解析） */
     const { talkingStonePassedTo, mentionFeedback } = await resolveTargetsForSend(this.aux, this.logger, input);
 
     const now = new Date().toISOString();
     const entry: Entry = {
-      id: crypto.randomUUID(),
+      id: input.entryId ?? crypto.randomUUID(),
       conversationId: input.conversationId,
       sequenceNum: 0, // 原子分配（createEntryAtomic 忽略入参）
       entryType: "user",
@@ -198,7 +200,11 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const created = await this.createUserEntryWithAttachments(entry, input);
+    const created = await this.createUserEntryWithAttachments(entry, input).catch(async (error: unknown) => {
+      if (input.entryId && await this.entryRepo.getEntryById(input.entryId)) return null;
+      throw error;
+    });
+    if (!created) return { entry, talkingStonePassedTo, mentionFeedback, created: false };
 
     // 预抓取钩子（非阻断——发送路径不等待网络）。URL 扫描规则
     // 与前端 bare-url 插件同一口径：行内（含行首）裸 http/https URL，独占一段

@@ -26,7 +26,7 @@ interface UseCardBridgeOptions {
   activeId: string | null
   messages: LocalMessage[]
   /** 复用 handleSend 整条 SSE 管线（乐观 tmp + consumeSSE + 轮询兜底） */
-  onSendReply: (body: string, authorId: string) => void
+  onSendReply: (body: string, authorId: string, confirmation?: { cardId: string; pr: number }) => void
 }
 
 /** resize 节流间隔（布局 DoS 防线之一，另一道是 clamp） */
@@ -49,6 +49,16 @@ function cardFencePresent(messages: LocalMessage[], cardId: string): boolean {
   const msg = messages.find(m => m.id === cardId.slice(0, sep))
   if (!msg) return false
   return fenceIndex < countCardFences(msg.content)
+}
+
+function mergeConfirmationNumber(summary: string, data: unknown): number | undefined {
+  const pr = (data as { pr?: unknown } | null | undefined)?.pr
+  if (typeof pr !== 'number' || !Number.isSafeInteger(pr) || pr <= 0) return
+  return Number(summary.trim().match(/^(?:PR\s*)?#?(\d+)\s*合入$/i)?.[1]) === pr ? pr : undefined
+}
+
+function isVerifiedReply(messages: LocalMessage[], cardId: string): boolean {
+  return messages.some(m => m.st === 'user' && m.verifiedCardId === cardId)
 }
 
 /** 卡片桥消息监听 + 父页校验链 + 强制预览。
@@ -87,7 +97,9 @@ export function useCardBridge({ activeId, messages, onSendReply }: UseCardBridge
    *  （failMessage/aborted 整体替换 body）。用户收起卡片（iframe unmount、registry 注销）不丢弃 */
   useEffect(() => {
     if (!preview) return
-    if (getRepliedIds().has(preview.cardId) || !cardFencePresent(messages, preview.cardId)) {
+    const replied = mergeConfirmationNumber(preview.summary, preview.data)
+      ? isVerifiedReply(messages, preview.cardId) : getRepliedIds().has(preview.cardId)
+    if (replied || !cardFencePresent(messages, preview.cardId)) {
       setPreview(null)
     }
   }, [messages, preview])
@@ -122,8 +134,10 @@ export function useCardBridge({ activeId, messages, onSendReply }: UseCardBridge
       lastSubmitRef.current.set(cardId, now)
       if (closedCardsRef.current.has(cardId)) return
       // 已回复集合（历史派生，按 messages 引用缓存）：发送成功过的 cardId 永久关闭，改答案请让水獭重发新卡
-      if (getRepliedIds().has(cardId)) return
       // payload 形状校验（500 字符 / 2KB / 禁循环引用与函数）
+      const proposed = data.payload as { summary?: unknown; data?: unknown } | null | undefined
+      const isMerge = typeof proposed?.summary === 'string' && mergeConfirmationNumber(proposed.summary, proposed.data) !== undefined
+      if (isMerge ? isVerifiedReply(messagesRef.current, cardId) : getRepliedIds().has(cardId)) return
       const validation = validateCardSubmitPayload(data.payload)
       if (!validation.ok) {
         /** 作者错误类不再静默——旧版 `return` 零反馈，搭档点击「无反应」
@@ -135,6 +149,7 @@ export function useCardBridge({ activeId, messages, onSendReply }: UseCardBridge
         }
         return
       }
+      const payload = data.payload as { summary: string; data?: unknown }
       const current = previewRef.current
       if (current) {
         // 预览挂起期间同卡 submit 直接丢弃
@@ -145,7 +160,6 @@ export function useCardBridge({ activeId, messages, onSendReply }: UseCardBridge
       }
       const entry = getCardEntry(cardId)
       if (!entry) return
-      const payload = data.payload as { summary: string; data?: unknown }
       setPreview({
         cardId,
         authorId: entry.authorId,
@@ -163,7 +177,13 @@ export function useCardBridge({ activeId, messages, onSendReply }: UseCardBridge
     const p = previewRef.current
     if (!p) return
     setPreview(null)
-    onSendReplyRef.current(buildCardReplyBody(p.summary, p.cardId, p.data), p.authorId)
+    const body = buildCardReplyBody(p.summary, p.cardId, p.data)
+    const pr = mergeConfirmationNumber(p.summary, p.data)
+    if (pr !== undefined) {
+      onSendReplyRef.current(buildCardReplyBody(`${pr}合入`, p.cardId, { pr }), p.authorId, { cardId: p.cardId, pr })
+    } else {
+      onSendReplyRef.current(body, p.authorId)
+    }
   }, [])
 
   /** 拒绝：重置该卡提交闸（可修正重提）；连续 3 次拒绝该卡 submit 会话内关闭 */

@@ -451,7 +451,7 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 
-  it('M3 卡片回执围栏：html-card-reply data JSON 是 agent 构造载荷不可作授权源——从围栏 JSON 抠文本 → 拒；从人类可读摘要抠 → 过', async () => {
+  it('M3 卡片回执围栏：html-card-reply data JSON 是 agent 构造载荷不可作授权源——从围栏 JSON 抠文本 → 拒；无受控来源的摘要也拒绝', async () => {
     stubGh('OPEN');
     const receiptEntries = [
       {
@@ -461,10 +461,10 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
       },
     ];
     const getEntriesMock = vi.fn().mockResolvedValue(receiptEntries);
-    // 从摘要抠（合法：搭档点按钮产生的可读文本）
+    // 历史回执没有可信确认来源。
     let tool = findMergePr(makeCtx(vi.fn(), getEntriesMock));
     let result = await tool.execute('v12a', { prNumber: 1095, partnerApproval: '合入 PR #1095' });
-    expect(JSON.stringify(result)).toContain('已合入');
+    expect(JSON.stringify(result)).toContain('未在搭档历史消息中命中');
     // 从围栏 JSON 抠（非法：agent 自构造载荷冒充授权）
     execFileMock.mockClear();
     stubGh('OPEN');
@@ -473,6 +473,29 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
     expect(JSON.stringify(result)).toContain('未在搭档历史消息中命中');
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
+
+  it('独立文字提到回执格式仍按原话校验', async () => {
+    stubGh('OPEN');
+    const entries = vi.fn().mockResolvedValue([{
+      id: 'independent-text', body: '1095合入，稍后继续核对 html-card-reply 格式。', entryType: 'user', senderType: 'user',
+      sequenceNum: 342, createdAt: '2026-09-29T04:40:00.000Z',
+    }]);
+    const result = await findMergePr(makeCtx(vi.fn(), entries)).execute('standalone', { prNumber: 1095, partnerApproval: '1095合入' });
+    expect(JSON.stringify(result)).toContain('已合入');
+  });
+
+  it.each([['sample/target', 1095, true], ['sample/other', 1095, false], ['sample/target', 1096, false]] as const)(
+    '结构化卡片确认只对原仓库和 PR 有效：%s #%s', async (repo, prNumber, allowed) => {
+      stubGh('OPEN');
+      const entries = vi.fn().mockResolvedValue([{
+        id: 'card-receipt', body: '1095合入', entryType: 'user', senderType: 'user',
+        sequenceNum: 342, createdAt: '2026-09-29T04:40:00.000Z',
+        metadata: { verifiedMergeCard: { host: 'github.com', repository: 'sample/target', number: 1095 } },
+      }]);
+      const result = await findMergePr(makeCtx(vi.fn(), entries)).execute('structured', { repo, prNumber, partnerApproval: '1095合入' });
+      expect(JSON.stringify(result)).toContain(allowed ? '已合入' : '未在搭档历史消息中命中');
+    },
+  );
 
   it('DS2 去空白接缝否定断章：「同意 合入」抠「同意合入」跨界拼接、前邻「不」→ 拒', async () => {
     stubGh('OPEN');
