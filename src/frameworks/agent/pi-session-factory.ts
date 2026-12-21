@@ -318,6 +318,7 @@ export interface AgentSessionFactoryConfig {
   db: Database.Database;
   handoffWriteFence?: HandoffWriteFence;
   sessionDir?: string;
+  mcpOAuthDir?: string;
   otterToolClient: OtterToolClient | null;
   /** pi-ai Model 对象（由 models-factory 创建，为 modelPool 的默认模型） */
   model: Model<Api>;
@@ -423,6 +424,7 @@ export class PiSessionFactory implements AgentGateway {
     private readonly cfg: {
       db: Database.Database;
       sessionDir: string;
+      mcpOAuthDir?: string;
       handoffWriteFence?: HandoffWriteFence;
       otterToolClient: OtterToolClient | null;
       model: Model<Api>;
@@ -1881,11 +1883,15 @@ export class PiSessionFactory implements AgentGateway {
     return getOtterToolNamesForType(otterType, registeredTools.map(t => t.name), process.cwd(), this.logger);
   }
 
-  private async createSessionMcp(workspaceCwd: string, external: boolean) {
-    const { DurableMcpBridge, readSessionMcpConfig } = await import("./durable-mcp");
+  private async createSessionMcp(workspaceCwd: string, external: boolean, readOnly?: boolean) {
+    const { DurableMcpBridge, readAdminMcpConfig, readSessionMcpConfig } = await import("./durable-mcp");
     const mcpPath = (await import("node:path")).default;
-    const entries = await readSessionMcpConfig(workspaceCwd, mcpPath.resolve(this.cfg.sessionDir, "mcp.json"), external ? "restricted" : undefined);
-    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, { allowResources: !external }) : undefined;
+    const credentialDir = external ? undefined : this.cfg.mcpOAuthDir;
+    // Never run an MCP subprocess or accept workspace-supplied endpoints inside the credential-holding Hub.
+    const entries = credentialDir
+      ? (await readAdminMcpConfig(this.cfg.sessionDir)).filter(entry => "url" in entry.config)
+      : await readSessionMcpConfig(workspaceCwd, mcpPath.resolve(this.cfg.sessionDir, "mcp.json"), external ? "restricted" : undefined);
+    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, { allowResources: !external, oauthSessionDir: credentialDir, readOnly }) : undefined;
   }
 
   private _resolveModelForOtter(otterId: string) {
@@ -1934,7 +1940,7 @@ export class PiSessionFactory implements AgentGateway {
     });
 
     const workspaceCwd = resolveSessionCwd(conversationId, this.cfg.dataDir ?? "./data");
-    const mcp = await this.createSessionMcp(workspaceCwd, external);
+    const mcp = await this.createSessionMcp(workspaceCwd, external, readOnly);
     const room = external ? undefined : this.roomRuntime.route(conversationId);
     const sessionFile = room ? this.durableRoomFile(conversationId) : this.durableFile(otterId, options?.externalProfile, conversationId);
     if (!room) this.legacySessionOtters.add(otterId);
@@ -2246,6 +2252,7 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
   return new PiSessionFactory({
     db: config.db,
     sessionDir: config.sessionDir ?? "./data/sessions",
+    mcpOAuthDir: config.mcpOAuthDir,
     handoffWriteFence: config.handoffWriteFence,
     otterToolClient: config.otterToolClient,
     model: config.model,

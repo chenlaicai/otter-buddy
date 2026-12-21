@@ -32,6 +32,7 @@ import type { SignalRouterSessionFactory } from "@usecases/conversation/signal-r
 import { AttachmentInjectionService } from "@usecases/conversation/attachment-injection-service";
 import { ResumeInterruptedService } from "@usecases/conversation/resume-interrupted-service";
 
+import { isolatedMcpOAuthDir } from "@frameworks/agent/mcp-oauth-deployment";
 import { NodeWorkspaceGateway } from "@frameworks/file-system/node-workspace-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import { machinePoolSnapshot } from "@usecases/execution/execution-machine-pool";
@@ -259,8 +260,9 @@ function createRhiScanWorker(deps: {
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   // Why：部署枚举先于文件、数据库与监听等副作用解析，错误配置不能半启动后静默回退受管模式。
   const hubConnectorMode = parseHubConnectorMode(process.env.OTTER_HUB_CONNECTOR_MODE);
+  const mcpOAuthDir = isolatedMcpOAuthDir();
   const dataDir = options.dataDir ?? "./data";
-  const sessionDir = options.sessionDir ?? path.join(dataDir, "sessions");
+  const sessionDir = options.sessionDir ?? (mcpOAuthDir ? "/data/sessions" : path.join(dataDir, "sessions"));
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
 
   /** initConfig 必须先于一切 init：PiSessionFactory 构造时捕获全局 config 单例的 circuitBreaker */
@@ -464,7 +466,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const handoffWriteFence = admitNewWatermarks || hasAcceptedHandoffWork(db) ? new HandoffWriteFence(db) : undefined;
   const { agentGateway, resolveOtterToolClient, resolveManageScheduledTask, resolveAttachmentUpload } = await createAgentGateway({
     repos, otterConfigProvider, model, modelPool, db, logger,
-    handoffWriteFence, sessionDir,
+    handoffWriteFence, sessionDir, mcpOAuthDir,
     identityPromptDir: options.identityPromptDir,
     // 执行机池感知数据源：与 /api/execution-machines 同源
     // （connectorRegistry 设备全量含离线），单一投影实现在 usecases 层。

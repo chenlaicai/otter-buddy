@@ -84,6 +84,9 @@ temp/
 /llm-credentials.json
 /llm-credentials.json.corrupt-*
 
+# MCP OAuth secrets also stay out of git when the session directory is customized.
+mcp-oauth/
+
 # Otter agent runtime artifacts — git worktree isolation (F20260912wdsp)
 .otter/
 

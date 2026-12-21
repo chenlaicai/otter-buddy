@@ -26,6 +26,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund \
 COPY prompts/ prompts/
 COPY .pi/ .pi/
 COPY dist/ dist/
+COPY scripts/mcp-oauth.mjs scripts/mcp-oauth.mjs
 COPY web/dist/ web/dist/
 
 # 运行时数据目录预建（镜像无 data/，durable-session 的 SQLITE_CANTOPEN 实证 2026-12-01）
