@@ -33,7 +33,7 @@ import { AttachmentInjectionService } from "@usecases/conversation/attachment-in
 import { ResumeInterruptedService } from "@usecases/conversation/resume-interrupted-service";
 
 import { listenNativeConnector, verifyMacPeer } from "@frameworks/execution/native-mcp-connector";
-import { isolatedMcpOAuthDir, nativeMcpDeployment } from "@frameworks/agent/mcp-oauth-deployment";
+import { isolatedMcpOAuthDir, nativeMcpDeployment, trustedMacPixsoEnabled } from "@frameworks/agent/mcp-oauth-deployment";
 import { NodeWorkspaceGateway } from "@frameworks/file-system/node-workspace-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import { machinePoolSnapshot } from "@usecases/execution/execution-machine-pool";
@@ -261,6 +261,7 @@ function createRhiScanWorker(deps: {
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   // Why：部署枚举先于文件、数据库与监听等副作用解析，错误配置不能半启动后静默回退受管模式。
   const hubConnectorMode = parseHubConnectorMode(process.env.OTTER_HUB_CONNECTOR_MODE);
+  const trustedLocalPixso = trustedMacPixsoEnabled();
   const mcpOAuthDir = isolatedMcpOAuthDir();
   const nativeMcp = mcpOAuthDir && process.platform === "darwin" ? nativeMcpDeployment(process.env) : undefined;
   const verifyPeer = nativeMcp ? verifyMacPeer(nativeMcp.executorUid) : undefined;
@@ -469,7 +470,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const handoffWriteFence = admitNewWatermarks || hasAcceptedHandoffWork(db) ? new HandoffWriteFence(db) : undefined;
   const { agentGateway, resolveOtterToolClient, resolveManageScheduledTask, resolveAttachmentUpload } = await createAgentGateway({
     repos, otterConfigProvider, model, modelPool, db, logger,
-    handoffWriteFence, sessionDir, mcpOAuthDir,
+    handoffWriteFence, sessionDir, mcpOAuthDir, trustedLocalPixso,
     identityPromptDir: options.identityPromptDir,
     // 执行机池感知数据源：与 /api/execution-machines 同源
     // （connectorRegistry 设备全量含离线），单一投影实现在 usecases 层。

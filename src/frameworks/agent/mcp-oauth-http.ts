@@ -12,6 +12,12 @@ export function oauthIdentity(entry: McpServerEntry): McpOAuthIdentity | undefin
   return { name: entry.name, url: url.href };
 }
 
+/** Deliberately not a general switch for other servers or workspace-provided config. */
+export function isTrustedLocalPixso(entry: McpServerEntry): boolean {
+  const identity = oauthIdentity(entry);
+  return identity?.name === 'pixso-oauth-mcp' && identity.url === 'https://pixso.cn/mcp';
+}
+
 function httpsUrl(value: unknown): URL | undefined {
   if (typeof value !== 'string' || !URL.canParse(value)) return;
   const url = new URL(value);

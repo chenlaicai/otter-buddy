@@ -4,7 +4,7 @@ import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { McpClient, StdioTransport, StreamableHttpTransport } from "@earendil-works/pi-mcp";
 import type { Logger } from "@usecases/ports/logger";
 import type { McpServerConfig, McpServerEntry } from "@earendil-works/pi-coding-agent";
-import { McpOAuthConnection, oauthIdentity } from "./mcp-oauth-http";
+import { McpOAuthConnection, isTrustedLocalPixso, oauthIdentity } from "./mcp-oauth-http";
 import { checkMcpDeadline, McpOAuthError, type McpDeadline, type McpOAuthIdentity } from "./mcp-oauth-store";
 
 /** Public MCP configuration accepted by the native durable bridge. */
@@ -210,13 +210,14 @@ export class DurableMcpBridge {
   private readonly connections: Connection[];
   private readonly skipped = new Set<Connection>();
   constructor(entries: McpServerEntry[], cwd: string, private readonly logger: Logger, private readonly options?: {
-    allowResources?: boolean; oauthSessionDir?: string; readOnly?: boolean;
+    allowResources?: boolean; oauthSessionDir?: string; trustedPixsoSessionDir?: string; readOnly?: boolean;
   }) {
     this.connections = entries.flatMap(entry => {
       if (entry.config.enabled === false) return [];
       const identity = oauthIdentity(entry);
       if (identity && options?.readOnly) return [];
-      const optional = identity ? { identity, credentialDir: options?.oauthSessionDir } : undefined;
+      const credentialDir = options?.oauthSessionDir ?? (isTrustedLocalPixso(entry) ? options?.trustedPixsoSessionDir : undefined);
+      const optional = identity ? { identity, credentialDir } : undefined;
       return [new Connection(entry, cwd, optional)];
     });
   }

@@ -2,6 +2,17 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
+/** Opt-in only for the owner's native Mac where the Hub and managed executor already share trust. */
+export function trustedMacPixsoEnabled(env: NodeJS.ProcessEnv = process.env, platform = process.platform): boolean {
+  if (env.OTTER_PIXSO_TRUSTED_LOCAL === undefined) return false;
+  if (env.OTTER_PIXSO_TRUSTED_LOCAL !== '1' || platform !== 'darwin' ||
+      env.OTTER_MCP_OAUTH_ISOLATED !== undefined ||
+      (env.OTTER_HUB_CONNECTOR_MODE !== undefined && env.OTTER_HUB_CONNECTOR_MODE !== 'managed')) {
+    throw new Error('Trusted local Pixso requires macOS managed mode and cannot be combined with isolated OAuth.');
+  }
+  return true;
+}
+
 const PRIVATE_MOUNT = '/mcp-private';
 
 const nativeError = 'MCP OAuth on macOS needs a dedicated non-admin executor account and an absolute Hub-owned private directory.';
