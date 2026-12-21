@@ -40,7 +40,7 @@ export async function main(resolveCredentialDir) {
   try {
     const credentialDir = (resolveCredentialDir ?? isolatedMcpOAuthDir)();
     if (!credentialDir) throw new McpOAuthError('isolation');
-    const sessionDir = path.resolve(dir ?? '/data/sessions');
+    const sessionDir = path.resolve(dir ?? (process.platform === 'linux' ? '/data/sessions' : './data/sessions'));
     const entries = await readAdminMcpConfig(sessionDir).catch(() => { throw new McpOAuthError('config'); });
     const entry = entries.find(server => server.name === name);
     const identity = entry && oauthIdentity(entry);

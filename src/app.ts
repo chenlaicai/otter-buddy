@@ -262,7 +262,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const hubConnectorMode = parseHubConnectorMode(process.env.OTTER_HUB_CONNECTOR_MODE);
   const mcpOAuthDir = isolatedMcpOAuthDir();
   const dataDir = options.dataDir ?? "./data";
-  const sessionDir = options.sessionDir ?? (mcpOAuthDir ? "/data/sessions" : path.join(dataDir, "sessions"));
+  const sessionDir = options.sessionDir ?? (mcpOAuthDir && process.platform === "linux" ? "/data/sessions" : path.join(dataDir, "sessions"));
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
 
   /** initConfig 必须先于一切 init：PiSessionFactory 构造时捕获全局 config 单例的 circuitBreaker */
