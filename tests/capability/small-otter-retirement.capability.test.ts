@@ -251,7 +251,8 @@ describe("临时小獭退场：真实工具与名册（隔离会话）", () => {
     const session = await ctx.built.repos.otter.getActiveSession(fixture.finished.id);
     expect(session?.id).toBeDefined();
     await expect(ctx.built.agentGateway.confirmIdle({ otterId: fixture.finished.id, callerOtterId: fixture.parent.id,
-      conversationId: fixture.convId }, { generation: session!.id, roomEpoch: null, roomKeys: [], lastInvoke: "seeded" })).resolves.toBe(true);
+      conversationId: fixture.convId }, { generation: session!.id, roomEpoch: null,
+      roomKeys: [], deliveryEntryId: "seeded", roomDeliveryKey: null, lastInvoke: "seeded" })).resolves.toBe(true);
   }, 120_000);
 
   for (const scenario of cases) {

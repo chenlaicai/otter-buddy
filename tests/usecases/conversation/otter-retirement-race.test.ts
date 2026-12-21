@@ -121,7 +121,6 @@ function fixture(mode: Mode, dir: string) {
   const tool = createTools({ client, otterId: source, conversationId, currentMessageId: "parent" }).find(t => t.name === "dissolve_otter")!;
   return { db, repos, send, committed, project, makeDispatch, reset, destroy, memoryLayer, manageParticipant, live, roomRead,
     retire: () => tool.execute("retire", { otterId: target }),
-    openRoom: () => bind(source),
     bindTarget: () => bind(target),
     accepted: (fence: RoomYieldFence) => attachments[0]!.harness.snapshot(RoomWorkflows, roomAssignmentKey(fence.key, target), context),
     async close() {
@@ -146,7 +145,83 @@ async function expectPreserved(f: ReturnType<typeof fixture>) {
   expect(f.destroy).not.toHaveBeenCalled();
 }
 
+async function deliverLegacy(f: ReturnType<typeof fixture>) {
+  const accepted = await (await f.makeDispatch())();
+  const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
+    triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
+  const actor = { conversationId, otterId: target, invokeId: invoke.id };
+  const { entry } = await f.send.createSpeakEntry({ ...actor, body: "复核完成，全部结果已交付" });
+  await f.send.createYieldEntry({ ...actor, speakEntryId: entry.id, yieldTargets: [source] });
+  await f.send.completeYieldedInvoke(actor, target);
+  return entry;
+}
+
+async function projectRoom(f: ReturnType<typeof fixture>) {
+  const handoff = (await f.makeDispatch())();
+  f.project.release();
+  const projected = await handoff;
+  const fence = await f.committed.wait;
+  return { projected, fence, key: roomAssignmentKey(fence.key, target) };
+}
+
+async function deliverRoom(f: ReturnType<typeof fixture>, { projected, fence, key }: Awaited<ReturnType<typeof projectRoom>>) {
+  const roomActor = await f.bindTarget();
+  const submissionId = await roomActor.claim(key, fence.instruction, context, projected.yieldEntry.id);
+  const submission = await roomActor.harness.submission(submissionId, context);
+  expect(await submission?.wait(context)).toMatchObject({ status: "done" });
+  const { invoke } = await f.send.createInvoke({ conversationId, otterId: target, triggerEntryId: projected.yieldEntry.id,
+    metadata: { executionMode: ROOM_EXECUTION_MODE, roomEpoch: 1, roomAssignmentKey: key, yieldEntryId: projected.yieldEntry.id } });
+  const { entry } = await f.send.createSpeakEntry({ conversationId, otterId: target, invokeId: invoke.id, body: "校对结果已交付" });
+  const result = await roomActor.settle(key, { entryId: entry.id, text: entry.body! }, context);
+  expect(result).toMatchObject({ key, projected: true });
+  await f.repos.invoke.updateInvokeStatus(invoke.id, "completed", new Date().toISOString());
+}
+
+async function seedDelivery(f: ReturnType<typeof fixture>, mode: Mode) {
+  if (mode === "legacy") return deliverLegacy(f);
+  return deliverRoom(f, await projectRoom(f));
+}
+
 describe("临时小獭退场与已接纳派工的顺序", () => {
+  it("就位还没收到首派：不能拿空闲替代已经交付", () => withFixture("legacy", async f => {
+    await f.repos.dispatchRecord.create({ id: "first-assignment", conversationId, otterId: target, otterName: target,
+      task: "临时校对", status: "created", createdAt: "2026-12-21T00:00:00Z", dispatchedAt: null, dissolvedAt: null });
+    expect((await f.retire()).isError).toBe(true);
+    await expectPreserved(f);
+    expect((await f.repos.dispatchRecord.findByFilter({ otterId: target }))[0]?.status).toBe("created");
+  }));
+
+  it.each(["failed", "aborted"] as const)("精确派工的 %s 终态没有交回：仍须保留", status => withFixture("legacy", async f => {
+    const accepted = await (await f.makeDispatch())();
+    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
+      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
+    await f.repos.invoke.updateInvokeStatus(invoke.id, status, "2026-12-21T00:00:01Z");
+    expect((await f.retire()).isError).toBe(true);
+    await expectPreserved(f);
+  }));
+
+  it("上一轮的真实交回不能替代新增工作的交回", () => withFixture("legacy", async f => {
+    await deliverLegacy(f);
+    const accepted = await (await f.makeDispatch())();
+    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
+      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
+    await f.repos.invoke.updateInvokeStatus(invoke.id, "failed", "2026-12-21T00:00:01Z");
+    expect((await f.retire()).isError).toBe(true);
+    await expectPreserved(f);
+  }));
+
+  it("有发言但未交回召唤者，也不能作为该派工的完成凭证", () => withFixture("legacy", async f => {
+    const accepted = await (await f.makeDispatch())();
+    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
+      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
+    const actor = { conversationId, otterId: target, invokeId: invoke.id };
+    const { entry } = await f.send.createSpeakEntry({ ...actor, body: "我在处理" });
+    await f.send.createYieldEntry({ ...actor, speakEntryId: entry.id, yieldTargets: ["user"] });
+    await f.send.completeYieldedInvoke(actor, target);
+    expect((await f.retire()).isError).toBe(true);
+    await expectPreserved(f);
+  }));
+
   it("旧会话先落账交棒、尚未投递：不能吞掉已提交的派工", () => withFixture("legacy", async f => {
     // 调用实际的交棒提交路径，但有意不调用链的 publish；未建任何接收方 invoke。
     const committed = await (await f.makeDispatch())();
@@ -210,13 +285,7 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
   }));
 
   it("旧链收到精确的交付终态后可以退场；拒绝新信号不会清空旧会话历史", () => withFixture("legacy", async f => {
-    const accepted = await (await f.makeDispatch())();
-    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
-      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
-    const actor = { conversationId, otterId: target, invokeId: invoke.id };
-    const { entry } = await f.send.createSpeakEntry({ ...actor, body: "复核完成，全部结果已交付" });
-    await f.send.createYieldEntry({ ...actor, speakEntryId: entry.id, yieldTargets: [source] });
-    await f.send.completeYieldedInvoke(actor, target);
+    const entry = await deliverLegacy(f);
     f.live.isRunning = true;
     expect((await f.retire()).isError).toBe(true);
     await expectPreserved(f);
@@ -229,27 +298,18 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
   }));
 
   it("房间已投影但尚未运行的任务挡住退场，直到准确结果结算并释放收件位", () => withFixture("room", async f => {
-    const handoff = (await f.makeDispatch())();
-    f.project.release();
-    const projected = await handoff;
-    const fence = await f.committed.wait;
-    const key = roomAssignmentKey(fence.key, target);
+    const projected = await projectRoom(f);
     expect(countYields(f)).toBe(1);
     expect((await f.retire()).isError).toBe(true);
     await expectPreserved(f);
-    const roomActor = await f.bindTarget();
-    const submissionId = await roomActor.claim(key, fence.instruction, context, projected.yieldEntry.id);
-    const submission = await roomActor.harness.submission(submissionId, context);
-    expect(await submission?.wait(context)).toMatchObject({ status: "done" });
-    const result = await roomActor.settle(key, { entryId: "fixture-delivery", text: "校对结果已交付" }, context);
-    expect(result).toMatchObject({ key, projected: true });
+    await deliverRoom(f, projected);
     expect((await f.retire()).isError).not.toBe(true);
     expect(await f.repos.otter.getSessionById(generation)).toMatchObject({ status: "archived", archiveReason: "dissolve" });
     expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toEqual([source]);
   }));
 
   it("异步房间回读后新写入的定向任务在最终写事务内阻止退场", () => withFixture("room", async f => {
-    await f.openRoom();
+    await seedDelivery(f, "room");
     const read = latch<void>();
     const allowCommit = latch<void>();
     f.roomRead.afterSnapshot = async () => { read.release(); await allowCommit.wait; };
@@ -263,6 +323,7 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
   }));
 
   it("归档、在场和执行体同事务；名册写失败不会留下部分退场", () => withFixture("legacy", async f => {
+    await seedDelivery(f, "legacy");
     f.db.exec(`CREATE TRIGGER keep_participant BEFORE UPDATE ON conversation_participants
       WHEN NEW.status='left' BEGIN SELECT RAISE(ABORT, 'fixture participant write failure'); END`);
     await expect(f.retire()).rejects.toThrow("fixture participant write failure");
@@ -270,7 +331,10 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
   }));
 
   it.each(modes)("%s 退场先成立：归档收尾过程中不再接纳新派工", mode => withFixture(mode, async f => {
-    if (mode === "room") await f.openRoom();
+    await seedDelivery(f, mode);
+    const beforeYields = countYields(f);
+    const countFences = () => (f.db.prepare("SELECT count(*) AS n FROM invokes WHERE json_extract(metadata,'$.roomYieldFence') IS NOT NULL").get() as { n: number }).n;
+    const beforeFences = countFences();
     const dispatch = await f.makeDispatch();
     const resetting = latch<void>();
     const finish = latch<void>();
@@ -281,8 +345,8 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
     try {
       await Promise.race([resetting.wait, retirement.then(() => { throw new Error("退场未进入归档后的执行体收尾"); })]);
       await expect(dispatch()).rejects.toThrow();
-      expect(countYields(f)).toBe(0);
-      expect(f.db.prepare("SELECT 1 FROM invokes WHERE json_extract(metadata,'$.roomYieldFence') IS NOT NULL").get()).toBeUndefined();
+      expect(countYields(f)).toBe(beforeYields);
+      expect(countFences()).toBe(beforeFences);
     } finally {
       finish.release();
       expect((await retirement).isError).not.toBe(true);

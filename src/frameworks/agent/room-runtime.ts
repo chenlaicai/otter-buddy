@@ -245,7 +245,7 @@ export class RoomRuntimeManager {
     const storage = await openExistingDurableStorageReadOnly(this.roomFile(scope.conversationId));
     const reader = await Harness.open(storage, { models: this.models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
     try {
-      return await confirmRetiredActorWork(reader, scope.otterId, snapshot);
+      return await confirmRetiredActorWork(reader, scope, snapshot);
     } finally {
       await reader.close(BACKGROUND_CONTEXT);
     }
@@ -271,12 +271,13 @@ export class RoomRuntimeManager {
   }
 }
 
-async function confirmRetiredActorWork(reader: OpenHarness, otterId: string, snapshot: RetirementSnapshot): Promise<boolean> {
+async function confirmRetiredActorWork(reader: OpenHarness, scope: RoutineRetirementScope, snapshot: RetirementSnapshot): Promise<boolean> {
+  const { otterId, callerOtterId } = scope;
   const actors = new Set<ConversationId>();
   const current = await readRoomActorBinding(reader, { otterId, generation: snapshot.generation }, BACKGROUND_CONTEXT);
   if (current) actors.add(current);
   for (const key of snapshot.roomKeys) {
-    const actor = await readSettledRoomActor(reader, key, otterId);
+    const actor = await readSettledRoomActor(reader, key, otterId, key === snapshot.roomDeliveryKey ? callerOtterId : undefined);
     if (!actor) return false;
     actors.add(actor);
   }
@@ -284,10 +285,11 @@ async function confirmRetiredActorWork(reader: OpenHarness, otterId: string, sna
   return true;
 }
 
-async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: string) {
+async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: string, recipient?: string) {
   const state = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
   if (!state?.accepted || state.accepted.assigneeOtterId !== otterId || state.accepted.key !== key
     || state.hold || state.result?.key !== key || !state.result.projected) return undefined;
+  if (recipient !== undefined && (state.accepted.recipientId ?? state.accepted.fromOtterId) !== recipient) return undefined;
   return state.accepted.assignee;
 }
 

@@ -10,6 +10,8 @@ export interface RetirementSnapshot {
   generation: string;
   roomEpoch: number | null;
   roomKeys: readonly string[];
+  deliveryEntryId: string;
+  roomDeliveryKey: string | null;
   lastInvoke: string | null;
 }
 

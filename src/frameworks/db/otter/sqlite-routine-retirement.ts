@@ -25,7 +25,8 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
     this.db.transaction(() => {
       const current = this.read(scope);
       if (current.generation !== read.generation || current.roomEpoch !== read.roomEpoch
-        || current.lastInvoke !== read.lastInvoke
+        || current.lastInvoke !== read.lastInvoke || current.deliveryEntryId !== read.deliveryEntryId
+        || current.roomDeliveryKey !== read.roomDeliveryKey
         || JSON.stringify(current.roomKeys) !== JSON.stringify(read.roomKeys)) {
         preserveOtter(scope.otterId, "读回以后收到新任务或换了会话");
       }
@@ -54,7 +55,8 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
     const fence = this.unprojectedRoomWork(conversationId, otterId);
     if (fence) preserveOtter(otterId, `房间派工 ${fence.id} 未投影`);
     const roomKeys: string[] = [];
-    for (const entry of this.directedEntries(conversationId, otterId)) {
+    const directed = this.directedEntries(scope);
+    for (const entry of directed) {
       if (entry.formal !== null) {
         if (binding.epoch === null || !entry.formal) preserveOtter(otterId, `房间派工 ${entry.id} 的受理凭证不明`);
         roomKeys.push(entry.formal);
@@ -62,9 +64,16 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
         preserveOtter(otterId, `定向工作 ${entry.id} 未见精确终态`);
       }
     }
+    // An empty inbox, a failed run, or a successful older assignment is not a
+    // handoff for the latest assigned work. For formal room work the exact result
+    // and its recipient are verified with the Durable snapshot below this port.
+    const latest = directed.at(-1);
+    if (!latest) preserveOtter(otterId, "尚无可核实的派工交回记录");
+    if (latest.formal === null && !latest.handedBack) preserveOtter(otterId, `最新工作 ${latest.id} 未向召唤者交回`);
     const { lastInvoke } = this.db.prepare("SELECT CAST(MAX(rowid) AS TEXT) AS lastInvoke FROM invokes WHERE otter_id=?")
       .get(otterId) as { lastInvoke: string | null };
-    return { generation: binding.generation, roomEpoch: binding.epoch, roomKeys: [...new Set(roomKeys)].sort(), lastInvoke };
+    return { generation: binding.generation, roomEpoch: binding.epoch, roomKeys: [...new Set(roomKeys)].sort(),
+      deliveryEntryId: latest.id, roomDeliveryKey: latest.formal, lastInvoke };
   }
 
   private binding({ otterId, callerOtterId, conversationId }: RoutineRetirementScope): Binding {
@@ -118,7 +127,7 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
       LIMIT 1`).get(conversationId, otterId) as Witness | undefined;
   }
 
-  private directedEntries(conversationId: string, otterId: string) {
+  private directedEntries({ conversationId, otterId, callerOtterId }: RoutineRetirementScope) {
     // signalMeta belongs to the entry, not to each assignee. Only use a receipt
     // linked to this exact recipient. Unattributed hot work is kept, not guessed.
     return this.db.prepare(`SELECT e.id,
@@ -127,9 +136,18 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
           WHERE json_extract(value,'$.target')=@otterId LIMIT 1), '') END AS formal,
       EXISTS (SELECT 1 FROM invokes i WHERE i.conversation_id=e.conversation_id AND i.otter_id=@otterId
         AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id)
-        AND i.status IN ('completed','aborted','failed')) AS finished
+        AND i.status IN ('completed','aborted','failed')) AS finished,
+      EXISTS (SELECT 1 FROM invokes i JOIN entries back ON back.invoke_id=i.id AND back.conversation_id=e.conversation_id
+        WHERE i.conversation_id=e.conversation_id AND i.otter_id=@otterId AND i.status='completed'
+        AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id)
+        AND back.entry_type='yield' AND back.status='completed' AND back.sequence_num>e.sequence_num
+        AND EXISTS (SELECT 1 FROM json_each(back.yield_targets) WHERE value=@callerOtterId)
+        AND EXISTS (SELECT 1 FROM entries result WHERE result.invoke_id=i.id AND result.conversation_id=e.conversation_id
+          AND result.entry_type='speak' AND result.status='completed' AND result.sender_id=@otterId
+          AND LENGTH(TRIM(result.body))>0 AND result.sequence_num>e.sequence_num AND result.sequence_num<back.sequence_num)) AS handedBack
       FROM entries e WHERE e.conversation_id=@conversationId AND e.entry_type IN ('user','system','yield')
-      AND e.status='completed' AND EXISTS (SELECT 1 FROM json_each(e.yield_targets) WHERE value=@otterId)`)
-      .all({ conversationId, otterId }) as Array<{ id: string; formal: string | null; finished: 0 | 1 }>;
+      AND e.status='completed' AND EXISTS (SELECT 1 FROM json_each(e.yield_targets) WHERE value=@otterId)
+      ORDER BY e.sequence_num`)
+      .all({ conversationId, otterId, callerOtterId }) as Array<{ id: string; formal: string | null; finished: 0 | 1; handedBack: 0 | 1 }>;
   }
 }
