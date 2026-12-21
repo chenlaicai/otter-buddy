@@ -368,7 +368,7 @@ export function registerGoldenScenarios(modules: GoldenModule[]): void {
  * talking-stone-routing 用 afterSeq 两段式等待；golden 通用化：首终态后 settle 窗口
  * 内若消息数还在涨则继续等，静止后断言。窗口独立于首跳超时，总上限 = 首跳 + settleMs
  * （默认 180s，长链场景经 golden.settleMs 覆盖）。 */
-async function runOneSample(
+export async function runOneSample(
   ctx: CapabilityContext,
   golden: GoldenScenario,
   assert: GoldenAssert,
@@ -399,8 +399,8 @@ async function runOneSample(
   } else {
     await sendUserMessage(ctx, convId, golden.input);
   }
-  const firstMsg = await waitForOtterMessage(ctx, convId, { timeoutMs: 300_000 });
-  void firstMsg; // 首跳等待仅为了拿到「回合已开始产出终态」的锚点；settle 窗口自己探终态数
+  // 只有已完成调用的发言才能打开评分路径。异常/未知不等于模型行为失败。
+  await waitForOtterMessage(ctx, convId, { timeoutMs: 300_000, requireCompletedInvoke: true });
 
   // settle 窗口：等后续 hop。每 5s 拉一次消息数，链静止或窗口耗尽则进入断言。
   // 静止阈值 90s（18 轮无新增终态）：串行接棒的第二跳可能 30-60s 才开始 streaming，
