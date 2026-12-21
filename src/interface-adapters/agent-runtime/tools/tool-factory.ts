@@ -1876,7 +1876,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
 function createDissolveOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "dissolve_otter",
-    description: "解散指定 Otter. When: 小獭任务完成不再需要 / 需要清理临时召唤的 Otter. Not for: 重启 Otter（保留身份换 session）→ restart_otter. 创建 → create_otter. Output: 解散成功的确认（含 participant 记录更新警告）. GOTCHA: **解散不可逆**——session 和上下文永久丢失，无法恢复. GOTCHA: 不能解散自己（Otter 无法自我溶解，会留下孤儿 session）. BOUNDARY: 大獭（big 獭）永远不可解散；目标必须与调用者在同一对话的在场名单里，否则拒绝（防跨对话误杀）. dissolve 后 participant 记录若未更新仅留警告（不阻断，otter 已销毁）.",
+    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已交接、无在途或排队工作且无需保留时，收尾直接解散；搭档明确指示清理同一合格目标，不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 解散回执；再用 get_active_participants 回查，名册更新失败会有警告。GOTCHA: 原执行体不可恢复；活跃会话会归档，不是删除历史记录。BOUNDARY: 不可解散自己或大獭；仅允许当前对话在场名单中的目标，不可跨对话。",
     parameters: {
       type: "object",
       properties: {
