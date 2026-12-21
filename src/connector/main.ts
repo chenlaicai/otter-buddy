@@ -66,6 +66,7 @@ interface Args {
   /** 工作区根覆写（绝对路径；中枢 supervisor 同机场景指向中枢 dataDir，
    *  让 workspace.* 落点与中枢原内置执行机同路径，存量对话工作区零迁移） */
   workspaceRoot?: string;
+  unixSocket?: string;
 }
 
 /** 心跳半开判死：3 个间隔无 ack 即认为通道死（hub 侧 90s 判死，客户端侧更早自愈） */
@@ -91,6 +92,7 @@ function parseArgs(argv: string[]): Args {
     if (key === "hub") args.hub = value;
     if (key === "pair") args.pair = value;
     if (key === "name") args.name = value;
+    if (key === "unix-socket") args.unixSocket = value;
     if (key === "workspace-root") args.workspaceRoot = value;
     i += 2;
   }
@@ -335,9 +337,9 @@ async function buildRuntime(identity: DeviceIdentity, workspaceRoot?: string): P
 }
 
 /** 单次连接生命周期。resolve "fatal" = 协议不兼容（重连无意义）；"closed" = 可重连。 */
-function connectOnce(hub: string, identity: DeviceIdentity, runtime: ConnectorRuntime): Promise<"closed" | "fatal"> {
+function connectOnce(hub: string, identity: DeviceIdentity, runtime: ConnectorRuntime, unixSocket?: string): Promise<"closed" | "fatal"> {
   return new Promise(resolve => {
-    const wsUrl = new URL("/connector-ws", hub.replace(/^http/, "ws"));
+    const wsUrl = unixSocket ? `ws+unix://${unixSocket}:/connector-ws` : new URL("/connector-ws", hub.replace(/^http/, "ws"));
     // 子协议 pin 声明（hub 升级层校验；缺声明的旧版客户端会被 hub 拒——升级
     // connector 包即可，配对身份/协议状态机不变）
     const ws = new WebSocket(wsUrl, [...CONNECTOR_WS_SUBPROTOCOLS], { headers: { authorization: `Bearer ${identity.pairToken}` } });
@@ -454,7 +456,7 @@ async function main(): Promise<void> {
   }
   let backoff = RECONNECT_BASE_MS;
   for (;;) {
-    const outcome = await connectOnce(hub, identity, runtime);
+    const outcome = await connectOnce(hub, identity, runtime, args.unixSocket);
     if (outcome === "fatal") {
       process.stderr.write("protocol version incompatible with hub — upgrade connector (reconnect pointless)\n");
       process.exit(3);
