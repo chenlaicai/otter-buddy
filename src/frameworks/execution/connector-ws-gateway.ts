@@ -89,6 +89,7 @@ export class ConnectorWsGateway {
        *  未配置（空）= fail-closed 拒所有带 Origin 请求——connector 是 node 客户端不发
        *  Origin 不受影响；防浏览器 CSWSH 与公网跨站探测。 */
       allowedOrigins?: string[];
+      verifyPeer?: (socket: Duplex) => boolean;
       /** 设备离线回调（每一次 online → offline，含原因）——统一注册制下的
        *  最高优先级掉线告警挂点：中枢本机 connector 掉线时装配层在此落 high healing
        *  （不等动作 fail 才暴露）。其余设备由装配层自行决定是否上报。 */
@@ -118,6 +119,7 @@ export class ConnectorWsGateway {
   ): Promise<boolean> {
     const url = new URL(request.url ?? "/", "http://localhost");
     if (url.pathname !== "/connector-ws") return false;
+    if (this.deps.verifyPeer && !this.deps.verifyPeer(socket)) { reject(403, "independent executor required"); return true; }
     const fingerprintRejection = this.checkUpgradeFingerprint(request);
     if (fingerprintRejection) { reject(fingerprintRejection[0], fingerprintRejection[1]); return true; }
     const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
