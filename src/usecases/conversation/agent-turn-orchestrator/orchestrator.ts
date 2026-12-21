@@ -1,3 +1,4 @@
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 /**
  * AgentTurnOrchestrator - 发言轮编排（usecase 层）
  *
@@ -86,6 +87,9 @@ export class AgentTurnOrchestrator {
         result = attempt.result;
         toolCallCount = attempt.toolCallCount;
       } catch (e) {
+        // The already-durable running row is the startup recovery signal. Never turn
+        // a proven shutdown interruption into a terminal failed/aborted entry here.
+        if (e instanceof HostShutdownInterruption) return { invokeId: currentInput.invokeId, duration: Date.now() - startTime };
         err = e;
         // err 路径保留 _modelAlias——rate_limit 落账需要模型标识（与 toolCallCount 同模式提取）
         const errMeta = e as ErrorWithToolCallCount;
