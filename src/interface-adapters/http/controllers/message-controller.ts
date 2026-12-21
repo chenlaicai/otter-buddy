@@ -148,8 +148,7 @@ export class MessageController {
       } else {
         const running = await this.settleInvokeRepo.getInvokes(conversationId, { status: "running", limit: 200 });
         for (const inv of running) {
-          this.agentInvoker.abort(inv.otterId, inv.id);
-          halted++;
+          if (this.agentInvoker.abort(inv.otterId, inv.id) !== false) halted++;
         }
       }
     } catch (err) {

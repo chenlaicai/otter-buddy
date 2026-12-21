@@ -1,6 +1,7 @@
 
 import fs from "node:fs";
 import os from "node:os";
+import { Hono } from "hono";
 import { expect, it, vi } from "vitest";
 import { buildApp, type BuiltApp } from "../../src/app";
 import { loadConfig } from "@frameworks/config";
@@ -92,6 +93,111 @@ it.each(["shutdown", "ordinary-failure", "committed-yield", "natural-end"] as co
         expect(recoveryCalls).toBe(0);
       }
     } finally {
+      if (app?.db.open) await app.dispose();
+      vi.unstubAllEnvs();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(release => { resolve = release; });
+  return { promise, resolve };
+}
+
+it.each(["before-shutdown-abort", "while-sdk-aborted", "after-recovery-handoff"] as const)(
+  "real stop acceptance and restart are consistent: %s", { timeout: 25_000 }, async timing => {
+    const dir = fs.mkdtempSync(`${os.tmpdir()}/hub-shutdown-stop-`);
+    vi.stubEnv("OTTER_EMBEDDING", "off");
+    const entered = gate();
+    const sdkAborted = gate();
+    const sdkRelease = gate();
+    const gatewayClosed = gate();
+    const gatewayRelease = gate();
+    const terminalEntered = gate();
+    const terminalRelease = gate();
+    const paused: FauxResponseFactory = async (_context, options) => {
+      entered.resolve();
+      const signal = options?.signal;
+      if (!signal) throw Error("faux model must have the SDK abort signal");
+      if (signal.aborted) sdkAborted.resolve();
+      else signal.addEventListener("abort", () => sdkAborted.resolve(), { once: true });
+      await sdkRelease.promise;
+      return fauxAssistantMessage("SDK response after stop");
+    };
+    let app: BuiltApp | undefined;
+    let closing: Promise<void> | undefined;
+    try {
+      const live = app = await boot(dir, [paused]);
+      await seed(live);
+      const turn = invoke(live);
+      expect(await Promise.race([entered.promise.then(() => true), turn.then(() => false)])).toBe(true);
+      const { id } = live.db.prepare("SELECT id FROM invokes").get() as { id: string };
+      const http = new Hono();
+      http.post("/api/invokes/:id/abort", ctx => live.controllers.invoke.abort(ctx));
+      const stop = () => http.request(`/api/invokes/${id}/abort`, { method: "POST" });
+      const close = live.agentGateway.close.bind(live.agentGateway);
+      vi.spyOn(live.agentGateway, "close").mockImplementation(async () => {
+        await close();
+        gatewayClosed.resolve();
+        await gatewayRelease.promise;
+      });
+      const recordEnd = live.usecases.sendEntry.createInvokeEndEntry.bind(live.usecases.sendEntry);
+      vi.spyOn(live.usecases.sendEntry, "createInvokeEndEntry").mockImplementation(async (...args) => {
+        terminalEntered.resolve();
+        await terminalRelease.promise;
+        return recordEnd(...args);
+      });
+      if (timing === "before-shutdown-abort") expect((await stop()).status).toBe(202);
+      closing = live.dispose();
+      await sdkAborted.promise;
+      if (timing === "while-sdk-aborted") expect((await stop()).status).toBe(202);
+      sdkRelease.resolve();
+      if (timing === "after-recovery-handoff") {
+        await turn; // typed host interruption passed the last cancellation decision.
+        expect(live.db.prepare("SELECT status FROM invokes WHERE id=?").get(id)).toEqual({ status: "running" });
+        const late = await stop();
+        expect(late.status).toBe(503);
+        expect(await late.json()).toMatchObject({ code: "invoke_stop_unavailable" });
+        gatewayRelease.resolve();
+      } else {
+        await Promise.race([terminalEntered.promise, closing.then(() => { throw Error("DB closed before cancellation settlement"); })]);
+        await gatewayClosed.promise;
+        const drain = live.agentInvoker.drainAcceptedStops.bind(live.agentInvoker);
+        const draining = gate();
+        vi.spyOn(live.agentInvoker, "drainAcceptedStops").mockImplementation(async () => {
+          const done = drain();
+          draining.resolve();
+          await done;
+        });
+        gatewayRelease.resolve();
+        await draining.promise;
+        expect(live.db.open).toBe(true);
+        expect(live.db.prepare("SELECT status FROM invokes WHERE id=?").get(id)).toEqual({ status: "running" });
+        terminalRelease.resolve();
+      }
+      await closing;
+      await turn;
+      let recoveryCalls = 0;
+      const first: FauxResponseFactory = () => { recoveryCalls++; return speak; };
+      app = await boot(dir, [first, yieldToUser, fauxAssistantMessage("done")], true);
+      if (timing === "after-recovery-handoff") {
+        expect(await app.repos.resumePending.getPendingResumes()).toHaveLength(1);
+        await expect.poll(() => recoveryCalls, { timeout: 8_000 }).toBe(1);
+        await expect.poll(() => app!.db.prepare("SELECT status FROM restart_pending_resumes").all(), { timeout: 6_000 }).toEqual([{ status: "done" }]);
+      } else {
+        expect(app.db.prepare("SELECT status FROM invokes WHERE id=?").get(id)).toEqual({ status: "aborted" });
+        expect(app.db.prepare("SELECT body FROM entries WHERE entry_type='invoke_end' AND invoke_id=?").all(id))
+          .toEqual([{ body: expect.stringContaining("中断") }]);
+        expect(app.db.prepare("SELECT count(*) n FROM restart_pending_resumes").get()).toEqual({ n: 0 });
+        expect(recoveryCalls).toBe(0);
+      }
+    } finally {
+      sdkRelease.resolve();
+      gatewayRelease.resolve();
+      terminalRelease.resolve();
+      await closing;
       if (app?.db.open) await app.dispose();
       vi.unstubAllEnvs();
       fs.rmSync(dir, { recursive: true, force: true });
