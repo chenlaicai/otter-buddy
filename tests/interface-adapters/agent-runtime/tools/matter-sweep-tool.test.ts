@@ -129,7 +129,7 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
         context_tokens, context_tokens_max, created_at, completed_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      'e-sweep-1', 'conv-1', 1, 'yield', 'otter', 'otter-1', '呈拍板：方案', null, '["user"]',
+      'e-sweep-1', 'conv-1', 1, 'yield', 'otter', 'otter-1', '→ 交给 user', null, '["user"]',
       'completed', null, null, '大獭', null, null, twoDaysAgo, null,
     );
     const tool = createMatterSweepTool(makeCtx(repo), repo);
@@ -137,15 +137,33 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
     expect(text).toContain('候选漏登记 yield（1 条');
     expect(text).toContain('yield:e-sweep-');
-    expect(text).toContain('呈拍板');
+    expect(text).toContain('originMessageId=e-sweep-1');
+    expect(text).toContain('→ 交给 user');
+    expect(text).toContain('是否需要搭档行动未知');
+    expect(text).toContain('不等于正式待办');
+    expect(text).toContain('不要从交棒正文猜测意图');
+    expect(text).not.toContain('body/payload');
+
+    seedMatter(repo, { id: 'aaaaaaaa-0000-0000-0000-000000000001', title: '正式待办', state: 'WAITING_PARTNER', updatedAt: twoDaysAgo });
+    db.prepare('UPDATE matters SET origin_message_id = ? WHERE id = ?').run('e-sweep-1', 'aaaaaaaa-0000-0000-0000-000000000001');
+    const registered = await tool.execute('call-2-registered', { now: NOW });
+    const registeredText = (registered as { content: Array<{ text: string }> }).content[0].text;
+    expect(registeredText).toContain('候选漏登记 yield：本次未返回候选');
+    expect(registeredText).not.toContain('originMessageId=e-sweep-1');
+    expect(registeredText).toContain('停滞 matter（1 件）');
+    expect(registeredText).toContain('M-aaaaaaaa');
+    expect(registeredText).toContain('WAITING_PARTNER（等搭档）');
+    expect(registeredText).toContain('终态对账：本次覆盖 1 件 WAITING_PARTNER');
   });
 
-  it('执行面：空结果返回「无」提示', async () => {
+  it('执行面：空候选不能据此判定没有漏登记', async () => {
     const tool = createMatterSweepTool(makeCtx(repo), repo);
     const res = await tool.execute('call-3', { now: NOW });
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
     expect(text).toContain('停滞 matter：无');
-    expect(text).toContain('候选漏登记 yield：无');
+    expect(text).toContain('候选漏登记 yield：本次未返回候选');
+    expect(text).toContain('不能据此断定没有漏登记');
+    expect(text).toContain('终态对账：本次覆盖 0 件 WAITING_PARTNER');
   });
 
   it('执行面：无载体 OPEN 单列点名（语义强于停滞提醒——含三选一处置口径）', async () => {
