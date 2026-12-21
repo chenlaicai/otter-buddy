@@ -36,7 +36,7 @@ function ownsRun(record: Record, generation: TaskId, chain: ReadonlyMap<TaskId, 
   return false;
 }
 
-function isRootWorkflowTask(record: Record, rootId: Record["conversationId"]): boolean {
+export function isRootWorkflowTask(record: Record, rootId: Record["conversationId"]): boolean {
   return record.conversationId === rootId && !!record.background && !record.owner &&
     record.kind === RoomWorkflowTask.definition.name && record.version === RoomWorkflowTask.definition.version;
 }

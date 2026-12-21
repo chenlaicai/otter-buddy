@@ -10,17 +10,17 @@ import type Database from "better-sqlite3";
 import type { Logger } from "@usecases/ports/logger";
 import type { Models } from "@earendil-works/pi-ai";
 import { bindRoomSession } from "./room-session-binding";
-import { markColdTask, readColdInventory } from "./room-cold-open";
+import { isRootWorkflowTask, markColdTask, readColdInventory } from "./room-cold-open";
 import {
   RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
-  settleRoomAssignment, type PermissionCheck, type RoomAssignment, type RoomResult,
+  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult,
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 
 const ROOM_STEER_STALE = new Error("Room Steer owner changed during admission");
 
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
-type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; closing?: Promise<void> };
+type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; cleanOpen: boolean; closing?: Promise<void> };
 
 export interface RoomSessionAttachment {
   readonly harness: OpenHarness;
@@ -31,6 +31,7 @@ export interface RoomSessionAttachment {
   steerUser(text: string, owns: PermissionCheck, context: Context): Promise<SubmissionId | undefined>;
   claim(key: string, content: unknown, context: Context, freshYieldId?: string): Promise<SubmissionId>;
   settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context, requireReceipt?: boolean, expectedHotInvokeId?: string): Promise<RoomResult | undefined>;
+  settleModelFailure(failure: RoomModelFailure, owns: PermissionCheck, context: Context): Promise<void>;
   progress(key: string, text: string, context: Context): Promise<void>;
   release(): Promise<void>;
 }
@@ -80,6 +81,7 @@ export class RoomRuntimeManager {
         otterId: input.otterId, generation: input.generation,
       }, input.agent, input.context);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
+      const sameRoute = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch;
       return {
         harness: entry.harness,
         conversation,
@@ -110,6 +112,8 @@ export class RoomRuntimeManager {
           const root = await entry.harness.root(context);
           return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, { current, projection, requireReceipt, expectedHotInvokeId }), context);
         }),
+        settleModelFailure: (failure, owns, context) => this.#settleModelFailure(entry, conversation, failure,
+          () => !entry.closing && owns() && current() && sameRoute(), context),
         progress: (key, text, context) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
           await entry.harness.commit(tx => recordRoomProgress(tx, root.id, key, text, current), context);
@@ -120,6 +124,12 @@ export class RoomRuntimeManager {
       await this.#release(file, entry);
       throw error;
     }
+  }
+
+  async #settleModelFailure(entry: RuntimeEntry, actor: Conversation, failure: RoomModelFailure, current: PermissionCheck, context: Context) {
+    if (!entry.cleanOpen || !current()) return;
+    const root = await entry.harness.root(context);
+    await entry.harness.commit(tx => settleRoomModelFailure(tx, root.id, actor.id, failure, current), context);
   }
 
   #authorization(conversationId: string, otterId: string, generation: string): PermissionCheck {
@@ -187,13 +197,18 @@ export class RoomRuntimeManager {
       harness = await Harness.open(storage, {
         models: this.models, ...input.harness, registry, readOnly: false,
       }, input.context);
-      await harness.root(input.context, { agent: input.agent });
+      const root = await harness.root(input.context, { agent: input.agent });
       for (const finding of unknown) await markColdTask(harness, finding, input.context);
-      if ((await harness.inspect(input.context)).scheduling !== "paused") {
+      const inventory = await harness.inspect(input.context);
+      if (inventory.scheduling !== "paused") {
         throw new Error("Room scheduler started before cold-open verification finished");
       }
       this.logger.info("Room harness opened", { file: canonical, coldFindings: unknown.length });
-      return { harness, registry, refs: 0 };
+      // Before sharing the writer, certify that no legacy input lacks its SDK run/inbox mapping.
+      // A cold mark is not cleanup; even an already-aborted finding disqualifies this writer.
+      const cleanOpen = unknown.length === 0 && inventory.submissions.length === 0 &&
+        inventory.tasks.every(({ record }) => isRootWorkflowTask(record, root.id) && !("abort" in record));
+      return { harness, registry, refs: 0, cleanOpen };
     } catch (error) {
       if (harness) await harness.close(BACKGROUND_CONTEXT);
       else await storage.close(BACKGROUND_CONTEXT);

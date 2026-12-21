@@ -1616,7 +1616,7 @@ export class PiSessionFactory implements AgentGateway {
           session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt, roomAssignmentKey: options?.roomAssignmentKey });
           /** 多模态 images 透传（机制层不做策略；SDK 按模型 input 自动降级）。
    *  空对象省略：undefined 与 {images:[]} 等价走纯文本路径 */
-          const roomUserNaturalEnd = await session.prompt(fullMessage, this.roomPromptOptions(options, toolContext), durableStream, BACKGROUND_CONTEXT);
+          const roomUserNaturalEnd = await session.prompt(fullMessage, this.roomPromptOptions(options, toolContext, session, otterId, conversationId), durableStream, BACKGROUND_CONTEXT);
           await this.settleRoomAssignmentAfterPrompt(session, options, conversationId);
           const result: AgentRunResult = buildResult(session.turnText, session.tokenUsage, circuitBreaker, session.contextWindow, session.ctxTokens);
           // Durable tokenUsage 已在测量点证明为本 attempt 增量；仅在此出口复制到 delta，
@@ -1871,11 +1871,21 @@ export class PiSessionFactory implements AgentGateway {
       !options.beforeDurableSubmit && !options.serialYield && !options.teamSourceId && !options.requiredExecutionMachineIds?.length;
   }
 
-  private roomPromptOptions(options: InvokeOptions | undefined, toolContext: ToolContext) {
+  private roomPromptOptions(options: InvokeOptions | undefined, toolContext: ToolContext, session: DurableSession,
+    otterId: string, conversationId: string) {
+    const epoch = invokeEpochStorage.getStore();
+    const invokeId = options?.currentInvokeId;
+    const poolKey = this.poolKey(otterId, conversationId);
     return {
       ...buildPromptOptions(options), teamSourceId: options?.teamSourceId, roomRecovery: options?.roomRecovery,
       ordinaryRoomDispatch: this.ordinaryRoomDispatch(options, toolContext),
       observeRoomUserAttempt: this.observeRoomUserAttempt(options),
+      ownsRoomFailureSettlement: options?.roomAssignmentKey && invokeId && epoch?.invokeId === invokeId ? () => {
+        const owner = this.poolMeta.get(poolKey);
+        const lock = `session:${poolKey}`;
+        return owner?.session === session && owner.epoch === epoch && owner.register.currentInvokeId === invokeId &&
+          !this.lockManager.isHandoffMode(lock) && this.lockManager.isHeldBy(lock, epoch);
+      } : undefined,
     };
   }
 
