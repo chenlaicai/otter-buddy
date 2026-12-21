@@ -17,6 +17,8 @@ import type { AttachmentRef } from "./attachment";
 
 /** 条目元数据 */
 export interface EntryMetadata {
+  /** Written only by the server Web card-confirmation path. */
+  verifiedMergeCard?: { host: 'github.com'; repository: string; number: number; cardId: string; actorId: string };
   /** 外部去重 ID */
   externalId?: string;
   /** 批量外部去重 ID */

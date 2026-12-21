@@ -197,11 +197,17 @@ export function parseMergePresentationTarget(
   return target;
 }
 
-function parseCardLocation(cardId: string): { originalEntryId: string; fenceIndex: number } | null {
+export function parseCardLocation(cardId: string): { originalEntryId: string; fenceIndex: number } | null {
   const separator = cardId.lastIndexOf(':');
   const fenceIndex = Number(cardId.slice(separator + 1));
   if (separator <= 0 || !Number.isSafeInteger(fenceIndex) || fenceIndex < 0) return null;
   return { originalEntryId: cardId.slice(0, separator), fenceIndex };
+}
+
+/** Verify the selected fence, not some other card in the same speak. */
+export function parseMergeConfirmationTarget(body: string, index: number): MatterMergeTargetIdentity | null {
+  const fence = defaultCardFenceEntries(body)[index];
+  return fence?.language === 'html-card' ? parseMergePresentationTarget(body, [fence.content]) : null;
 }
 
 function parseReceiptPr(source: string): number | null {
