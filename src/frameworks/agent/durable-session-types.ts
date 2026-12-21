@@ -16,6 +16,7 @@ export interface DurablePromptOptions {
   teamSourceId?: string;
   roomRecovery?: RoomRecoveryAdmission;
   ordinaryRoomDispatch?: boolean;
+  ownsRoomFailureSettlement?: () => boolean;
 }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
 

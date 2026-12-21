@@ -5,9 +5,12 @@ import { existsSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createModels } from "@earendil-works/pi-ai";
-import { Harness, createRegistry } from "@earendil-works/pi-durable";
+import { Harness, InboxDoc, LiveDoc, createRegistry } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { DurableSession } from "../../../src/frameworks/agent/durable-session";
+import { invokeEpochStorage } from "../../../src/frameworks/agent/invoke-epoch";
+import { SimpleLockManager } from "../../../src/frameworks/agent/session-helpers";
 import { PiSessionFactory } from "../../../src/frameworks/agent/pi-session-factory";
 import { ModelPool } from "../../../src/frameworks/llm/model-pool";
 import { registerModelSource } from "../../../src/frameworks/agent/durable-model-runtime";
@@ -35,7 +38,7 @@ vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {}, c
 vi.setConfig({ testTimeout: 20_000 });
 type FactoryPoolSnapshot = { poolMeta: Map<string, { register: { currentInvokeId?: string } }> };
 
-type ColdScenario = "idle" | "busy" | "active" | "permission" | "live-room-turn" | "lock-timeout" | "downstream-failure";
+type ColdScenario = "unanswered" | "idle" | "busy" | "active" | "permission" | "live-room-turn" | "lock-timeout" | "downstream-failure";
 
 async function runRoomChain(cold?: ColdScenario) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-production-"));
@@ -185,24 +188,28 @@ async function runRoomChain(cold?: ColdScenario) {
     if (!cold) return;
 
     // A committed yield without a chain publisher is the accepted/not-claimed crash boundary.
-    const interrupted = await sendEntry.createInvoke({
-      conversationId: "conv", otterId: "big",
-      metadata: { executionMode: "room-v1", roomEpoch: 1 },
-    });
-    const source = (factory as unknown as FactoryPoolSnapshot).poolMeta.get("room:conv:big")!;
-    source.register.currentInvokeId = interrupted.invoke.id;
-    const interruptedSpeak = await sendEntry.createSpeakEntry({
-      conversationId: "conv", invokeId: interrupted.invoke.id, otterId: "big", body: "重启后继续原核验",
-    });
-    crashAfterRoomAccept = true;
-    await expect(sendEntry.createYieldEntry({
-      conversationId: "conv", invokeId: interrupted.invoke.id, otterId: "big",
-      speakEntryId: interruptedSpeak.entry.id, yieldTargets: ["small"],
-    })).rejects.toThrow("injected crash after Pi accept");
-    crashAfterRoomAccept = false;
-    expect(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE invoke_id = ? AND entry_type = 'yield'")
-      .get(interrupted.invoke.id)).toEqual({ n: 0 });
-    const pending = await readPendingRoomWork(roomFile, models);
+    const acceptPending = async (instruction: string) => {
+      const interrupted = await sendEntry.createInvoke({
+        conversationId: "conv", otterId: "big",
+        metadata: { executionMode: "room-v1", roomEpoch: 1 },
+      });
+      const source = (factory as unknown as FactoryPoolSnapshot).poolMeta.get("room:conv:big")!;
+      source.register.currentInvokeId = interrupted.invoke.id;
+      const interruptedSpeak = await sendEntry.createSpeakEntry({
+        conversationId: "conv", invokeId: interrupted.invoke.id, otterId: "big", body: instruction,
+      });
+      crashAfterRoomAccept = true;
+      await expect(sendEntry.createYieldEntry({
+        conversationId: "conv", invokeId: interrupted.invoke.id, otterId: "big",
+        speakEntryId: interruptedSpeak.entry.id, yieldTargets: ["small"],
+      })).rejects.toThrow("injected crash after Pi accept");
+      crashAfterRoomAccept = false;
+      expect(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE invoke_id = ? AND entry_type = 'yield'")
+        .get(interrupted.invoke.id)).toEqual({ n: 0 });
+      return { interrupted, pending: await readPendingRoomWork(roomFile, models, instruction) };
+    };
+    const { interrupted, pending } = await acceptPending("重启后继续原核验");
+    const next = cold === "unanswered" ? (await acceptPending("合成后续独立正式派工")).pending : undefined;
     await factory.close();
     if (cold === "busy") await seedUnverifiedRoomSlot(roomFile, models, pending.assignee);
 
@@ -230,6 +237,12 @@ async function runRoomChain(cold?: ColdScenario) {
       undefined, undefined, undefined, sendEntry, repos.invoke,
     );
     const recoveredEngine = createDispatchChainEngine(repos, { sendEntry, queryOtter } as UseCases, {} as never, logger, { agentGateway: factory });
+    if (cold === "unanswered" && next) {
+      const fixture: ColdFixture = { db, factory, repos, sendEntry, runHop: params => recoveredInvoker.invokeConversation(params),
+        recoveredEngine, roomFile, models, smallProvider, pending, infoCalls: info.mock.calls, errorCalls: errors.mock.calls };
+      await reproduceUnansweredSlot(fixture, next);
+      return;
+    }
     await verifyColdRecovery(cold, { db, factory, repos, sendEntry, runHop: params => recoveredInvoker.invokeConversation(params),
       recoveredEngine, roomFile, models, smallProvider, pending, infoCalls: info.mock.calls, errorCalls: errors.mock.calls });
     if (cold !== "idle" && cold !== "live-room-turn") return;
@@ -436,12 +449,12 @@ function testGate() {
   return { promise, resolve };
 }
 
-async function readPendingRoomWork(roomFile: string, models: ReturnType<typeof createModels>) {
+async function readPendingRoomWork(roomFile: string, models: ReturnType<typeof createModels>, instruction = "重启后继续原核验") {
   const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
   try {
     const root = await reader.root(BACKGROUND_CONTEXT);
     const entries = (await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items;
-    const key = (entries.find(entry => entry.kind === "otter.assignment" && (entry.data as { instruction?: string })?.instruction?.includes("重启后继续原核验"))?.data as { key: string }).key;
+    const key = (entries.find(entry => entry.kind === "otter.assignment" && (entry.data as { instruction?: string })?.instruction?.includes(instruction))?.data as { key: string }).key;
     const workflow = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
     expect(workflow?.attempt).toBeNull();
     return workflow!.accepted!;
@@ -468,3 +481,106 @@ it("cold recovery preserves unclaimed work when receiving permission is revoked"
 it("cold recovery waits for the current room turn and claims the original work once", () => runRoomChain("live-room-turn"));
 it("cold recovery preserves the original assignment and does not send a followUp on lock timeout", () => runRoomChain("lock-timeout"));
 it("cold recovery counts the formal claim separately from a rejected return hop", () => runRoomChain("downstream-failure"));
+
+async function inspectUnansweredRoom({ models, roomFile, pending }: ColdFixture, next: ColdFixture["pending"]) {
+  const ctx = BACKGROUND_CONTEXT;
+  const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, ctx);
+  try {
+    const oldWorkflow = await reader.snapshot(RoomWorkflows, pending.key, ctx);
+    const claim = oldWorkflow?.attempt;
+    const slot = await reader.snapshot(RoomFormalSlot, pending.assignee, ctx);
+    const live = await reader.snapshot(LiveDoc, pending.assignee, ctx);
+    const inbox = await reader.snapshot(InboxDoc, pending.assignee, ctx);
+    const receipt = claim && await (await reader.submission(claim.submissionId, ctx))?.status(ctx);
+    const generation = live?.runFailure && await reader.getTask(live.runFailure.taskId, ctx);
+    const root = await reader.root(ctx);
+    const audit = (await root.entries({}, 100, undefined, ctx)).items.filter(e => e.kind === "otter.result-held");
+    const nextWorkflow = await reader.snapshot(RoomWorkflows, next.key, ctx);
+    const nextReceipt = nextWorkflow?.attempt && await (await reader.submission(nextWorkflow.attempt.submissionId, ctx))?.status(ctx);
+    return { oldWorkflow, claim, receipt, slot, live, inbox, generation, audit, nextWorkflow, nextReceipt };
+  } finally {
+    await reader.close(ctx);
+  }
+}
+
+async function reproduceUnansweredSlot(fixture: ColdFixture, next: ColdFixture["pending"]) {
+  const { db, factory, pending, smallProvider, runHop, recoveredEngine } = fixture;
+  const toolText = "隔离假工具效果，仅写入临时应用库";
+  const error = fauxAssistantMessage("", { stopReason: "error", errorMessage: "synthetic permanent refusal" });
+  smallProvider.setResponses([
+    fauxAssistantMessage(fauxToolCall("speak", { body: toolText }, { id: "old-tool-once" }), { stopReason: "toolUse" }),
+    error, error, error,
+  ]);
+  const modelBefore = smallProvider.state.callCount;
+  const nextText = "独立新任务的工具效果";
+  const originalPrompt = DurableSession.prototype.prompt;
+  const lock = (factory as unknown as { lockManager: SimpleLockManager }).lockManager;
+  let originalHolder = false;
+  const promptSpy = vi.spyOn(DurableSession.prototype, "prompt").mockImplementation(async function (this: DurableSession, ...args) {
+    try { return await originalPrompt.apply(this, args); }
+    catch (cause) {
+      if (String(cause).includes("Durable turn unanswered: model_error")) {
+        originalHolder = lock.isHeldBy("session:room:conv:small", invokeEpochStorage.getStore()!);
+      }
+      throw cause;
+    }
+  });
+  const received: Parameters<InvokeFn>[0][] = [];
+  const recover = (only?: string) => factory.recoverRoomAssignments(async input => {
+    if (only && input.initialRoomAssignmentKey !== only) return;
+    return recoveredEngine.executeChain({ ...input, invokeFn: params => {
+      received.push(params);
+      return runHop(params);
+    } });
+  });
+  const effects = (text: string) => db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'speak' AND body = ?").get(text);
+  const status = (key: string) => db.prepare(`SELECT i.status, e.body FROM invokes i JOIN entries e ON e.invoke_id = i.id
+      WHERE json_extract(i.metadata, '$.roomAssignmentKey') = ? AND e.entry_type = 'invoke_end'`).all(key);
+  try {
+    expect(await recover(pending.key)).toEqual({ found: 2, dispatched: 1, failed: 1, deferred: 0 });
+    expect(originalHolder).toBe(true);
+    const snap = await inspectUnansweredRoom(fixture, next);
+    expect(snap.claim).toMatchObject({ key: pending.key });
+    expect(snap.claim?.hotInvokeId).toBeUndefined();
+    expect(snap.receipt).toMatchObject({ requestId: `otter.formal:${pending.key}`, conversationId: pending.assignee,
+      type: "input", status: "unanswered", reason: "model_error" });
+    expect(snap.live?.runFailure?.inputs).toEqual([snap.claim?.submissionId]);
+    expect(snap.generation).toMatchObject({ kind: "pi.generation", conversationId: pending.assignee,
+      state: { status: "terminal", outcome: { status: "failed" } } });
+    expect(snap.inbox?.items).toEqual([]);
+    expect(snap.nextWorkflow?.attempt).toBeNull();
+    expect(effects(toolText)).toEqual({ n: 1 });
+    expect(status(pending.key)).toEqual([{ status: "failed", body: expect.stringContaining("unanswered: model_error") }]);
+    expect(smallProvider.state.callCount - modelBefore).toBeGreaterThanOrEqual(2);
+    const beforeNext = smallProvider.state.callCount;
+    smallProvider.setResponses([
+      fauxAssistantMessage(fauxToolCall("speak", { body: nextText }, { id: "next-tool-once" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "next-yield" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("新任务结束"),
+    ]);
+    expect(await recover()).toEqual({ found: 1, dispatched: 1, failed: 0, deferred: 0 });
+    const nextSnap = await inspectUnansweredRoom(fixture, next);
+    expect(nextSnap.nextWorkflow?.attempt).toMatchObject({ key: next.key, submissionId: expect.any(Number) });
+    expect(nextSnap.nextReceipt).toMatchObject({ requestId: `otter.formal:${next.key}`, conversationId: next.assignee, status: "done" });
+    expect(nextSnap.nextReceipt?.id).not.toBe(snap.claim?.submissionId);
+    expect(await recover()).toEqual({ found: 0, dispatched: 0, failed: 0, deferred: 0 });
+    expect(status(next.key)).toEqual([{ status: "completed", body: expect.any(String) }]);
+    expect(smallProvider.state.callCount - beforeNext).toBe(3);
+    expect(received).toHaveLength(2);
+    // Deliberate duplicate start of the old exact key through the genuine invoke admission.
+    const beforeDuplicate = smallProvider.state.callCount;
+    await runHop(received[0]);
+    expect(smallProvider.state.callCount).toBe(beforeDuplicate);
+    const after = await inspectUnansweredRoom(fixture, next);
+    expect(after.oldWorkflow).toMatchObject({ attempt: snap.claim, hold: "needs_review" });
+    expect(after.oldWorkflow?.result).toBeUndefined();
+    expect(after.receipt).toEqual(snap.receipt);
+    expect(after.audit.map(e => e.data)).toEqual([expect.objectContaining({ key: pending.key, reason: "model_error", submissionId: snap.claim?.submissionId })]);
+    expect(effects(toolText)).toEqual({ n: 1 });
+    expect(effects(nextText)).toEqual({ n: 1 });
+  } finally {
+    promptSpy.mockRestore();
+  }
+}
+
+it("allows a new formal claim after model failure without replaying the failed assignment", () => runRoomChain("unanswered"));

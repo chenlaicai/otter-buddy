@@ -1,6 +1,7 @@
+import type { JsonValue } from "@earendil-works/chord/json";
 import {
-  ConversationBusy, InboxDoc, LiveDoc, SubmissionSettled, defineDoc, defineDocFamily, defineTask,
-  type Cursor, type Conversation, type ConversationId, type EntryId, type SubmissionId, type TaskId, type Tx,
+  ConversationBusy, GenerationTask, InboxDoc, LiveDoc, SubmissionSettled, defineDoc, defineDocFamily, defineTask,
+  type Cursor, type Conversation, type ConversationId, type EntryId, type LiveState, type SubmissionId, type TaskId, type TaskRecord, type Tx,
 } from "@earendil-works/pi-durable";
 
 export type RoomAssignment = {
@@ -243,6 +244,94 @@ export async function settleRoomAssignment(tx: Tx, anchor: ConversationId, key: 
   state.result = result;
   if (!state.attempt.hotInvokeId) slot.key = null;
   return result;
+}
+
+
+export type RoomModelFailure = { key: string; yieldEntryId: string; submissionId: SubmissionId };
+
+function isInactiveRoomActor(live: LiveState): boolean {
+  return !live.run && !live.generation && !live.tools && !live.nestedTools && !live.compactions?.length;
+}
+
+function isRecord(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function unownedTask(task: TaskRecord<JsonValue, JsonValue, JsonValue>, conversation: ConversationId): boolean {
+  return task.conversationId === conversation && !task.owner && !("abort" in task);
+}
+
+async function exactFailedGeneration(tx: Tx, actor: ConversationId, submissionId: SubmissionId) {
+  const { runFailure } = await tx.doc(LiveDoc, actor);
+  if (runFailure?.reason !== "model_error" || runFailure.inputs.length !== 1 || runFailure.inputs[0] !== submissionId) return;
+  const task = await tx.task(runFailure.taskId);
+  if (!task || !unownedTask(task, actor) || task.background || task.kind !== GenerationTask.definition.name ||
+      task.version !== GenerationTask.definition.version) return;
+  return endedByModelError(task) ? task.id : undefined;
+}
+
+function endedByModelError(task: TaskRecord<JsonValue, JsonValue, JsonValue>): boolean {
+  if (task.state.status !== "terminal" || task.state.outcome.status !== "failed") return false;
+  const detail = task.state.outcome.error.detail;
+  return isRecord(detail) && detail.reason === "model_error";
+}
+
+async function isInertWorkflow(tx: Tx, anchor: ConversationId, task: TaskRecord<JsonValue, JsonValue, JsonValue>): Promise<boolean> {
+  if (!unownedTask(task, anchor) || !task.background || task.kind !== RoomWorkflowTask.definition.name ||
+      task.version !== RoomWorkflowTask.definition.version) return false;
+  const { checkpoint } = task.state;
+  const { input } = task;
+  if (!isRecord(checkpoint) || checkpoint.phase !== "awaitHost" || !isRecord(input) || typeof input.key !== "string") return false;
+  return (await tx.doc(RoomWorkflows, input.key, null)).accepted?.taskId === task.id;
+}
+
+async function roomHasNoUnsettledEffects(tx: Tx, anchor: ConversationId, receiver: ConversationId): Promise<boolean> {
+  // The cold-open invariant excludes unattached queued/placed records. On this writer, SDK admission and
+  // boundaries write queued/inbox and placed/run-inputs together. Recheck all conversations, not just the failed actor.
+  const rooms = await tx.scanConversations({}, 128);
+  if (rooms.next) return false;
+  for (const { id } of rooms.items) {
+    if (!isInactiveRoomActor(await tx.doc(LiveDoc, id)) || (await tx.doc(InboxDoc, id)).items.length) return false;
+    if (id !== receiver && (await tx.doc(RoomFormalSlot, id)).key !== null) return false;
+  }
+  // Only our inert, root-owned awaitHost tasks can survive the check. No other actor, child, hook, tool,
+  // abort cleanup, or pending completion can be left to execute when a future admission wakes the room.
+  for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
+    const page = await tx.scanTasks({ status }, 128);
+    if (page.next) return false;
+    for (const task of page.items) {
+      if (!await isInertWorkflow(tx, anchor, task)) return false;
+    }
+  }
+  return true;
+}
+
+function matchesFailedAttempt(state: Workflow, actor: ConversationId, failure: RoomModelFailure): boolean {
+  const { accepted, attempt, hold, result } = state;
+  return !hold && !result && accepted?.assignee === actor && accepted.yieldEntryId === failure.yieldEntryId &&
+    attempt?.key === failure.key && !attempt.hotInvokeId && attempt.submissionId === failure.submissionId;
+}
+
+async function hasExactFailureSubmission(tx: Tx, actor: ConversationId, { key, submissionId }: RoomModelFailure): Promise<boolean> {
+  const record = await tx.submissionByRequest(actor, `otter.formal:${key}`);
+  return record?.id === submissionId && record.type === "input" && record.status === "unanswered" &&
+    record.reason === "model_error" && record.entry !== undefined;
+}
+
+/** Only called on the writer that opened clean and admitted this fresh serial attempt. Never wakes scheduling. */
+export async function settleRoomModelFailure(tx: Tx, anchor: ConversationId, actor: ConversationId, failure: RoomModelFailure, current: PermissionCheck): Promise<void> {
+  const { key, submissionId } = failure;
+  if (!current() || (await tx.doc(RoomRetirement)).retired) return;
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!matchesFailedAttempt(state, actor, failure)) return;
+  const slot = await tx.doc(RoomFormalSlot, actor);
+  if (slot.key !== key || !await hasExactFailureSubmission(tx, actor, failure)) return;
+  const taskId = await exactFailedGeneration(tx, actor, submissionId);
+  if (taskId === undefined || !await roomHasNoUnsettledEffects(tx, anchor, actor) || !current()) return;
+  await tx.appendEntry(anchor, { kind: "otter.result-held", data: { key, reason: "model_error", submissionId, taskId } });
+  assertCurrent(current); // If authorization changed while staging the audit, roll back the entire commit.
+  state.hold = "needs_review";
+  slot.key = null;
 }
 
 

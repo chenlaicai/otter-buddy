@@ -27,7 +27,7 @@ import { measureInvocationUsage as measureUsage, promptInput as buildPromptInput
 import type { RoomSessionAttachment } from "./room-runtime";
 import type { YieldExitWitness } from "./yield-exit-evidence";
 import { executeDurableYield } from "./durable-yield-execution";
-import { settleDurablePromptOutcome } from "./durable-prompt-outcome";
+import { settleDurablePromptOutcome, settleFormalModelFailure } from "./durable-prompt-outcome";
 import { admitPrompt as admitDurablePrompt } from "./durable-prompt-admission";
 import { admitHotRoomAssignment as admitHotTeamInput, admitLegacyTeamInput as admitLegacyInput, isLiveTeamTool as isLiveTeamInput, isLiveTool as isLiveInput, readCommittedTeamInput as readCommittedInput, verifyPlacedTeamInput as verifyPlacedInput } from "./durable-team-input";
 import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
@@ -48,7 +48,7 @@ type PromptPreparation = {
 
 /** One per-otter store/writer. Never share a conversation across otters. */
 export class DurableSession {
-  private activePrompt?: { finished: Promise<RoomUserAttempt | undefined>; hostAborted: boolean };
+  private activePrompt?: { finished: Promise<RoomUserAttempt | undefined>; hostAborted: boolean; interrupted: boolean };
   private aborting = 0;
   private harness!: Harness;
   private conversation!: Conversation;
@@ -308,6 +308,8 @@ export class DurableSession {
     this.roomUserObserver = observer;
     const sourceId = options?.teamSourceId;
     const teamRequest = this.teamRequest(options, observer);
+    const assignmentKey = this.options.roomAssignmentKey;
+    const active = this.activePrompt;
     if (sourceId && teamRequest) this.currentTeamInputs!.set(sourceId, { holder: invokeId, requestId: teamRequest });
     const submission = await this.admitPrompt(buildPromptInput(text, options), context, options, teamRequest);
     const settled = await submission.wait(context);
@@ -321,7 +323,11 @@ export class DurableSession {
     await watch.sink.apply(watch.watcher.value, []);
     if (scope) scope.currentToolCallId = undefined;
     this.invocationTokens = measureUsage(before, await this.usage(BACKGROUND_CONTEXT), this.totalTokens);
-    if (settled.status === "unanswered") throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
+    if (settled.status === "unanswered") {
+      const uninterrupted = () => this.activePrompt === active && active?.interrupted === false && !this.closeRequested;
+      await settleFormalModelFailure({ key: assignmentKey, settled, options, room: this.roomAttachment, uninterrupted, logger: this.options.logger, context });
+      throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
+    }
     const outcome = await settleDurablePromptOutcome({
       harness: this.harness, conversation: this.conversation, context, settled,
       explicitExits: this.explicitYieldExits!, observer, roomAttachment: this.roomAttachment,
@@ -351,7 +357,7 @@ export class DurableSession {
   // A turn owns watch, admission, settlement and usage accounting as one boundary.
   async prompt(text: string, options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<RoomUserAttempt | undefined> {
     const prepared = await this.preparePrompt(options, stream, context);
-    const active = { finished: this.submitPrompt(text, options, prepared, context), hostAborted: false };
+    const active = { finished: this.submitPrompt(text, options, prepared, context), hostAborted: false, interrupted: false };
     this.activePrompt = active;
     try { return await active.finished; }
     finally {
@@ -439,6 +445,7 @@ export class DurableSession {
   }
 
   async abort(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    if (this.activePrompt) this.activePrompt.interrupted = true;
     this.closeRequested = false;
     // Stop optional wakes before the SDK withdraws inputs and propagates the real abort.
     this.waitSteer?.clear();
@@ -497,6 +504,7 @@ export class DurableSession {
   }
 
   async close(context: Context): Promise<void> {
+    if (this.activePrompt) this.activePrompt.interrupted = true;
     if (this.closeRequested) return;
     this.closeRequested = true;
     if (this.isStreaming) await this.abort(context).catch(() => undefined);

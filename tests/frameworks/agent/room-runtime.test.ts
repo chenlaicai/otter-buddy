@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry } from "@earendil-works/pi-durable";
+import { InboxDoc, createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { afterEach, expect, it, vi } from "vitest";
 import { DurableSession } from "../../../src/frameworks/agent/durable-session";
 import { DurableEventStream } from "../../../src/frameworks/agent/durable-event-stream";
+import { RoomFormalSlot, RoomWorkflows } from "../../../src/frameworks/agent/room-task-commit";
 import { RoomRuntimeManager } from "../../../src/frameworks/agent/room-runtime";
 import { createInvokeRegister } from "../../../src/frameworks/agent/tool-builder";
 import { readDurableActiveSessionEntries } from "../../../src/frameworks/agent/durable-slice-source";
@@ -129,3 +130,160 @@ it("runs independent actor conversations in one room store and discovers only un
     recoveryDb.close();
   }
 });
+
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { wait, release };
+}
+
+const residualTool = defineTask<Record<string, never>, { phase: "sleep" }, null>({
+  name: "test.residual-tool", version: 1,
+  initial: () => ({ phase: "sleep" }),
+  phases: {
+    sleep: (_task, runtime, context) => runtime.commit(() => ({
+      status: "sleeping", checkpoint: { phase: "sleep" }, until: Date.now() + 60_000,
+    }), context),
+  },
+  abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+});
+
+async function failureRoom() {
+  const dir = await mkdtemp(join(tmpdir(), "otter-room-failure-"));
+  dirs.add(dir);
+  const db = createTestDb();
+  const conversationId = "failure-room";
+  const file = join(dir, "room.sqlite");
+  db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES (?,'room','active','now','now')").run(conversationId);
+  db.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES (?,'room',1)").run(conversationId);
+  for (const [id, type] of [["source", "big"], ["target", "small"]] as const) {
+    db.prepare("INSERT INTO otters(id,name,type,created_at) VALUES (?,?,?,'now')").run(id, id, type);
+    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES (?,?,?)").run(`p-${id}`, conversationId, id);
+    db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,?,'now')").run(`gen-${id}`, id, "active");
+  }
+  const sourceModel = fauxProvider({ provider: "failure-source" });
+  const targetModel = fauxProvider({ provider: "failure-target" });
+  const models = createModels();
+  models.setProvider(sourceModel.provider);
+  models.setProvider(targetModel.provider);
+  const logger = createTestLogger();
+  const manager = new RoomRuntimeManager(db, () => file, models, logger);
+  const openSource = () => manager.attach({ conversationId, otterId: "source", generation: "gen-source", context: ctx,
+    agent: { model: { provider: sourceModel.getModel().provider, modelId: sourceModel.getModel().id },
+      extensions: [defineExtension({ name: "residual-tool", tasks: [residualTool] })] },
+    harness: { registry: createRegistry(), settings: { afterFailedRun: "keep" } },
+  });
+  const openTarget = (roomAssignmentKey = "failed-formal") => DurableSession.open({
+    otterId: "target", file, models, model: targetModel.getModel(), cwd: dir,
+    executionMachines: createTestExecutionMachineRegistry(), logger, roomAssignmentKey,
+    register: createInvokeRegister(), invokeId: "synthetic-locked-invoke", context: ctx,
+    tools: { codingTools: [], customTools: [] },
+    room: { attach: input => manager.attach({ ...input, conversationId, otterId: "target", generation: "gen-target" }) },
+  });
+  return { db, conversationId, manager, openSource, openTarget, sourceModel, targetModel };
+}
+
+function moveFailureAuthority(db: Awaited<ReturnType<typeof failureRoom>>["db"], conversationId: string, scenario: string) {
+  if (scenario === "permission") db.prepare("UPDATE conversation_participants SET status = 'left' WHERE id = 'p-target'").run();
+  if (scenario === "generation") db.prepare("UPDATE otter_sessions SET id = 'gen-replacement' WHERE id = 'gen-target'").run();
+  if (scenario === "route") db.prepare("UPDATE conversation_runtime_routes SET epoch = 2 WHERE conversation_id = ?").run(conversationId);
+}
+
+type FailureRoomSource = Awaited<ReturnType<Awaited<ReturnType<typeof failureRoom>>["openSource"]>>;
+
+async function seedRetainedInbox(from: FailureRoomSource,
+  sourceModel: ReturnType<typeof fauxProvider>, modelError: ReturnType<typeof fauxAssistantMessage>) {
+  const sourceEntered = gate();
+  const sourceReturns = gate();
+  sourceModel.setResponses([async () => { sourceEntered.release(); await sourceReturns.wait; return modelError; }]);
+  const first = await from.conversation.submit({ type: "input", content: "old independent actor" }, ctx);
+  try {
+    await sourceEntered.wait;
+    const old = await from.conversation.submit({ type: "input", content: "must not be drained", whenBusy: "followUp" }, ctx);
+    expect(await old.status(ctx)).toMatchObject({ status: "queued" });
+  } finally { sourceReturns.release(); }
+  expect(await first.wait(ctx)).toMatchObject({ status: "unanswered" });
+  await from.conversation.waitForIdle(ctx);
+  expect((await from.harness.snapshot(InboxDoc, from.conversation.id, ctx))?.items).toHaveLength(1);
+}
+
+async function assertRetainedSubmissions(from: FailureRoomSource, scenario: string) {
+  if (scenario !== "cold-queued" && scenario !== "cold-placed" && scenario !== "live-inbox") return;
+  expect((await from.harness.inspect(ctx)).submissions).toEqual([
+    expect.objectContaining({ conversationId: from.conversation.id, status: scenario === "cold-placed" ? "placed" : "queued" }),
+  ]);
+}
+
+it.each(["cold-task", "cold-queued", "cold-placed", "live-task", "live-inbox", "permission", "generation", "route", "lost-lock", "abort", "shutdown"] as const)(
+  "keeps the original formal slot when settlement cannot prove safety: %s", async (scenario) => {
+    const { db, manager, openSource, openTarget, sourceModel, targetModel, conversationId } = await failureRoom();
+    let from = await openSource();
+    const addTask = () => from.harness.commit(tx => tx.createTask(residualTool, {}, {
+      ownership: { kind: "conversation" }, conversationId: from.conversation.id,
+    }), ctx);
+    const modelError = fauxAssistantMessage("", { stopReason: "error", errorMessage: "synthetic failure" });
+    const entered = gate();
+    const returned = gate();
+    let target: DurableSession | undefined;
+    let pending: Promise<unknown> | undefined;
+    try {
+      if (scenario.startsWith("cold-")) {
+        if (scenario === "cold-task") await addTask();
+        else await from.harness.commit(async tx => {
+          // Fault fixture only: deliberately create a pre-existing row without a mapped live run/inbox.
+          if (scenario === "cold-queued") await tx.createSubmission({ type: "input", status: "queued", conversationId: from.conversation.id });
+          else await tx.createSubmission({ type: "continue", status: "placed", conversationId: from.conversation.id });
+        }, ctx);
+        await from.release();
+        from = await openSource();
+      }
+      if (scenario === "live-task") await addTask();
+      if (scenario === "live-inbox") await seedRetainedInbox(from, sourceModel, modelError);
+      target = await openTarget();
+      const actor = target.roomConversationId!;
+      await from.accept({ key: "failed-formal", assignee: actor, instruction: "run", yieldEntryId: "first-yield" }, ctx);
+      targetModel.setResponses([async () => { entered.release(); await returned.wait; return modelError; }]);
+      let owns = true;
+      pending = target.prompt("run", { teamSourceId: "first-yield", ownsRoomFailureSettlement: () => owns }, new DurableEventStream(), ctx)
+        .then(() => "unexpected success", error => String(error));
+      await entered.wait;
+      moveFailureAuthority(db, conversationId, scenario);
+      if (scenario === "lost-lock") owns = false;
+      const interruption = scenario === "abort" ? target.abort(ctx) : scenario === "shutdown" ? target.closeForHostShutdown(ctx) : undefined;
+      if (interruption) {
+        const live = await from.harness.snapshot(InboxDoc, actor, ctx); // Yield to the genuine in-flight abort transaction.
+        expect(live?.items ?? []).toEqual([]);
+      }
+      returned.release();
+      await interruption;
+      expect(await pending).toMatch(scenario === "abort" || scenario === "shutdown" ? /aborted|closed/ : /unanswered: model_error/);
+      expect(await from.harness.snapshot(RoomFormalSlot, actor, ctx)).toEqual({ key: "failed-formal" });
+      expect((await from.harness.snapshot(RoomWorkflows, "failed-formal", ctx))?.hold).toBeUndefined();
+      const root = await from.harness.root(ctx);
+      const entries = (await root.entries({}, 30, undefined, ctx)).items;
+      expect(entries.filter(entry => entry.kind === "otter.result-held")).toEqual([]);
+      if (scenario === "cold-task") expect(entries.some(entry => entry.kind === "otter.cold-open-held")).toBe(true);
+      expect(await manager.recoverableAssignments()).toEqual([]);
+
+      // Simulate only an authorized new submission; never restore or re-admit the old attempt.
+      db.prepare("UPDATE conversation_participants SET status = 'active' WHERE id = 'p-target'").run();
+      db.prepare("UPDATE otter_sessions SET id = 'gen-target' WHERE id = 'gen-replacement'").run();
+      if (scenario !== "shutdown") await target.close(ctx);
+      target = await openTarget("next-formal");
+      await from.accept({ key: "next-formal", assignee: actor, instruction: "new independent input", yieldEntryId: "next-yield" }, ctx);
+      const calls = targetModel.state.callCount;
+      await expect(target.prompt("new independent input", { teamSourceId: "next-yield" }, new DurableEventStream(), ctx))
+        .rejects.toThrow(/Conversation .* is busy/);
+      expect(targetModel.state.callCount).toBe(calls);
+      expect((await from.harness.snapshot(RoomWorkflows, "next-formal", ctx))?.attempt).toBeNull();
+      await assertRetainedSubmissions(from, scenario);
+    } finally {
+      returned.release();
+      await pending;
+      await target?.close(ctx);
+      await from.release();
+      await manager.close();
+      db.close();
+    }
+  },
+);
