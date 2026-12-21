@@ -1,5 +1,5 @@
 import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
-import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
+import type { LiveYieldDisposition, LiveYieldInput, RoomClaimed, RoomRecoveryAdmission } from "@usecases/ports/yield-routing";
 /**
  * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
  *
@@ -263,6 +263,19 @@ export interface AgentRunResult {
 
 
 
+type DispatchRecoveredRoomAssignment = (input: {
+  conversationId: string;
+  userMessageContent: string;
+  senderId: string;
+  initialTargets: string[];
+  triggerMessageId: string;
+  initialYieldEntryId: string;
+  initialRoomAssignmentKey: string;
+  failOnInvokeError: true;
+  onInitialRoomClaim: RoomClaimed;
+  triggerSenderType: 'otter';
+}) => Promise<unknown>;
+
 /** invoke() 选项 */
 export interface InvokeOptions {
   dynamicContext?: DynamicContext;
@@ -298,6 +311,7 @@ export interface InvokeOptions {
   /** Host-issued assignment from a committed room yield. Never supplied by a tool. */
   roomAssignmentKey?: string;
   teamSourceId?: string;
+  roomRecovery?: RoomRecoveryAdmission;
   isHostAborted?: () => boolean;
   /** 本对话搭档（用户）id——belief preference 来源身份校验用。
    *  Web 缺省走 tool-builder "user"；IM 平台由装配层经 PartnerResolver 解析后注入。
@@ -372,7 +386,7 @@ import { getModelSource, withModelOverride } from "./durable-model-runtime";
 import { readDurableActiveSessionEntries } from "./durable-slice-source";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { PiSessionPool } from "@frameworks/pi/pi-session-pool";
-import { RoomRuntimeManager } from "./room-runtime";
+import { RoomRuntimeManager, type RecoverableRoomAssignment } from "./room-runtime";
 import { roomAssignmentKey } from "@entities/conversation/execution-mode";
 import type { RoomAssignmentReceipt, RoomYieldFence, RoomYieldReceipt } from "@usecases/conversation/entry-repository";
 
@@ -555,46 +569,45 @@ export class PiSessionFactory implements AgentGateway {
 
   readonly #roomRecoveryInFlight = new Set<string>();
 
-  async recoverRoomAssignments(dispatch: (input: {
-    conversationId: string;
-    userMessageContent: string;
-    senderId: string;
-    initialTargets: string[];
-    triggerMessageId: string;
-    initialYieldEntryId: string;
-    initialRoomAssignmentKey: string;
-    failOnInvokeError: true;
-    triggerSenderType: 'otter';
-  }) => Promise<unknown>): Promise<{ found: number; dispatched: number; failed: number }> {
+  async recoverRoomAssignments(dispatch: DispatchRecoveredRoomAssignment) {
     const assignments = await this.roomRuntime.recoverableAssignments();
-    let dispatched = 0;
-    let failed = 0;
-    for (const assignment of assignments) {
-      const { conversationId, assigneeOtterId, fromOtterId, yieldEntryId, key, instruction } = assignment;
-      if (!assigneeOtterId || !fromOtterId || !yieldEntryId || this.#roomRecoveryInFlight.has(key)) continue;
-      const active = this.cfg.db.prepare(`SELECT 1 FROM invokes
-        WHERE conversation_id = ? AND otter_id = ? AND status = 'running'
-          AND json_extract(metadata, '$.roomAssignmentKey') = ?`).get(conversationId, assigneeOtterId, key);
-      if (active) continue;
-      this.#roomRecoveryInFlight.add(key);
-      try {
-        await dispatch({
-          conversationId, userMessageContent: instruction, senderId: fromOtterId,
-          initialTargets: [assigneeOtterId], triggerMessageId: yieldEntryId,
-          initialYieldEntryId: yieldEntryId, initialRoomAssignmentKey: key,
-          failOnInvokeError: true, triggerSenderType: 'otter',
-        });
-        dispatched++;
-      } catch (error) {
-        failed++;
-        this.logger.warn('Room assignment cold recovery failed; durable assignment retained', {
-          conversationId, key, error: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        this.#roomRecoveryInFlight.delete(key);
-      }
+    const counts = { found: assignments.length, dispatched: 0, failed: 0, deferred: 0 };
+    for (const assignment of assignments) counts[await this.recoverRoomAssignment(assignment, dispatch)]++;
+    return counts;
+  }
+
+  private async recoverRoomAssignment(assignment: RecoverableRoomAssignment & { conversationId: string }, dispatch: DispatchRecoveredRoomAssignment) {
+    const { conversationId, assigneeOtterId, fromOtterId, yieldEntryId, key, instruction } = assignment;
+    const refs = { conversationId, key, yieldEntryId, assigneeOtterId };
+    if (!assigneeOtterId || !fromOtterId || !yieldEntryId) {
+      this.logger.warn('Room cold recovery has no dispatch binding', refs);
+      return 'failed';
     }
-    return { found: assignments.length, dispatched, failed };
+    const active = this.cfg.db.prepare(`SELECT 1 FROM invokes
+      WHERE conversation_id = ? AND otter_id = ? AND status = 'running'
+        AND json_extract(metadata, '$.roomAssignmentKey') = ?`).get(conversationId, assigneeOtterId, key);
+    if (active || this.#roomRecoveryInFlight.has(key)) {
+      this.logger.info('Room cold recovery deferred to the current owner', refs);
+      return 'deferred';
+    }
+    this.#roomRecoveryInFlight.add(key);
+    let claimedInvokeId: string | undefined;
+    try {
+      await dispatch({
+        conversationId, userMessageContent: instruction, senderId: fromOtterId,
+        initialTargets: [assigneeOtterId], triggerMessageId: yieldEntryId,
+        initialYieldEntryId: yieldEntryId, initialRoomAssignmentKey: key,
+        onInitialRoomClaim: (claimedKey, invokeId) => { if (claimedKey === key) claimedInvokeId = invokeId; },
+        failOnInvokeError: true, triggerSenderType: 'otter',
+      });
+    } catch {
+      this.logger.warn('Room cold recovery chain threw', { ...refs, claimedInvokeId });
+    } finally {
+      this.#roomRecoveryInFlight.delete(key);
+    }
+    if (claimedInvokeId) return 'dispatched';
+    this.logger.warn('Room cold recovery produced no formal claim; no automatic re-dispatch', refs);
+    return 'failed';
   }
 
   async close(): Promise<void> {
@@ -1579,7 +1592,9 @@ export class PiSessionFactory implements AgentGateway {
 
         // 3. 构建用户消息（dynamicContext 仍拼在 user message；system prompt 已编译为唯一 renderedPrompt）
         const fullMessage = buildMessageWithContext("", message, options?.dynamicContext);
-        this.logger.info('LLM request', { otterId, conversationId: options?.conversationId, modelAlias: this.getModelAliasForLog(otterId), messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 300) });
+        this.logger.info('LLM request', { otterId, conversationId: options?.conversationId, modelAlias: this.getModelAliasForLog(otterId), messageLength: fullMessage.length,
+          ...(options?.roomRecovery ? { roomAssignmentKey: options.roomAssignmentKey } : { messagePreview: fullMessage.substring(0, 300) }),
+        });
 
         // 包装事件处理器——首次事件时推进游标（启动成功语义）。
         // pushCursorOnStartup 第 4 参为 invokeId（批4a 键控语义，getTurnNumberByInvokeId 新模型链）
@@ -1857,7 +1872,7 @@ export class PiSessionFactory implements AgentGateway {
 
   private roomPromptOptions(options: InvokeOptions | undefined, toolContext: ToolContext) {
     return {
-      ...buildPromptOptions(options), teamSourceId: options?.teamSourceId,
+      ...buildPromptOptions(options), teamSourceId: options?.teamSourceId, roomRecovery: options?.roomRecovery,
       ordinaryRoomDispatch: this.ordinaryRoomDispatch(options, toolContext),
       observeRoomUserAttempt: this.observeRoomUserAttempt(options),
     };

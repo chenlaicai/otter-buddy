@@ -2,6 +2,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AgentChange, HarnessOptions, ToolHooks, ToolRegistration } from "@earendil-works/pi-durable";
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { ExecutionMachinePoolSnapshot, ExecutionMachineResolver } from "@usecases/ports/execution-machine";
+import type { RoomRecoveryAdmission } from "@usecases/ports/yield-routing";
 import type { Logger } from "@usecases/ports/logger";
 import type { InvokeRegister } from "./tool-builder";
 import type { toDurableTool } from "./durable-tool-registry";
@@ -13,6 +14,7 @@ export interface DurablePromptOptions {
   beforeSubmit?: () => void;
   observeRoomUserAttempt?: boolean;
   teamSourceId?: string;
+  roomRecovery?: RoomRecoveryAdmission;
   ordinaryRoomDispatch?: boolean;
 }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";

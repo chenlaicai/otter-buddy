@@ -1,4 +1,4 @@
-import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield, type LiveYieldDisposition, type LiveYieldInput } from "@usecases/ports/yield-routing";
+import { MissingYieldPublisherError, type FailureReturn, type PublishCommittedYield, type RoomClaimed, type RoomRecoveryAdmission, type LiveYieldDisposition, type LiveYieldInput } from "@usecases/ports/yield-routing";
 import { stripHtmlCardsOnly } from "@entities/conversation/message-body-projection";
 import { projectAttachments } from "@entities/conversation/attachment-projection";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -50,6 +50,7 @@ export interface InvokeFnParams {
   yieldEntryId?: string;
   roomAssignmentKey?: string;
   onYieldCommitted: PublishCommittedYield;
+  roomRecovery?: RoomRecoveryAdmission;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
   serialYield?: boolean;
@@ -91,6 +92,7 @@ interface ChainInput {
   /** The first exact recovery hop must create its own invoke, never delegate into a live one. */
   initialSerialYield?: boolean;
   initialRoomAssignmentKey?: string;
+  onInitialRoomClaim?: RoomClaimed;
   /** Recovery must report a rejected hop instead of mistaking it for a dispatched assignment. */
   failOnInvokeError?: boolean;
   requiredExecutionMachineIds?: string[];
@@ -104,6 +106,7 @@ interface ChainHop {
   replyToYield?: string;
   roomAssignmentKey?: string;
   roomLedgerYield?: boolean;
+  roomRecovery?: RoomRecoveryAdmission;
   assignmentRole?: "reviewer";
   steerText?: string;
   /** 投递方式：interrupt=目标忙碌时走 steer 标急打断而非排队 */
@@ -305,7 +308,9 @@ export class DispatchChainEngine {
   private initialHops(input: ChainInput): ChainHop[] {
     return [...new Set(input.initialTargets)].map(otterId => ({
       otterId, depth: 1, yieldEntryId: input.initialYieldEntryId, roomAssignmentKey: input.initialRoomAssignmentKey,
-      serialYield: input.initialSerialYield,
+      serialYield: input.onInitialRoomClaim ? true : input.initialSerialYield,
+      roomRecovery: input.onInitialRoomClaim && input.initialYieldEntryId
+        ? { yieldEntryId: input.initialYieldEntryId, onClaimed: input.onInitialRoomClaim } : undefined,
     }));
   }
 
@@ -571,9 +576,11 @@ export class DispatchChainEngine {
 
   private async settleHop(input: ChainInput, hop: ChainHop, result: PromiseSettledResult<InvokeFnResult>): Promise<HopSettlement> {
     if (result.status === "rejected") {
-      if (hop.serialYield && hop.yieldEntryId) await this.reportYieldRoutingGap(input.conversationId,
-        `交棒（${hop.yieldEntryId}）的接收运行未能正常接续（${hop.otterId}）。没有自动重投。`);
-      this.logRejectedTarget(result, hop.otterId, input.conversationId);
+      if (!hop.roomRecovery) {
+        if (hop.serialYield && hop.yieldEntryId) await this.reportYieldRoutingGap(input.conversationId,
+          `交棒（${hop.yieldEntryId}）的接收运行未能正常接续（${hop.otterId}）。没有自动重投。`);
+        this.logRejectedTarget(result, hop.otterId, input.conversationId);
+      } // Cold recovery logs the first hop by room work key, without error text or task content.
       if (input.failOnInvokeError) {
         return { wiringError: result.reason instanceof Error ? result.reason : new Error(String(result.reason)) };
       }
@@ -641,10 +648,12 @@ export class DispatchChainEngine {
     // Restricted input must never be delegated into the ordinary session pool.
     const delegatedHop = externalProfile || hop.serialYield ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId });
     if (delegatedHop) return delegatedHop;
-    this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 200), yieldEntryId });
+    this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, yieldEntryId,
+      ...(hop.roomRecovery ? { roomAssignmentKey } : { messagePreview: fullMessage.substring(0, 200) }),
+    });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
-      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
+      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure, roomRecovery: hop.roomRecovery,
     });
   }
 
