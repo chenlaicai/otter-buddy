@@ -456,9 +456,9 @@ function buildMatterSweepReport(
   if (result.unregisteredYields.length > 0) {
     lines.push(`候选漏登记 yield（${result.unregisteredYields.length} 条，近 ${yieldLookbackDays} 天，已排除已登记 matter）：`);
     for (const entry of result.unregisteredYields) lines.push(formatYieldLine(entry));
-    lines.push('（已登记 matter 的 yield 条目已被 SQL 排除，输出带 originMessageId 去重键——L2 拍板与例行交棒的甄别看 body/payload 含拍板语义）');
+    lines.push('（这些是近窗口内未找到同一 originMessageId 对应待办的交回搭档记录。是否需要搭档行动未知，不等于正式待办；不要从交棒正文猜测意图。按 originMessageId 去重。）');
   } else {
-    lines.push('候选漏登记 yield：无');
+    lines.push(`候选漏登记 yield：本次未返回候选（近 ${yieldLookbackDays} 天）；不能据此断定没有漏登记。`);
   }
   lines.push('', ...formatTerminalReconciliationSection(result.terminalReconciliation));
   return lines.join('\n');
