@@ -429,7 +429,7 @@ export class DurableSession {
     if (!scope || !this.roomAttachment) return false;
     const accepted = await this.roomAttachment.steerUser(text, () => scope === this.waitSteer && owns(), BACKGROUND_CONTEXT);
     if (accepted === undefined) return false;
-    if (scope === this.waitSteer) scope.accepted(accepted);
+    if (scope === this.waitSteer && owns()) scope.accepted(accepted);
     return true;
   }
 

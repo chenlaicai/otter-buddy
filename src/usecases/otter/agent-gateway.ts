@@ -23,6 +23,8 @@ export type AgentResetChannel = 'normal' | 'handoff';
 export type SteerSessionResult = boolean | 'unknown';
 
 export interface SteerSessionOptions {
+  /** The room text-only path must not admit a partial image message. */
+  requiresImagePayload?: boolean;
   /** Only trusted user Steer may end an executing wait, and only in the originating conversation. */
   wakeWaitInConversationId?: string;
 }

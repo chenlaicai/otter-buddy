@@ -9,6 +9,7 @@ import { registerModelSource } from "@frameworks/agent/durable-model-runtime";
 import { DurableSession } from "@frameworks/agent/durable-session";
 import { DurableWaitSteer } from "@frameworks/agent/durable-wait-steer";
 import { SignalRouter, type SignalRouterSessionFactory } from "@usecases/conversation/signal-router";
+import { AttachmentInjectionService } from "@usecases/conversation/attachment-injection-service";
 import type { DispatchChainEngine } from "@usecases/conversation/dispatch-chain-engine";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { createCapturingLogger } from "../helpers/logger";
@@ -48,6 +49,7 @@ function waitGate() {
 
 it.each([
   { text: "合入2251", scenario: "accepted" }, { text: "2251合入", scenario: "accepted" },
+  { text: "room-image", scenario: "image" }, { text: "room-stale", scenario: "handoff" },
   { text: "room-uncertain", scenario: "unknown" }, { text: "room-excluded", scenario: "excluded" },
 ] as const)("trusted room Steer handles $scenario: $text", { timeout: 15_000 }, async ({ text, scenario }) => {
   const dir = fs.mkdtempSync(`${os.tmpdir()}/room-user-steer-`);
@@ -77,12 +79,35 @@ it.each([
     expect(before).toHaveLength(1);
     if (scenario !== "excluded") await verifyRoomSteerRefusals(live);
     const fallback = vi.fn(async () => ({ invokeId: "unexpected-fallback", messageId: "unexpected-fallback", duration: 0 }));
-    const chain = { executeChain: async () => { await fallback(); } } as unknown as DispatchChainEngine;
+    const dispatched: Parameters<DispatchChainEngine["executeChain"]>[0][] = [];
+    const dispatch = async (input: Parameters<DispatchChainEngine["executeChain"]>[0]) => { dispatched.push(input); await fallback(); };
+    const chain = { executeChain: dispatch } as unknown as DispatchChainEngine;
+    const logger = createCapturingLogger();
+    const attachmentInjection = new AttachmentInjectionService({ logger });
+    const image = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+    vi.spyOn(attachmentInjection, "available", "get").mockReturnValue(true);
+    vi.spyOn(attachmentInjection, "buildInjectionPayload").mockResolvedValue({ images: [image] });
+    if (scenario === "image") live.db.exec(`INSERT INTO attachments
+      (id,sha256,file_path,original_name,mime_type,kind,size_bytes,uploader_id)
+      VALUES ('png','fixture','fixture.png','fixture.png','image/png','image',8,'user')`);
     const router = new SignalRouter({ factory: live.agentGateway satisfies SignalRouterSessionFactory,
-      conversationRepo: live.repos.conversation, entryRepo: live.repos.entry,
-      queryOtter: live.usecases.queryOtter, dispatchChainEngine: chain, invokeFn: fallback, logger: createCapturingLogger() });
+      conversationRepo: live.repos.conversation, entryRepo: live.repos.entry, attachmentInjection,
+      queryOtter: live.usecases.queryOtter, dispatchChainEngine: chain, invokeFn: fallback, logger });
     const { entry } = await live.usecases.sendEntry.sendUserEntry({ conversationId: "conv", senderId: "user", body: text,
-      source: "web", injectionMode: "steer", talkingStonePassedTo: ["otter"] });
+      source: "web", injectionMode: "steer", talkingStonePassedTo: ["otter"],
+      attachmentIds: scenario === "image" ? ["png"] : undefined });
+    let handoff: Promise<() => void> | undefined;
+    if (scenario === "handoff") {
+      const steer = DurableSession.prototype.steerRoomUser;
+      vi.spyOn(DurableSession.prototype, "steerRoomUser").mockImplementationOnce(function (this: DurableSession, content, owns) {
+        let checks = 0;
+        return steer.call(this, content, () => {
+          // Open the real room lock's handoff gate after SDK admission, before commit.
+          if (++checks === 2) handoff = live.agentGateway.acquireSessionLock("room:conv:otter");
+          return owns();
+        });
+      });
+    }
     if (scenario === "unknown") {
       const steer = DurableSession.prototype.steerRoomUser;
       vi.spyOn(DurableSession.prototype, "steerRoomUser").mockImplementationOnce(async function (this: DurableSession, ...args) {
@@ -91,6 +116,28 @@ it.each([
       });
     }
     const [result] = await router.routeSignals("conv", { triggerMessageId: entry.id });
+    if (scenario === "image" || scenario === "handoff") {
+      try {
+        expect(result?.action).toBe("invoked");
+        expect(modelInput).toBe("");
+        expect(invokes()).toEqual(before);
+        expect(dispatched).toHaveLength(1);
+        if (scenario === "image") expect(dispatched[0]?.images).toEqual([image]);
+        else expect(handoff).toBeDefined();
+      } finally {
+        if (handoff) {
+          live.agentGateway.abort("otter", (before[0] as { id: string }).id);
+          await original;
+          (await handoff)();
+        }
+      }
+      if (scenario === "handoff") {
+        await live.agentInvoker.invokeConversation({ otterId: "otter", conversationId: "conv", userMessageContent: "replacement prompt", senderId: "user" });
+        expect(modelInput).toContain("replacement prompt");
+        expect(modelInput).not.toContain(text);
+      }
+      return;
+    }
     if (scenario === "excluded") {
       expect(result?.action).toBe("invoked");
       expect(modelInput).toBe("");
@@ -120,6 +167,7 @@ async function verifyRoomSteerRefusals(live: BuiltApp) {
     INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES ('other','room',1);`);
   const same = { wakeWaitInConversationId: "conv" };
   await expect(gateway.steerSession("otter", "without provenance")).resolves.toBe(false);
+  await expect(gateway.steerSession("otter", "partial image", { ...same, requiresImagePayload: true })).resolves.toBe(false);
   await expect(gateway.followUp("otter", "explicit followup")).resolves.toBe(false);
   await expect(gateway.steerSession("otter", "wrong room", { wakeWaitInConversationId: "other" })).resolves.toBe(false);
   await expect(gateway.steerSession("different-otter", "wrong target", same)).resolves.toBe(false);

@@ -1115,7 +1115,7 @@ export class PiSessionFactory implements AgentGateway {
     }
   }
 
-  private isRoomConversation(conversationId?: string): boolean {
+  isRoomConversation(conversationId?: string): boolean {
     return conversationId !== undefined && this.roomRuntime.isRoom(conversationId);
   }
 
@@ -2230,7 +2230,9 @@ export class PiSessionFactory implements AgentGateway {
   steerSession(otterId: string, text: string, options: SteerSessionOptions | undefined): Promise<SteerSessionResult>;
   async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult> {
     const conversationId = options?.wakeWaitInConversationId;
-    if (conversationId && this.roomRuntime.isRoom(conversationId)) return this.steerRoomUser(otterId, conversationId, text);
+    if (conversationId && this.roomRuntime.isRoom(conversationId)) {
+      return options?.requiresImagePayload ? false : this.steerRoomUser(otterId, conversationId, text);
+    }
     return this.steerLegacySession(otterId, text, options);
   }
 
