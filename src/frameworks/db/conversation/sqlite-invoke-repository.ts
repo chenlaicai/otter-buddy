@@ -9,6 +9,7 @@ import type {
   InvokeEventType,
 } from "@entities/conversation/invoke";
 import { canDispatchExact, readyHandoffSignals } from "./sqlite-exact-permission";
+import { assertNotRetired } from "../otter/assert-not-retired";
 import { ExactSignalReservationConflict, ExactWatermarkPermissionDenied } from "@usecases/conversation/invoke-repository";
 import type {
   InvokeRepository,
@@ -116,7 +117,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
   constructor(private readonly db: Database.Database) {}
 
   async createInvoke(invoke: Invoke): Promise<void> {
-    this.insertInvoke(invoke);
+    this.db.transaction(() => this.insertInvoke(invoke)).immediate();
   }
 
   /** Claim check and real invoke registration are one SQLite transaction. */
@@ -202,6 +203,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
   }
 
   private insertInvoke(invoke: Invoke): void {
+    assertNotRetired(this.db, [invoke.otterId]);
     this.db.prepare(`
       INSERT INTO invokes (
         id, conversation_id, otter_id, status, trigger_entry_id,

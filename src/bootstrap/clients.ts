@@ -285,7 +285,7 @@ export function buildOtterToolClient(
     },
     otter: {
       create: (params) => uc.createOtter.execute(params),
-      dissolve: (id) => uc.dissolveOtter.execute(id),
+      dissolve: (otterId, scope) => uc.dissolveOtter.retireRoutine({ ...scope, otterId }),
       getById: (id) => uc.queryOtter.getById(id),
       getActiveSession: (otterId) => uc.manageSession.getActiveSession(otterId),
       // restart_otter 工具（大獭重启别人）走统一交接管线——synthesizePast 透传；

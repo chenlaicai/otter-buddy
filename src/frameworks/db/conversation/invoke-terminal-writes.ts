@@ -3,6 +3,7 @@ import type { Entry } from "@entities/conversation/entry";
 import type { RoomYieldFence, RoomYieldProjection, RoomYieldReceipt, RoomYieldReservation, YieldCommit } from "@usecases/conversation/entry-repository";
 import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
 import { rowToInvoke, type InvokeRow } from "./sqlite-invoke-repository";
+import { assertNotRetired } from "../otter/assert-not-retired";
 
 // 同一 invoke 可有多轮队列工作。旧终态之后又有本獭的发言，才有新一轮可结束。
 const HAS_UNTERMINATED_SPEAK = `EXISTS (
@@ -141,6 +142,9 @@ export function reserveRoomYield(db: Database.Database, input: RoomYieldReservat
       WHERE id = ? AND conversation_id = ? AND otter_id = ? AND json_extract(metadata, '$.executionMode') = ?`)
       .get(endEntry.invokeId, endEntry.conversationId, otterId, ROOM_EXECUTION_MODE) as { fence: string | null } | undefined;
     if (!row) return null;
+    // A reservation retry can enter the room runtime again. Only projection
+    // replay may read an old response after the target was retired.
+    assertNotRetired(db, [otterId, ...targets]);
     if (row.fence) {
       const fence = JSON.parse(row.fence) as RoomYieldFence;
       if (matchesRoomYieldReservation(fence, input)) return fence;

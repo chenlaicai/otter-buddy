@@ -1876,7 +1876,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
 function createDissolveOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "dissolve_otter",
-    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已交接、无在途或排队工作且无需保留时，收尾直接解散；搭档明确指示清理同一合格目标，不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 解散回执；再用 get_active_participants 回查，名册更新失败会有警告。GOTCHA: 原执行体不可恢复；活跃会话会归档，不是删除历史记录。BOUNDARY: 不可解散自己或大獭；仅允许当前对话在场名单中的目标，不可跨对话。",
+    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已交接、无在途或排队工作且无需保留时，收尾直接解散；搭档明确指示清理同一合格目标，不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场或保留回执；有待处理或状态不能确证就保留，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 原执行体不可恢复；会话归档，不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
     parameters: {
       type: "object",
       properties: {
@@ -1891,30 +1891,20 @@ function createDissolveOtterTool(ctx: ToolContext): AgentTool {
       }
       // 同对话范围守卫——只允许解散当前对话的在场参与者，
       // 防跨对话误杀（2026-11-16 端云大獭误解散三省吾身大獭事故）。
-      // big 獭的拒绝在 use case 层（DissolveOtter.execute），此处只管小獭的对话归属。
+      // 小獭/召唤者的归属、队列终态和退场提交在例行退场用例中再次核实。
       const participants = await ctx.client.conversation.participant.getActive(ctx.conversationId);
       const target = participants.find(p => p.otterId === targetOtterId);
       if (!target) {
         return errorResponse(`[错误] 目标獭 ${targetOtterId} 不在当前对话在场名单，拒绝跨对话解散。`);
       }
-      // use case 层的 DomainError（big 獭不可解散 / 已解散 / 不存在）转干净 errorResponse，
-      // 不向上抛成未处理异常（检视建议 big 守卫在 use case 层，现网不可达但须可读兜底）。
       try {
-        await ctx.client.otter.dissolve(targetOtterId);
+        const warnings = await ctx.client.otter.dissolve(targetOtterId, { callerOtterId: ctx.otterId, conversationId: ctx.conversationId });
+        const warning = warnings?.length ? `（警告：${warnings.join("；")}）` : "";
+        return textResponse(`Otter ${targetOtterId} dissolved${warning}`);
       } catch (err) {
-        if (err instanceof DomainError) {
-          return errorResponse(`[错误] ${err.message}`);
-        }
+        if (err instanceof DomainError) return errorResponse(`[错误] ${err.message}`);
         throw err;
       }
-      /** 顺带更新 participant status。leave 失败不阻断 dissolve（otter 已销毁不可逆），仅附警告。 */
-      let warning = "";
-      try {
-        await ctx.client.conversation.participant.leave(ctx.conversationId, targetOtterId);
-      } catch {
-        warning = "（警告：participant 记录未更新，名册可能残留）";
-      }
-      return textResponse(`Otter ${targetOtterId} dissolved${warning}`);
     },
   };
 }

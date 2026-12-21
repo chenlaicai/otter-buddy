@@ -6,6 +6,7 @@ import type {
 } from "@entities/conversation/conversation";
 import type { Message } from "@entities/conversation/message";
 import { DomainError } from "@entities/errors";
+import { assertNotRetired } from "../otter/assert-not-retired";
 import { JS_TRIM_CHARS } from "@usecases/conversation/github-pr-identity";
 import {
   rowToLinkedResource,
@@ -178,20 +179,13 @@ export function flagResource(db: Database.Database, id: string, flagged: boolean
  *  - 加入已有对话（manage-participant.join）：传进场时刻 max(seq)——进场前历史
  *    不是未读，背景供给归派工简报/检索工具，不再按存在灌入。 */
 export function createParticipant(db: Database.Database, participant: ConversationParticipant): void {
-  db.prepare(`
-    INSERT INTO conversation_participants (id, conversation_id, otter_id, status, created_at, last_read_seq)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(
-    participant.id, participant.conversationId, participant.otterId,
-    participant.status, participant.createdAt, participant.lastReadSeq ?? 0,
-  );
+  createParticipants(db, [participant]);
 }
 
 export function createParticipants(db: Database.Database, participants: ConversationParticipant[]): void {
   if (participants.length === 0) return;
-  db.exec("BEGIN");
-  try {
-    // 同 createParticipant——lastReadSeq 为可选进场游标初值（缺省 0）
+  db.transaction(() => {
+    assertNotRetired(db, participants.filter(p => p.status === "active").map(p => p.otterId));
     const stmt = db.prepare(`
       INSERT INTO conversation_participants (id, conversation_id, otter_id, status, created_at, last_read_seq)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -199,11 +193,7 @@ export function createParticipants(db: Database.Database, participants: Conversa
     for (const p of participants) {
       stmt.run(p.id, p.conversationId, p.otterId, p.status, p.createdAt, p.lastReadSeq ?? 0);
     }
-    db.exec("COMMIT");
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
+  }).immediate();
 }
 
 export function getParticipant(db: Database.Database, conversationId: string, otterId: string): ConversationParticipant | null {

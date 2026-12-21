@@ -10,6 +10,14 @@ const Bindings = defineDocFamily<{ conversationId: ConversationId | null; profil
 
 class BindingCreatedConcurrently extends Error {}
 
+export async function readRoomActorBinding(harness: Awaited<ReturnType<typeof Harness.open>>,
+  actor: RoomActor, context: Context): Promise<ConversationId | undefined> {
+  const binding = await harness.snapshot(Bindings, JSON.stringify([actor.otterId, actor.generation]), context);
+  if (!binding?.conversationId) return undefined;
+  if (binding.profile !== actor.profile) throw new Error("Room actor profile cannot change within a generation");
+  return binding.conversationId;
+}
+
 /** Within the room's sole owner, bind a host-verified actor to a non-root conversation. */
 export async function bindRoomSession(
   harness: Awaited<ReturnType<typeof Harness.open>>,
@@ -19,10 +27,8 @@ export async function bindRoomSession(
 ): Promise<Conversation> {
   const key = JSON.stringify([actor.otterId, actor.generation]);
   const readBinding = async () => {
-    const binding = await harness.snapshot(Bindings, key, context);
-    const id = binding?.conversationId;
+    const id = await readRoomActorBinding(harness, actor, context);
     if (id == null) return undefined;
-    if (binding?.profile !== actor.profile) throw new Error("Room actor profile cannot change within a generation");
     const conversation = await harness.conversation(id, context);
     if (!conversation) throw new Error("Room actor binding points to a missing conversation");
     return conversation;

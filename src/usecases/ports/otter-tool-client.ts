@@ -178,7 +178,7 @@ export interface OtterToolClient {
   };
   otter: {
     create(params: CreateOtterInput): Promise<Otter>;
-    dissolve(otterId: string): Promise<void>;
+    dissolve(otterId: string, scope: { callerOtterId: string; conversationId: string }): Promise<string[] | void>;
     getById(id: string): Promise<Otter | null>;
     /** 获取当前 active session（自重启循环防护 tool 层拦截用） */
     getActiveSession(otterId: string): Promise<OtterSession | null>;
