@@ -35,13 +35,14 @@ vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {}, c
 vi.setConfig({ testTimeout: 20_000 });
 type FactoryPoolSnapshot = { poolMeta: Map<string, { register: { currentInvokeId?: string } }> };
 
-type ColdScenario = "idle" | "busy" | "active" | "permission" | "live-room-turn" | "downstream-failure";
+type ColdScenario = "idle" | "busy" | "active" | "permission" | "live-room-turn" | "lock-timeout" | "downstream-failure";
 
 async function runRoomChain(cold?: ColdScenario) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-production-"));
   const db = createTestDb();
   const logger = createTestLogger();
   const info = vi.spyOn(logger, "info");
+  const errors = vi.spyOn(logger, "error");
   const repos = initRepositories(db, logger);
   const now = new Date().toISOString();
   db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES ('conv','room','active',?,?)").run(now, now);
@@ -230,7 +231,7 @@ async function runRoomChain(cold?: ColdScenario) {
     );
     const recoveredEngine = createDispatchChainEngine(repos, { sendEntry, queryOtter } as UseCases, {} as never, logger, { agentGateway: factory });
     await verifyColdRecovery(cold, { db, factory, repos, sendEntry, runHop: params => recoveredInvoker.invokeConversation(params),
-      recoveredEngine, roomFile, models, smallProvider, pending, infoCalls: info.mock.calls });
+      recoveredEngine, roomFile, models, smallProvider, pending, infoCalls: info.mock.calls, errorCalls: errors.mock.calls });
     if (cold !== "idle" && cold !== "live-room-turn") return;
     const failedRecovery = db.prepare("SELECT otter_id, status, metadata FROM invokes WHERE status != 'completed' AND id != ?")
       .all(interrupted.invoke.id);
@@ -260,10 +261,11 @@ type ColdFixture = {
   smallProvider: ReturnType<typeof fauxProvider>;
   pending: Awaited<ReturnType<typeof readPendingRoomWork>>;
   infoCalls: Array<Parameters<Logger["info"]>>;
+  errorCalls: Array<Parameters<Logger["error"]>>;
 };
 
 async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
-  const { db, factory, repos, sendEntry, runHop, recoveredEngine, roomFile, models, smallProvider, pending, infoCalls } = fixture;
+  const { db, factory, repos, sendEntry, runHop, recoveredEngine, roomFile, models, smallProvider, pending, infoCalls, errorCalls } = fixture;
   const recover = (invokeFn = runHop) => factory.recoverRoomAssignments(input => recoveredEngine.executeChain({ ...input, invokeFn }));
   if (cold === "busy") {
     const callsBeforeRecovery = smallProvider.state.callCount;
@@ -309,6 +311,13 @@ async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
 
   const followUp = vi.spyOn(factory, "followUp");
   const beforeModelCalls = smallProvider.state.callCount;
+  if (cold === "lock-timeout") {
+    await recoverDuringLiveRoomTurn(true);
+    expect(followUp).not.toHaveBeenCalled();
+    expect(smallProvider.state.callCount - beforeModelCalls).toBe(3); // Only the ordinary turn ran.
+    expect(await readPendingRoomWork(roomFile, models)).toEqual(pending);
+    return;
+  }
   if (cold === "idle") {
     const rejectedRecovery = await recover(async () => { throw new Error("injected recovery invoke failure"); });
     expect(rejectedRecovery).toEqual({ found: 1, dispatched: 0, failed: 1, deferred: 0 });
@@ -350,7 +359,7 @@ async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
   expect(await recover(neverInvoke)).toEqual({ found: 0, dispatched: 0, failed: 0, deferred: 0 });
   expect(neverInvoke).not.toHaveBeenCalled();
 
-  async function recoverDuringLiveRoomTurn() {
+  async function recoverDuringLiveRoomTurn(timeout = false) {
     const release = testGate();
     const entered = testGate();
     // The gate is inside the real SDK model call: the actor owns the actual room lock.
@@ -372,6 +381,10 @@ async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
     try {
       await Promise.race([entered.promise, live.then(() => { throw new Error("Ordinary turn never reached the faux model"); })]);
       expect(factory.isRunning("small", "conv")).toBe(true);
+      if (timeout) {
+        await assertRecoveryTimesOutWhileHeld();
+        return;
+      }
       recoveryRun = recover(receiving);
       await vi.waitFor(() => expect(receiving).toHaveBeenCalledOnce());
       // Concurrent cold discovery of this key must not create a competing invoke.
@@ -384,7 +397,36 @@ async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
       await live;
       await recoveryRun;
     }
-    return recoveryRun!;
+    return recoveryRun;
+
+    async function assertRecoveryTimesOutWhileHeld() {
+      // Advance just timer APIs, after the live turn owns the real lock. Do not fake
+      // a rejected invoke or release the holder before the waiter actually times out.
+      const lockWaitMs = 30_000;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const schedule = vi.spyOn(globalThis, "setTimeout");
+      try {
+        recoveryRun = recover(receiving);
+        // Wait until the acquire timer is registered before advancing past its deadline.
+        await vi.waitFor(() => expect(schedule.mock.calls.some(([, delay]) => delay === lockWaitMs)).toBe(true));
+        await vi.advanceTimersByTimeAsync(lockWaitMs);
+      } finally {
+        schedule.mockRestore();
+        vi.useRealTimers();
+      }
+      expect(await recoveryRun).toEqual({ found: 1, dispatched: 0, failed: 1, deferred: 0 });
+      expect(receiving).toHaveBeenCalledOnce();
+      expect(factory.isRunning("small", "conv")).toBe(true);
+      expect(errorCalls).toContainEqual([
+        "Lock acquire timeout for key: session:room:conv:small", expect.any(Error),
+        expect.objectContaining({ module: "SimpleLockManager", timeoutMs: lockWaitMs, holderHeldForMs: expect.any(Number) }),
+      ]);
+      expect(db.prepare(`SELECT status FROM invokes WHERE json_extract(metadata, '$.roomAssignmentKey') = ?`).all(pending.key))
+        .toEqual([{ status: "failed" }]);
+      expect(followUp).not.toHaveBeenCalled();
+      expect(smallProvider.state.callCount - beforeModelCalls).toBe(1); // Holder's first call is still gated.
+      expect(await readPendingRoomWork(roomFile, models)).toEqual(pending);
+    }
   }
 }
 
@@ -424,4 +466,5 @@ it("cold recovery does not count a real occupied formal slot as a dispatched ass
 it("cold recovery defers a running invoke already registered for the original key", () => runRoomChain("active"));
 it("cold recovery preserves unclaimed work when receiving permission is revoked", () => runRoomChain("permission"));
 it("cold recovery waits for the current room turn and claims the original work once", () => runRoomChain("live-room-turn"));
+it("cold recovery preserves the original assignment and does not send a followUp on lock timeout", () => runRoomChain("lock-timeout"));
 it("cold recovery counts the formal claim separately from a rejected return hop", () => runRoomChain("downstream-failure"));
