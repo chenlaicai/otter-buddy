@@ -1156,14 +1156,13 @@ export class AgentTurnOrchestrator {
       this.recordGuardBounceTerminal(invokeId, otterId, ctx);
     }
 
-    // 超时类自动重试耗尽终态 → L3 升级上报（healing 落账 + 会话内可见提示）
-    // 梯度对齐：L1 自动重试（软提示）→ L2 硬中断 → L3 上报；此前 L3 缺失，用户只见中断不知是重试失败终态
-    if (this.isTimeoutRetryExhaustedTerminal(ctx)) {
-      await this.escalateTimeoutRetryExhausted(ctx);
-    }
-
+    const exhaustedTimeout = this.isTimeoutRetryExhaustedTerminal(ctx);
+    if (exhaustedTimeout) void this.recordTimeoutRetryExhausted(ctx);
     const actualToolCallCount = ctx.toolCallCount || 0;
-    const body = await this.buildAbortBody(ctx, actualToolCallCount);
+    // The linked invoke_end is the only public terminal, not a separate system notice.
+    const body = exhaustedTimeout
+      ? buildTimeoutRetryExhaustedMsg(ctx.guardReason ?? 'unknown')
+      : await this.buildAbortBody(ctx, actualToolCallCount);
 
     let endEntry;
     try {
@@ -1212,30 +1211,22 @@ export class AgentTurnOrchestrator {
       && !ctx.input.manualRetry;
   }
 
-  /** 超时重试耗尽 L3 升级——healing medium 落账 + 会话内用户可见提示（均非致命，不阻断终态） */
-  private async escalateTimeoutRetryExhausted(ctx: TerminalContext): Promise<void> {
+  /** 超时重试耗尽 L3：独立于终态写入和发布，只尝试一次，不等待诊断写入。 */
+  private async recordTimeoutRetryExhausted(ctx: TerminalContext): Promise<void> {
     const guardReason = ctx.guardReason ?? 'unknown';
-    ctx.callbacks.recordHealingEvent({
-      invokeId: ctx.input.invokeId,
-      conversationId: ctx.input.conversationId,
-      otterId: ctx.input.otterId,
-      errorType: "timeout_retry_exhausted",
-      severity: "medium",
-      description: `超时自动重试耗尽终态（guardReason=${guardReason}, retry=${ctx.input.retryCount}）：L1 自动重试后仍超时，已硬中断`,
-      suggestion: "可手动重试该消息；若持续出现请检查模型服务连通性",
-      context: { layer: "orchestrator", guardReason, retryCount: ctx.input.retryCount, toolCallCount: ctx.toolCallCount },
-    }).catch((err) => {
-      // L3 机制自身失败留痕（对照 recordGuardBounceTerminal 静默先例：升级机制失败不该无痕）
-      this.logger.error('timeout_retry_exhausted healing_event write FAILED — L3 escalation data source degraded',
-        err instanceof Error ? err : new Error(String(err)),
-        { component: 'AgentTurnOrchestrator', otterId: ctx.input.otterId, invokeId: ctx.input.invokeId, guardReason },
-      );
-    });
-
     try {
-      await ctx.callbacks.sendSystem(ctx.input.conversationId, buildTimeoutRetryExhaustedMsg(guardReason));
+      await ctx.callbacks.recordHealingEvent({
+        invokeId: ctx.input.invokeId,
+        conversationId: ctx.input.conversationId,
+        otterId: ctx.input.otterId,
+        errorType: "timeout_retry_exhausted",
+        severity: "medium",
+        description: `超时自动重试耗尽终态（guardReason=${guardReason}, retry=${ctx.input.retryCount}）：L1 自动重试后仍超时，已硬中断`,
+        suggestion: "可手动重试该消息；若持续出现请检查模型服务连通性",
+        context: { layer: "orchestrator", guardReason, retryCount: ctx.input.retryCount, toolCallCount: ctx.toolCallCount },
+      });
     } catch (err) {
-      this.logger.error('sendSystem failed during timeout-retry-exhausted escalation (non-fatal)',
+      this.logger.error('timeout_retry_exhausted healing_event write FAILED — L3 escalation data source degraded',
         err instanceof Error ? err : new Error(String(err)),
         { component: 'AgentTurnOrchestrator', otterId: ctx.input.otterId, invokeId: ctx.input.invokeId, guardReason },
       );
