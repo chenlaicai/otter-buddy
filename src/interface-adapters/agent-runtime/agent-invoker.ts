@@ -12,7 +12,7 @@
 
 import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
-import { MissingYieldPublisherError, type YieldCommitted } from "@usecases/ports/yield-routing";
+import { MissingYieldPublisherError, type RoomRecoveryAdmission, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
 import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries } from "@frameworks/agent/session-slicer";
 import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
@@ -608,6 +608,9 @@ export class AgentInvoker implements AgentTurnPort {
     const assignedRoomKey = roomRoute && params.yieldEntryId
       ? sourceYield ? committedRoomAssignmentKey(roomReceipts, otterId) : params.roomAssignmentKey
       : undefined;
+    if (params.roomRecovery && (!assignedRoomKey || params.roomRecovery.yieldEntryId !== params.yieldEntryId)) {
+      throw new DomainError('房间冷恢复缺少原派工绑定，拒绝执行。', 'validation');
+    }
     if (roomRoute && params.roomAssignmentKey && params.roomAssignmentKey !== assignedRoomKey) {
       throw new DomainError('房间派工恢复键与业务投影 receipt 不一致，拒绝执行。', 'validation');
     }
@@ -658,7 +661,7 @@ export class AgentInvoker implements AgentTurnPort {
       // 创建 AttemptDriver 和 TurnCallbacks
       const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, serialYield: params.serialYield, yieldHolderExcluded,
         onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), roomAssignmentKey: assignedRoomKey, teamSourceId: genuineTeamSource,
-        markExactSdkEntry,
+        markExactSdkEntry, roomRecovery: params.roomRecovery,
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
@@ -786,7 +789,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; serialYield?: boolean; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; teamSourceId?: string; markExactSdkEntry?: (() => void) | null },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; serialYield?: boolean; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; teamSourceId?: string; roomRecovery?: RoomRecoveryAdmission; markExactSdkEntry?: (() => void) | null },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -813,6 +816,7 @@ export class AgentInvoker implements AgentTurnPort {
           onYieldCommitted: opts.onYieldCommitted,
           roomAssignmentKey: opts.roomAssignmentKey,
           teamSourceId: opts.teamSourceId,
+          roomRecovery: opts.roomRecovery,
           isHostAborted: () => this.userAbortedMessages.has(input.invokeId),
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,

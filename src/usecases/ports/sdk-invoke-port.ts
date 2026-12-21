@@ -7,7 +7,7 @@
  * 该 re-export 仅为兼容保留；类型自有化缓到 pi-coding-agent 退役时收编（见 docs/designs/runtime-contract.md）。
  */
 
-import type { YieldCommitted } from "@usecases/ports/yield-routing";
+import type { RoomRecoveryAdmission, YieldCommitted } from "@usecases/ports/yield-routing";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 
 /**
@@ -118,6 +118,7 @@ export interface InvokeOptions {
   /** Host-issued assignment from a committed room yield. */
   roomAssignmentKey?: string;
   teamSourceId?: string;
+  roomRecovery?: RoomRecoveryAdmission;
   /** 宿主按本 invoke 记录的取消；SDK signal 可能尚未同步。 */
   isHostAborted?: () => boolean;
 }

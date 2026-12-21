@@ -13,9 +13,14 @@ type AdmissionDeps = {
   invokeId?: string;
 };
 
-async function reacquireRoomSubmission(deps: AdmissionDeps, input: UserInput, context: Context, freshYieldId?: string) {
+async function reacquireRoomSubmission(deps: AdmissionDeps, input: UserInput, context: Context, options?: DurablePromptOptions) {
   const key = deps.roomAssignmentKey!;
-  const submissionId = await deps.roomAttachment!.claim(key, input, context, freshYieldId);
+  const recovery = options?.roomRecovery;
+  const invokeId = deps.invokeId;
+  if (recovery && !invokeId) throw new Error("Room recovery has no receiving invoke");
+  const submissionId = await deps.roomAttachment!.claim(key, input, context, recovery?.yieldEntryId ?? options?.teamSourceId);
+  // This counts only a new claim: the fresh-yield check forbids re-reading an old one.
+  if (recovery && invokeId) recovery.onClaimed(key, invokeId);
   const submission = await deps.harness.submission(submissionId, context);
   if (!submission) throw new Error(`Room claim has no submission: ${key}`);
   return submission;
@@ -36,7 +41,8 @@ export async function admitPrompt(deps: AdmissionDeps, input: UserInput, context
     deps.logger.debug("Submitting exact input to durable conversation", { invokeId: deps.invokeId });
     options.beforeSubmit();
   }
-  if (deps.roomAttachment && deps.roomAssignmentKey) return reacquireRoomSubmission(deps, input, context, options?.teamSourceId);
+  if (deps.roomAttachment && deps.roomAssignmentKey) return reacquireRoomSubmission(deps, input, context, options);
+  if (options?.roomRecovery) throw new Error("Room recovery has no formal assignment binding");
   if (options?.teamSourceId && requestId) return admitSerial(deps, input, context, requestId);
   return deps.conversation.submit({ type: "input", content: input, whenBusy: "reject", ...(requestId && {requestId}) }, context);
 }

@@ -7,7 +7,7 @@
  * 旧 AgentInvokePort 的 invokeConversation 返回 { messageId, aggregatedTargets? }；
  * 本端口扩展为完整 TurnResult（含 duration、tokenUsage），与 orchestrator 对齐。
  */
-import type { FailureReturn, PublishCommittedYield } from "./yield-routing";
+import type { FailureReturn, PublishCommittedYield, RoomRecoveryAdmission } from "./yield-routing";
 import type { SSEEvent } from "@contract/sse/events";
 
 /** Agent 发言轮结果（彻底切换：invokeId 主体；messageId 为兼容别名=invokeId） */
@@ -51,6 +51,7 @@ export interface InvokeConversationParams {
   exactSignalClaim?: { key: string; token: string };
   /** 冷开从 Pi 权威记录带出的派工键；仅在业务 yield 尚未投影时使用。 */
   roomAssignmentKey?: string;
+  roomRecovery?: RoomRecoveryAdmission;
   requiredExecutionMachineIds?: string[];
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;

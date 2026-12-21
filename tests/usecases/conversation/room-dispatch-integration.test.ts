@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createModels } from "@earendil-works/pi-ai";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { PiSessionFactory } from "../../../src/frameworks/agent/pi-session-factory";
 import { ModelPool } from "../../../src/frameworks/llm/model-pool";
@@ -14,13 +15,16 @@ import { openExistingDurableStorageReadOnly } from "../../../src/frameworks/agen
 import { SqliteOtterConfigProvider } from "../../../src/frameworks/db/otter/sqlite-otter-config-provider";
 import { AgentInvoker } from "../../../src/interface-adapters/agent-runtime/agent-invoker";
 import { createTools } from "../../../src/interface-adapters/agent-runtime/tools/tool-factory";
-import { DispatchChainEngine } from "../../../src/usecases/conversation/dispatch-chain-engine";
+import { DispatchChainEngine, type InvokeFn } from "../../../src/usecases/conversation/dispatch-chain-engine";
 import { SendEntry } from "../../../src/usecases/conversation/send-entry";
 import { QueryMessage } from "../../../src/usecases/conversation/query-message";
 import { QueryOtter } from "../../../src/usecases/otter/query-otter";
 import { ManageParticipant } from "../../../src/usecases/conversation/manage-participant";
+import type { Logger } from "../../../src/usecases/ports/logger";
 import type { ManageSession } from "../../../src/usecases/otter/manage-session";
 import { initRepositories } from "../../../src/bootstrap/repositories";
+import { RoomFormalSlot, RoomWorkflows } from "../../../src/frameworks/agent/room-task-commit";
+import { createDispatchChainEngine } from "../../../src/bootstrap/platforms";
 import { buildOtterToolClient } from "../../../src/bootstrap/clients";
 import type { UseCases } from "../../../src/bootstrap/types";
 import { createTestExecutionMachineRegistry } from "../../helpers/execution-machine";
@@ -31,10 +35,14 @@ vi.mock("@frameworks/config", () => ({ getConfig: () => ({ circuitBreaker: {}, c
 vi.setConfig({ testTimeout: 20_000 });
 type FactoryPoolSnapshot = { poolMeta: Map<string, { register: { currentInvokeId?: string } }> };
 
-async function runRoomChain(checkColdRecovery: boolean) {
+type ColdScenario = "idle" | "busy" | "active" | "permission" | "live-room-turn" | "lock-timeout" | "downstream-failure";
+
+async function runRoomChain(cold?: ColdScenario) {
   const dir = await mkdtemp(join(tmpdir(), "otter-room-production-"));
   const db = createTestDb();
   const logger = createTestLogger();
+  const info = vi.spyOn(logger, "info");
+  const errors = vi.spyOn(logger, "error");
   const repos = initRepositories(db, logger);
   const now = new Date().toISOString();
   db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES ('conv','room','active',?,?)").run(now, now);
@@ -174,7 +182,7 @@ async function runRoomChain(checkColdRecovery: boolean) {
       await reader.close(BACKGROUND_CONTEXT);
     }
 
-    if (!checkColdRecovery) return;
+    if (!cold) return;
 
     // A committed yield without a chain publisher is the accepted/not-claimed crash boundary.
     const interrupted = await sendEntry.createInvoke({
@@ -194,7 +202,9 @@ async function runRoomChain(checkColdRecovery: boolean) {
     crashAfterRoomAccept = false;
     expect(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE invoke_id = ? AND entry_type = 'yield'")
       .get(interrupted.invoke.id)).toEqual({ n: 0 });
+    const pending = await readPendingRoomWork(roomFile, models);
     await factory.close();
+    if (cold === "busy") await seedUnverifiedRoomSlot(roomFile, models, pending.assignee);
 
     smallProvider.setResponses([
       fauxAssistantMessage(fauxToolCall("speak", { body: "重启后完成原核验，回交大獭" }, { id: "small-recovery-speak" }), { stopReason: "toolUse" }),
@@ -219,19 +229,10 @@ async function runRoomChain(checkColdRecovery: boolean) {
       undefined, undefined, undefined, undefined, undefined, repos.conversation, undefined, undefined,
       undefined, undefined, undefined, sendEntry, repos.invoke,
     );
-    const recoveredEngine = new DispatchChainEngine({
-      conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
-      selfYieldEntryRepo: repos.entry, isRunning: (id, conversationId) => factory.isRunning(id, conversationId),
-      followUp: (id, text, options) => factory.followUp(id, text, { ...options, delegated: true as const }),
-    });
-    const rejectedRecovery = await factory.recoverRoomAssignments(input => recoveredEngine.executeChain({
-      ...input, invokeFn: async () => { throw new Error("injected recovery invoke failure"); },
-    }));
-    expect(rejectedRecovery).toEqual({ found: 1, dispatched: 0, failed: 1 });
-    const recovery = await factory.recoverRoomAssignments(input => recoveredEngine.executeChain({
-      ...input, invokeFn: params => recoveredInvoker.invokeConversation(params),
-    }));
-    expect(recovery).toEqual({ found: 1, dispatched: 1, failed: 0 });
+    const recoveredEngine = createDispatchChainEngine(repos, { sendEntry, queryOtter } as UseCases, {} as never, logger, { agentGateway: factory });
+    await verifyColdRecovery(cold, { db, factory, repos, sendEntry, runHop: params => recoveredInvoker.invokeConversation(params),
+      recoveredEngine, roomFile, models, smallProvider, pending, infoCalls: info.mock.calls, errorCalls: errors.mock.calls });
+    if (cold !== "idle" && cold !== "live-room-turn") return;
     const failedRecovery = db.prepare("SELECT otter_id, status, metadata FROM invokes WHERE status != 'completed' AND id != ?")
       .all(interrupted.invoke.id);
     const recoveryEnds = db.prepare("SELECT body FROM entries WHERE entry_type = 'invoke_end' ORDER BY sequence_num DESC LIMIT 2").all();
@@ -248,5 +249,222 @@ async function runRoomChain(checkColdRecovery: boolean) {
   }
 }
 
-it("dispatches and replies by work id without ending the sender early or bouncing the reply", () => runRoomChain(false));
-it("cold contract: recover Pi-accepted work after a restart only after actor/request isolation is available", () => runRoomChain(true));
+type ColdFixture = {
+  db: ReturnType<typeof createTestDb>;
+  factory: PiSessionFactory;
+  repos: ReturnType<typeof initRepositories>;
+  sendEntry: SendEntry;
+  runHop: InvokeFn;
+  recoveredEngine: DispatchChainEngine;
+  roomFile: string;
+  models: ReturnType<typeof createModels>;
+  smallProvider: ReturnType<typeof fauxProvider>;
+  pending: Awaited<ReturnType<typeof readPendingRoomWork>>;
+  infoCalls: Array<Parameters<Logger["info"]>>;
+  errorCalls: Array<Parameters<Logger["error"]>>;
+};
+
+async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
+  const { db, factory, repos, sendEntry, runHop, recoveredEngine, roomFile, models, smallProvider, pending, infoCalls, errorCalls } = fixture;
+  const recover = (invokeFn = runHop) => factory.recoverRoomAssignments(input => recoveredEngine.executeChain({ ...input, invokeFn }));
+  if (cold === "busy") {
+    const callsBeforeRecovery = smallProvider.state.callCount;
+    const outcome = await recover();
+    const failed = db.prepare(`SELECT i.id, i.status, e.body FROM invokes i JOIN entries e ON e.invoke_id = i.id
+      WHERE json_extract(i.metadata, '$.roomAssignmentKey') = ? AND e.entry_type = 'invoke_end'`).get(pending.key);
+    expect(failed).toMatchObject({ status: "failed", body: expect.stringMatching(/Conversation .* is busy/) });
+    expect(smallProvider.state.callCount).toBe(callsBeforeRecovery);
+    const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
+    try {
+      expect((await reader.snapshot(RoomWorkflows, pending.key, BACKGROUND_CONTEXT))?.attempt).toBeNull();
+      expect(await reader.snapshot(RoomFormalSlot, pending.assignee, BACKGROUND_CONTEXT)).toEqual({ key: "unverified-existing-slot" });
+    } finally {
+      await reader.close(BACKGROUND_CONTEXT);
+    }
+    expect(outcome).toMatchObject({ found: 1, dispatched: 0, failed: 1 });
+    return;
+  }
+  const neverInvoke = vi.fn(runHop);
+  if (cold === "active") {
+    const { invoke } = await sendEntry.createInvoke({ conversationId: "conv", otterId: "small", metadata: { roomAssignmentKey: pending.key } });
+    const calls = smallProvider.state.callCount;
+    expect(await recover(neverInvoke)).toEqual({ found: 1, dispatched: 0, failed: 0, deferred: 1 });
+    expect(neverInvoke).not.toHaveBeenCalled();
+    expect((await repos.invoke.getInvokeById(invoke.id))?.status).toBe("running");
+    expect((await readPendingRoomWork(roomFile, models)).key).toBe(pending.key);
+    expect(smallProvider.state.callCount).toBe(calls);
+    return;
+  }
+  if (cold === "permission") {
+    const calls = smallProvider.state.callCount;
+    const receiving = vi.fn<InvokeFn>(params => {
+      // Revoke between read-only discovery and the real receiving invoke.
+      db.prepare("UPDATE conversation_participants SET status = 'left' WHERE id = 'p-small'").run();
+      return runHop(params);
+    });
+    expect(await recover(receiving)).toEqual({ found: 1, dispatched: 0, failed: 1, deferred: 0 });
+    expect(receiving).toHaveBeenCalledOnce();
+    expect((await readPendingRoomWork(roomFile, models)).key).toBe(pending.key);
+    expect(smallProvider.state.callCount).toBe(calls);
+    return;
+  }
+
+  const followUp = vi.spyOn(factory, "followUp");
+  const beforeModelCalls = smallProvider.state.callCount;
+  if (cold === "lock-timeout") {
+    await recoverDuringLiveRoomTurn(true);
+    expect(followUp).not.toHaveBeenCalled();
+    expect(smallProvider.state.callCount - beforeModelCalls).toBe(3); // Only the ordinary turn ran.
+    expect(await readPendingRoomWork(roomFile, models)).toEqual(pending);
+    return;
+  }
+  if (cold === "idle") {
+    const rejectedRecovery = await recover(async () => { throw new Error("injected recovery invoke failure"); });
+    expect(rejectedRecovery).toEqual({ found: 1, dispatched: 0, failed: 1, deferred: 0 });
+  }
+  const downstream = vi.fn<InvokeFn>(async params => {
+    if (params.otterId === "big") throw new Error("injected failure in the return hop");
+    return runHop(params);
+  });
+  const recovery = cold === "live-room-turn"
+    ? await recoverDuringLiveRoomTurn()
+    : await recover(cold === "downstream-failure" ? downstream : runHop);
+  expect(recovery).toEqual({ found: 1, dispatched: 1, failed: 0, deferred: 0 });
+  expect(followUp).not.toHaveBeenCalled();
+  expect(smallProvider.state.callCount - beforeModelCalls).toBe(cold === "live-room-turn" ? 6 : 3);
+  const received = db.prepare(`SELECT id, trigger_entry_id, status FROM invokes
+    WHERE json_extract(metadata, '$.roomAssignmentKey') = ?`).all(pending.key);
+  expect(received).toEqual([expect.objectContaining({ trigger_entry_id: pending.yieldEntryId, status: "completed" })]);
+  const recoveredRoom = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
+  try {
+    const claimed = (await recoveredRoom.snapshot(RoomWorkflows, pending.key, BACKGROUND_CONTEXT))?.attempt;
+    expect(claimed).toMatchObject({ key: pending.key, submissionId: expect.any(Number) });
+    const submission = await recoveredRoom.submission(claimed!.submissionId, BACKGROUND_CONTEXT);
+    expect(await submission?.status(BACKGROUND_CONTEXT)).toMatchObject({ requestId: `otter.formal:${pending.key}` });
+  } finally {
+    await recoveredRoom.close(BACKGROUND_CONTEXT);
+  }
+  const recoveryLogs = infoCalls.filter(([, fields]) => fields?.roomAssignmentKey === pending.key);
+  expect(recoveryLogs.length).toBeGreaterThanOrEqual(2);
+  expect(JSON.stringify(recoveryLogs)).not.toContain("重启后继续原核验");
+  if (cold === "downstream-failure") {
+    expect(downstream.mock.calls.map(([params]) => params.otterId)).toEqual(["small", "big"]);
+    const next = vi.fn<(input: { initialRoomAssignmentKey: string }) => Promise<void>>(async () => {});
+    // Only the later, separately accepted handoff is still discoverable.
+    expect(await factory.recoverRoomAssignments(next)).toEqual({ found: 1, dispatched: 0, failed: 1, deferred: 0 });
+    expect(next).toHaveBeenCalledOnce();
+    expect(next.mock.calls[0]?.[0].initialRoomAssignmentKey).not.toBe(pending.key);
+    return;
+  }
+  expect(await recover(neverInvoke)).toEqual({ found: 0, dispatched: 0, failed: 0, deferred: 0 });
+  expect(neverInvoke).not.toHaveBeenCalled();
+
+  async function recoverDuringLiveRoomTurn(timeout = false) {
+    const release = testGate();
+    const entered = testGate();
+    // The gate is inside the real SDK model call: the actor owns the actual room lock.
+    smallProvider.setResponses([
+      async () => {
+        entered.resolve();
+        await release.promise;
+        return fauxAssistantMessage(fauxToolCall("speak", { body: "在途普通轮结束" }, { id: "live-room-speak" }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "live-room-yield" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("在途普通轮自然结束"),
+      fauxAssistantMessage(fauxToolCall("speak", { body: "重启后完成原核验，回交大獭" }, { id: "small-recovery-speak" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "small-recovery-yield" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("小獭恢复后自然结束"),
+    ]);
+    const live = runHop({ conversationId: "conv", otterId: "small", senderId: "user", userMessageContent: "已在途的普通轮", onYieldCommitted: vi.fn() });
+    const receiving = vi.fn(runHop);
+    let recoveryRun: ReturnType<typeof recover> | undefined;
+    try {
+      await Promise.race([entered.promise, live.then(() => { throw new Error("Ordinary turn never reached the faux model"); })]);
+      expect(factory.isRunning("small", "conv")).toBe(true);
+      if (timeout) {
+        await assertRecoveryTimesOutWhileHeld();
+        return;
+      }
+      recoveryRun = recover(receiving);
+      await vi.waitFor(() => expect(receiving).toHaveBeenCalledOnce());
+      // Concurrent cold discovery of this key must not create a competing invoke.
+      expect(await recover(neverInvoke)).toEqual({ found: 1, dispatched: 0, failed: 0, deferred: 1 });
+      expect(neverInvoke).not.toHaveBeenCalled();
+      expect((await readPendingRoomWork(roomFile, models)).key).toBe(pending.key);
+      expect(followUp).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await live;
+      await recoveryRun;
+    }
+    return recoveryRun;
+
+    async function assertRecoveryTimesOutWhileHeld() {
+      // Advance just timer APIs, after the live turn owns the real lock. Do not fake
+      // a rejected invoke or release the holder before the waiter actually times out.
+      const lockWaitMs = 30_000;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const schedule = vi.spyOn(globalThis, "setTimeout");
+      try {
+        recoveryRun = recover(receiving);
+        // Wait until the acquire timer is registered before advancing past its deadline.
+        await vi.waitFor(() => expect(schedule.mock.calls.some(([, delay]) => delay === lockWaitMs)).toBe(true));
+        await vi.advanceTimersByTimeAsync(lockWaitMs);
+      } finally {
+        schedule.mockRestore();
+        vi.useRealTimers();
+      }
+      expect(await recoveryRun).toEqual({ found: 1, dispatched: 0, failed: 1, deferred: 0 });
+      expect(receiving).toHaveBeenCalledOnce();
+      expect(factory.isRunning("small", "conv")).toBe(true);
+      expect(errorCalls).toContainEqual([
+        "Lock acquire timeout for key: session:room:conv:small", expect.any(Error),
+        expect.objectContaining({ module: "SimpleLockManager", timeoutMs: lockWaitMs, holderHeldForMs: expect.any(Number) }),
+      ]);
+      expect(db.prepare(`SELECT status FROM invokes WHERE json_extract(metadata, '$.roomAssignmentKey') = ?`).all(pending.key))
+        .toEqual([{ status: "failed" }]);
+      expect(followUp).not.toHaveBeenCalled();
+      expect(smallProvider.state.callCount - beforeModelCalls).toBe(1); // Holder's first call is still gated.
+      expect(await readPendingRoomWork(roomFile, models)).toEqual(pending);
+    }
+  }
+}
+
+function testGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function readPendingRoomWork(roomFile: string, models: ReturnType<typeof createModels>) {
+  const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
+  try {
+    const root = await reader.root(BACKGROUND_CONTEXT);
+    const entries = (await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items;
+    const key = (entries.find(entry => entry.kind === "otter.assignment" && (entry.data as { instruction?: string })?.instruction?.includes("重启后继续原核验"))?.data as { key: string }).key;
+    const workflow = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
+    expect(workflow?.attempt).toBeNull();
+    return workflow!.accepted!;
+  } finally {
+    await reader.close(BACKGROUND_CONTEXT);
+  }
+}
+
+async function seedUnverifiedRoomSlot(roomFile: string, models: ReturnType<typeof createModels>, actor: Awaited<ReturnType<typeof readPendingRoomWork>>["assignee"]) {
+  // An occupied formal slot need not have a live in-process actor or SDK run after startup.
+  const harness = await Harness.open(await openNodeSqliteStorage(roomFile), { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
+  try {
+    await harness.commit(async tx => { (await tx.doc(RoomFormalSlot, actor)).key = "unverified-existing-slot"; }, BACKGROUND_CONTEXT);
+  } finally {
+    await harness.close(BACKGROUND_CONTEXT);
+  }
+}
+
+it("dispatches and replies by work id without ending the sender early or bouncing the reply", () => runRoomChain());
+it("cold contract: recover Pi-accepted work after a restart only after actor/request isolation is available", () => runRoomChain("idle"));
+it("cold recovery does not count a real occupied formal slot as a dispatched assignment", () => runRoomChain("busy"));
+it("cold recovery defers a running invoke already registered for the original key", () => runRoomChain("active"));
+it("cold recovery preserves unclaimed work when receiving permission is revoked", () => runRoomChain("permission"));
+it("cold recovery waits for the current room turn and claims the original work once", () => runRoomChain("live-room-turn"));
+it("cold recovery preserves the original assignment and does not send a followUp on lock timeout", () => runRoomChain("lock-timeout"));
+it("cold recovery counts the formal claim separately from a rejected return hop", () => runRoomChain("downstream-failure"));

@@ -1,3 +1,11 @@
+/** In-process receipt for a new formal claim, only after the room transaction commits. */
+export type RoomClaimed = (key: string, invokeId: string) => void;
+
+export interface RoomRecoveryAdmission {
+  yieldEntryId: string;
+  onClaimed: RoomClaimed;
+}
+
 /** In-process publication. The chain reads the committed row, never tool arguments. */
 export type YieldCommitted = (entryId: string, speakEntryId?: string) => void;
 
