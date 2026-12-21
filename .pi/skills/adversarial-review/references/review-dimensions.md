@@ -10,9 +10,9 @@ These dimensions are checked for every PR, regardless of size or complexity. The
 
 Is the PR's CI passing?
 
-- Check CI status: `gh run list --limit 1` or review CI status in PR
-- If CI fails, identify which tests/jobs failed
-- CI failure must be reported as a 严重发现 in the review report (cannot proceed until fixed). 严重发现不可延后——见 `author-response-protocol.md`
+- 按当前 head 核对：`gh run list --commit <head-sha>` 并对照 PR 必需检查。未登记、排队或运行中记「待验证」，不妨碍继续代码检视、反馈发现或按现有状态表留 PR 回执。代码检视结论不替代 CI 结果。
+- 必需检查实际失败：定位失败的 job／步骤，按严重发现反馈作者处置，不阻塞反馈其他代码发现。留痕闸只因正式回执尚缺而未通过时，先按协议留痕再复验，不误报为其他检查失败。
+- 同一 head 的必需 CI 未通过不得呈合入；换 head 后重新取证。
 
 ### B2. Documentation Completeness
 
@@ -81,7 +81,7 @@ End-to-end verification failure must be reported as a 严重发现 in the review
 
 > **基础维度必须附验证证据**：每项基础维度的结论必须附实际验证证据（命令输出 / 工具返回 / 文件路径）。你有 bash、read 等编码工具——必须实际运行检查，不可凭印象填"通过"。
 >
-> - B1 CI 状态：实际运行 `gh run list --limit 3`，贴关键输出（通过/失败 + 哪些 job）
+> - B1 CI 状态：实际运行 `gh run list --commit <head-sha>`，贴关键输出（通过／失败／待验证及相关 job）
 > - B2 文档完整性：实际运行 `list_artifacts` 查找特性文档，贴结果；read 特性文档核对实现一致性
 > - B3 全链路验证：实际运行测试或构建命令，贴关键输出
 > - B4 变更标识一致性：从 commit/PR 提取编号，与 `list_artifacts` groupId / 特性文档 frontmatter 对照
