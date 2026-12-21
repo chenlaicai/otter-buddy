@@ -13,6 +13,7 @@ export interface MessageDto {
   st: string;             // senderType: "user" | "otter" | "system"
   si: string;             // senderId
   content: string;
+  completedInvoke?: true; // speak 挂靠的 invoke 已完成；不接受 entries.status 兜底。
   status: "streaming" | "speaking" | "completed" | "failed" | "aborted";
   seq: number;
   tsp?: string[];         // talkingStonePassedTo（resolved otterId，非名字；'user' 透传）
@@ -173,6 +174,7 @@ export async function listMessages(ctx: CapabilityContext, convId: string): Prom
       si: (e.senderId as string | null) ?? "",
       content: (e.body as string | null) ?? "",
       status: mappedStatus,
+      ...(entryType === "speak" && invokeRow?.status === "completed" ? { completedInvoke: true as const } : {}),
       seq: e.sequenceNum as number,
       tsp: (e.yieldTargets as string[] | null) ?? (invokeId ? tspByInvokeId.get(invokeId) : undefined),
       sn: (e.senderName as string | null) ?? undefined,
@@ -221,7 +223,7 @@ export async function waitForInvokeSettled(
 export async function waitForOtterMessage(
   ctx: CapabilityContext,
   convId: string,
-  opts: { timeoutMs?: number; afterSeq?: number } = {},
+  opts: { timeoutMs?: number; afterSeq?: number; requireCompletedInvoke?: boolean } = {},
 ): Promise<MessageDto> {
   const deadline = Date.now() + (opts.timeoutMs ?? 150_000);
   let lastTerminalId: string | undefined;
@@ -235,14 +237,17 @@ export async function waitForOtterMessage(
 
     /** 优先 completed：speak 未收尾的失败会触发系统自动重试，
      *  第一个 failed 不是回合终局，重试常成功 */
-    const completed = otterMsgs.find((m) => m.status === "completed");
+    const completed = otterMsgs.find((m) => opts.requireCompletedInvoke
+      ? m.completedInvoke === true
+      : m.status === "completed");
     if (completed) return completed;
 
     const inFlight = otterMsgs.some((m) => m.status === "streaming" || m.status === "speaking");
     const terminals = otterMsgs.filter((m) => m.status === "failed" || m.status === "aborted");
     const newestTerminal = terminals[terminals.length - 1];
 
-    if (newestTerminal && !inFlight) {
+    // Golden 没有可靠的重试封口；尚未证明成功时，轮询次数不能代替终态。
+    if (!opts.requireCompletedInvoke && newestTerminal && !inFlight) {
       if (lastTerminalId === newestTerminal.id) {
         stablePolls++;
         if (stablePolls >= 3) return newestTerminal;
@@ -252,6 +257,9 @@ export async function waitForOtterMessage(
       }
     }
     await new Promise((r) => setTimeout(r, 2000));
+  }
+  if (opts.requireCompletedInvoke) {
+    throw new Error(`Golden 样本未判定：${opts.timeoutMs ?? 150_000}ms 内未观察到已完成调用的发言；未执行行为评分`);
   }
   throw new Error(`等待獭消息终态超时（${opts.timeoutMs ?? 150_000}ms）`);
 }

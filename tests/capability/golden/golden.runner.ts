@@ -399,8 +399,8 @@ async function runOneSample(
   } else {
     await sendUserMessage(ctx, convId, golden.input);
   }
-  const firstMsg = await waitForOtterMessage(ctx, convId, { timeoutMs: 300_000 });
-  void firstMsg; // 首跳等待仅为了拿到「回合已开始产出终态」的锚点；settle 窗口自己探终态数
+  // 只有已完成调用的发言才能打开评分路径。异常/未知不等于模型行为失败。
+  await waitForOtterMessage(ctx, convId, { timeoutMs: 300_000, requireCompletedInvoke: true });
 
   // settle 窗口：等后续 hop。每 5s 拉一次消息数，链静止或窗口耗尽则进入断言。
   // 静止阈值 90s（18 轮无新增终态）：串行接棒的第二跳可能 30-60s 才开始 streaming，
