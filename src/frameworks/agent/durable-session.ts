@@ -1,3 +1,4 @@
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 import type { RoomUserAttempt } from '@usecases/conversation/entry-repository';
 import { RoomUserAttemptObserver } from './room-user-attempt-observer';
 import path from "node:path";
@@ -47,6 +48,8 @@ type PromptPreparation = {
 
 /** One per-otter store/writer. Never share a conversation across otters. */
 export class DurableSession {
+  private activePrompt?: { finished: Promise<RoomUserAttempt | undefined>; hostAborted: boolean };
+  private aborting = 0;
   private harness!: Harness;
   private conversation!: Conversation;
   private conversationWatcher?: DurableConversationWatcher;
@@ -308,6 +311,9 @@ export class DurableSession {
     if (sourceId && teamRequest) this.currentTeamInputs!.set(sourceId, { holder: invokeId, requestId: teamRequest });
     const submission = await this.admitPrompt(buildPromptInput(text, options), context, options, teamRequest);
     const settled = await submission.wait(context);
+    if (this.activePrompt?.hostAborted && settled.status === "unanswered" && settled.reason === "aborted") {
+      throw new HostShutdownInterruption();
+    }
     // A final terminate boundary can place queued inputs and start a successor run.
     // Keep the current invoke/abort/tool ownership alive until durable has drained it.
     await this.conversation.waitForIdle(context);
@@ -345,8 +351,13 @@ export class DurableSession {
   // A turn owns watch, admission, settlement and usage accounting as one boundary.
   async prompt(text: string, options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<RoomUserAttempt | undefined> {
     const prepared = await this.preparePrompt(options, stream, context);
-    try { return await this.submitPrompt(text, options, prepared, context); }
-    finally { this.cleanupPrompt(prepared); }
+    const active = { finished: this.submitPrompt(text, options, prepared, context), hostAborted: false };
+    this.activePrompt = active;
+    try { return await active.finished; }
+    finally {
+      if (this.activePrompt === active) this.activePrompt = undefined;
+      this.cleanupPrompt(prepared);
+    }
   }
 
   private async admitPrompt(input: UserInput, context: Context, options?: DurablePromptOptions, requestId?: string) {
@@ -423,8 +434,11 @@ export class DurableSession {
     // Stop optional wakes before the SDK withdraws inputs and propagates the real abort.
     this.waitSteer?.clear();
     this.waitSteer = undefined;
-    await this.conversation.abort(context);
-    this._state = "idle";
+    this.aborting++;
+    try {
+      await this.conversation.abort(context);
+      this._state = "idle";
+    } finally { this.aborting--; }
   }
 
   async compact(instructions?: string): Promise<void> {
@@ -459,6 +473,18 @@ export class DurableSession {
   async resetForGeneration(context: Context = BACKGROUND_CONTEXT): Promise<void> {
     return resetGeneration({ conversation: this.conversation, isStreaming: this.isStreaming,
       otterId: this.options.otterId, writeInBinding: run => this.writeInBinding(run) }, context);
+  }
+
+  async closeForHostShutdown(context: Context): Promise<void> {
+    const active = this.activePrompt;
+    if (!this.roomAttachment && this.isStreaming && active && this.aborting === 0) {
+      active.hostAborted = true;
+      // Let the SDK return the real settlement before closing its storage. An already
+      // answered prompt (or a different failure) still follows the normal terminal path.
+      const aborted = await this.abort(context).then(() => true, () => false);
+      if (aborted) await active.finished.catch(() => undefined);
+    }
+    await this.close(context);
   }
 
   async close(context: Context): Promise<void> {

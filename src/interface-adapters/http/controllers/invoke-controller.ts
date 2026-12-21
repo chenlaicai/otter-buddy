@@ -100,7 +100,9 @@ export class InvokeController {
         return c.json({ error: "agent invoker not configured" }, 500);
       }
       // invokeId 兼任 SDK session 键控（agent-invoker 已把 messageId 语义切到 invokeId）
-      this.agentInvoker.abort(invoke.otterId, invokeId);
+      if (this.agentInvoker.abort(invoke.otterId, invokeId) === false) {
+        return c.json({ error: "Stop was not accepted during host shutdown", code: "invoke_stop_unavailable" }, 503);
+      }
       return c.json({ status: "aborted" }, 202);
     } catch (err) {
       return handleError(c, err, this.logger);

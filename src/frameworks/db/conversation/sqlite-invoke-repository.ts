@@ -403,6 +403,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
       trigger_entry_id: string | null;
       metadata: string | null;
       exactRecovery?: "reopened" | "blocked";
+      committedYield: number;
     }>;
     return rows.map(row => ({
       id: row.id,
@@ -410,6 +411,7 @@ export class SqliteInvokeRepository implements InvokeRepository {
       otterId: row.otter_id,
       triggerEntryId: row.trigger_entry_id,
       metadata: row.metadata ? JSON.parse(row.metadata) as Record<string, unknown> : null,
+      committedYield: row.committedYield === 1,
       ...(row.exactRecovery && { exactRecovery: row.exactRecovery }),
     }));
   }
@@ -427,9 +429,12 @@ export class SqliteInvokeRepository implements InvokeRepository {
           AND NOT EXISTS(SELECT 1 FROM restart_pending_resumes p WHERE p.invoke_id=invokes.id)
           THEN json_set(metadata,'$.roomOrdinaryRestartEligible',1) ELSE metadata END ${where}
         RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata,
+          (json_extract(metadata,'$.executionMode') IS NOT ? AND EXISTS (SELECT 1 FROM entries y
+            WHERE y.invoke_id=invokes.id AND y.conversation_id=invokes.conversation_id
+              AND y.entry_type='yield' AND y.status='completed')) AS committedYield,
           CASE WHEN json_extract(metadata,'$.exactSdkEntry') IS NULL
             THEN COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey')) END AS unentered_key`)
-        .all(failedAt, ROOM_EXECUTION_MODE, ...params) as Array<{ id: string; unentered_key: string | null }>;
+        .all(failedAt, ROOM_EXECUTION_MODE, ...params, ROOM_EXECUTION_MODE) as Array<{ id: string; unentered_key: string | null }>;
       return failed.map(row => row.unentered_key === null ? row : {
         ...row, exactRecovery: reopenUnenteredExact(this.db, row.unentered_key, row.id, failedAt),
       });

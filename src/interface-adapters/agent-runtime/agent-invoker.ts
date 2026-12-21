@@ -10,6 +10,7 @@
  * - invoker 负责：SDK 调用、SSE 事件映射、消息生命周期、上下文构建
  */
 
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
 import { MissingYieldPublisherError, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
@@ -217,6 +218,8 @@ export interface WatermarkHandoffAdmission {
 export class AgentInvoker implements AgentTurnPort {
   /** Messages explicitly aborted by the user (written only by abort()) */
   private readonly userAbortedMessages = new Set<string>();
+  private shutdownStopIntake: 'normal' | 'draining' | 'closed' = 'normal';
+  private readonly settlingTurns = new Map<string, { done: Promise<unknown>; handingOffRecovery: boolean }>();
   /** SDK auto_retry_start 观测窗——retry backoff 期间 abort 时 err 被 retry 层抹掉
    *  errorMessage（{...rest, stopReason: "aborted"}），exit 分类拿不到底层错误；
    *  但 auto_retry_start 事件带完整 errorMessage，且 retry 会话在成功/耗尽前不结束。
@@ -648,7 +651,6 @@ export class AgentInvoker implements AgentTurnPort {
 
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
     const turn = runWithTrace({ messageId: currentInvokeId }, async () => {
-      let previousRestart: Pick<AgentTurnResult, "tokenUsageDelta" | "tokenUsageComplete"> = { tokenUsageComplete: true };
       // 用闭包捕获自重启信号（orchestrator 不透传未知字段）
       // 扩展 modelAlias 字段——配额耗尽时应急切模型
       let pendingSelfRestart: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined;
@@ -663,18 +665,7 @@ export class AgentInvoker implements AgentTurnPort {
 
       const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
 
-      // 委托给 orchestrator 执行（观测窗清理进 finally——classifyExit/
-      // routeByReason 在 executeTurn 的 try 外，DB 抖动上抛时普通清理会被跳过，
-      // 长生命周期单例逐 turn 泄漏）
-      let turnResult: Awaited<ReturnType<typeof this.orchestrator.executeTurn>>;
-      try {
-        turnResult = await this.orchestrator.executeTurn(turnInput, driver, callbacks);
-        this.withAdditionalDelta(turnResult, previousRestart.tokenUsageDelta, previousRestart.tokenUsageComplete !== false);
-        previousRestart = turnResult;
-      } finally {
-        // turn 结束清理 retry 观测窗（归因消费已发生在 executeTurn 内）
-        this.retryContextByInvoke.delete(turnInput.invokeId);
-      }
+      const turnResult = this.withAdditionalDelta(await this.settleTurn(turnInput, driver, callbacks), undefined, true);
 
       /**
        * 一级熔断：orchestrator 上抛熔断信号（executeTurn 循环内不消费）→
@@ -769,6 +760,26 @@ export class AgentInvoker implements AgentTurnPort {
     return result;
   }
 
+  private async settleTurn(input: TurnInput, driver: AttemptDriver, callbacks: TurnCallbacks): Promise<TurnResult> {
+    const done = this.orchestrator.executeTurn(input, driver, callbacks);
+    this.settlingTurns.set(input.invokeId, { done, handingOffRecovery: false });
+    try {
+      return await done;
+    } finally {
+      this.settlingTurns.delete(input.invokeId);
+      this.retryContextByInvoke.delete(input.invokeId);
+    }
+  }
+
+  private handleSdkAttemptError(invokeId: string, error: unknown): never {
+    if (error instanceof HostShutdownInterruption) {
+      // Fence intake synchronously before the orchestrator adjudicates this result.
+      const turn = this.settlingTurns.get(invokeId);
+      if (turn) turn.handingOffRecovery = true;
+    }
+    throw error;
+  }
+
   /** 创建 AttemptDriver：包装 SdkInvokePort（currentInvokeId 必传） */
   private createAttemptDriver(
     otterId: string,
@@ -806,7 +817,7 @@ export class AgentInvoker implements AgentTurnPort {
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,
           onEvent: (e: AgentStreamEvent) => this.handleStreamEvent(e, input, otterId, emitEvent, opts, toolStarts, countBox, onEvent, conversationId),
-        });
+        }).catch((error: unknown) => this.handleSdkAttemptError(input.invokeId, error));
         // 死链修复：invoke 结果 ctxTokens 写盒（水位状态数据源）
         ctxTokensBox.value = result.ctxTokens;
         // SDK 标记了自重启信号时，通知调用方（闭包捕获）
@@ -1184,9 +1195,26 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   /** 中断 Agent 生成（UA-2: 调用 SdkInvokePort.abort()）；标记按 invokeId 键控 */
-  abort(otterId: string, invokeId: string): void {
+  abort(otterId: string, invokeId: string): boolean {
+    const turn = this.settlingTurns.get(invokeId);
+    if (this.shutdownStopIntake === 'closed' ||
+      (this.shutdownStopIntake === 'draining' && (!turn || turn.handingOffRecovery))) return false;
     this.userAbortedMessages.add(invokeId);
     this.agentInvoke.abort(otterId, invokeId);
+    return true;
+  }
+
+  beginHostShutdown(): void {
+    this.shutdownStopIntake = 'draining';
+  }
+
+  async drainAcceptedStops(): Promise<void> {
+    this.shutdownStopIntake = 'closed';
+    // The SDK closing does not imply the app's aborted terminal transaction completed.
+    // Keep SQLite open for turns with an accepted stop, but not for unrelated work.
+    await Promise.allSettled([...this.settlingTurns]
+      .filter(([invokeId]) => this.userAbortedMessages.has(invokeId))
+      .map(([, turn]) => turn.done));
   }
 
   /** 已有 completed 账的续轮只有同时具备当前 SDK 归属与未结束的续轮发言，才接受停止。 */
@@ -1196,8 +1224,7 @@ export class AgentInvoker implements AgentTurnPort {
       || !this.agentInvoke.isActivePooledInvoke?.(otterId, id)
       || !this.sendEntry?.hasOpenCompletedContinuation(id)) return false;
     // 读 SQLite 与标记取消必须在同一同步段，避免成功已经抢先落账还回 202。
-    this.abort(otterId, id);
-    return true;
+    return this.abort(otterId, id);
   }
 
   /** 目标獭是否有存活执行现场——委托 SdkInvokePort.isRunning

@@ -1130,6 +1130,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   }
 
   const closeNativeConnector = nativeMcp ? await listenNativeConnector(nativeMcp.socket, connectorGateway) : () => undefined;
+  const closeAgentRuntime = async () => {
+    agentInvoker.beginHostShutdown();
+    await agentGateway.close().catch(error => logger.warn('Agent gateway shutdown failed', {
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    await agentInvoker.drainAcceptedStops();
+  };
   let disposed = false;
   return {
     app, db, config, logger, controllers,
@@ -1178,9 +1185,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       } catch (err) {
         logger.error("Metrics dispose failed", err instanceof Error ? err : undefined);
       }
-      await agentGateway.close().catch(error => logger.warn('Agent gateway shutdown failed', {
-        error: error instanceof Error ? error.message : String(error),
-      }));
+      await closeAgentRuntime();
       disposeEmbedding();
       shutdownDatabase(db, logger);
       if ("flush" in logger && typeof logger.flush === "function") { (logger as PinoLogger).flush(); }

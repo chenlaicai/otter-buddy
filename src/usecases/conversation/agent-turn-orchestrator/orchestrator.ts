@@ -1,3 +1,4 @@
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 /**
  * AgentTurnOrchestrator - 发言轮编排（usecase 层）
  *
@@ -86,7 +87,13 @@ export class AgentTurnOrchestrator {
         result = attempt.result;
         toolCallCount = attempt.toolCallCount;
       } catch (e) {
-        err = e;
+        const hostInterrupted = e instanceof HostShutdownInterruption;
+        // Only host-only interruption may leave running. For an accepted stop,
+        // let the normal user-abort route claim the durable terminal transaction.
+        if (hostInterrupted && !driver.isUserAborted(currentInput.invokeId)) {
+          return { invokeId: currentInput.invokeId, duration: Date.now() - startTime };
+        }
+        err = hostInterrupted ? undefined : e; // The host marker is not an underlying API failure.
         // err 路径保留 _modelAlias——rate_limit 落账需要模型标识（与 toolCallCount 同模式提取）
         const errMeta = e as ErrorWithToolCallCount;
         result = {

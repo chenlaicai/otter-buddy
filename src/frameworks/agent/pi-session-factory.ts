@@ -599,7 +599,7 @@ export class PiSessionFactory implements AgentGateway {
 
   async close(): Promise<void> {
     const sessions = new Set([...this.poolMeta.values()].map(entry => entry.session));
-    await Promise.allSettled([...sessions].map(session => session.close(BACKGROUND_CONTEXT)));
+    await Promise.allSettled([...sessions].map(session => session.closeForHostShutdown(BACKGROUND_CONTEXT)));
     this.pool.disposeAll();
     await this.roomRuntime.close();
   }

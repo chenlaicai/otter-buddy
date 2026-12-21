@@ -137,8 +137,9 @@ export function initRepositoriesWithDb(db: Database.Database, logger?: Logger): 
  */
 type ReconciledInvoke = Awaited<ReturnType<Repositories["invoke"]["failRunningInvokes"]>>[number];
 
-function interruptedInvokeSkip(invoke: ReconciledInvoke): "exact" | "room-user" | "room-team" | "restricted" | undefined {
+function interruptedInvokeSkip(invoke: ReconciledInvoke): "exact" | "room-user" | "room-team" | "restricted" | "committed-yield" | undefined {
   if (invoke.exactRecovery) return "exact";
+  if (invoke.committedYield) return "committed-yield";
   // A committed room→user route was terminal before the hot continuation change. Never enqueue it for replay.
   if (invoke.metadata?.roomUserYieldCommitted === 1) return "room-user";
   if (typeof invoke.metadata?.roomTeamAttempt === "string" || invoke.metadata?.roomYieldFence !== undefined) return "room-team";
@@ -146,8 +147,8 @@ function interruptedInvokeSkip(invoke: ReconciledInvoke): "exact" | "room-user" 
   if (invoke.metadata?.externalProfile === "restricted") return "restricted";
 }
 
-function isCommittedRoomSkip(skip: ReturnType<typeof interruptedInvokeSkip>): boolean {
-  return skip === "room-user" || skip === "room-team";
+function isCommittedRoutingSkip(skip: ReturnType<typeof interruptedInvokeSkip>): boolean {
+  return skip === "room-user" || skip === "room-team" || skip === "committed-yield";
 }
 
 export async function reconcileRunningInvokes(db: Database.Database, repos: Repositories, logger: Logger, guard?: FailRunningInvokesGuard): Promise<void> {
@@ -168,7 +169,7 @@ export async function reconcileRunningInvokes(db: Database.Database, repos: Repo
       logger.info("Reconciled registered exact turn before SDK entry", { invokeId: invoke.id, outcome: invoke.exactRecovery });
       continue;
     }
-    if (isCommittedRoomSkip(skip)) continue;
+    if (isCommittedRoutingSkip(skip)) continue;
     if (skip === "restricted") {
       restrictedSkipped++;
       continue;
