@@ -16,7 +16,7 @@ export function readMcpEntries(raw: unknown): McpServerEntry[] {
 }
 
 const OPTIONAL_MCP_BUDGET_MS = 3000;
-interface OptionalMcp { identity: McpOAuthIdentity; sessionDir: string }
+interface OptionalMcp { identity: McpOAuthIdentity; credentialDir?: string }
 
 class Connection {
   private client?: McpClient;
@@ -34,7 +34,7 @@ class Connection {
     if (!("url" in config)) return new StdioTransport({ command: config.command, args: config.args, cwd: config.cwd ?? this.cwd, env: config.env });
     if (!this.optional) return new StreamableHttpTransport({ url: config.url, headers: config.headers });
     if (!deadline || this.oauth) throw new McpOAuthError("stale");
-    this.oauth = new McpOAuthConnection(this.optional.identity, this.optional.sessionDir, config.headers, deadline);
+    this.oauth = new McpOAuthConnection(this.optional.identity, this.optional.credentialDir, config.headers, deadline);
     return this.oauth.transport;
   }
 
@@ -121,7 +121,7 @@ async function readyOptional(connections: Connection[], signal?: AbortSignal, on
 export async function listOAuthMcpTools(entry: McpServerEntry, sessionDir: string, signal?: AbortSignal): Promise<string[]> {
   const identity = oauthIdentity(entry);
   if (!identity) throw new McpOAuthError("config");
-  const connection = new Connection(entry, sessionDir, { identity, sessionDir });
+  const connection = new Connection(entry, sessionDir, { identity, credentialDir: sessionDir });
   let failure: unknown;
   if (!(await readyOptional([connection], signal, error => { failure = error; })).has(connection)) {
     throw failure instanceof McpOAuthError ? failure : new McpOAuthError("remote");
@@ -214,9 +214,9 @@ export class DurableMcpBridge {
   }) {
     this.connections = entries.flatMap(entry => {
       if (entry.config.enabled === false) return [];
-      const identity = options?.oauthSessionDir ? oauthIdentity(entry) : undefined;
+      const identity = oauthIdentity(entry);
       if (identity && options?.readOnly) return [];
-      const optional = identity && options?.oauthSessionDir ? { identity, sessionDir: options.oauthSessionDir } : undefined;
+      const optional = identity ? { identity, credentialDir: options?.oauthSessionDir } : undefined;
       return [new Connection(entry, cwd, optional)];
     });
   }

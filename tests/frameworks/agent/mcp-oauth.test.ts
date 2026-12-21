@@ -8,6 +8,7 @@ import tls from 'node:tls';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DurableMcpBridge, readAdminMcpConfig, readSessionMcpConfig } from '../../../src/frameworks/agent/durable-mcp';
+import { isolatedMcpOAuthDir } from '../../../src/frameworks/agent/mcp-oauth-deployment';
 import { boundedFetch, oauthIdentity } from '../../../src/frameworks/agent/mcp-oauth-http';
 import { loginMcp } from '../../../src/frameworks/agent/mcp-oauth-login';
 import { McpOAuthStore } from '../../../src/frameworks/agent/mcp-oauth-store';
@@ -72,14 +73,14 @@ async function call(tool: Awaited<ReturnType<DurableMcpBridge['registrations']>>
 }
 
 function command(action: string) {
-  return exec(process.execPath, ['scripts/mcp-oauth.mjs', action, name, '--session-dir', dir], {
+  return exec(process.execPath, ['tests/fixtures/mcp-oauth-cli.mjs', action, name, '--session-dir', dir], {
     env: { ...process.env, NODE_EXTRA_CA_CERTS: upstream.cert }, timeout: 5000,
   });
 }
 
 describe('deployment MCP OAuth against local HTTPS', () => {
   it('exchanges PKCE through a real loopback callback, persists privately and lists from a fresh process', async () => {
-    const args = [process.execPath, 'scripts/mcp-oauth.mjs', 'login', name, '--session-dir', dir];
+    const args = [process.execPath, 'tests/fixtures/mcp-oauth-cli.mjs', 'login', name, '--session-dir', dir];
     const cli = spawn('python3', ['tests/fixtures/mcp-oauth-tty.py', ...args], {
       env: { ...process.env, NODE_EXTRA_CA_CERTS: upstream.cert },
     });
@@ -203,7 +204,7 @@ describe('deployment MCP OAuth against local HTTPS', () => {
       refreshResponse = response; // A separate CLI process is now holding BEGIN IMMEDIATE.
       return true;
     };
-    const refresh = spawn(process.execPath, ['scripts/mcp-oauth.mjs', 'list', name, '--session-dir', dir], {
+    const refresh = spawn(process.execPath, ['tests/fixtures/mcp-oauth-cli.mjs', 'list', name, '--session-dir', dir], {
       env: { ...process.env, NODE_EXTRA_CA_CERTS: upstream.cert }, stdio: 'ignore',
     });
     const exited = once(refresh, 'exit');
@@ -304,6 +305,24 @@ describe('deployment MCP OAuth against local HTTPS', () => {
 });
 
 describe('deployment MCP OAuth session routing', () => {
+  it('rejects configured OAuth in managed mode even when the opt-in is set', () => {
+    expect(isolatedMcpOAuthDir({})).toBeUndefined();
+    expect(() => isolatedMcpOAuthDir({ OTTER_MCP_OAUTH_ISOLATED: '1', OTTER_HUB_CONNECTOR_MODE: 'managed' })).toThrow('external executor');
+  });
+
+  it('does not load shared authorization without the isolated deployment directory', async () => {
+    await signIn();
+    const start = upstream.requests.length;
+    bridge = new DurableMcpBridge(await entries(), workspace, logger);
+    expect(await bridge.registrations()).toEqual([]);
+    expect(upstream.requests.slice(start)).toHaveLength(1);
+    expect(upstream.requests.at(-1)?.auth).toBeUndefined();
+    await expect(exec(process.execPath, ['scripts/mcp-oauth.mjs', 'login', name, '--session-dir', dir], {
+      env: { ...process.env, OTTER_MCP_OAUTH_ISOLATED: undefined },
+    })).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining('disabled outside') });
+    expect(upstream.requests.slice(start)).toHaveLength(1);
+  });
+
   it('does not attach new authorization to an already-open anonymous connection', async () => {
     await writeConfig({ [name]: { url: `${upstream.origin}/public` } });
     const tools = await makeBridge(await entries()).registrations();

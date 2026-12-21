@@ -92,9 +92,13 @@ intent:
 - `mcp-oauth-login.ts`、`mcp-oauth-http.ts` 仅编排 SDK 的发现、注册、回环、授权码和刷新接口；Bearer 由 SDK 设置。`mcp-oauth-store.ts` 的独立 SQLite 事务负责串行写和世代比较；不持久化中间态，不修改会话库或配置。静态 `Authorization`、`Proxy-Authorization`、`Cookie`、`X-API-Key`、`API-Key` 不装配此适配器；其他自定义鉴权头的管理员应显式配置 `oauth: false`。
 - 已过最简检查：复用现成 SDK transport/OAuth 原语、`better-sqlite3` 的事务、Node 文件和终端 API；无新运行依赖，没有第二套协议实现或业务库迁移。删掉固定目的地 fetch 或授权世代比较会失去方案的安全约束。
 
-### 管理员操作（未对真实 Pixso 执行）
+### Pixso 凭证隔离与管理员操作
 
-在确认部署的全局信任边界后，构建仓库，在与服务相同的部署根目录和 OS 账户下运行：
+仅支持由 `deploy/docker/compose.pixso.yaml` 开启的 Docker 部署。Hub 独占 `/mcp-private` 卷，OAuth 数据写入其中的 `mcp-oauth/credentials.sqlite`；执行器独立容器、独立 PID 命名空间、非 root、无 Linux capabilities、无 Hub 数据卷、无 Docker socket。不要配对能控制 Docker 宿主或挂载此卷的通用执行机。Hub 未开启该 profile 时不读取或写入授权库；启动强制拒绝 `managed` 和缺失私有挂载的声明。`external` 或同 UID 下的 `0600` 本身都不构成隔离。只读和受限外部会话仍不能使用授权身份。
+
+在该 profile，普通会话仅加载管理员的全局 HTTP MCP，不在 Hub 内执行 stdio MCP 或装配工作区提供的 MCP。普通默认部署的旧 stdio、静态头及公开匿名 MCP 不受此 profile 影响。执行器用自己的工作区，已有 Hub 本地文件不自动共享。
+
+构建 Docker 镜像后叠加 Compose 文件 `-f deploy/docker/compose.yaml -f deploy/docker/compose.pixso.yaml`。先起 `hub`，用现有设备配对流程在 `executor` 容器内配对（`node dist/src/connector/main.js --hub http://hub:3000 --pair <配对码> --name <设备名>`），再启动 `executor`。管理员在 Hub 容器的 `/data/sessions/mcp.json` 放全局条目，在同一容器私有终端执行：
 
 ```sh
 npm run mcp:login  -- pixso-oauth-mcp
@@ -102,7 +106,7 @@ npm run mcp:list   -- pixso-oauth-mcp
 npm run mcp:logout -- pixso-oauth-mcp
 ```
 
-使用非默认会话目录时，每个命令追加 `--session-dir <与服务一致的目录>`。登录只在私有终端显示授权 URL；浏览器在另一台机器时，可转发 URL 中的回环端口，或者把浏览器跳转后的完整回调 URL 粘贴到同一终端的隐藏输入，切勿复制到聊天或日志。列表成功时输出 JSON 工具名数组（可能为空），不执行工具；失败以非零退出。登录后用新会话或重启服务。退出只清除该部署的本地授权；如果需要吊销服务端授权，到提供方撤销。回退时先禁用或移除该条目并重启，代码可按常规提交回滚。
+若浏览器回环无法到达容器，粘贴浏览器地址栏里的完整回调 URL 到命令的隐藏输入。不要复制到聊天或日志。列表成功时输出工具名 JSON（可能为空），不执行工具；失败非零退出。登录后新建会话。回退时**先 logout，再禁用或移除条目**；logout 只清除本地授权，需吊销时到提供方撤销。未部署该 profile，未授权真实 Pixso。
 
 ### 本地验证
 
@@ -111,4 +115,6 @@ npx tsc && npx tsc-alias -f
 npx vitest run tests/frameworks/agent/mcp-oauth.test.ts tests/frameworks/agent/durable-runtime.test.ts tests/frameworks/agent/external-session-profile.test.ts tests/interface-adapters/http/workspace-mcp-external.test.ts
 ```
 
-4 文件、63 测试通过。其中 29 项 MCP OAuth 测试使用独立回环 HTTPS 夹具，含真实管理员 CLI 的伪终端登录、回环回调、PKCE 对读、不同进程列工具和退出；覆盖重定向与错误脱敏、错误 state/path/issuer、两个旧 token 并发 401、持锁进程暂停后恢复/超时/终止、迟到授权无法覆盖、匿名连接身份不变、权限隔离和可选初始化并行预算。现有回归覆盖真实 stdio 耐久桥与受限外部会话入口。该夹具验证 HTTPS 阻塞与通知阻塞，不模拟操作系统 DNS 层单独挂起；跨主机 SSH 转发未实测，远端场景的粘贴路径用 SDK 校验测试。Golden Gate: disabled by repository policy。没有访问 Pixso、启用账号、修改实际配置或部署；真实 Pixso 动态注册和浏览器同意仍待授权后的另轮验收。
+4 文件、65 测试通过。其中 31 项 MCP OAuth 测试使用独立回环 HTTPS 夹具，含真实管理员 CLI 的伪终端登录、回环回调、PKCE 对读、不同进程列工具和退出；覆盖重定向与错误脱敏、错误 state/path/issuer、两个旧 token 并发 401、持锁进程暂停后恢复/超时/终止、迟到授权无法覆盖、匿名连接身份不变、权限隔离和可选初始化并行预算。现有回归覆盖真实 stdio 耐久桥与受限外部会话入口。该夹具验证 HTTPS 阻塞与通知阻塞，不模拟操作系统 DNS 层单独挂起；跨主机 SSH 转发未实测，远端场景的粘贴路径用 SDK 校验测试。Golden Gate: disabled by repository policy。没有访问 Pixso、启用账号、修改实际配置或部署；真实 Pixso 动态注册和浏览器同意仍待授权后的另轮验收。
+
+首次代码审视发现同 UID 的通用读文件工具绕过 MCP 路由限制；修订使用容器与挂载隔离取代对文件模式的依赖。Docker 本地只用无秘密标记核对 Hub 可读而无私有挂载的执行器不可读；没有验证生产身份配置，也没有把旧单机部署自动迁入隔离模式。

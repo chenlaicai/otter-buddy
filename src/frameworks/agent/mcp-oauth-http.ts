@@ -69,24 +69,25 @@ function isRefreshable(response: Response): boolean {
 export class McpOAuthConnection {
   private initialized = false;
   private readonly lifetime = new AbortController();
-  private readonly store: McpOAuthStore;
+  private readonly store?: McpOAuthStore;
   private readonly epoch?: string;
   readonly transport: StreamableHttpTransport;
 
-  constructor(identity: McpOAuthIdentity, sessionDir: string, headers: Record<string, string> | undefined, private readonly startup: McpDeadline) {
+  constructor(identity: McpOAuthIdentity, credentialDir: string | undefined, headers: Record<string, string> | undefined, private readonly startup: McpDeadline) {
     checkMcpDeadline(startup);
-    this.store = new McpOAuthStore(sessionDir, identity);
-    const snapshot = this.store.snapshot();
-    this.epoch = snapshot.grant ? snapshot.epoch : undefined;
+    const store = credentialDir ? new McpOAuthStore(credentialDir, identity) : undefined;
+    this.store = store;
+    const snapshot = store?.snapshot();
+    this.epoch = snapshot?.grant ? snapshot.epoch : undefined;
     const request = boundedFetch(identity.url, identity.url, () => this.lifetime.signal);
     const authProvider: AuthProvider = {
       token: async () => this.currentGrant()?.tokens.access_token,
       onUnauthorized: async ({ response, token }) => {
-        if (!this.epoch || !token || !isRefreshable(response)) throw new McpOAuthError('auth');
+        if (!store || !this.epoch || !token || !isRefreshable(response)) throw new McpOAuthError('auth');
         const at = Math.min(performance.now() + 2000, this.initialized ? Infinity : startup.at);
         const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(Math.max(0, Math.floor(at - performance.now())))]);
         const budget = { at, signal };
-        await this.store.refresh(this.epoch, token, budget, grant => renewGrant(grant, identity.url, budget));
+        await store.refresh(this.epoch, token, budget, grant => renewGrant(grant, identity.url, budget));
       },
     };
     this.transport = new StreamableHttpTransport({ url: identity.url, headers, authProvider, fetch: async (url, init) => {
@@ -106,7 +107,7 @@ export class McpOAuthConnection {
     if (!this.initialized) checkMcpDeadline(this.startup);
     this.lifetime.signal.throwIfAborted();
     // Anonymous is also an identity snapshot: a later login must not attach a bearer here.
-    if (!this.epoch) return;
+    if (!this.epoch || !this.store) return;
     const current = this.store.snapshot();
     if (current.epoch !== this.epoch || !current.grant) throw new McpOAuthError('stale');
     return current.grant;

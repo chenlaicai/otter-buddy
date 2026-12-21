@@ -26,6 +26,7 @@ const messages = {
   timeout: 'MCP operation cancelled or timed out.',
   remote: 'Remote MCP connection or request failed.',
   login: 'MCP login failed or was cancelled; existing authorization was not replaced.',
+  isolation: 'MCP OAuth is disabled outside the isolated Hub deployment.',
   config: 'Select an enabled OAuth-eligible HTTPS MCP from the deployment mcp.json.',
 };
 
