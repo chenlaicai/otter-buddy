@@ -58,10 +58,17 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
     expect(ordinary.ok, ordinary.ok ? undefined : await ordinary.clone().text()).toBe(true);
     await ordinary.text();
     const results = await Promise.all(Array.from({ length: 2 }, () => send('conv/card-confirmations', { cardId: 'card:0', pr: 12 })));
-    expect(results.map(response => response.status).sort()).toEqual([200, 204]);
-    await Promise.all(results.map(response => response.text()));
+    expect(results.every(response => response.ok)).toBe(true);
+    const [readback] = results.filter(response => response.headers.get('content-type')?.includes('application/json'));
+    expect(readback).toBeDefined();
+    const persisted = await readback!.json() as { entry: { entryId: string } };
+    expect(persisted).toMatchObject({ status: 'already_recorded', entry: { verifiedCardId: 'card:0' } });
+    await Promise.all(results.filter(response => response !== readback).map(response => response.text()));
+    const retry = await send('conv/card-confirmations', { cardId: 'card:0', pr: 12 });
+    expect(await retry.json()).toEqual(persisted);
     const entries = await app.usecases.sendEntry.getEntries('conv', { entryType: 'user', limit: 10 });
     expect(entries).toHaveLength(2);
+    expect(entries.find(e => e.metadata?.verifiedMergeCard)?.id).toBe(persisted.entry.entryId);
     expect(entries.find(e => e.body === 'fixture ordinary chat')?.metadata?.verifiedMergeCard).toBeUndefined();
     expect(entries.find(e => e.metadata?.verifiedMergeCard)?.metadata?.verifiedMergeCard).toEqual({
       host: 'github.com', repository: 'sample/target', number: 12, cardId: 'card:0', actorId: 'user',

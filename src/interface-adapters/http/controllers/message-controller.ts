@@ -244,6 +244,15 @@ export class MessageController {
     }
   }
 
+  private confirmationReadback(c: Context, entry?: Entry | null): Response {
+    const source = entry?.metadata?.verifiedMergeCard;
+    if (!entry || !source) return c.json({ error: 'Recorded confirmation could not be read' }, 409);
+    return c.json({ status: 'already_recorded', entry: {
+      entryId: entry.id, sequenceNum: entry.sequenceNum, senderId: entry.senderId, body: entry.body,
+      createdAt: entry.createdAt, yieldTargets: entry.yieldTargets, verifiedCardId: source.cardId,
+    } });
+  }
+
   async sendMessage(c: Context): Promise<Response> {
     return this.sendUserMessage(c);
   }
@@ -254,7 +263,8 @@ export class MessageController {
     try {
       const conversationId = param(c, "id");
       const body = confirmedBody ?? await safeJsonBody<SendMessageRequestDTO>(c);
-      if (confirmed && await this.settleEntryRepo?.getEntryById(confirmed.entryId)) return c.body(null, 204);
+      const recorded = confirmed && await this.settleEntryRepo?.getEntryById(confirmed.entryId);
+      if (recorded) return this.confirmationReadback(c, recorded);
       const source = body.source === 'external' ? 'external' : 'web';
 
       /** 1. 前置校验（请求体 + 附件 + Magic Word 全场急停）——response 非 null 即短路 */
@@ -281,7 +291,9 @@ export class MessageController {
         ...(body.attachmentIds && body.attachmentIds.length > 0 && { attachmentIds: body.attachmentIds }),
       });
 
-      if (sent.created === false) return c.body(null, 204);
+      if (confirmed && sent.created === false) {
+        return this.confirmationReadback(c, await this.settleEntryRepo?.getEntryById(confirmed.entryId));
+      }
       const { entry: userEntry, talkingStonePassedTo, mentionFeedback } = sent;
 
       /** 附件关联（多模态）：user entry 挂附件（内存载荷仅降级直连链用） */

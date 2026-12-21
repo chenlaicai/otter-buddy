@@ -42,6 +42,7 @@ import { findKillSegments } from "@frameworks/agent/kill-segment-finder";
 import type { ManageScheduledTask } from "@usecases/scheduled-task/manage-scheduled-task";
 // 工具契约类型自本文件上移 @usecases/ports/agent-tools（消除 frameworks 反向依赖此文件）
 import type { AgentTool, ToolContext, ToolModelPool, ToolResponse } from "@usecases/ports/agent-tools";
+import { collectMarkdownCodeNodes } from "@entities/conversation/html-card-markdown";
 import { stripHtmlCardFences } from "@entities/conversation/message-body-projection";
 import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
@@ -1338,6 +1339,11 @@ function isNegatedHit(hay: string, needle: string): boolean {
   return '不别勿没莫非未'.includes(prevChar);
 }
 
+function hasCardReplyFence(body: string | null): boolean {
+  return !!body && /html-card-reply/i.test(body)
+    && collectMarkdownCodeNodes(body).some(node => node.lang?.toLowerCase() === 'html-card-reply');
+}
+
 function matchesCardApproval(card: { host: string; repository: string; number: number }, target: { number: number; repo?: string }, needle: string): boolean {
   return card.host === 'github.com' && card.repository === target.repo?.toLowerCase()
     && card.number === target.number && needle === `${card.number}合入`;
@@ -1387,7 +1393,7 @@ async function verifyPartnerApproval(
     metadata?: { verifiedMergeCard?: { host: string; repository: string; number: number } } }>).find(e => {
     const card = e.metadata?.verifiedMergeCard;
     if (card) return matchesCardApproval(card, target, needle);
-    if (/html-card-reply/i.test(e.body ?? '')) return false;
+    if (hasCardReplyFence(e.body)) return false;
     const stripped = stripHtmlCardFences(e.body ?? '');
     const hay = normalizeApprovalText(stripped);
     if (hay.length === 0 || !hasSubstantiveChars(hay)) return false;

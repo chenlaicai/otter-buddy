@@ -474,6 +474,16 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 
+  it('独立文字提到回执格式仍按原话校验', async () => {
+    stubGh('OPEN');
+    const entries = vi.fn().mockResolvedValue([{
+      id: 'independent-text', body: '1095合入，稍后继续核对 html-card-reply 格式。', entryType: 'user', senderType: 'user',
+      sequenceNum: 342, createdAt: '2026-09-29T04:40:00.000Z',
+    }]);
+    const result = await findMergePr(makeCtx(vi.fn(), entries)).execute('standalone', { prNumber: 1095, partnerApproval: '1095合入' });
+    expect(JSON.stringify(result)).toContain('已合入');
+  });
+
   it.each([['sample/target', 1095, true], ['sample/other', 1095, false], ['sample/target', 1096, false]] as const)(
     '结构化卡片确认只对原仓库和 PR 有效：%s #%s', async (repo, prNumber, allowed) => {
       stubGh('OPEN');
