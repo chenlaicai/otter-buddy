@@ -26,7 +26,7 @@ export async function main(resolveCredentialDir) {
     process.exitCode = 1;
     return;
   }
-  const [{ readAdminMcpConfig, listOAuthMcpTools }, { oauthIdentity }, { McpOAuthError, McpOAuthStore }, { loginMcp }, { isolatedMcpOAuthDir, nativeMcpDeployment }] = await Promise.all([
+  const [{ readAdminMcpConfig, listOAuthMcpTools }, { oauthIdentity, isTrustedLocalPixso }, { McpOAuthError, McpOAuthStore }, { loginMcp }, { isolatedMcpOAuthDir, nativeMcpDeployment, trustedMacPixsoEnabled }] = await Promise.all([
     import('../dist/src/frameworks/agent/durable-mcp.js'), import('../dist/src/frameworks/agent/mcp-oauth-http.js'),
     import('../dist/src/frameworks/agent/mcp-oauth-store.js'), import('../dist/src/frameworks/agent/mcp-oauth-login.js'),
     import('../dist/src/frameworks/agent/mcp-oauth-deployment.js'),
@@ -38,13 +38,14 @@ export async function main(resolveCredentialDir) {
   const milliseconds = action === 'login' ? 300_000 : 3000;
   const deadline = { at: performance.now() + milliseconds, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(milliseconds)]) };
   try {
-    const credentialDir = (resolveCredentialDir ?? isolatedMcpOAuthDir)();
-    if (!credentialDir) throw new McpOAuthError('isolation');
+    const trustedPixso = !resolveCredentialDir && trustedMacPixsoEnabled();
     const sessionDir = path.resolve(dir ?? (process.platform === 'linux' ? '/data/sessions' : './data/sessions'));
+    const credentialDir = trustedPixso ? sessionDir : (resolveCredentialDir ?? isolatedMcpOAuthDir)();
+    if (!credentialDir) throw new McpOAuthError('isolation');
     const entries = await readAdminMcpConfig(sessionDir).catch(() => { throw new McpOAuthError('config'); });
     const entry = entries.find(server => server.name === name);
     const identity = entry && oauthIdentity(entry);
-    if (!identity || !entry) throw new McpOAuthError('config');
+    if (!identity || !entry || (trustedPixso && !isTrustedLocalPixso(entry))) throw new McpOAuthError('config');
     if (action === 'list') {
       const tools = await listOAuthMcpTools(entry, credentialDir, deadline.signal);
       console.log(JSON.stringify(tools));
@@ -52,7 +53,7 @@ export async function main(resolveCredentialDir) {
       await new McpOAuthStore(credentialDir, identity).logout(deadline);
       console.log('Local MCP authorization cleared. Revoke access at the provider if needed.');
     } else {
-      if (!resolveCredentialDir && process.platform === 'darwin') {
+      if (!resolveCredentialDir && !trustedPixso && process.platform === 'darwin') {
         const { requireNativeMcpHub } = await import('../dist/src/frameworks/execution/native-mcp-connector.js');
         await requireNativeMcpHub(nativeMcpDeployment(process.env).socket).catch(() => { throw new McpOAuthError('isolation'); });
       }

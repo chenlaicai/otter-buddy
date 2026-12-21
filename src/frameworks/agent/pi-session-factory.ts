@@ -319,6 +319,7 @@ export interface AgentSessionFactoryConfig {
   handoffWriteFence?: HandoffWriteFence;
   sessionDir?: string;
   mcpOAuthDir?: string;
+  trustedLocalPixso?: boolean;
   otterToolClient: OtterToolClient | null;
   /** pi-ai Model 对象（由 models-factory 创建，为 modelPool 的默认模型） */
   model: Model<Api>;
@@ -425,6 +426,7 @@ export class PiSessionFactory implements AgentGateway {
       db: Database.Database;
       sessionDir: string;
       mcpOAuthDir?: string;
+      trustedLocalPixso?: boolean;
       handoffWriteFence?: HandoffWriteFence;
       otterToolClient: OtterToolClient | null;
       model: Model<Api>;
@@ -1891,7 +1893,10 @@ export class PiSessionFactory implements AgentGateway {
     const entries = credentialDir
       ? (await readAdminMcpConfig(this.cfg.sessionDir)).filter(entry => "url" in entry.config)
       : await readSessionMcpConfig(workspaceCwd, mcpPath.resolve(this.cfg.sessionDir, "mcp.json"), external ? "restricted" : undefined);
-    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, { allowResources: !external, oauthSessionDir: credentialDir, readOnly }) : undefined;
+    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, {
+      allowResources: !external, oauthSessionDir: credentialDir, readOnly,
+      trustedPixsoSessionDir: !external && this.cfg.trustedLocalPixso ? this.cfg.sessionDir : undefined,
+    }) : undefined;
   }
 
   private _resolveModelForOtter(otterId: string) {
@@ -2253,6 +2258,7 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
     db: config.db,
     sessionDir: config.sessionDir ?? "./data/sessions",
     mcpOAuthDir: config.mcpOAuthDir,
+    trustedLocalPixso: config.trustedLocalPixso,
     handoffWriteFence: config.handoffWriteFence,
     otterToolClient: config.otterToolClient,
     model: config.model,
