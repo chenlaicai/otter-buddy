@@ -39,6 +39,7 @@ PR 创建（或方案落盘）后，交付不算完成——必须经独立审�
    - 附上本次测试与构建的运行结果（标注为实现者自报），供其静态核验
    - 附上同一 head 的 PR 标题与完整描述（`gh pr view --json title,body,headRefOid` 输出）——供检视者了解上下文并执行可读性检查；delta 审视时另需更新后的标题与完整描述，核对 Discovered Issues 节 issue 落实。没拿到哪项就标未核，不能用正文代替标题
    - **要求按 review state 决策表留痕**：有严重发现 → `gh pr review --request-changes`；delta 复核通过 → `--approve`；初轮仅建议发现待处置 → `--comment`。**单账号环境（实证）**：approve 与 request-changes 均被 GitHub 平台拒绝，全量降级 `--comment`，严肃结论以正文首行结论词为准，合并拦截靠 CI check + 大獭编排纪律（required reviews 已按搭档终裁回滚）；多账号环境接入后决策表直接生效。
+   - **例行留痕**：在 R8 例行 GitHub 留痕范围内，上述正式检视回执及作者的事实性技术答复直接留痕，不另报批；不改变独立检视、同 head 复核或 PR 合入授权。
 2. **处置审视报告**：收到审视报告后，先校验报告合规性（含"本轮焦点"声明、发现分级、file:line 引用）——不合规直接打回重做，不合规报告不进入处置流程。然后按 `../adversarial-review/references/author-response-protocol.md` 的**作者处置协议**逐条回应（每条发现强制走决策树——回答"改了让系统变好还是变更差"，更好→本 PR 修复/建 issue，更差→带证据反驳；不作为不允许）：
    - 接受并修复
    - 反驳（必须附证据，空驳回等同未处置）

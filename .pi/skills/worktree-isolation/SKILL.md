@@ -34,7 +34,7 @@ category: technique
      1. 认领检查：`gh issue view <N> --json comments` 搜 `otter-claim` 标记——已有他人认领且无 release → 换目标，不抢
      2. 在途 PR：`gh pr list --state open --search "<N>"`——已有 open PR 引用该 issue → 换目标
      3. worktree 现场：`git worktree list` 有相关目录 → **零 commit ≠ 废弃**（唯一合法结论是「可能正在开工」，禁止据此接手）；确需判断时看目录 mtime（<48h 视为在途）
-   - **认领动作**：三问通过后立即在 issue 发认领评论（人可读 + 机器可 grep 双层结构，评论永不删除）：
+   - **认领动作**：三问通过后立即在 issue 发认领评论（人可读 + 机器可 grep 双层结构，评论永不删除）。在 R8 例行 GitHub 留痕范围内，标准认领及同一认领的编号更正均直接做，不另报批：
      ```
      🦦 认领 #<N>
      <!-- otter-claim: conversation=<对话短ID>; otter=<名号>; worktree=<worktree名>; at=<ISO时间> -->
