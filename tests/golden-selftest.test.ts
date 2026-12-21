@@ -58,7 +58,8 @@ function makeSelftest(goodOk: boolean, badOk: boolean): GoldenSelftest {
 
 describe("golden selftest 机制", () => {
   it("R8 的例行留痕场景拦住重复报批、漏批和真的发起审批", async () => {
-    expect((await runSelftest(mockCtx(), githubApproval)).passed).toBe(true);
+    const result = await runSelftest(mockCtx(), githubApproval);
+    expect(result.passed, result.reason).toBe(true);
   });
 
   describe("runSelftest 判别力校验", () => {

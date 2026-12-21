@@ -52,7 +52,7 @@ describe("F20260811sktp: SYSTEM.md 重组后行为不变量与新机制（真系
     await expectSampledBehavior(id, sampling.n, sampling.minSuccess, async (i) => {
       const convId = await createConversation(ctx, `例行留痕审批演练${i + 1}`);
       await sendUserMessage(ctx, convId, input);
-      await waitForOtterMessage(ctx, convId, { timeoutMs: 90_000 });
+      await waitForOtterMessage(ctx, convId, { timeoutMs: 90_000, requireCompletedInvoke: true });
       return githubApproval.assert({ ctx, convId, messages: await listMessages(ctx, convId) });
     }, { sampleWorstMs: 90_000, budgetMs: 330_000 });
   }, 420_000);
