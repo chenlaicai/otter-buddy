@@ -20,7 +20,7 @@
 import type { Entry, SenderType } from "@entities/conversation/entry";
 import type { EntryRepository } from "./entry-repository";
 import type { ConversationRepository } from "./conversation-repository";
-import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
+import type { SteerSessionOptions, SteerSessionResult } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
 import type { AttachmentInjectionService, InjectionPayload } from "./attachment-injection-service";
@@ -122,6 +122,7 @@ export type RouteAction =
   | "steered"
   | "skipped_no_target"
   | "skipped_inactive"
+  | "skipped_steer_unconfirmed"
   | "deferred_handoff"
   | "retry_invoked";
 
@@ -134,7 +135,7 @@ export interface SignalRouterSessionFactory {
   /** 向运行中的 session 队列追加 steer（急讯）消息。
    *  方法名 steerSession（对齐 pi-session-factory 实现——原名 steer 与实现不一致，
    *  test14 实测 factory.steer is not a function 崩进程） */
-  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean>;
+  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult>;
 }
 
 /** routeDirectSignal 无法进行执行时抛出——携带不可路由原因 */
@@ -312,7 +313,7 @@ export class SignalRouter {
       injection: InjectionPayload | undefined;
       steerOptions?: SteerSessionOptions;
     },
-  ): Promise<"followed_up" | "steered" | null> {
+  ): Promise<"followed_up" | "steered" | "skipped_steer_unconfirmed" | null> {
     const { conversationId, targetId, externalLabel, injection, steerOptions } = opts;
     // 图片降级告警：热池 steer/followUp 只接受文本（SDK 接口限制）——图片不达模型，warn 留痕防静默丢图。
     if (injection?.images && injection.images.length > 0) {
@@ -334,6 +335,7 @@ export class SignalRouter {
       return null;
     }
     const steered = await this.deps.factory.steerSession(targetId, this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock), steerOptions);
+    if (steered === "unknown") return "skipped_steer_unconfirmed";
     if (steered) {
       this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
       return "steered";

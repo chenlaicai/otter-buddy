@@ -424,6 +424,15 @@ export class DurableSession {
     if (scope && scope === this.waitSteer) scope.accepted(admission.id);
   }
 
+  async steerRoomUser(text: string, owns: () => boolean): Promise<boolean> {
+    const scope = this.waitSteer;
+    if (!scope || !this.roomAttachment) return false;
+    const accepted = await this.roomAttachment.steerUser(text, () => scope === this.waitSteer && owns(), BACKGROUND_CONTEXT);
+    if (accepted === undefined) return false;
+    if (scope === this.waitSteer) scope.accepted(accepted);
+    return true;
+  }
+
   async followUp(text: string, context: Context): Promise<"queued"> {
     await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context));
     return "queued";

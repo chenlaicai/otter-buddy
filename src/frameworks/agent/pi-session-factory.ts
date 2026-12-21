@@ -25,7 +25,7 @@ import type {
   AgentConfig,
   AgentContext,
   AgentGateway,
-  SteerSessionOptions,
+  SteerSessionOptions, SteerSessionResult,
 } from "@usecases/otter/agent-gateway";
 import type { OtterType } from "@entities/otter/otter";
 // 以下四项自 interface-adapters 上移 @usecases/ports——消除 frameworks→interface-adapters 倒穿
@@ -404,7 +404,7 @@ export class PiSessionFactory implements AgentGateway {
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
   // 匹配时执行（stale steal 后旧 invoke 苏醒不得删新 invoke 的条目）。epoch 缺失 = 铸造点
   // 未执行（真 bug），set 侧拒绝注册 + warn（fail-loud）。
-  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; yieldHolderExcluded?: boolean }>();
+  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; yieldHolderExcluded?: boolean; roomBound?: boolean }>();
   private readonly circuitBreakerConfig: CircuitBreakerConfig;
   private readonly lockManager: SimpleLockManager;
   private readonly roomRuntime: RoomRuntimeManager;
@@ -1786,6 +1786,7 @@ export class PiSessionFactory implements AgentGateway {
       epoch,
       otterId,
       conversationId,
+      roomBound: session.roomConversationId !== undefined,
       yieldHolderExcluded: options?.yieldHolderExcluded || options?.requiredExecutionMachineIds !== undefined || !!options?.externalProfile,
     });
   }
@@ -2073,7 +2074,7 @@ export class PiSessionFactory implements AgentGateway {
   /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
   async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, roomAssignmentKey, replyToYield }: LiveYieldInput): Promise<LiveYieldDisposition> {
     const refused = { state: "not-accepted" } as const;
-    const holder = this.findCommittedYieldHolder(otterId, conversationId);
+    const holder = this.findLiveHolder(otterId, conversationId);
     const readBack = async () => await (holder?.session ?? this.poolMeta.get(this.poolKey(otterId, conversationId))?.session)
       ?.readCommittedTeamInput({ yieldEntryId, mode, text, roomAssignmentKey });
     if (!holder) return this.readCommittedYieldWithoutHolder(readBack, refused);
@@ -2082,7 +2083,7 @@ export class PiSessionFactory implements AgentGateway {
 
     try {
       // Both SDK methods submit with whenIdle=reject. Unlike the human path, Steer does not wake wait.
-      const current = () => this.findCommittedYieldHolder(otterId, conversationId)?.invokeId === invokeId;
+      const current = () => this.findLiveHolder(otterId, conversationId)?.invokeId === invokeId;
       if (replyToYield) {
         await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId }, current);
       } else if (roomAssignmentKey) {
@@ -2115,7 +2116,7 @@ export class PiSessionFactory implements AgentGateway {
     } catch { return { state: "unknown", holderInvokeId: undefined }; }
   }
 
-  private findCommittedYieldHolder(otterId: string, conversationId: string): { session: DurableSession; invokeId: string } | undefined {
+  private findLiveHolder(otterId: string, conversationId: string): { session: DurableSession; invokeId: string } | undefined {
     const key = this.poolKey(otterId, conversationId);
     const lock = `session:${key}`;
     const holder = this.poolMeta.get(key);
@@ -2123,14 +2124,14 @@ export class PiSessionFactory implements AgentGateway {
     const invokeId = holder.register.currentInvokeId;
     if (!invokeId) return;
     const active = this.activeSessions.get(`${key}:${invokeId}`);
-    if (active?.epoch !== holder.epoch || active.conversationId !== conversationId || active.yieldHolderExcluded) return;
+    if (active?.epoch !== holder.epoch || active.otterId !== otterId || active.conversationId !== conversationId || active.yieldHolderExcluded) return;
     return { session: holder.session, invokeId };
   }
 
   /** 合流：向运行中的 session 队列追加 followUp 消息。
    *  Part A signal-router 依赖（followUp 注入语义）。
    * 双路径设计（终审）：本方法从 poolMeta 取池级 session（idle 期队列追加，
-   *  SDK 原生排队）；steerSession 走 activeSessions 前缀扫描（invoke 运行期实时
+   *  SDK 原生排队）；旧 per-otter steer 走 activeSessions 前缀扫描（invoke 运行期实时
    *  打断）——两条注入路径的 session 取源不同是设计意图，非遗漏 */
   followUp(otterId: string, text: string): Promise<boolean>;
   followUp(otterId: string, text: string, options: { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean>;
@@ -2225,10 +2226,34 @@ export class PiSessionFactory implements AgentGateway {
   /**  只有 durable 原子 admission 成功才允许路由销账。
    *  activeSessions 可能短暂保留已 idle 的 entry；whenIdle=reject 让该竞态回退新 invoke，
    *  不再把 fire-and-forget 请求误记为 steered。 */
-  async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean> {
+  steerSession(otterId: string, text: string): Promise<boolean>;
+  steerSession(otterId: string, text: string, options: SteerSessionOptions | undefined): Promise<SteerSessionResult>;
+  async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult> {
+    const conversationId = options?.wakeWaitInConversationId;
+    if (conversationId && this.roomRuntime.isRoom(conversationId)) return this.steerRoomUser(otterId, conversationId, text);
+    return this.steerLegacySession(otterId, text, options);
+  }
+
+  private async steerRoomUser(otterId: string, conversationId: string, text: string): Promise<SteerSessionResult> {
+    const holder = this.findLiveHolder(otterId, conversationId);
+    if (!holder) return false;
+    try {
+      return await holder.session.steerRoomUser(text, () => {
+        const current = this.findLiveHolder(otterId, conversationId);
+        return current?.session === holder.session && current.invokeId === holder.invokeId;
+      });
+    } catch (error) {
+      if (error instanceof ConversationIdle) return false;
+      // No second invoke when a transport/storage failure could follow admission.
+      this.logger.warn("Room user Steer admission unconfirmed", { conversationId, otterId, invokeId: holder.invokeId });
+      return 'unknown';
+    }
+  }
+
+  private async steerLegacySession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean> {
     for (const [key, entry] of this.activeSessions) {
       if ((entry.otterId === otterId || key === otterId || key.startsWith(`${otterId}:`)) && entry.steer) {
-        if (entry.conversationId && this.roomRuntime.isRoom(entry.conversationId)) return false;
+        if (entry.roomBound || this.roomRuntime.isRoom(entry.conversationId)) return false;
         try {
           await entry.steer(text, options);
           return true;
