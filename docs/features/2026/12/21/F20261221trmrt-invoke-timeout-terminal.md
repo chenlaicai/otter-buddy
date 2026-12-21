@@ -1,10 +1,10 @@
 ---
-id: F20261218trmrt
+id: F20261221trmrt
 title: 自动重试耗尽直接写入原调用终态
 summary: 生成超时耗尽不等独立系统提示，沿原 invoke_end 提供一次可见终态，并保留 L3 healing 台账。
 doc_type: feature
 change_type: bugfix
-created_at: 2026-12-18
+created_at: 2026-12-21
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 tags: [invoke, timeout, retry]
 modules: [src/usecases/conversation/agent-turn-orchestrator/orchestrator.ts]
