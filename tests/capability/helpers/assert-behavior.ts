@@ -13,6 +13,7 @@ export interface MessageDto {
   st: string;             // senderType: "user" | "otter" | "system"
   si: string;             // senderId
   content: string;
+  invokeIdentity?: { id: string; conversationId: string; otterId: string; triggerEntryId: string | null };
   completedInvoke?: true; // speak 挂靠的 invoke 已完成；不接受 entries.status 兜底。
   status: "streaming" | "speaking" | "completed" | "failed" | "aborted";
   seq: number;
@@ -65,7 +66,7 @@ export const sendUserMessage = diagnosticWrap(async function sendUserMessage(
   convId: string,
   text: string,
   opts: { talkingStonePassedTo?: string[] } = {},
-): Promise<{ halted: boolean }> {
+): Promise<{ halted: boolean; triggerEntryId?: string }> {
   const res = await ctx.built.app.request(`/api/conversations/${convId}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -88,11 +89,12 @@ export const sendUserMessage = diagnosticWrap(async function sendUserMessage(
     // 202 halt 短路响应：body 已被 text() 消费（locked），不能再 cancel；返回 halted 供断言触发层
     return { halted: true };
   }
+  const triggerEntryId = res.headers.get("x-otter-trigger-entry-id")?.trim();
   await res.body?.cancel();
-  return { halted: false };
+  return { halted: false, ...(triggerEntryId ? { triggerEntryId } : {}) };
 }, "sendUserMessage");
 
-export async function listMessages(ctx: CapabilityContext, convId: string): Promise<MessageDto[]> {
+export async function listMessages(ctx: CapabilityContext, convId: string, includeInvokeIdentity = false): Promise<MessageDto[]> {
   // 桥接：GET /messages 已退役（entries 为唯一渲染数据源）。
   // capability 测试不改生产路由——从 GET /entries 拉全量时间线，按 entryType/senderType
   // 映射回 MessageDto 视图；events 从 invoke_events（同库直查）按 invokeId 组装。
@@ -133,7 +135,9 @@ export async function listMessages(ctx: CapabilityContext, convId: string): Prom
   const stmt = ctx.built.db.prepare(
     "SELECT invoke_id, event_type, payload FROM invoke_events WHERE invoke_id = ? ORDER BY sequence_num ASC",
   );
-  const invokeStatusStmt = ctx.built.db.prepare("SELECT status FROM invokes WHERE id = ?");
+  const invokeStatusStmt = ctx.built.db.prepare(includeInvokeIdentity
+    ? "SELECT status, conversation_id, otter_id, trigger_entry_id FROM invokes WHERE id = ?"
+    : "SELECT status FROM invokes WHERE id = ?");
 
   return all.map((e): MessageDto => {
     const entryType = e.entryType as string;
@@ -161,7 +165,7 @@ export async function listMessages(ctx: CapabilityContext, convId: string): Prom
     }
     // status 投影：speak entry 挂 invokeId 时取 invoke 真实态（invoke 行不存在时兜底 entry.status）
     const invokeRow = invokeId
-      ? (invokeStatusStmt.get(invokeId) as { status: string } | undefined)
+      ? (invokeStatusStmt.get(invokeId) as { status: string; conversation_id: string; otter_id: string; trigger_entry_id: string | null } | undefined)
       : undefined;
     const mappedStatus: MessageDto["status"] = invokeRow
       ? invokeRow.status === "running"
@@ -175,6 +179,9 @@ export async function listMessages(ctx: CapabilityContext, convId: string): Prom
       content: (e.body as string | null) ?? "",
       status: mappedStatus,
       ...(entryType === "speak" && invokeRow?.status === "completed" ? { completedInvoke: true as const } : {}),
+      ...(includeInvokeIdentity && entryType === "speak" && invokeId && invokeRow ? { invokeIdentity: {
+        id: invokeId, conversationId: invokeRow.conversation_id, otterId: invokeRow.otter_id, triggerEntryId: invokeRow.trigger_entry_id,
+      } } : {}),
       seq: e.sequenceNum as number,
       tsp: (e.yieldTargets as string[] | null) ?? (invokeId ? tspByInvokeId.get(invokeId) : undefined),
       sn: (e.senderName as string | null) ?? undefined,
@@ -223,23 +230,23 @@ export async function waitForInvokeSettled(
 export async function waitForOtterMessage(
   ctx: CapabilityContext,
   convId: string,
-  opts: { timeoutMs?: number; afterSeq?: number; requireCompletedInvoke?: boolean } = {},
+  opts: { timeoutMs?: number; afterSeq?: number; requireCompletedInvoke?: boolean; belongsToSample?: (message: MessageDto) => boolean } = {},
 ): Promise<MessageDto> {
   const deadline = Date.now() + (opts.timeoutMs ?? 150_000);
   let lastTerminalId: string | undefined;
   let stablePolls = 0;
 
   while (Date.now() < deadline) {
-    const messages = await listMessages(ctx, convId);
+    const messages = await listMessages(ctx, convId, opts.belongsToSample !== undefined);
     const otterMsgs = messages.filter(
       (m) => m.st === "otter" && (opts.afterSeq === undefined || m.seq > opts.afterSeq),
     );
 
     /** 优先 completed：speak 未收尾的失败会触发系统自动重试，
      *  第一个 failed 不是回合终局，重试常成功 */
-    const completed = otterMsgs.find((m) => opts.requireCompletedInvoke
+    const completed = otterMsgs.find((m) => (opts.requireCompletedInvoke
       ? m.completedInvoke === true
-      : m.status === "completed");
+      : m.status === "completed") && (!opts.belongsToSample || opts.belongsToSample(m)));
     if (completed) return completed;
 
     const inFlight = otterMsgs.some((m) => m.status === "streaming" || m.status === "speaking");

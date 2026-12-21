@@ -368,12 +368,56 @@ export function registerGoldenScenarios(modules: GoldenModule[]): void {
  * talking-stone-routing 用 afterSeq 两段式等待；golden 通用化：首终态后 settle 窗口
  * 内若消息数还在涨则继续等，静止后断言。窗口独立于首跳超时，总上限 = 首跳 + settleMs
  * （默认 180s，长链场景经 golden.settleMs 覆盖）。 */
+type SampleRoot = { triggerEntryId: string } | { invokeId: string; otterId: string };
+
+function sampleMatcher(db: CapabilityContext["built"]["db"], convId: string, root: SampleRoot) {
+  const ancestor = db.prepare(`SELECT i.id, i.conversation_id AS conversationId, i.otter_id AS otterId,
+    i.trigger_entry_id AS triggerEntryId, q.recovery_invoke_id AS audit,
+    q.conversation_id AS queueConversation, q.otter_id AS queueOtter, q.trigger_entry_id AS queueTrigger,
+    EXISTS(SELECT 1 FROM restart_pending_held h WHERE h.invoke_id=i.id) AS held,
+    EXISTS(SELECT 1 FROM restart_pending_source_reviews r WHERE r.invoke_id=i.id) AS needsReview
+    FROM invokes i JOIN restart_pending_resumes q ON q.invoke_id=i.id WHERE i.id=?`);
+  type RecoveryParent = NonNullable<MessageDto['invokeIdentity']> & {
+    audit: string | null; queueConversation: string; queueOtter: string; queueTrigger: string | null; held: number; needsReview: number;
+  };
+  const readParent = (child: NonNullable<MessageDto['invokeIdentity']>, otter: string) => {
+    const parent = ancestor.get(child.triggerEntryId) as RecoveryParent | undefined;
+    if (!parent || parent.conversationId !== convId || parent.otterId !== otter
+        || parent.queueConversation !== convId || parent.queueOtter !== otter
+        || parent.queueTrigger !== parent.triggerEntryId || parent.held || parent.needsReview
+        || !parent.audit?.split(',').includes(child.id)) return undefined;
+    return parent;
+  };
+  const userEntry = db.prepare("SELECT 1 FROM entries WHERE id=? AND conversation_id=? AND entry_type='user' AND sender_type='user'");
+  return (m: MessageDto): boolean => {
+    let row = m.invokeIdentity;
+    if (!row?.id || row.conversationId !== convId || row.otterId !== m.si) return false;
+    const otter = row.otterId;
+    if ('otterId' in root && root.otterId !== otter) return false;
+    const visited = new Set<string>();
+    for (let depth = 0; depth <= 5; depth++) {
+      if (visited.has(row.id)) return false;
+      visited.add(row.id);
+      if ('invokeId' in root ? row.id === root.invokeId : row.triggerEntryId === root.triggerEntryId) {
+        return depth === 0 || 'invokeId' in root || !!userEntry.get(root.triggerEntryId, convId);
+      }
+      const parentId = row.triggerEntryId;
+      if (!parentId || depth === 5) return false;
+      const parent = readParent(row, otter);
+      if (!parent) return false;
+      row = parent;
+    }
+    return false;
+  };
+}
+
 export async function runOneSample(
   ctx: CapabilityContext,
   golden: GoldenScenario,
   assert: GoldenAssert,
 ): Promise<SampleResult & { messages?: MessageDto[] }> {
   const convId = await createConversation(ctx, `golden:${golden.id}`);
+  let belongsToSample: (message: MessageDto) => boolean;
   if (golden.restricted) {
     // 受限档案獭路径：建指定档案的獭 → setup 注入场景数据 → 直接 invoke 该獭
     // （input 不进 user entry——夜审真实流程是编排注入，无用户消息）
@@ -386,21 +430,25 @@ export async function runOneSample(
       const input = golden.restricted.setup
         ? await golden.restricted.setup(ctx, { convId, otterId: otter.id })
         : golden.input;
-      await ctx.built.agentInvoker.invokeConversation({
+      const { invokeId } = await ctx.built.agentInvoker.invokeConversation({
         otterId: otter.id,
         conversationId: convId,
         userMessageContent: input,
         senderId: "system",
       });
+      if (!invokeId) throw new Error("Golden 样本未判定：受限调用缺少 invokeId");
+      belongsToSample = sampleMatcher(ctx.built.db, convId, { invokeId, otterId: otter.id });
     } finally {
       // 獭生命周期与编排同构：审完即散，不留孤儿（失败也散）
       await ctx.built.usecases.dissolveOtter.execute(otter.id).catch(() => undefined);
     }
   } else {
-    await sendUserMessage(ctx, convId, golden.input);
+    const { triggerEntryId } = await sendUserMessage(ctx, convId, golden.input);
+    if (!triggerEntryId) throw new Error("Golden 样本未判定：普通 POST 缺少触发 entry ID");
+    belongsToSample = sampleMatcher(ctx.built.db, convId, { triggerEntryId });
   }
   // 只有已完成调用的发言才能打开评分路径。异常/未知不等于模型行为失败。
-  await waitForOtterMessage(ctx, convId, { timeoutMs: 300_000, requireCompletedInvoke: true });
+  await waitForOtterMessage(ctx, convId, { timeoutMs: 300_000, requireCompletedInvoke: true, belongsToSample });
 
   // settle 窗口：等后续 hop。每 5s 拉一次消息数，链静止或窗口耗尽则进入断言。
   // 静止阈值 90s（18 轮无新增终态）：串行接棒的第二跳可能 30-60s 才开始 streaming，

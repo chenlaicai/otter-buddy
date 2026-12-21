@@ -27,14 +27,16 @@ function fixture(kind: string) {
   app.post('/api/conversations', () => Response.json({ id: 'conv' }, { status: 201 }));
   app.post('/api/conversations/:id/messages', () => {
     invoke('old', 'failed');
+    db.prepare("UPDATE invokes SET trigger_entry_id='sample-entry' WHERE id='old'").run();
     if (kind === 'end-only') system('old-end', 'invoke_end', 'old');
     else speak('old-speak', 'old');
     if (kind === 'late') {
       invoke('retry', 'running');
+      db.prepare("UPDATE invokes SET trigger_entry_id='sample-entry' WHERE id='retry'").run();
       system('retry-start', 'invoke_start', 'retry');
       setTimeout(() => { complete('retry'); speak('retry-speak', 'retry'); }, 8_000);
     }
-    return Response.json({});
+    return Response.json({}, { headers: { "x-otter-trigger-entry-id": "sample-entry" } });
   });
   app.get('/api/conversations/:id/entries', c => {
     route.push(Date.now());
