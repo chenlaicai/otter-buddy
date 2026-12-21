@@ -20,7 +20,7 @@
 import type { Entry, SenderType } from "@entities/conversation/entry";
 import type { EntryRepository } from "./entry-repository";
 import type { ConversationRepository } from "./conversation-repository";
-import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
+import type { SteerSessionOptions, SteerSessionResult } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
 import type { AttachmentInjectionService, InjectionPayload } from "./attachment-injection-service";
@@ -50,6 +50,10 @@ export function resolveSignalSenderLabel(
 ): string {
   if (isExternalSenderId(senderId)) return externalSenderLabel(senderId, senderName);
   return senderName?.trim() || partnerLabel?.trim() || senderId;
+}
+
+function hasInjectionImages(injection?: InjectionPayload): boolean {
+  return !!injection?.images?.length;
 }
 
 /** entry.attachments → 附件 ID 列表投影（空集返回 undefined；自 entryToSignalView 拆出控复杂度） */
@@ -122,11 +126,13 @@ export type RouteAction =
   | "steered"
   | "skipped_no_target"
   | "skipped_inactive"
+  | "skipped_steer_unconfirmed"
   | "deferred_handoff"
   | "retry_invoked";
 
 /** PiSessionFactory 窄接口（信号路由只需要这三个方法） */
 export interface SignalRouterSessionFactory {
+  isRoomConversation?(conversationId: string): boolean;
   /** otter 是否在热池且正在运行 */
   isRunning(otterId: string): boolean;
   /** 向运行中的 session 队列追加 followUp 消息 */
@@ -134,7 +140,7 @@ export interface SignalRouterSessionFactory {
   /** 向运行中的 session 队列追加 steer（急讯）消息。
    *  方法名 steerSession（对齐 pi-session-factory 实现——原名 steer 与实现不一致，
    *  test14 实测 factory.steer is not a function 崩进程） */
-  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean>;
+  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult>;
 }
 
 /** routeDirectSignal 无法进行执行时抛出——携带不可路由原因 */
@@ -312,15 +318,11 @@ export class SignalRouter {
       injection: InjectionPayload | undefined;
       steerOptions?: SteerSessionOptions;
     },
-  ): Promise<"followed_up" | "steered" | null> {
+  ): Promise<"followed_up" | "steered" | "skipped_steer_unconfirmed" | null> {
     const { conversationId, targetId, externalLabel, injection, steerOptions } = opts;
-    // 图片降级告警：热池 steer/followUp 只接受文本（SDK 接口限制）——图片不达模型，warn 留痕防静默丢图。
-    if (injection?.images && injection.images.length > 0) {
-      this.deps.logger.warn("[signal-router] 热池注入仅文本，图片附件降级丢失", {
-        conversationId, messageId: signal.id, targetId, imageCount: injection.images.length,
-      });
-    }
-
+    const hasImages = hasInjectionImages(injection);
+    if (hasImages && this.deps.factory.isRoomConversation?.(conversationId)) return null;
+    if (hasImages) this.warnHotImages(conversationId, targetId, signal.id, injection);
     /** （test13 拍板 + followUp 按钮）：默认 steer（插话即时生效，打断
      *  当前生成）；用户显式选 followUp（副按钮「排队」）时排队等当前轮说完再接。
      *  mode 来自 entry.metadata.injectionMode（sendMessage 请求体透传落库） */
@@ -333,7 +335,9 @@ export class SignalRouter {
       this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
       return null;
     }
-    const steered = await this.deps.factory.steerSession(targetId, this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock), steerOptions);
+    const text = this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock);
+    const steered = await this.steerWithImageFence(targetId, text, hasImages, steerOptions);
+    if (steered === "unknown") return "skipped_steer_unconfirmed";
     if (steered) {
       this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
       return "steered";
@@ -341,6 +345,16 @@ export class SignalRouter {
     // steer 返回 false = 未在池/已停流，降级 invokeFn
     this.deps.logger.info("[signal-router] steer 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
     return null;
+  }
+
+  private warnHotImages(conversationId: string, targetId: string, messageId: string, injection?: InjectionPayload): void {
+    this.deps.logger.warn("[signal-router] 热池注入仅文本，图片附件降级丢失", {
+      conversationId, targetId, messageId, imageCount: injection?.images?.length,
+    });
+  }
+
+  private steerWithImageFence(targetId: string, text: string, hasImages: boolean, options?: SteerSessionOptions) {
+    return this.deps.factory.steerSession(targetId, text, hasImages && options ? { ...options, requiresImagePayload: true } : options);
   }
 
   /**

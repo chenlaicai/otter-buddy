@@ -17,6 +17,8 @@ import {
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 
+const ROOM_STEER_STALE = new Error("Room Steer owner changed during admission");
+
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
 type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; closing?: Promise<void> };
 
@@ -26,6 +28,7 @@ export interface RoomSessionAttachment {
   accept(assignment: Omit<RoomAssignment, "from">, context: Context): Promise<unknown>;
   readHot(input: Parameters<typeof readHotRoomAssignment>[2], context: Context): Promise<string | undefined>;
   admitHot(input: Parameters<typeof admitHotRoomAssignment>[2], current: PermissionCheck, context: Context): Promise<string>;
+  steerUser(text: string, owns: PermissionCheck, context: Context): Promise<SubmissionId | undefined>;
   claim(key: string, content: unknown, context: Context, freshYieldId?: string): Promise<SubmissionId>;
   settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context, requireReceipt?: boolean, expectedHotInvokeId?: string): Promise<RoomResult | undefined>;
   progress(key: string, text: string, context: Context): Promise<void>;
@@ -68,6 +71,7 @@ export class RoomRuntimeManager {
     agent: AgentChange;
     context: Context;
   }): Promise<RoomSessionAttachment> {
+    const routeEpoch = this.route(input.conversationId)?.epoch;
     const file = this.roomFile(input.conversationId);
     const entry = await this.#acquire(file, input);
     try {
@@ -89,6 +93,17 @@ export class RoomRuntimeManager {
           entry.harness.commit(tx => readHotRoomAssignment(tx, conversation, input, current), context)),
         admitHot: (input, owns, context) => this.#run(entry, () =>
           entry.harness.commit(tx => admitHotRoomAssignment(tx, conversation, input, () => current() && owns()), context)),
+        steerUser: (text, owns, context) => this.#run(entry, () => entry.harness.commit(async tx => {
+          const eligible = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch && current() && owns();
+          if (!eligible()) return;
+          const accepted = await conversation.admit(tx, { type: "input", content: text, whenBusy: "steer", whenIdle: "reject" });
+          // Roll back the SDK write if the holder changed across its async admission.
+          if (!eligible()) throw ROOM_STEER_STALE;
+          return accepted;
+        }, context)).catch((error: unknown) => {
+          if (error === ROOM_STEER_STALE) return undefined;
+          throw error;
+        }),
         claim: (key, content, context, freshYieldId) => this.#run(entry,
           async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, { current, content, freshYieldId }), context)).submissionId),
         settle: (key, projection, context, requireReceipt, expectedHotInvokeId) => this.#run(entry, async () => {

@@ -145,6 +145,20 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
     expect(JSON.stringify(result)).toContain('已合入');
   });
 
+  it.each(['合入2251', '2251合入'])('原话 %s 仍需匹配真实用户条目及现有检查', async approval => {
+    const buried = { ...DEFAULT_USER_ENTRIES[0], body: approval };
+    const entries = vi.fn().mockResolvedValue([]); // The repository query returns user entries only.
+    const tool = findMergePr(makeCtx(undefined, entries));
+    const options = { prNumber: 2251, partnerApproval: approval, strategy: 'squash' };
+    stubGh('OPEN');
+    expect(JSON.stringify(await tool.execute('denied', options))).not.toContain('已合入');
+    expect(execFileMock.mock.calls.filter(c => c[1][1] === 'merge')).toHaveLength(0);
+    entries.mockResolvedValue([buried]);
+    const result = await tool.execute('approved', options);
+    expect(JSON.stringify(result)).toContain('已合入');
+    expect(execFileMock.mock.calls.filter(c => c[1][1] === 'merge')).toHaveLength(1);
+  });
+
   it('PR 已 MERGED → 幂等返回，不重复执行 merge', async () => {
     stubGh('MERGED');
     const tool = findMergePr(makeCtx());

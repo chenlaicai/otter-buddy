@@ -593,6 +593,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     // 整合轮修复：显式 adapter 替代 as unknown as 双重绕过——三个方法
     // 编译期可见，再丢（如合并误删）tsc 直接报错（steerSession 曾被合并丢过，靠运行时才发现）
     factory: {
+      isRoomConversation: (id) => agentGateway.isRoomConversation(id),
       isRunning: (otterId: string) => agentGateway.isRunning(otterId),
       followUp: (otterId: string, text: string) => agentGateway.followUp(otterId, text),
       steerSession: (otterId, text, options) => agentGateway.steerSession(otterId, text, options),
