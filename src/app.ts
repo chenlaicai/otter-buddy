@@ -32,7 +32,8 @@ import type { SignalRouterSessionFactory } from "@usecases/conversation/signal-r
 import { AttachmentInjectionService } from "@usecases/conversation/attachment-injection-service";
 import { ResumeInterruptedService } from "@usecases/conversation/resume-interrupted-service";
 
-import { isolatedMcpOAuthDir } from "@frameworks/agent/mcp-oauth-deployment";
+import { listenNativeConnector, verifyMacPeer } from "@frameworks/execution/native-mcp-connector";
+import { isolatedMcpOAuthDir, nativeMcpDeployment } from "@frameworks/agent/mcp-oauth-deployment";
 import { NodeWorkspaceGateway } from "@frameworks/file-system/node-workspace-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import { machinePoolSnapshot } from "@usecases/execution/execution-machine-pool";
@@ -261,6 +262,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // Why：部署枚举先于文件、数据库与监听等副作用解析，错误配置不能半启动后静默回退受管模式。
   const hubConnectorMode = parseHubConnectorMode(process.env.OTTER_HUB_CONNECTOR_MODE);
   const mcpOAuthDir = isolatedMcpOAuthDir();
+  const nativeMcp = mcpOAuthDir && process.platform === "darwin" ? nativeMcpDeployment(process.env) : undefined;
+  const verifyPeer = nativeMcp ? verifyMacPeer(nativeMcp.executorUid) : undefined;
   const dataDir = options.dataDir ?? "./data";
   const sessionDir = options.sessionDir ?? (mcpOAuthDir && process.platform === "linux" ? "/data/sessions" : path.join(dataDir, "sessions"));
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
@@ -922,6 +925,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   };
   const connectorGateway = new ConnectorWsGateway(connectorRepo, executionMachines, logger, {
     allowedOrigins: wsAllowedOrigins,
+    verifyPeer,
     onDeviceOffline: reportHubConnectorOffline,
     makeMachineProjection: (deviceId: string, deviceName: string): ExecutionMachine => {
       const existing = remoteMachines.get(deviceId);
@@ -1124,6 +1128,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     });
   }
 
+  const closeNativeConnector = nativeMcp ? await listenNativeConnector(nativeMcp.socket, connectorGateway) : () => undefined;
   let disposed = false;
   return {
     app, db, config, logger, controllers,
@@ -1146,6 +1151,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       }
       // 关 connector WSS 网关（在途连接 hub-restart 收尾 + 停扫描定时器）
       try { connectorGateway.dispose(); } catch { /* best-effort */ }
+      closeNativeConnector();
       // 停飞书长连接 WSClient（重连机制会阻止退出，根因之四）
       feishuScan.disposeAll(); // 扫码线持有全部飞书 WS 句柄，dispose 时统一停（原 feishuStop 随静态线退役）
       // 停微信长轮询通道——否则 SIGINT/SIGTERM 时

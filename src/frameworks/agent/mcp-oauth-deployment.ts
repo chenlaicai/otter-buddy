@@ -28,7 +28,7 @@ function checkNativeDirectory(dir: string, uid: number, vault: boolean): void {
   if (vault ? acl.length : acl.some(line => /\ballow\b/.test(line))) throw new Error(nativeError);
 }
 
-function nativeOAuthDir(env: NodeJS.ProcessEnv): string {
+export function nativeMcpDeployment(env: NodeJS.ProcessEnv): { dir: string; executorUid: number; socket: string } {
   const { OTTER_MCP_OAUTH_DIR: dir, OTTER_MCP_EXECUTOR_USER: executor } = env;
   const uid = process.getuid?.();
   if (!dir || !executor || !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(executor) || !uid) throw new Error(nativeError);
@@ -37,8 +37,17 @@ function nativeOAuthDir(env: NodeJS.ProcessEnv): string {
     const groups = execFileSync('/usr/bin/id', ['-Gn', executor], { encoding: 'utf8', timeout: 1000 }).trim().split(/\s+/);
     if (!Number.isSafeInteger(executorUid) || executorUid <= 0 || executorUid === uid ||
         groups.some(group => ['admin', 'wheel', 'sudo'].includes(group))) throw new Error(nativeError);
-    return validateNativeOAuthDir(dir, uid);
+    return { dir: validateNativeOAuthDir(dir, uid), executorUid, socket: validateSocket(env.OTTER_MCP_EXECUTOR_SOCKET, uid) };
   } catch { throw new Error(nativeError); }
+}
+
+function validateSocket(socket: string | undefined, uid: number): string {
+  if (!socket || !/^\/[a-zA-Z0-9_./-]+$/.test(socket) || socket.length > 99 ||
+      realpathSync(path.dirname(socket)) !== path.dirname(socket)) throw new Error(nativeError);
+  for (let current = path.dirname(socket);; current = path.dirname(current)) {
+    checkNativeDirectory(current, uid, false);
+    if (current === path.dirname(current)) return socket;
+  }
 }
 
 /** Operator opt-in is valid only with an external executor and an OS-isolated credential store. */
@@ -47,7 +56,7 @@ export function isolatedMcpOAuthDir(env: NodeJS.ProcessEnv = process.env): strin
   if (env.OTTER_MCP_OAUTH_ISOLATED !== '1' || env.OTTER_HUB_CONNECTOR_MODE !== 'external') {
     throw new Error('MCP OAuth requires the isolated Hub and external executor deployment.');
   }
-  if (process.platform === 'darwin') return nativeOAuthDir(env);
+  if (process.platform === 'darwin') return nativeMcpDeployment(env).dir;
   if (process.platform !== 'linux') throw new Error('MCP OAuth requires the isolated Hub and external executor deployment.');
   const mounts = readFileSync('/proc/self/mountinfo', 'utf8');
   if (!mounts.split('\n').some(line => line.split(' ')[4] === PRIVATE_MOUNT)) {

@@ -17,6 +17,7 @@
         <string>@@NODE@@</string>
         <string>@@CONNECTOR_ENTRY@@</string>
         <string>--hub</string><string>@@HUB_URL@@</string>
+        <string>--unix-socket</string><string>@@EXECUTOR_SOCKET@@</string>
         <string>--workspace-root</string><string>@@WORKSPACE_ROOT@@</string>
     </array>
     <key>RunAtLoad</key><false/>

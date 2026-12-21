@@ -26,7 +26,7 @@ export async function main(resolveCredentialDir) {
     process.exitCode = 1;
     return;
   }
-  const [{ readAdminMcpConfig, listOAuthMcpTools }, { oauthIdentity }, { McpOAuthError, McpOAuthStore }, { loginMcp }, { isolatedMcpOAuthDir }] = await Promise.all([
+  const [{ readAdminMcpConfig, listOAuthMcpTools }, { oauthIdentity }, { McpOAuthError, McpOAuthStore }, { loginMcp }, { isolatedMcpOAuthDir, nativeMcpDeployment }] = await Promise.all([
     import('../dist/src/frameworks/agent/durable-mcp.js'), import('../dist/src/frameworks/agent/mcp-oauth-http.js'),
     import('../dist/src/frameworks/agent/mcp-oauth-store.js'), import('../dist/src/frameworks/agent/mcp-oauth-login.js'),
     import('../dist/src/frameworks/agent/mcp-oauth-deployment.js'),
@@ -52,6 +52,10 @@ export async function main(resolveCredentialDir) {
       await new McpOAuthStore(credentialDir, identity).logout(deadline);
       console.log('Local MCP authorization cleared. Revoke access at the provider if needed.');
     } else {
+      if (!resolveCredentialDir && process.platform === 'darwin') {
+        const { requireNativeMcpHub } = await import('../dist/src/frameworks/execution/native-mcp-connector.js');
+        await requireNativeMcpHub(nativeMcpDeployment(process.env).socket).catch(() => { throw new McpOAuthError('isolation'); });
+      }
       if (!process.stdout.isTTY) throw new McpOAuthError('login');
       await loginMcp(entry, credentialDir, {
         showUrl: url => console.log(`Open this URL in your browser:\n${url}\nWait for the loopback callback, or paste its redirect URL below (input hidden).`),
