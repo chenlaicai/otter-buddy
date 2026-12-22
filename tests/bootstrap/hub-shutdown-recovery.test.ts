@@ -74,9 +74,13 @@ it.each(["shutdown", "ordinary-failure", "committed-yield", "natural-end"] as co
       } else {
         await turn;
         const status = scenario === "ordinary-failure" ? "failed" : "completed";
-        const entries = app.db.prepare("SELECT entry_type,body FROM entries").all();
+        const entries = app.db.prepare("SELECT entry_type,body FROM entries").all() as Array<{ entry_type: string; body: string | null }>;
         expect(app.db.prepare("SELECT status FROM invokes").all(), JSON.stringify(entries)).toEqual([{ status }]);
-        if (scenario === "ordinary-failure") expect(entries).toContainEqual(expect.objectContaining({ entry_type: "invoke_end", body: expect.stringContaining("Session is closed") }));
+        if (scenario === "ordinary-failure") {
+          // 失败说明已迁系统消息通道（2026-12-22）：invoke_end body 置空，文案落 system 条目
+          expect(entries).toContainEqual(expect.objectContaining({ entry_type: "system", body: expect.stringContaining("Session is closed") }));
+          expect(entries.filter(e => e.entry_type === "invoke_end").every(e => !e.body || !e.body.includes("Session is closed"))).toBe(true);
+        }
         await app.dispose();
       }
       app = undefined;

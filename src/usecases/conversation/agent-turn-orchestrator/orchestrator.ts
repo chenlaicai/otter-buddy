@@ -818,8 +818,15 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return;
     this.terminalInvokes.add(input.invokeId);
     try {
-      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody);
+      // 失败说明走系统消息通道（搭档拍板 2026-12-22：失败终态是系统消息，不应挂獭名下）；
+      // invoke_end body 置空，前端回退「先休息一下～」，归属与语义一致。
+      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', '');
       if (endEntry === null) return;
+      if (failBody) {
+        try {
+          await callbacks.sendSystem(input.conversationId, failBody);
+        } catch { /* 通知性 IO——失败仅留痕，终态已落库。 */ }
+      }
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
       try {
@@ -1124,8 +1131,14 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return false;
     this.terminalInvokes.add(input.invokeId);
     try {
-      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody, talkingStonePassedTo);
+      // 失败说明走系统消息通道（同 finalizeInvokeFailed）；invoke_end body 置空回退休息文案。
+      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', '', talkingStonePassedTo);
       if (endEntry === null) return false;
+      if (failBody) {
+        try {
+          await callbacks.sendSystem(input.conversationId, failBody);
+        } catch { /* 通知性 IO——失败仅留痕，终态已落库。 */ }
+      }
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
       try {
@@ -1277,7 +1290,13 @@ export class AgentTurnOrchestrator {
     this.terminalInvokes.add(invokeId);
 
     try {
-      const endEntry = await callbacks.createInvokeEndEntry(invokeId, 'failed', `[错误] ${errorMessage}`);
+      // 失败说明走系统消息通道（同 finalizeInvokeFailed）；invoke_end body 置空回退休息文案。
+      const endEntry = await callbacks.createInvokeEndEntry(invokeId, 'failed', '');
+      if (endEntry) {
+        try {
+          await callbacks.sendSystem(input.conversationId, `[错误] ${errorMessage}`);
+        } catch { /* 通知性 IO——失败仅留痕，终态已落库。 */ }
+      }
       if (endEntry) {
         const endOtter = await callbacks.getOtterById(otterId).catch(() => null);
         try {
@@ -1294,9 +1313,11 @@ export class AgentTurnOrchestrator {
     const duration=Date.now()-startTime;
     let persisted=false;
     try {
-      const failure=await callbacks.createInvokeEndEntry(input.invokeId,'failed',body);
+      // 失败说明走系统消息通道（同 finalizeInvokeFailed）；invoke_end body 置空回退休息文案。
+      const failure=await callbacks.createInvokeEndEntry(input.invokeId,'failed','');
       if (failure) {
         persisted=true;
+        try { await callbacks.sendSystem(input.conversationId, body); } catch { /* 通知性 IO——终态已落库。 */ }
         try { callbacks.emitInvokeEnd(input.invokeId,'failed',duration,{invokeEndEntryId:failure.entryId,endBody:failure.body}); } catch { /* DB is authoritative. */ }
       }
     } catch (error) {

@@ -577,10 +577,11 @@ describe("AgentInvoker — bash 守卫二拦终态自动回发控制信号 (#731
     expect(fpMsg).not.toContain("大概率是守卫误拦");
     expect(fpMsg).toContain("核实此命令是否正当");
     expect(fpMsg).toContain("不要放行");
-    // 给獭的降级提示同口径中性化——落 invoke_end entry body（finalizeInvokeFailed 的 failBody）
-    const failBody = sendEntry.store.invokeEndCalls.find(e => e.status === "failed")?.body ?? "";
+    // 给獭的降级提示同口径中性化——已迁系统消息通道（2026-12-22）：invoke_end body 置空，文案落 systemBodies
+    const failBody = sendEntry.store.systemBodies.find(b => b.includes("请求人工核实")) ?? "";
     expect(failBody).not.toContain("大概率是守卫误拦");
     expect(failBody).toContain("请求人工核实");
+    expect(sendEntry.store.invokeEndCalls.find(e => e.status === "failed")?.body ?? "").toBe("");
   });
 
 });

@@ -37,11 +37,13 @@ function makeInput(): TurnInput {
 
 interface Captured {
   endBodies: string[];
+  systemBodies: string[];
   invokeEnds: Array<{ status: string; toolCallCount?: number }>;
 }
 
 function makeCallbacks(): TurnCallbacks & Captured {
   const endBodies: string[] = [];
+  const systemBodies: string[] = [];
   const invokeEnds: Captured["invokeEnds"] = [];
   const noop = async () => undefined;
   return {
@@ -59,13 +61,17 @@ function makeCallbacks(): TurnCallbacks & Captured {
     getRecentGuardBounces: async () => 0,
     isSessionCircuitBreakCreated: async () => false,
     isCircuitBreakerEnabled: () => false,
-    sendSystem: async (_c: string, body: string) => ({ id: "s1", body, sequenceNum: 1, createdAt: "2026-11-01T00:00:00Z" }),
+    sendSystem: async (_c: string, body: string) => {
+      systemBodies.push(body);
+      return { id: "s1", body, sequenceNum: 1, createdAt: "2026-11-01T00:00:00Z" };
+    },
     getOtterById: async () => ({ name: "小獭", type: "small" }),
     getPartnerLabel: async () => "搭档",
     emitEvent: () => {},
     getInvokeCount: async () => 3,
     logger: createTestLogger(),
     endBodies,
+    systemBodies,
     invokeEnds,
   } as unknown as TurnCallbacks & Captured;
 }
@@ -132,10 +138,13 @@ describe("no_yield 终态文案用跨 attempt 累计工具调用数（12/09 实�
 
     await orchestrator.executeTurn(makeInput(), driver, callbacks);
 
-    const failed = callbacks.endBodies.find((b) => b.includes("未形成有效交棒"));
+    // 失败说明已迁系统消息通道（2026-12-22 搭档拍板）：文案进 systemBodies，invoke_end body 置空
+    const failed = callbacks.systemBodies.find((b) => b.includes("未形成有效交棒"));
     expect(failed).toBeTruthy();
     expect(failed).toContain("8 次工具调用");
+    expect(callbacks.endBodies.every((b) => !b.includes("未形成有效交棒"))).toBe(true);
     expect(callbacks.endBodies.every((b) => !b.includes("重试后仍未调用 yield 工具"))).toBe(true);
+    expect(callbacks.endBodies.every((b) => b === "")).toBe(true);
   });
 
   it("两次 attempt 均无工具调用 → 保留「重试后仍未调用 yield 工具」原文案", async () => {
@@ -151,6 +160,7 @@ describe("no_yield 终态文案用跨 attempt 累计工具调用数（12/09 实�
 
     await orchestrator.executeTurn(makeInput(), driver, callbacks);
 
-    expect(callbacks.endBodies.some((b) => b.includes("重试后仍未调用 yield 工具"))).toBe(true);
+    expect(callbacks.systemBodies.some((b) => b.includes("重试后仍未调用 yield 工具"))).toBe(true);
+    expect(callbacks.endBodies.every((b) => b === "")).toBe(true);
   });
 });

@@ -285,7 +285,10 @@ async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
     const outcome = await recover();
     const failed = db.prepare(`SELECT i.id, i.status, e.body FROM invokes i JOIN entries e ON e.invoke_id = i.id
       WHERE json_extract(i.metadata, '$.roomAssignmentKey') = ? AND e.entry_type = 'invoke_end'`).get(pending.key);
-    expect(failed).toMatchObject({ status: "failed", body: expect.stringMatching(/Conversation .* is busy/) });
+    // 失败说明已迁系统消息通道（2026-12-22）：invoke_end body 回退「行动失败」兼底文案，busy 文案落 system 条目
+    expect(failed).toMatchObject({ status: "failed", body: expect.stringContaining("行动失败") });
+    const busyNotice = db.prepare(`SELECT body FROM entries WHERE entry_type = 'system' AND body LIKE '%is busy%'`).get() as { body: string } | undefined;
+    expect(busyNotice?.body).toMatch(/Conversation .* is busy/);
     expect(smallProvider.state.callCount).toBe(callsBeforeRecovery);
     const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
     try {
@@ -536,6 +539,8 @@ async function reproduceUnansweredSlot(fixture: ColdFixture, next: ColdFixture["
   const effects = (text: string) => db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'speak' AND body = ?").get(text);
   const status = (key: string) => db.prepare(`SELECT i.status, e.body FROM invokes i JOIN entries e ON e.invoke_id = i.id
       WHERE json_extract(i.metadata, '$.roomAssignmentKey') = ? AND e.entry_type = 'invoke_end'`).all(key);
+  // 失败说明已迁系统消息通道（2026-12-22）：invoke_end body 回退兼底文案，失败原因落 system 条目
+  const systemNotice = (pattern: string) => db.prepare(`SELECT body FROM entries WHERE entry_type = 'system' AND body LIKE ?`).get(`%${pattern}%`) as { body: string } | undefined;
   try {
     expect(await recover(pending.key)).toEqual({ found: 2, dispatched: 1, failed: 1, deferred: 0 });
     expect(originalHolder).toBe(true);
@@ -550,7 +555,8 @@ async function reproduceUnansweredSlot(fixture: ColdFixture, next: ColdFixture["
     expect(snap.inbox?.items).toEqual([]);
     expect(snap.nextWorkflow?.attempt).toBeNull();
     expect(effects(toolText)).toEqual({ n: 1 });
-    expect(status(pending.key)).toEqual([{ status: "failed", body: expect.stringContaining("unanswered: model_error") }]);
+    expect(status(pending.key)).toEqual([{ status: "failed", body: expect.stringContaining("行动失败") }]);
+    expect(systemNotice("unanswered: model_error")?.body).toContain("unanswered: model_error");
     expect(smallProvider.state.callCount - modelBefore).toBeGreaterThanOrEqual(2);
     const beforeNext = smallProvider.state.callCount;
     smallProvider.setResponses([
