@@ -14,7 +14,7 @@ import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interrup
 import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
 import { MissingYieldPublisherError, type RoomRecoveryAdmission, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
-import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries } from "@frameworks/agent/session-slicer";
+import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries, KEEP_SPEAK_COUNT } from "@frameworks/agent/session-slicer";
 import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
 import type { SendEntry } from "@usecases/conversation/send-entry";
 import type { QueryMessage } from "@usecases/conversation/query-message";
@@ -1479,7 +1479,7 @@ export class AgentInvoker implements AgentTurnPort {
       }
 
       // 机械档案四件（秒级，必有）：近期保留段（jsonl 切片序列化——起
-      // 为最近 4 条 speak 的纯 text，硬顶 ≈6.3K chars）+ 状态盘点 + 文件轨迹 + 谱系
+      // 为固定条数的最近 speak 纯 text，单条超长裁剪）+ 状态盘点 + 文件轨迹 + 谱系
       // slice 恒返回结构——slice undefined 只有「真空 session / jsonl 读失败」
       //  两种形态（reason 随 sliceDegradeReason 上抛）；「无 speak 有原料」slice 非空、
       //  keptEntries=[]，保留段标注「前世无发言」但原料照送合成。两种形态都降级 DB 兜底保留段。
@@ -1773,7 +1773,7 @@ export class AgentInvoker implements AgentTurnPort {
     return text;
   }
 
-  /** jsonl 切片收集（倒序找最近 4 条 speak——token 预算切片退役）。
+  /** jsonl 切片收集（倒序取最近可见发言——token 预算切片退役）。
    * 返回值扩为 {slice, degradeReason}——切片失败的具体形态（真空 session /
    *  jsonl 读失败）随原料上抛，供合成跳过判定与档案文案贯穿统一 reason 枚举。
    * reason 三元方向纠正——`!entries || length===0` 合并分支里，
@@ -1825,18 +1825,13 @@ export class AgentInvoker implements AgentTurnPort {
     }
   }
 
-  /** 近期原文降级收集（jsonl 不可读时用 DB entries 近期窗口——机械档案兜底，非完整 agent 视角）。
-   * 层积岩清理：两套保留段实现量纲统一——向 jsonl 口径对齐（最近 4 条 speak 纯
-   *  text，单条截 1500），此前 DB 兜底 20 speak + 20 user 混排与 jsonl「4 条 speak」口径漂移
-   *  （同一獭两种触发路径拿到体量差 10 倍的保留段）。 */
+  /** 会话记录不可读时，只用对话里的可见发言补近期原话（不补用户消息或完整会话历史）。 */
   private async collectRecencyWindowFallback(conversationId: string): Promise<string> {
     try {
       const reader = this.handoffEntryReader();
-      // 对齐 jsonl：只取 speak（user 不进保留段），最近 4 条，时间正序
-      const speaks = await reader.getEntries(conversationId, { entryType: 'speak', limit: 4 });
-      if (speaks.length === 0) return '';
-      const ordered = [...speaks].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)).slice(-4);
-      return ordered
+      const speaks = await reader.getEntries(conversationId, { entryType: 'speak', limit: KEEP_SPEAK_COUNT });
+      // DB 按条目序号从新到旧返回；按原序展示，避免同毫秒发言按时间戳排序失真。
+      return speaks.slice(0, KEEP_SPEAK_COUNT).reverse()
         .map(e => `[海獭]: ${(e.body ?? '').slice(0, 1_500)}`)
         .join('\n');
     } catch {
