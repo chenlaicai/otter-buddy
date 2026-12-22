@@ -86,7 +86,7 @@ supersedes: []
 
 **异常可见兑底**：若同对话獭间并发产生双等待（登记事务互斥外的窗口），日报段按 waitingSince 升序同 PR 双条并列展示，异常对搭档可见（不静默）。
 
-**原子性**：查重、旧件终态化、新件 INSERT 包在同一 SQLite 事务（单写者串行），专项测试锁定于 tests/usecases/matter/register-matter.test.ts（不引用 schema 迁移测试）。
+**原子性**：查重与新件 INSERT 包在同一 SQLite 事务（单写者串行；旧件终态化由獭先显式 transition，不属登记事务），专项测试锁定于 tests/usecases/matter/register-matter.test.ts。
 
 **测试判别力要求**（先红后绿）：同 PR 两个不同 payload 的 L2 登记——旧代码第 2 条登入产生双等待（红）；新代码第 2 条被拒 + 回执含旧件锚点与两条路径指引（绿）；同 PR 同一决定先显式 SUPERSEDED 再登记 → 成功（正向路径）。
 
@@ -96,7 +96,7 @@ supersedes: []
 
 **2a 等待起点字段**：schema 迁移 `ALTER TABLE matters ADD COLUMN waiting_since TEXT`（复用 closure_kind 迁移模式，schema.ts:1045 先例）。**写入点全清单**（三轮发现 4）：① register-matter.ts 建行——initialState=WAITING_PARTNER（路径 1 主路径，register-matter.ts:32,56）时 waiting_since=now，OPEN → NULL（此路径不经 transition，漏写即主路径失效）；② transition-matter.ts——迁入 WAITING_PARTNER 时写入、重开时重置（transition 单一入口）；③ 实体与类型：entities/matter/ 实体字段、sqlite-matter-repository.ts INSERT/UPDATE 写集；④ DTO 链：api-contract、web client 类型、mappers（MattersPanel 时钟基准消费）。存量行 NULL，前端回退 createdAt。
 
-**2b 跨对话全量查询与新工具**：repository 新方法 `findWaitingOnPartner()`（SQL 直查 state ∈ WAITING_PARTNER / DONE_PENDING_CONFIRM，绕开 per-conversation 边界与 50 件截断）+ 薄 usecase + **新只读工具 `list_partner_pending_matters`**（三轮发现 3：日报獭的调用入口）——注册于 tool-factory 工具装配（全部对话可用，只读）；**输出契约（四轮发现 2 补全，重发决策卡所需全字段）**：`[{ shortId, title, state, waitingSince, level, payload（原文，重放三层简报）, originMessageId（关联原 yield/回执）, mergeTarget: { host, repository, number, sourceRef } | null, conversationId, ownerOtterId }]`（waitingSince 升序）。验证含「工具输出足以重放原决策卡（submit 参数/按钮/简报三层）」断言。
+**2b 跨对话全量查询与新工具**：repository 新方法 `findWaitingOnPartner()`（SQL 直查 state ∈ WAITING_PARTNER / DONE_PENDING_CONFIRM，绕开 per-conversation 边界与 50 件截断）+ 薄 usecase + **新只读工具 `list_partner_pending_matters`**（三轮发现 3：日报獭的调用入口）——注册于 tool-factory 工具装配（全部对话可用，只读）；**输出契约（四轮发现 2 补全，重发决策卡所需全字段）**：`[{ shortId, title, state, waitingSince, level, payload（原文，重放三层简报）, originMessageId（关联原 yield/回执）, mergeTarget: { host, repository, number, sourceRef } | null, conversationId, ownerOtterId }]`（按有效等待起点升序——等最久的在前）。**存量回退口径（五轮建议 1）**：waitingSince 为 NULL（M2a 迁移前登记的存量行）时输出回退 createdAt 并附 `waitingSinceFallback: true` 标注；排序与 >3 天超期判定均按 `COALESCE(waiting_since, created_at)` 同一口径，首日旧事项可计算 N 天。验证含「工具输出足以重放原决策卡（submit 参数/按钮/简报三层）」与「存量 NULL 行可计算等待时长且标注回退」断言。
 
 **2c 日报 prompt**：新增「等你决定」段指令——基于 2b 输出渲染：每行 `<事项短描述> · 自 <waiting_since> 已等 N 天 · 需要你：<动作话术>`，按等待时长降序；对等待 > 3 天的 L2 事项额外重发决策卡（html-card + otterCard.submit，importance="high"）——**这同时就是 T3 超期重推**（每天到达即每天重推，机械化于 prompt 指令）。
 
@@ -137,7 +137,7 @@ supersedes: []
 - **web 面板**：MattersPanel.tsx / MattersPanel.test.tsx 改写（移交互，保留展示+时钟）；RightPanel.tsx 的 tab 装载不变。
 - **登记链路**：register-matter.ts（幂等闸）、tool-factory.ts（路径 1 幂等返回文案）、matter-tools.ts（描述更新）。
 - **日报**：prompts/scheduled/daily-health-check.md（新增段指令）+ daily-health-check-prompt-discipline.test.ts（断言扩展）。
-- **不受影响**：matter 数据层/schema、transition 矩阵、merge_pr 授权链、matter-sweep、signal 协议。
+- **不受影响**：matter 状态机、transition 矩阵、merge_pr 授权链、matter-sweep、signal 协议。schema 有新增（waiting_since 列，见 M2a/C4 例外声明）。
 
 ## 风险与约束
 
@@ -162,7 +162,7 @@ supersedes: []
 | 幂等键 | 同 PR 单等待不变量：登记拒绝 + 獭显式处置（不猜语义） | 自动取代（三版，SUPERSEDED 无出边不可恢复已删）；title 弱键（首版，已删）；仅 originMessageId（现状） | 同 PR ≠ 同一决定（四轮发现 1）；语义判断归獭，机械闸只保证不变量 |
 | 无 mergeTarget 的 L2 | 不做幂等，留观察 | title 弱键兜底 | 误杀面大于收益；低频；獭写 title 纪律已有 |
 | 等待起点数据 | waiting_since 字段（迁移）+ 跨对话全量查询 | 复用 createdAt/updatedAt 估算 | 两者都不是本轮等待起点（审思獭发现 4 实证）；估算是猜，不是事实 |
-| 确认语义承载 | 日报话术 + SYSTEM.md 纪律双通道 | 仅日报话术（首版） | 普通对话区确认无 prompt 载体（审思獭发现 7） |
+| 确认语义承载 | 日报话术 + 身份文件（BIG/SMALL_OTTER）纪律双通道 | 仅日报话术（首版） | 普通对话区确认无 prompt 载体（审思獭发现 7） |
 | 路径 2（面板手动登记） | UI 入口移除、工具参数 deprecated 保留 | 彻底删除工具分支 | 向后兼容（既有回执处理代码不破）；UI 已无入口，实际不再产生新路径 2 登记 |
 | 独立时钟 | 随 M3 重新落地（迁移测试） | 丢弃（随 #2212 关闭） | 真实 bug（搭档亲自反馈日期不顺延），修复经两轮检视判别力验证 |
 
