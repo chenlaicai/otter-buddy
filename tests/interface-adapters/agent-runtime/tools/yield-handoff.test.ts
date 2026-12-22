@@ -384,8 +384,9 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(small.description).not.toContain('yield 不终结回合');
 
     const external = await turn('big', { externalProfile: 'restricted' }, true);
-    // 受限档同样直白化
+    // 受限档同样直白化；双模式能力（交棒后继续）与小獭档同口径保留——运行时普通 yield 不终结回合
     expect(external.description).toContain('先 speak，再 yield，然后停止调用任何工具即结束');
+    expect(external.description).toContain('交棒后还有事就继续做');
     expect(external.description).not.toContain('yield 不终结回合');
 
     const big = await turn('big');
