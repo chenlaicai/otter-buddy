@@ -81,14 +81,17 @@ async function busyFirst(input: Input, request: number, index: number) {
   return tool("speak", { body: "原轮继续" }, `owner-speak-${index}`);
 }
 
-type Reply = { replyToYield: string; to: string[] };
+type Reply = { replyToYield?: string; to: string[] };
 type ReplyState = { pending?: Reply; probeWrong: boolean };
 
 function prepareReply(input: Input, context: ProviderContext, first: string, state: ReplyState, index: number) {
   if (input.pair || input.scenario === "idle-reply") {
     const text = context.messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)).find(t => t.includes("工作号：") && t.includes(first));
-    const id = text?.match(/工作号：([^（]+)/)?.[1];
+    const id = text?.match(/交棒 ID：([^；]+)/)?.[1];
     if (id) state.pending = { replyToYield: id, to: [first === input.tags[0] ? "甲" : "乙"] };
+  } else if (input.scenario === "reviewer" || input.scenario === "machine") {
+    const text = context.messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)).find(t => t.includes(first));
+    if (text?.includes("只向原派工者发一次普通 yield，不填 replyToYield")) state.pending = { to: ["甲"] };
   }
   return tool("speak", { body: `看见 ${first}` }, `owner-speak-${index}`);
 }

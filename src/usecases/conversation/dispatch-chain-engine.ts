@@ -550,9 +550,12 @@ export class DispatchChainEngine {
     const safeReason = typeof entry.metadata?.yieldReason === "string" ? entry.metadata.yieldReason.replace(/\s*\n+\s*/g, " / ").slice(0, 200) : "";
     const reason = mode === "标急打断" ? `\n打断理由：${safeReason}` : "";
     const from = speak.senderName ?? speak.senderId;
-    // 只投递归因与原话引用，不注入行为命令——回传被命令"再交还来源"会让收发双方互认对方为新派工方，形成自续环
-    const workId = typeof entry.metadata?.replyToYield === "string" ? entry.metadata.replyToYield : entry.id;
-    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n工作号：${workId}（回复此项时填 replyToYield）\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
+    const replyWorkId = this.replyWorkId(entry);
+    // A result references an earlier assignment; its own delivery ID is not a new task.
+    const guidance = replyWorkId
+      ? `工作号：${replyWorkId}（原派工）\n关联回执（不是新派工，无需再回执）`
+      : `工作号：${entry.id}（此处与交棒 ID 相同）\n若这是需要交结果的新派工，replyToYield 填本次交棒 ID。`;
+    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n${guidance}\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {

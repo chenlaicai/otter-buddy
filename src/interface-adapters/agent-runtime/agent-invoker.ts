@@ -597,11 +597,12 @@ export class AgentInvoker implements AgentTurnPort {
     const roomRoute = externalProfile ? undefined : this.agentInvoke.getExecutionRoute?.(conversationId);
     const sourceYield = params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
     const sourceInvoke = sourceYield?.invokeId ? await this.invokeRepo?.getInvokeById(sourceYield.invokeId) : undefined;
-    const genuineTeamSource = sourceYield?.entryType === "yield" && sourceYield.status === "completed" &&
+    const receivedAssignmentId = sourceYield?.entryType === "yield" && sourceYield.status === "completed" &&
       sourceYield.conversationId === conversationId && sourceInvoke?.conversationId === conversationId && sourceInvoke.otterId !== otterId &&
       !!sourceYield.invokeId && sourceYield.yieldTargets?.includes(otterId) && !sourceYield.metadata?.replyToYield &&
-      !sourceYield.metadata?.assignmentRole && !params.assignmentRole && !externalProfile && !params.requiredExecutionMachineIds?.length &&
-      !exactHandoff && !signalClaim ? sourceYield.id : undefined;
+      !externalProfile && !exactHandoff && !signalClaim ? sourceYield.id : undefined;
+    const protectedAssignment = !!(sourceYield?.metadata?.assignmentRole || params.assignmentRole || params.requiredExecutionMachineIds?.length);
+    const genuineTeamSource = protectedAssignment ? undefined : receivedAssignmentId;
     const roomReceipts = sourceYield?.metadata?.roomAssignments;
     // Why: Pi accept can commit before the application yield projection. Only that
     // cold-recovery gap may use the key carried from Pi; an existing projection must agree.
@@ -652,6 +653,13 @@ export class AgentInvoker implements AgentTurnPort {
 
     const markExactSdkEntry = (exactHandoff || signalClaim) ? () => this.invokeRepo?.markExactSdkEntry?.(currentInvokeId) : undefined;
 
+    const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
+    // Protected execution never registers a team source. Guide this delivery upfront
+    // without changing the original input used by recovery or handling a rejection.
+    if (receivedAssignmentId && protectedAssignment) {
+      turnInput.userMessageContent = `【本次交棒 · ${receivedAssignmentId}】本次不支持关联回执。若这是需要交结果的新派工，先 speak，再只向原派工者发一次普通 yield，不填 replyToYield。\n\n${turnInput.userMessageContent}`;
+    }
+
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
     const turn = runWithTrace({ messageId: currentInvokeId }, async () => {
       // 用闭包捕获自重启信号（orchestrator 不透传未知字段）
@@ -665,8 +673,6 @@ export class AgentInvoker implements AgentTurnPort {
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
-
-      const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
 
       const turnResult = this.withAdditionalDelta(await this.settleTurn(turnInput, driver, callbacks), undefined, true);
 
