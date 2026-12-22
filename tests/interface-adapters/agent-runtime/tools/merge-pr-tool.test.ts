@@ -715,7 +715,7 @@ describe('merge_pr 成功后的 Matter 处置提示', () => {
       id: crypto.randomUUID(), conversationId, title: '合入后待处置', originMessageId: null,
       ownerOtterId: 'otter-owner', level: 'L2', closureKind: 'fact', carrierKind: 'partner_board', carrierRef: null,
       mergeTarget, state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: '合入后确认', payload: null,
-      resolution: null, resolvedBy: null, createdAt: '2026-12-16T00:00:00.000Z',
+      resolution: null, resolvedBy: null, waitingSince: null, createdAt: '2026-12-16T00:00:00.000Z',
       updatedAt: '2026-12-16T00:00:00.000Z', closedAt: null,
     };
   }

@@ -341,6 +341,7 @@ describe('transition_matter 代执行（§3.5 通道 A 工具面——S1 修复�
       payload: null,
       resolution: null,
       resolvedBy: null,
+      waitingSince: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       closedAt: null,

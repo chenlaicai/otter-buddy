@@ -217,6 +217,14 @@ function buildSameStatePatch(
   };
 }
 
+/** waiting_since 写集计算（F20261222mtred M2a）：进 WAITING_PARTNER 写本轮等待起点；
+ *  离开等待搭档态（认领/终态）置 NULL；其他迁移不碰（保留原值） */
+function resolveWaitingSincePatch(matter: Matter, to: Matter['state'], now: string): string | null {
+  if (to === 'WAITING_PARTNER') return now;
+  if (matter.state === 'WAITING_PARTNER' || matter.state === 'DONE_PENDING_CONFIRM') return null;
+  return matter.waitingSince;
+}
+
 /** 迁移 patch 构造（execute 只做编排；resolvedBy 单写记实际执行獭，无二次留痕写入） */
 function buildTransitionPatch(
   matter: Matter, input: TransitionMatterInput, now: string,
@@ -242,6 +250,7 @@ function buildTransitionPatch(
     // resolvedBy 统一记实际执行獭（审计谁动了表）——被代理者身份经 resolution「代搭档执行：<原话>」留痕
     resolvedBy: normalizedActor(input.actor),
     updatedAt: now,
+    waitingSince: resolveWaitingSincePatch(matter, input.to, now),
     // 真迁移离开终态时必须清闭环时间；同态补救走另一构造器，不碰此列。
     closedAt: isTerminal ? now : null,
   };

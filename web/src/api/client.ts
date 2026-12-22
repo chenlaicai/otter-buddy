@@ -485,6 +485,8 @@ export interface MatterDTO {
   payload: string | null
   resolution: string | null
   resolvedBy: string | null
+  /** 本轮等待起点（NULL=存量行，面板回退 createdAt） */
+  waitingSince: string | null
   createdAt: string
   updatedAt: string
   closedAt: string | null

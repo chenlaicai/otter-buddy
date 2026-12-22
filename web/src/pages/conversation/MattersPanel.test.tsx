@@ -1,251 +1,181 @@
-// @vitest-environment jsdom
 /**
- * 只读 + 交互层渲染/行为测试。
+ * MattersPanel 只读透明窗口测试（F20261222mtred M3）。
  *
- * 用例（板上按钮裁决 = 回执代执行通道 B，「按钮挂点架构定案」）：
- * - WAITING_PARTNER 条目渲染 批准/打回/否决 按钮组
- * - DONE_PENDING_CONFIRM 条目渲染 确认闭环/打回 按钮组
- * - 点「批准」→ 合成 html-matter-action 回执、经 onRouteToOtter 路由 owner（ownerOtterId）
- * - owner 为 null 的条目 → 路由 undefined mention（默认派发兜底）
- * - 「+」登记表单 → 提交合成登记回执（initialState=OPEN，准入路径 2）
- * - 近期闭环区（includeClosed 数据源）渲染 CLOSED 条目 + 翻案按钮
- *
- * jsdom 无后端：fetch mock 注入 matters 数据；onRouteToOtter spy 断言回执路由。
+ * 交互断言随按钮移除退役（批准/打回/否决/确认/登记/翻案——搭档实证零面板使用，
+ * 主界面=对话区）；保留只读展示断言 + 独立等待时钟判别用例（从 #2212 迁移，
+ * 判别法：mock hook 零重渲染场景，旧实现实测 2 红）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MattersPanel, type MatterRouteFn } from './MattersPanel'
+import { MattersPanel } from './MattersPanel'
 import type { MatterDTO } from '../../api/client'
+import * as useMattersModule from './hooks/useMatters'
+import { effectiveWaitingSince } from './hooks/useMatters'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
-let container: HTMLDivElement
+let container: HTMLElement
 let root: Root
 
-function matter(partial: Partial<MatterDTO> & { id: string }): MatterDTO {
-  return {
-    conversationId: 'c1',
-    title: '事项',
-    originMessageId: null,
-    ownerOtterId: null,
-    level: 'L2',
-    closureKind: null,
-    carrierKind: null,
-    carrierRef: null,
-    state: 'OPEN',
-    waitingOn: null,
-    waitingFor: null,
-    payload: null,
-    resolution: null,
-    resolvedBy: null,
-    createdAt: '2026-10-06T00:00:00Z',
-    updatedAt: '2026-10-06T00:00:00Z',
-    closedAt: null,
-    ...partial,
-  }
-}
-
-/** mock fetch：listMatters 返回 open / 含 closed 两路数据 */
-function mockFetchAll(open: MatterDTO[], all: MatterDTO[]) {
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-    const body = url.includes('includeClosed=1') ? all : open
-    return {
-      ok: true,
-      status: 200,
-      json: async () => body,
-    } as Response
-  }))
-}
-
-function renderPanel(onRoute?: MatterRouteFn) {
-  act(() => {
-    root.render(<MattersPanel conversationId="c1" onRouteToOtter={onRoute} />)
-  })
-}
-
-/** 等一轮 effect（fetch resolve + setState） */
-async function flush() {
-  await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-}
-
-function click(el: Element) {
-  act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
-}
-
 beforeEach(() => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => [] }) as Response))
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
 })
-
 afterEach(() => {
-  act(() => { root.unmount() })
+  act(() => root.unmount())
   container.remove()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
-describe('MattersPanel P2 板上裁决（F20261006mlp2 回执代执行通道 B）', () => {
-  it('WAITING_PARTNER 条目渲染 批准/打回/否决 按钮组', async () => {
-    mockFetchAll(
-      [matter({ id: 'aaaa1111-0000-4000-8000-000000000001', title: '配色拍板', state: 'WAITING_PARTNER', ownerOtterId: 'owner-1' })],
-      [],
-    )
+const BASE = '2026-12-20T00:00:00.000Z'
+
+function matter(overrides: Partial<MatterDTO> = {}): MatterDTO {
+  return {
+    id: 'cccc3333-0000-4000-8000-000000000003',
+    conversationId: 'c1',
+    title: '示例事项',
+    originMessageId: null,
+    ownerOtterId: 'otter-owner',
+    level: 'L2',
+    closureKind: null,
+    carrierKind: 'partner_board',
+    carrierRef: null,
+    mergeTarget: null,
+    state: 'WAITING_PARTNER',
+    waitingOn: 'partner',
+    waitingFor: '拍板是否合入',
+    payload: null,
+    resolution: null,
+    resolvedBy: null,
+    waitingSince: null,
+    createdAt: BASE,
+    updatedAt: BASE,
+    closedAt: null,
+    ...overrides,
+  }
+}
+
+function renderPanel() {
+  act(() => {
+    root.render(<MattersPanel conversationId="c1" />)
+  })
+}
+
+/** mock useMatters：固定返回值、无 30s 轮询、无任何状态更新——构造真正的无重渲染来源冻结场景 */
+function stubHookZeroRender(matters: MatterDTO[]): void {
+  vi.spyOn(useMattersModule, 'useMatters').mockReturnValue({ matters, loading: false, recentClosed: [] })
+}
+
+describe('MattersPanel 只读透明窗口（F20261222mtred M3）', () => {
+  it('WAITING_PARTNER 条目渲染状态徽章与对话区处理引导（原按钮的替代）', async () => {
+    stubHookZeroRender([matter()])
     renderPanel()
-    await flush()
-    const actions = container.querySelector('[data-testid="matter-actions-wp"]')
-    expect(actions).not.toBeNull()
-    expect(actions!.textContent).toContain('批准')
-    expect(actions!.textContent).toContain('打回')
-    expect(actions!.textContent).toContain('否决')
+    await act(async () => { await Promise.resolve() })
+    expect(container.textContent).toContain('示例事项')
+    expect(container.textContent).toContain('等你决定')
+    expect(container.textContent).toContain('等你：拍板是否合入 —— 到对话区说一句即可处理')
   })
 
-  it('DONE_PENDING_CONFIRM 条目渲染 确认闭环/打回 按钮组', async () => {
-    mockFetchAll(
-      [matter({ id: 'bbbb2222-0000-4000-8000-000000000002', title: '补丁收尾', state: 'DONE_PENDING_CONFIRM', ownerOtterId: 'owner-2' })],
-      [],
-    )
+  it('交互元素全部移除：无输入框/原回执合成导出（写入口只留对话区）', async () => {
+    stubHookZeroRender([
+      matter(),
+      matter({ id: 'dddd4444-0000-4000-8000-000000000004', state: 'DONE_PENDING_CONFIRM', title: '待确认收尾' }),
+    ])
     renderPanel()
-    await flush()
-    const actions = container.querySelector('[data-testid="matter-actions-dpc"]')
-    expect(actions).not.toBeNull()
-    expect(actions!.textContent).toContain('确认闭环')
-    expect(actions!.textContent).toContain('打回')
+    await act(async () => { await Promise.resolve() })
+    // 原交互 testid 不存在
+    expect(container.querySelector('[data-testid="matter-actions-wp"]')).toBeNull()
+    expect(container.querySelector('[data-testid="matter-action-approve"]')).toBeNull()
+    // 无文本输入类交互（原「+」登记表单）；button 仅允许「近期闭环」折叠开关（纯展示切换）
+    expect(container.querySelectorAll('input, textarea, [contenteditable]').length).toBe(0)
+    for (const btn of Array.from(container.querySelectorAll('button'))) {
+      expect(btn.textContent).not.toMatch(/批准|打回|否决|确认闭环|登记/)
+    }
+    // 原回执构造函数不再从 hook 导出
+    const hook = await import('./hooks/useMatters')
+    expect((hook as Record<string, unknown>).buildMatterActionBody).toBeUndefined()
+    expect((hook as Record<string, unknown>).buildMatterRegisterBody).toBeUndefined()
+    expect((hook as Record<string, unknown>).act).toBeUndefined()
+    expect((hook as Record<string, unknown>).register).toBeUndefined()
   })
 
-  it('点「批准」→ 合成 html-matter-action 回执、路由 owner 獭', async () => {
-    const m = matter({ id: 'cccc3333-0000-4000-8000-000000000003', title: '选型拍板', state: 'WAITING_PARTNER', ownerOtterId: 'owner-9' })
-    mockFetchAll([m], [])
-    const onRoute = vi.fn()
-    renderPanel(onRoute)
-    await flush()
-    const approveBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '批准')!
-    click(approveBtn)
-    expect(onRoute).toHaveBeenCalledTimes(1)
-    const [body, ownerId] = onRoute.mock.calls[0]
-    expect(ownerId).toBe('owner-9')
-    expect(body).toContain('html-matter-action')
-    expect(body).toContain('M-cccc3333')
-    expect(body).toContain('to="DONE_PENDING_CONFIRM"')
-    expect(body).toContain("on_behalf_of=\"partner\"")
-  })
-
-  it('点「否决」→ 回执目标态 ABANDONED（partner 专属「明确不做」）', async () => {
-    const m = matter({ id: 'dddd4444-0000-4000-8000-000000000004', title: '废弃事项', state: 'WAITING_PARTNER', ownerOtterId: 'owner-9' })
-    mockFetchAll([m], [])
-    const onRoute = vi.fn()
-    renderPanel(onRoute)
-    await flush()
-    const rejectBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '否决')!
-    click(rejectBtn)
-    const [body] = onRoute.mock.calls[0]
-    expect(body).toContain('to="ABANDONED"')
-  })
-
-  it('owner 为 null 的条目 → 路由 null（默认派发兜底，owner 已解散仍可操作）', async () => {
-    const m = matter({ id: 'eeee5555-0000-4000-8000-000000000005', title: '无 owner 事项', state: 'WAITING_PARTNER', ownerOtterId: null })
-    mockFetchAll([m], [])
-    const onRoute = vi.fn()
-    renderPanel(onRoute)
-    await flush()
-    const approveBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '批准')!
-    click(approveBtn)
-    expect(onRoute).toHaveBeenCalledWith(expect.any(String), null)
-  })
-
-  it('「+」登记 → 提交合成登记回执（initialState=OPEN，准入路径 2，默认派发）', async () => {
-    mockFetchAll([], [])
-    const onRoute = vi.fn()
-    renderPanel(onRoute)
-    await flush()
-    click(container.querySelector('[data-testid="matter-register-open"]')!)
-    const input = container.querySelector('[data-testid="matter-register-input"]') as HTMLInputElement
-    // React 受控组件：用 native setter + input 事件触发 onChange
-    const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!
-    act(() => {
-      nativeSetter.call(input, '回头再看的重构项')
-      input.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-    const registerBtn = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '登记')!
-    click(registerBtn)
-    expect(onRoute).toHaveBeenCalledWith(expect.stringContaining('回头再看的重构项'), null)
-    const [body] = onRoute.mock.calls[0]
-    expect(body).toContain('initial_state="OPEN"')
-    expect(body).toContain('html-matter-action')
-    // 搭档手动登记的事由搭档注意力承载——回执自带 partner_board 载体（獭调 register_matter 照传）
-    expect(body).toContain('"carrier_kind":"partner_board"')
-  })
-
-  it('载体行显示——「这件事靠谁/什么触发」一眼可见（深潜成本落点）', async () => {
-    const m1 = matter({ id: 'aaaa7777-0000-4000-8000-000000000001', title: '任务载体件', state: 'OPEN', carrierKind: 'scheduled_task', carrierRef: 'a15eb464-a3c9' })
-    const m2 = matter({ id: 'bbbb8888-0000-4000-8000-000000000002', title: 'issue 载体件', state: 'OPEN', carrierKind: 'issue', carrierRef: '#2157' })
-    const m3 = matter({ id: 'cccc9999-0000-4000-8000-000000000003', title: '无载体祖父件', state: 'OPEN' })
-    mockFetchAll([m1, m2, m3], [m1, m2, m3])
-    const onRoute = vi.fn()
-    renderPanel(onRoute)
-    await flush()
-    const carriers = Array.from(container.querySelectorAll('[data-testid="matter-carrier"]')).map(el => el.textContent)
-    expect(carriers).toContain('载体：定时任务 a15eb464')
-    expect(carriers).toContain('载体：issue #2157')
-    // 无载体件不渲染载体行（板上透出「无载体」即点名——sweep 每日盯）
-    expect(carriers).toHaveLength(2)
-  })
-
-  it('近期闭环区渲染 CLOSED 条目 + 翻案按钮（includeClosed 数据源）', async () => {
-    const closed = matter({ id: 'ffff6666-0000-4000-8000-000000000006', title: '已闭环事项', state: 'CLOSED', closedAt: '2026-10-06T01:00:00Z', resolution: '已处置' })
-    mockFetchAll([], [closed])
-    const onRoute = vi.fn()
-    renderPanel(onRoute)
-    await flush()
-    click(container.querySelector('[data-testid="matter-closed-toggle"]')!)
-    const closedItem = container.querySelector('[data-testid="matter-closed-item"]')
-    expect(closedItem).not.toBeNull()
-    expect(closedItem!.textContent).toContain('已闭环事项')
-    const reopenBtn = Array.from(closedItem!.querySelectorAll('button')).find(b => b.textContent === '翻案')!
-    click(reopenBtn)
-    expect(onRoute).toHaveBeenCalledWith(expect.stringContaining('to="OPEN"'), null)
-  })
-
-  it('WAITING_PARTNER 条目渲染 payload 简报（F20261008mlp3 P3 严重2修复——板上简报呈现）', async () => {
-    const m = matter({
-      id: 'gggg7777-0000-4000-8000-000000000007',
-      title: '方案拍板',
-      state: 'WAITING_PARTNER',
-      ownerOtterId: 'owner-1',
-      payload: JSON.stringify({ brief: '方案 A：性能优先；方案 B：体验优先。推荐 A。' }),
-    })
-    mockFetchAll([m], [])
+  it('近期闭环只读展示（可追溯，无翻案按钮）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const body = url.includes('includeClosed=1')
+        ? [matter({ id: 'ffff6666-0000-4000-8000-000000000006', state: 'CLOSED', title: '已闭环事项', resolution: '代搭档执行：已合入' })]
+        : []
+      return { ok: true, status: 200, json: async () => body } as Response
+    }))
     renderPanel()
-    await flush()
-    const brief = container.querySelector('[data-testid="matter-brief"]')
-    expect(brief).not.toBeNull()
-    expect(brief!.textContent).toContain('方案 A：性能优先')
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    act(() => { (container.querySelector('button') as HTMLButtonElement).click() })
+    expect(container.textContent).toContain('已闭环事项')
+    expect(container.textContent).toContain('代搭档执行：已合入')
+    expect(container.querySelector('[data-testid="matter-closed-item"]')).not.toBeNull()
+  })
+})
+
+describe('等待时长独立时钟（搭档 2026-12-22 反馈：挂置多日须顺延到今日）', () => {
+  const zeroRenderHookResult = (matters: MatterDTO[]) => ({ matters, loading: false, recentClosed: [] })
+
+  it('数据层零重渲染（轮询停摆冻结场景）时，等待时长仍随独立时钟顺延跨档（23 小时 → 1 天）', async () => {
+    vi.useFakeTimers()
+    try {
+      const registeredAt = new Date('2026-12-20T00:00:00.000Z').getTime()
+      vi.setSystemTime(registeredAt + 23.9 * 3600_000) // 登记 23.9h → 「已等 23 小时」
+      // spy 掉 useMatters：固定返回值、无 30s 轮询 interval、无任何状态更新——构造真正的无重渲染来源冻结场景。
+      // 判别力：旧实现（惰性 Date.now() 只靠重渲染刷新）在本用例下冻结不顺延=红；独立时钟实现顺延=绿。
+      vi.spyOn(useMattersModule, 'useMatters').mockReturnValue(zeroRenderHookResult([
+        matter({ id: 'dddd4444-0000-4000-8000-000000000004', title: '挂置事项', createdAt: new Date(registeredAt).toISOString(), waitingSince: new Date(registeredAt).toISOString() }),
+      ]) as unknown as ReturnType<typeof useMattersModule.useMatters>)
+      renderPanel()
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(container.textContent).toContain('已等 23 小时')
+      // 推进 90 分钟：期间零重渲染来源，独立时钟仍每分钟走一格 → 跨 24h 边界顺延
+      await act(async () => { await vi.advanceTimersByTimeAsync(90 * 60_000) })
+      expect(container.textContent).toContain('已等 1 天')
+      expect(container.textContent).not.toContain('已等 23 小时')
+    } finally {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    }
   })
 
-  it('payload 为 null 的 WAITING_PARTNER 条目不渲染简报区', async () => {
-    const m = matter({ id: 'hhhh8888-0000-4000-8000-000000000008', title: '无简报事项', state: 'WAITING_PARTNER', ownerOtterId: 'owner-1', payload: null })
-    mockFetchAll([m], [])
-    renderPanel()
-    await flush()
-    expect(container.querySelector('[data-testid="matter-brief"]')).toBeNull()
+  it('标签页后台节流后回前台（visibilitychange）立即校正等待时长', async () => {
+    vi.useFakeTimers()
+    try {
+      const registeredAt = new Date('2026-12-20T00:00:00.000Z').getTime()
+      // 模拟后台标签页：interval 被冻结在登记后 1 小时，回到前台时真实时间已是 2 天后
+      vi.setSystemTime(registeredAt + 3600_000)
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const body = url.includes('includeClosed=1')
+          ? []
+          : [matter({ id: 'eeee5555-0000-4000-8000-000000000005', title: '后台挂置', createdAt: new Date(registeredAt).toISOString(), waitingSince: new Date(registeredAt).toISOString() })]
+        return { ok: true, status: 200, json: async () => body } as Response
+      })
+      vi.stubGlobal('fetch', fetchSpy)
+      renderPanel()
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(container.textContent).toContain('已等 1 小时')
+      const callsAfterMount = fetchSpy.mock.calls.length
+      vi.setSystemTime(registeredAt + 2 * 24 * 3600_000 + 3600_000)
+      await act(async () => { window.dispatchEvent(new Event('visibilitychange')) })
+      expect(container.textContent).toContain('已等 2 天')
+      expect(fetchSpy.mock.calls.length).toBe(callsAfterMount)
+    } finally {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    }
   })
 
-  it('payload 非法 JSON 降级原文展示（不阻断面板渲染）', async () => {
-    const m = matter({ id: 'iiii9999-0000-4000-8000-000000000009', title: '坏 payload', state: 'WAITING_PARTNER', ownerOtterId: 'owner-1', payload: 'not-json' })
-    mockFetchAll([m], [])
-    renderPanel()
-    await flush()
-    const brief = container.querySelector('[data-testid="matter-brief"]')
-    expect(brief).not.toBeNull()
-    expect(brief!.textContent).toContain('not-json')
-  })
-
-  it('OPEN 条目不渲染简报区（仅 WAITING_PARTNER 态呈现简报——§6 吸收语义）', async () => {
-    const m = matter({ id: 'jjjj0000-0000-4000-8000-000000000010', title: 'OPEN 事项', state: 'OPEN', payload: JSON.stringify({ brief: '不该显示' }) })
-    mockFetchAll([m], [])
-    renderPanel()
-    await flush()
-    expect(container.querySelector('[data-testid="matter-brief"]')).toBeNull()
+  it('等待起点基准：waiting_since 有值用它，NULL 存量行回退 createdAt（M2a 回退口径）', () => {
+    expect(effectiveWaitingSince(matter({ waitingSince: '2026-12-21T00:00:00.000Z' }))).toBe('2026-12-21T00:00:00.000Z')
+    expect(effectiveWaitingSince(matter({ waitingSince: null, createdAt: BASE }))).toBe(BASE)
   })
 })

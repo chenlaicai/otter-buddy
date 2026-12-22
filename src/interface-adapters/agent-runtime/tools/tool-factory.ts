@@ -23,6 +23,7 @@ import { probeUntil, type WaitProbeTarget } from "./wait-probe";
 import { parseHealingParam, persistHealingIssues, SPEAK_HEALING_PARAM_SCHEMA, createManageHealingEventsTool } from "./healing-tools";
 import { createHaltOtterTool, createQuerySignalsTool, createResolveSignalTool, createUnhaltOtterTool, parseSignalParam, persistSignalEvents, SPEAK_SIGNAL_PARAM_SCHEMA } from "./signal-tools";
 import { createListMattersTool, createTransitionMatterTool, createRegisterMatterTool, createMatterSweepTool } from "./matter-tools";
+import { createListPartnerPendingMattersTool } from "./matter-partner-pending-tool";
 import { createTrackWorkTool } from "./work-ledger-tools";
 import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
 import { parseMergePresentationTarget } from "@usecases/matter/merge-target";
@@ -2782,6 +2783,9 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
     // 仅 big 型注册（session-helpers getOtterToolNamesForType 白名单控制），small 型不持有——
     // 跨对话查询权与编排权对齐（扫描跑在三省吾身对话，matter 工具按对话隔离）。
     tools.push(createMatterSweepTool(ctx, matterRepo));
+    // list_partner_pending_matters 跨对话全量等待搭档清单（F20261222mtred M2b，只读）——
+    // 日报獭渲染「等你决定」段与 >3 天重发决策卡的数据源；small 型经 manifest tools 列表白名单。
+    tools.push(createListPartnerPendingMattersTool(ctx, matterRepo));
   }
   // 工作账本登记工具（start/resume/complete/cancel）；检视轮次由 yield 自动采集。
   // 注册条件 = workLedgerBinder 注入；small/big 均可用（实现者与检视者都要留痕）。

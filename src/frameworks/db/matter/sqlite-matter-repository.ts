@@ -25,6 +25,7 @@ export interface MatterRow {
   payload: string | null;
   resolution: string | null;
   resolved_by: string | null;
+  waiting_since: string | null;
   created_at: string;
   updated_at: string;
   closed_at: string | null;
@@ -59,6 +60,7 @@ export function rowToMatter(row: MatterRow): Matter {
     payload: row.payload,
     resolution: row.resolution,
     resolvedBy: row.resolved_by,
+    waitingSince: row.waiting_since ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     closedAt: row.closed_at,
@@ -94,8 +96,8 @@ export class SqliteMatterRepository implements MatterRepository {
       INSERT INTO matters (
         id, conversation_id, title, origin_message_id, owner_otter_id,
         level, closure_kind, carrier_kind, carrier_ref, merge_target, state, waiting_on, waiting_for, payload, resolution, resolved_by,
-        created_at, updated_at, closed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        waiting_since, created_at, updated_at, closed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       matter.id,
       matter.conversationId,
@@ -113,6 +115,7 @@ export class SqliteMatterRepository implements MatterRepository {
       matter.payload,
       matter.resolution,
       matter.resolvedBy,
+      matter.waitingSince ?? null,
       matter.createdAt,
       matter.updatedAt,
       matter.closedAt,
@@ -169,11 +172,22 @@ export class SqliteMatterRepository implements MatterRepository {
     return rows.map(rowToMatter);
   }
 
+  /** 跨对话全量等待搭档清单（F20261222mtred M2b：日报獭数据源；绕开 per-conversation 边界与 50 件截断）。
+   *  排序按有效等待起点升序（COALESCE(waiting_since, created_at)——存量 NULL 行回退登记时间，等最久的在前）。 */
+  async findWaitingOnPartner(): Promise<Matter[]> {
+    const rows = this.db.prepare(
+      `SELECT * FROM matters
+       WHERE state IN ('WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
+       ORDER BY COALESCE(waiting_since, created_at) ASC`,
+    ).all() as MatterRow[];
+    return rows.map(rowToMatter);
+  }
+
   /** 条件更新同时锁定状态和关联快照，防止同态补证被基于旧值的迁移覆盖。 */
   async transition(
     id: string,
     fromState: Matter['state'],
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'level' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget' | 'waitingSince'>> & { updatedAt: string; closedAt?: string | null },
     expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null> {
     const columns = [
@@ -187,6 +201,7 @@ export class SqliteMatterRepository implements MatterRepository {
       ['carrier_kind', optionalNull(patch.carrierKind)],
       ['carrier_ref', optionalNull(patch.carrierRef)],
       ['merge_target', patch.mergeTarget === undefined ? undefined : patch.mergeTarget ? JSON.stringify(patch.mergeTarget) : null],
+      ['waiting_since', optionalNull(patch.waitingSince)],
       ['closed_at', patch.closedAt],
       ['updated_at', patch.updatedAt],
     ] as const;

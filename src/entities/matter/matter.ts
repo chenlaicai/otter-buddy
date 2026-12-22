@@ -104,6 +104,9 @@ export interface Matter {
   waitingFor: string | null;
   /** 决策请求挂点内容（L2 时 = 简报卡三层结构 JSON；真相在 payload，流内卡片是渲染投影） */
   payload: string | null;
+  /** 本轮等待起点：进 WAITING_PARTNER 时写入/重开时重置；NULL=存量行（回退 createdAt）——
+   *  F20261222mtred M2a：createdAt 是登记年龄、updatedAt 是最近任意更新，都不是等待起点 */
+  waitingSince: string | null;
   /** 裁决/闭环结果回写 */
   resolution: string | null;
   /** 闭环宣告者（partner / otter:<id>）——宣告权分权的可审计留痕 */

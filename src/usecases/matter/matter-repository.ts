@@ -42,6 +42,8 @@ export interface MatterRepository {
   waitingPartnerPage(after?: MatterPageCursor, limit?: number): Promise<MatterPage>;
   /** 按对话查询（可选 state/openOnly/owner/waitingOn 过滤），created_at 倒序 */
   findByConversation(conversationId: string, filter?: MatterQueryFilter, limit?: number): Promise<Matter[]>;
+  /** 跨对话全量等待搭档清单（日报獭数据源；F20261222mtred M2b） */
+  findWaitingOnPartner(): Promise<Matter[]>;
   /**
    * 状态迁移写路径（单入口的物理落点）。条件更新同时锁定状态与合入关联；
    * 状态未变不代表关联未变，后者也必须防旧快照覆写。
@@ -54,7 +56,7 @@ export interface MatterRepository {
      * patch 中未出现的列不进入 SQL 写集，保留数据库当前值，避免旧快照覆写并发补救。
      * closure_kind/carrier/merge_target 均只在调用者显式提交时更新。
      */
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'ownerOtterId' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget' | 'waitingSince'>> & { updatedAt: string; closedAt?: string | null },
     expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null>;
   /**

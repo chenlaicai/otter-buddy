@@ -132,6 +132,24 @@ supersedes: []
 2. **身份提示文件纪律补一行**：「代执行确认只关被锚定的具体事项，不引申授权范围」（对话区普通确认通道的约束——审思獭发现 7）。**注入面清单（四轮发现 7 修正）**：`prompts/identity/BIG_OTTER.md` 待办裁决纪律段（:67，大獭）与 `prompts/identity/SMALL_OTTER.md`（:41，小獭）——两个身份文件各自补同一行。注意：这是身份 prompt 改动（高杠杆路径）——按爆炸半径调制如实归档：本方案已走 PR + 对抗审视 + 重对抗门，实现 PR 沿用同一审视门槛。
 3. **行为验证不降级（四轮修正）**：`matter-confirm-scope.capability.test.ts` 仅存在于已关闭的 #2212（main 无此文件，无「删除」动作）——「确认后不续做/不关别件」场景直接新增为**对话区代执行形态的能力测试**（新文件 `tests/capability/matter-dialog-confirm-scope.capability.test.ts`，同场景断言：代执行确认只关被锚定事项、不关闭同对话其他事项、不产生范围外授权回执）。
 
+## 实现要点（单 PR 全量交付，搭档 2026-12-22 指令「一个PR做完，不要分」）
+
+- **M1 硬闸落点**：`register-matter.ts` 新增 `assertSingleWaitingPerTarget`——mergeTarget（repository+number 复合键）命中同对话非终态旧件即 DomainError 拒绝（回执含旧件锚点/state/登记时间/originMessageId/payload 摘要与两条处置路径）；查重+INSERT 同事务原子化。建行写 `waitingSince`（initialState=WAITING_PARTNER → now；OPEN → NULL）。
+- **M2a 写链**：schema.ts 迁移（closure_kind 幂等模式）；transition-matter.ts `resolveWaitingSincePatch`（进 WAITING_PARTNER 写 now / 离开等待搭档态置 NULL / 其他迁移保留）；sqlite 读写集 + 接口 Pick 同步（顺带修正接口缺 ownerOtterId 的既有漂移）。
+- **M2b 工具**：`list_partner_pending_matters`（matter-partner-pending-tool.ts 独立文件——matter-tools.ts 行数上限；注册于 tool-factory matterRepo 块 + manifest small tools + fallback 名单）；输出 COALESCE(waiting_since, created_at) 排序、NULL 行 `waitingSinceFallback=true` 标注、>3 天 ⚠️ 标记、payload/originMessageId/mergeTarget.sourceRef 全字段。
+- **M2c/d 日报**：daily-health-check.md 新增「等你决定」段（渲染话术/降序/payload 原文重放/fallback 同口径/空态显式）；per-file budget_bytes 11000→11800（正文贴限 0 余量，override 理由即本方案 2d——lint 允许 per-file override；DB 字符口径余量 3233 充足）。
+- **M3 面板**：MattersPanel.tsx 重写只读版（交互/表单/回执合成全删；独立时钟迁移；waiting_since 基准 NULL 回退 createdAt；「等你决定」条目附对话区处理引导）；useMatters.ts 删 act/register/回执构造（方案外顺带修正：interface transition Pick 补 ownerOtterId 既有漂移）；RightPanel/index 断开 onRouteToOtter 链；`data-testid="matters-panel"` 保留（既有契约）。
+- **M4**：register_matter 描述更新（路径 2 deprecated + 硬闸指引⑥）。
+- **M5**：BIG_OTTER.md/SMALL_OTTER.md 各补一行「代执行确认只关被锚定事项」——**等量出清**：删除面板按钮退役后的死纪律（html-matter-action 回执段，BIG 408B/SMALL 161B）；新增 `matter-dialog-confirm-scope.capability.test.ts`（确认只关被锚定事项/不关别件/resolution 无范围外授权词——#2212 场景在对话区代执行形态下的行为验证，验证不降级）。
+
+### 验证证据
+
+- 单测：register-single-waiting.test.ts 6/6（先红后绿判别：硬闸禁用时恰好 2 个拒绝用例红）；matter-dialog-confirm-scope 2/2；纪律锁 9/9（含等你决定段断言）；matter 相关全量 182/182。
+- 全量：tsc 0 错；根 tests 8242+ pass（基线失败 hub-connector/mcp-oauth 在 main 同样红，与本变更无关）；web 889+ pass（含时钟判别用例迁移）；eslint 0。
+- **真启动验证（schema 迁移硬规则）**：`npm run smoke:boot` 通过——buildApp 全栈装配 + 全新库/存量库双形态（waiting_since 迁移幂等）。
+- lint 链：prompt size（budget 11800 override 后 0 超预算）/ intent / capability ratchet / anchor 全过。
+- db 迁移负向验收：本次变更**新增** schema 列（无既有契约破坏）；面板交互移除为 [Incompatible]（方案已声明，对话区代执行承载全部迁移能力——matter-dialog-confirm-scope 能力测试即其行为证据）。
+
 ## 影响范围
 
 - **web 面板**：MattersPanel.tsx / MattersPanel.test.tsx 改写（移交互，保留展示+时钟）；RightPanel.tsx 的 tab 装载不变。

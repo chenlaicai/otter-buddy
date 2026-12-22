@@ -343,7 +343,7 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
   };
   return {
     name: "register_matter",
-    description: "登记本对话一件待办（matters 表——准入路径 2：搭档手动登记）. When: 搭档在待办板点「+」合成 html-matter-action register 回执、獭被唤醒后照做登记（initialState=OPEN）；或獭在对话里识别搭档说「回头再说/记下这件事」主动登记. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——仅限搭档回执路径；獭主动登记强制 scheduled_task/issue，填 partner_board 被拒）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）",
+    description: "登记本对话一件待办（matters 表——准入路径 2）。When: 獭在对话里识别搭档说「回头再说/记下这件事」时主动登记（initialState=OPEN）. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——面板入口已随定位重排移除（2026-12-22）：搭档登记走对话区让獭代登，本分支保留仅兼容既有回执处理，新登记强制 scheduled_task/issue）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）；⑥同 PR 单等待不变量：mergeTarget 命中同 PR 非终态旧件时登记被拒（fail-closed），回执含旧件锚点与两条处置路径——按指引显式处置后再登",
     parameters: {
       type: "object",
       properties: {

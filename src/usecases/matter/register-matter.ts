@@ -136,6 +136,28 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   }
 }
 
+/** 同 PR 单等待不变量硬闸（F20261222mtred M1）：登记 fail-closed，语义判断归獭显式处置。
+ *  首版自动取代被四轮审视否决：SUPERSEDED 无出边不可恢复，同 PR ≠ 同一决定。 */
+async function assertSingleWaitingPerTarget(
+  repo: MatterRepository,
+  conversationId: string,
+  mergeTarget: MatterMergeTarget,
+): Promise<void> {
+  const openMatters = await repo.findByConversation(conversationId, { openOnly: true });
+  const conflict = openMatters.find(
+    m => m.mergeTarget?.repository === mergeTarget.repository && m.mergeTarget?.number === mergeTarget.number,
+  );
+  if (!conflict) return;
+  throw new DomainError(
+    `登记拒绝（同 PR 单等待不变量）：该 PR 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
+    + `（state=${conflict.state}，登记于 ${conflict.createdAt}）。同一 PR 同时只能有一条未终态事项——`
+    + `①同一决定的更新呈报：先 transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）再重新登记；`
+    + `②不同决定/旧件已有结论：按实际结论显式终态化旧件后登记新件。`
+    + `旧件 originMessageId=${conflict.originMessageId ?? '无'}、payload 摘要前 120 字=${(conflict.payload ?? '').slice(0, 120) || '无'} 供核对。`,
+    'validation',
+  );
+}
+
 export class RegisterMatter {
   constructor(private readonly repo: MatterRepository) {}
 
@@ -144,6 +166,11 @@ export class RegisterMatter {
     const mergeTarget = input.mergeTarget == null
       ? null
       : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
+
+    // 同 PR 单等待不变量硬闸（F20261222mtred M1）
+    if (mergeTarget) {
+      await assertSingleWaitingPerTarget(this.repo, input.conversationId, mergeTarget);
+    }
 
     const now = new Date().toISOString();
     const matter: Matter = {
@@ -162,6 +189,8 @@ export class RegisterMatter {
       payload: input.payload ?? null,
       resolution: null,
       resolvedBy: null,
+      // M2a：进 WAITING_PARTNER 即本轮等待起点；OPEN（等认领）无等待起点，NULL 回退 createdAt
+      waitingSince: input.initialState === 'WAITING_PARTNER' ? now : null,
       createdAt: now,
       updatedAt: now,
       closedAt: null,

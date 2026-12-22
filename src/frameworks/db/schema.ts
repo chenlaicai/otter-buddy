@@ -1028,6 +1028,7 @@ function createMattersTable(db: Database.Database): void {
       payload TEXT,
       resolution TEXT,
       resolved_by TEXT,
+      waiting_since TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       closed_at TEXT
@@ -1063,6 +1064,14 @@ function createMattersTable(db: Database.Database): void {
   // 可空合入关联：存量 NULL 表示没有强证据，禁止从标题或裸号补猜。
   try {
     db.exec(`ALTER TABLE matters ADD COLUMN merge_target TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
+
+  // 存量库迁移——waiting_since 列（本轮等待起点：进 WAITING_PARTNER 时写入；存量 NULL 回退 created_at）。
+  // F20261222mtred M2a——同一 closure_kind 幂等模式：列已存在时 SQLite 抛错，静默忽略。
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN waiting_since TEXT`);
   } catch {
     // 列已存在，忽略
   }

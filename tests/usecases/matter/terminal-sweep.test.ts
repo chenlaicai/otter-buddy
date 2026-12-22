@@ -21,7 +21,7 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     id: crypto.randomUUID(), conversationId: 'conv-1', title: '合入后待处置', originMessageId: null,
     ownerOtterId: 'otter-owner', level: 'L2', closureKind: 'fact', carrierKind: 'partner_board', carrierRef: null,
     mergeTarget: target(2128), state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: '确认合入并处置',
-    payload: null, resolution: null, resolvedBy: null,
+    payload: null, resolution: null, resolvedBy: null, waitingSince: null,
     createdAt: '2026-12-16T00:00:00.000Z', updatedAt: '2026-12-16T00:00:00.000Z', closedAt: null,
     ...overrides,
   };
