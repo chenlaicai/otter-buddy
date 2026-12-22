@@ -117,8 +117,7 @@
         "speak",
         "yield",
         "restart_otter",
-        "wait",
-        "list_partner_pending_matters"
+        "wait"
       ]
     },
     "night-reviewer": {

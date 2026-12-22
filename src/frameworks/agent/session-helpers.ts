@@ -120,7 +120,8 @@ export function getOtterToolNamesForType(
     "sync_docs",
     "query_signals", // 小獭可查信号台账（halt_otter 仅 big 型）
     "list_matters", "transition_matter", // 待办板查/迁（transition 守卫在 usecase）
-    "list_partner_pending_matters", "track_work", // 跨对话等待搭档清单（只读）+ 工作账本登记
+    // list_partner_pending_matters 不对 small 开放：跨对话 payload/决策证据仅 big 型（与 matter_sweep 同口径）
+    "track_work", // 工作账本登记
     "restart_service", // deny signal 下保留既有受控重启正道
   ]);
 }

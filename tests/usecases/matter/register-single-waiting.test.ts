@@ -1,10 +1,10 @@
 /**
- * 同 PR 单等待不变量硬闸（F20261222mtred M1）单测——先红后绿。
+ * 同 PR 单等待不变量硬闸单测——先红后绿。
  *
  * 不变量：同一 mergeTarget（repository+number 复合键）同时最多一条非终态 matter。
  * 语义判断（同一决定的更新呈报 vs 不同决定）归獭显式处置——机械闸只保证不变量，不猜语义。
  *
- * 真实仓储（SQLite :memory:）而非 mock：拒绝路径依赖 findByConversation 的 openOnly 语义
+ * 真实仓储（SQLite :memory:）而非 mock：拒绝路径依赖查重的非终态语义
  * 与 merge_target 证据校验，mock 复刻会自我证明（判别力归零）。
  * merge_target 证据沿 merge-target.test.ts 模式：真实 entries speak + canonical PR URL + 唯一 submit 同号。
  */

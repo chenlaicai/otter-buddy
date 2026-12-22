@@ -172,7 +172,7 @@ export class SqliteMatterRepository implements MatterRepository {
     return rows.map(rowToMatter);
   }
 
-  /** 跨对话全量等待搭档清单（F20261222mtred M2b：日报獭数据源；绕开 per-conversation 边界与 50 件截断）。
+  /** 跨对话全量等待搭档清单（日报獭数据源；绕开 per-conversation 边界与 50 件截断）。
    *  排序按有效等待起点升序（COALESCE(waiting_since, created_at)——存量 NULL 行回退登记时间，等最久的在前）。 */
   async findWaitingOnPartner(): Promise<Matter[]> {
     const rows = this.db.prepare(

@@ -25,7 +25,7 @@ import { createHaltOtterTool, createQuerySignalsTool, createResolveSignalTool, c
 import { createListMattersTool, createTransitionMatterTool, createRegisterMatterTool, createMatterSweepTool } from "./matter-tools";
 import { createListPartnerPendingMattersTool } from "./matter-partner-pending-tool";
 import { createTrackWorkTool } from "./work-ledger-tools";
-import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
+import { RegisterMatter, matterShortAnchor, findSingleWaitingConflict } from "@usecases/matter/register-matter";
 import { parseMergePresentationTarget } from "@usecases/matter/merge-target";
 import { HANDOFF_SYNTHESIZE_PAST_DEFAULT } from "../agent-invoker";
 import { createTriageSignalTool, createListRhiSignalsTool } from "./rhi-signal-tools";
@@ -440,9 +440,31 @@ async function registerMatterOnTaggedYield(
         : '';
     return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}`;
   } catch (err) {
-    // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）
-    return `\n[待办] 登记失败（不阻断交棒）：${err instanceof Error ? err.message : String(err)}`;
+    // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）；
+    // 真实拦截在提交前预检（见 validateSingleWaitingPreflight），此处只是后置兑底。
+    // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。
+    const detail = err instanceof Error ? err.message : String(err);
+    return `\n[待办] 登记失败（不阻断交棒，但本次拍板未入台账——重复决定不会出现在等待清单）：${detail}`;
   }
+}
+
+/** 单等待预检（yield 提交前拦截）：L2 打标且本轮 speak 能解析出 PR 目标时，
+ *  同对话已有该 PR 的非终态事项则拒绝交棒——硬闸必须在交棒发生前生效，
+ *  否则重复决定已经早退搭档而台账上只有旧件，「先处置旧件再重登」流程无从发生。
+ *  解析不出 PR（非 PR 呈递）不拦——预检只管它确定性拦得住的形态。 */
+async function validateSingleWaitingPreflight(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
+  if (params.expects_partner_decision !== true || !ctx.matterRepo) return null;
+  const sourceRef = ctx.lastSpeakMessageId;
+  if (!sourceRef) return null;
+  const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef).catch(() => null);
+  if (!mergeTarget) return null;
+  const conflict = await findSingleWaitingConflict(ctx.matterRepo, ctx.conversationId, mergeTarget);
+  if (!conflict) return null;
+  return `登记前置拦截（同 PR 单等待不变量）：本轮拍板对应的 PR #${mergeTarget.number} 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
+    + `（state=${conflict.state}，登记于 ${conflict.createdAt}），交棒被拒绝——重复决定不登记、不交棒。`
+    + `先显式处置旧件再重交：①同一决定的更新呈报：transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）后重新 yield；`
+    + `②旧件已有结论：按实际结论终态化后重新 yield。`
+    + `旧件 originMessageId=${conflict.originMessageId ?? '无'}、payload 摘要前 120 字=${(conflict.payload ?? '').slice(0, 120) || '无'} 供核对。`;
 }
 
 /** SSE entry.yield 发射（前端时间线 yield 条目依赖此事件；拆出控 createYieldTool 行数） */
@@ -677,6 +699,9 @@ async function validateYieldExecution(ctx: ToolContext, params: Record<string, u
   if (prCardGateError) return { error: errorResponse(prCardGateError), prRemind: {} };
   const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
   if (reviewClosureError) return { error: errorResponse(reviewClosureError), prRemind: {} };
+  // 同等待预检：重复 L2 拍板在提交前拦截（交棒后再挡就晚了——决定已经早退搭档）
+  const singleWaitingError = await validateSingleWaitingPreflight(ctx, params).catch(() => null);
+  if (singleWaitingError) return { error: errorResponse(singleWaitingError), prRemind: {} };
   // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
   const prRemind = await runYieldPrRemindGate(ctx, logger);
   return prRemind.reject ? { error: errorResponse(prRemind.reject), prRemind } : { prRemind };
@@ -2783,8 +2808,7 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
     // 仅 big 型注册（session-helpers getOtterToolNamesForType 白名单控制），small 型不持有——
     // 跨对话查询权与编排权对齐（扫描跑在三省吾身对话，matter 工具按对话隔离）。
     tools.push(createMatterSweepTool(ctx, matterRepo));
-    // list_partner_pending_matters 跨对话全量等待搭档清单（F20261222mtred M2b，只读）——
-    // 日报獭渲染「等你决定」段与 >3 天重发决策卡的数据源；small 型经 manifest tools 列表白名单。
+    // 日报獭渲染「等你决定」段与 >3 天重发决策卡的数据源；跨对话 payload 仅 big 型可见（small 不在名单）。
     tools.push(createListPartnerPendingMattersTool(ctx, matterRepo));
   }
   // 工作账本登记工具（start/resume/complete/cancel）；检视轮次由 yield 自动采集。

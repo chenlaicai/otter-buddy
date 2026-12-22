@@ -136,17 +136,30 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   }
 }
 
-/** 同 PR 单等待不变量硬闸（F20261222mtred M1）：登记 fail-closed，语义判断归獭显式处置。
- *  首版自动取代被四轮审视否决：SUPERSEDED 无出边不可恢复，同 PR ≠ 同一决定。 */
+/** 同 PR 单等待不变量硬闸：登记 fail-closed，语义判断归獭显式处置。
+ *  首版自动取代被四轮审视否决：SUPERSEDED 无出边不可恢复，同 PR ≠ 同一决定。
+ *  查重走 merge_target 精确索引（全量无截断）——列表查询默认 LIMIT 50，
+ *  旧冲突事项落在截断区外时会被漏放，绕开不变量。 */
+export async function findSingleWaitingConflict(
+  repo: MatterRepository,
+  conversationId: string,
+  mergeTarget: MatterMergeTarget,
+): Promise<Matter | null> {
+  const candidates = await repo.findByMergeTarget(mergeTarget);
+  return candidates.find(m =>
+    m.conversationId === conversationId
+    && m.mergeTarget?.repository === mergeTarget.repository
+    && m.mergeTarget?.number === mergeTarget.number
+    && m.state !== 'CLOSED' && m.state !== 'SUPERSEDED' && m.state !== 'ABANDONED',
+  ) ?? null;
+}
+
 async function assertSingleWaitingPerTarget(
   repo: MatterRepository,
   conversationId: string,
   mergeTarget: MatterMergeTarget,
 ): Promise<void> {
-  const openMatters = await repo.findByConversation(conversationId, { openOnly: true });
-  const conflict = openMatters.find(
-    m => m.mergeTarget?.repository === mergeTarget.repository && m.mergeTarget?.number === mergeTarget.number,
-  );
+  const conflict = await findSingleWaitingConflict(repo, conversationId, mergeTarget);
   if (!conflict) return;
   throw new DomainError(
     `登记拒绝（同 PR 单等待不变量）：该 PR 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
@@ -158,6 +171,49 @@ async function assertSingleWaitingPerTarget(
   );
 }
 
+/** 登记记录构造（拆出控 execute 复杂度）：字段投影 + 等待起点 stamp */
+function buildMatterRecord(input: RegisterMatterInput, mergeTarget: Matter['mergeTarget'], now: string): Matter {
+  return {
+    id: crypto.randomUUID(),
+    conversationId: input.conversationId,
+    title: input.title.trim(),
+    originMessageId: input.originMessageId ?? null,
+    ownerOtterId: input.ownerOtterId ?? null,
+    level: input.level ?? null,
+    closureKind: input.closureKind ?? null,
+    ...resolveRegisterCarrier(input),
+    mergeTarget,
+    state: input.initialState,
+    waitingOn: input.waitingOn ?? (input.initialState === 'WAITING_PARTNER' ? 'partner' : null),
+    waitingFor: input.waitingFor ?? null,
+    payload: input.payload ?? null,
+    resolution: null,
+    resolvedBy: null,
+    // 进 WAITING_PARTNER 即本轮等待起点；OPEN（等认领）无等待起点，NULL 回退 createdAt
+    waitingSince: input.initialState === 'WAITING_PARTNER' ? now : null,
+    createdAt: now,
+    updatedAt: now,
+    closedAt: null,
+  };
+}
+
+/** 写入 + 库级唯一索引兑底（拆出控 execute 复杂度）：查重与写入之间的并发窗口由
+ *  部分唯一索引捉住，转成同款拒绝语义（fail-closed，不漏放） */
+async function createWithInvariantFallback(repo: MatterRepository, matter: Matter): Promise<void> {
+  try {
+    await repo.create(matter);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('idx_matters_single_waiting_per_target')) {
+      throw new DomainError(
+        `登记拒绝（同 PR 单等待不变量）：并发窗口内另一请求已登记同一 PR 的等待事项。`
+        + `请先 list_matters 核对该 PR 现有事项，按显式处置路径处理后再登记。`,
+        'validation',
+      );
+    }
+    throw err;
+  }
+}
+
 export class RegisterMatter {
   constructor(private readonly repo: MatterRepository) {}
 
@@ -167,35 +223,13 @@ export class RegisterMatter {
       ? null
       : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
 
-    // 同 PR 单等待不变量硬闸（F20261222mtred M1）
+    // 同 PR 单等待不变量硬闸
     if (mergeTarget) {
       await assertSingleWaitingPerTarget(this.repo, input.conversationId, mergeTarget);
     }
 
-    const now = new Date().toISOString();
-    const matter: Matter = {
-      id: crypto.randomUUID(),
-      conversationId: input.conversationId,
-      title: input.title.trim(),
-      originMessageId: input.originMessageId ?? null,
-      ownerOtterId: input.ownerOtterId ?? null,
-      level: input.level ?? null,
-      closureKind: input.closureKind ?? null,
-      ...resolveRegisterCarrier(input),
-      mergeTarget,
-      state: input.initialState,
-      waitingOn: input.waitingOn ?? (input.initialState === 'WAITING_PARTNER' ? 'partner' : null),
-      waitingFor: input.waitingFor ?? null,
-      payload: input.payload ?? null,
-      resolution: null,
-      resolvedBy: null,
-      // M2a：进 WAITING_PARTNER 即本轮等待起点；OPEN（等认领）无等待起点，NULL 回退 createdAt
-      waitingSince: input.initialState === 'WAITING_PARTNER' ? now : null,
-      createdAt: now,
-      updatedAt: now,
-      closedAt: null,
-    };
-    await this.repo.create(matter);
+    const matter = buildMatterRecord(input, mergeTarget, new Date().toISOString());
+    await createWithInvariantFallback(this.repo, matter);
     return matter;
   }
 }

@@ -1,8 +1,8 @@
 /**
- * MattersPanel 只读透明窗口测试（F20261222mtred M3）。
+ * MattersPanel 只读透明窗口测试。
  *
  * 交互断言随按钮移除退役（批准/打回/否决/确认/登记/翻案——搭档实证零面板使用，
- * 主界面=对话区）；保留只读展示断言 + 独立等待时钟判别用例（从 #2212 迁移，
+ * 主界面=对话区）；保留只读展示断言 + 独立等待时钟判别用例（从旧面板交互测试迁移，
  * 判别法：mock hook 零重渲染场景，旧实现实测 2 红）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'

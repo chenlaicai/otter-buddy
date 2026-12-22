@@ -1069,11 +1069,30 @@ function createMattersTable(db: Database.Database): void {
   }
 
   // 存量库迁移——waiting_since 列（本轮等待起点：进 WAITING_PARTNER 时写入；存量 NULL 回退 created_at）。
-  // F20261222mtred M2a——同一 closure_kind 幂等模式：列已存在时 SQLite 抛错，静默忽略。
+  // 同 closure_kind 幂等模式：列已存在时 SQLite 抛错，静默忽略。
   try {
     db.exec(`ALTER TABLE matters ADD COLUMN waiting_since TEXT`);
   } catch {
     // 列已存在，忽略
+  }
+
+  // 同 PR 单等待不变量的库级兜底：非终态 + 有合入目标的行按 (host, repository, number) 唯一。
+  // 应用层查重只是友好报错面；并发双登记的最终防线在这条部分唯一索引上。
+  // merge_target 落库前已归一化（host/repository 全小写），表达式索引可精确比较。
+  // 存量脏数据（历史重复行）会让创建失败——跳过并保留应用层闸，不挡启动。
+  try {
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_matters_single_waiting_per_target
+      ON matters(
+        json_extract(merge_target, '$.host'),
+        json_extract(merge_target, '$.repository'),
+        json_extract(merge_target, '$.number')
+      )
+      WHERE merge_target IS NOT NULL
+        AND state IN ('OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
+    `);
+  } catch {
+    // 存量库存在同 PR 多条非终态行：索引建不起来，应用层查重闸继续兜底（退化但不失效）
   }
 }
 

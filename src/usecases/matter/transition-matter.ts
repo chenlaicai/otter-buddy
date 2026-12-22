@@ -217,10 +217,13 @@ function buildSameStatePatch(
   };
 }
 
-/** waiting_since 写集计算（F20261222mtred M2a）：进 WAITING_PARTNER 写本轮等待起点；
- *  离开等待搭档态（认领/终态）置 NULL；其他迁移不碰（保留原值） */
+/** waiting_since 写集计算：进 WAITING_PARTNER 写本轮等待起点；
+ *  等待搭档集合内部迁移（→DONE_PENDING_CONFIRM，决定已做等确认收尾）保留本轮起点——
+ *  日报与工具把 DPC 继续列为等待搭档，清了就把现行事项误当存量 fallback；
+ *  真正离开等待搭档（认领/终态）置 NULL；其他迁移不碰（保留原值） */
 function resolveWaitingSincePatch(matter: Matter, to: Matter['state'], now: string): string | null {
   if (to === 'WAITING_PARTNER') return now;
+  if (to === 'DONE_PENDING_CONFIRM') return matter.waitingSince ?? now;
   if (matter.state === 'WAITING_PARTNER' || matter.state === 'DONE_PENDING_CONFIRM') return null;
   return matter.waitingSince;
 }
