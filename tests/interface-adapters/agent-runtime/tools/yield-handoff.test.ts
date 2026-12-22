@@ -376,4 +376,21 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(await status()).toBe('idle');
   });
 
+  it('F20261222ydesc：小獭档/受限档描述为直白收尾序列，完整档保持双模式语义不变', async () => {
+    const small = await turn('small');
+    // 小獭档：指令序列直白呈现（speak→yield→停），否定式「不终结回合」概念移除，双模式能力以正向表述保留
+    expect(small.description).toContain('先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束');
+    expect(small.description).toContain('交棒后还有事就继续做');
+    expect(small.description).not.toContain('yield 不终结回合');
+
+    const external = await turn('big', { externalProfile: 'restricted' }, true);
+    // 受限档同样直白化
+    expect(external.description).toContain('先 speak，再 yield，然后停止调用任何工具即结束');
+    expect(external.description).not.toContain('yield 不终结回合');
+
+    const big = await turn('big');
+    // 完整档不动：双模式语义原样保留（旗舰模型实测可驾驭）
+    expect(big.description).toContain('默认不终结回合');
+  });
+
 });
