@@ -25,7 +25,7 @@ Refs #2118。现有 `pi-durable` 1.10.0 补丁覆盖阈值与供应商超窗恢�
 
 ## 验收与限制
 
-`OTTER_COMPACTION_TEST_TRACE=1 npx vitest run tests/frameworks/agent/durable-compaction-budget.test.ts`。使用真实 SDK 调度、请求适配器与 SQLite，截取合成请求，不调用真实模型；正常和 fallback 的档案均经应用渲染和同库 reset 后重开验证。
+`OTTER_COMPACTION_TEST_TRACE=1 npx vitest run tests/frameworks/agent/durable-compaction-budget.test.ts`。预算路径使用真实 SDK 调度、请求适配器与 `MemoryStorage`，截取合成请求，不调用真实模型。最新 main 的换世正常和 fallback 档案路径另经 SQLite reset/reopen 验证，不属于本 PR 的预算测试。
 
 | 场景 | 请求级断言 |
 | --- | --- |
