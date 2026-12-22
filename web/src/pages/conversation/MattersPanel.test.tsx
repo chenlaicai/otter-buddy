@@ -18,6 +18,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { MattersPanel, type MatterRouteFn } from './MattersPanel'
 import { MessageList } from './MessageList'
 import type { MatterDTO } from '../../api/client'
+import * as useMattersModule from './hooks/useMatters'
 
 ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -90,30 +91,36 @@ afterEach(() => {
 })
 
 describe('MattersPanel 等待时长独立时钟（搭档 2026-12-22 反馈：挂置多日须顺延到今日）', () => {
-  it('数据轮询静默失败后，等待时长仍随独立时钟顺延跨档（23 小时 → 1 天）', async () => {
+  const zeroRenderHookResult = (matters: MatterDTO[]) => ({
+    matters,
+    loading: false,
+    loadError: false,
+    recentClosed: [],
+    pending: {},
+    act: async () => {},
+    register: async () => {},
+  })
+
+  it('数据层零重渲染（轮询停摆冻结场景）时，等待时长仍随独立时钟顺延跨档（23 小时 → 1 天）', async () => {
     vi.useFakeTimers()
     try {
       const registeredAt = new Date('2026-12-20T00:00:00Z').getTime()
       vi.setSystemTime(registeredAt + 23.9 * 3600_000) // 登记 23.9h → 「已等 23 小时」
-      // 首拉成功、之后全部拒绝——模拟 API 故障：useMatters .catch 静默，数据轮询不再触发重渲染
-      const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
-        if (fetchSpy.mock.calls.length > 2) throw new Error('api down')
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-        const body = url.includes('includeClosed=1')
-          ? []
-          : [matter({ id: 'dddd4444-0000-4000-8000-000000000004', title: '挂置事项', createdAt: new Date(registeredAt).toISOString() })]
-        return { ok: true, status: 200, json: async () => body } as Response
-      })
-      vi.stubGlobal('fetch', fetchSpy)
+      // spy 掉 useMatters：固定返回值、无 30s 轮询 interval、无任何状态更新——构造真正的无重渲染来源冻结场景。
+      // 判别力：旧实现（惰性 Date.now() 只靠重渲染刷新）在本用例下冻结不顺延=红；独立时钟实现顺延=绿。
+      vi.spyOn(useMattersModule, 'useMatters').mockReturnValue(zeroRenderHookResult([
+        matter({ id: 'dddd4444-0000-4000-8000-000000000004', title: '挂置事项', createdAt: new Date(registeredAt).toISOString() }),
+      ]) as unknown as ReturnType<typeof useMattersModule.useMatters>)
       renderPanel()
       await act(async () => { await vi.advanceTimersByTimeAsync(0) })
       expect(container.textContent).toContain('已等 23 小时')
-      // 推进 90 分钟：跨过 24h 边界；期间数据轮询全部失败（无重渲染来源），等待时长仍顺延
+      // 推进 90 分钟：期间零重渲染来源，独立时钟仍每分钟走一格 → 跨 24h 边界顺延
       await act(async () => { await vi.advanceTimersByTimeAsync(90 * 60_000) })
       expect(container.textContent).toContain('已等 1 天')
       expect(container.textContent).not.toContain('已等 23 小时')
     } finally {
       vi.useRealTimers()
+      vi.restoreAllMocks()
     }
   })
 
