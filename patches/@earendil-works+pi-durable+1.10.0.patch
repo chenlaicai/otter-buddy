@@ -31,3 +31,132 @@ index 118ab7a..a300bac 100644
                  if (stdinCommand !== undefined) {
                      child.stdin?.on("error", () => { });
                      child.stdin?.end(stdinCommand);
+diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
+index a3b43dff6..a9e172453 100644
+--- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
++++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
+@@ -112,14 +112,7 @@ export const CompactionTask = defineTask({
+             const view = await runtime.context(runtime.conversationId, context, { at: tail });
+             const cut = view.entries.findIndex((entry) => entry.id === firstKept);
+             const now = runtime.now();
+-            const messages = [
+-                { role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now },
+-                {
+-                    role: "user",
+-                    content: [{ type: "text", text: summaryPrompt(summarizedMessages(view, cut), task.input.instructions) }],
+-                    timestamp: now,
+-                },
+-            ];
++            const transcript = serializeConversation(summarizedMessages(view, cut));
+             const { deferred: _deferred, ...forwarded } = streamOptions;
+             const options = {
+                 ...forwarded,
+@@ -130,19 +123,50 @@ export const CompactionTask = defineTask({
+                 sessionId: await ensureProviderSessionId(runtime, context),
+                 ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
+             };
+-            const message = await runtime.models.completeSimple(model, { messages }, options);
+-            // An abort mark or close: the abort invocation or the reopened task handles the committed state.
+-            runtime.signal.throwIfAborted();
+-            const summary = summaryText(message);
++            // These simple adapters can add thinking tokens to maxTokens, up to the model's output cap.
++            const reserve = model.reasoning && options.reasoning &&
++                (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream")
++                ? model.maxTokens : maxTokens;
++            const inputBudget = model.contextWindow - reserve;
++            const replies = [];
++            let message;
++            let summary;
++            let budgetError;
++            let offset = 0;
++            do {
++                runtime.signal.throwIfAborted();
++                const carry = summary === undefined ? "" : `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}\n\n`;
++                const prompt = (text) => summaryPrompt(carry + text, task.input.instructions);
++                const availableBytes = summaryByteBudget(inputBudget, prompt(""));
++                const end = summaryChunkEnd(transcript, offset, availableBytes);
++                if (availableBytes < 0 || (end === offset && offset < transcript.length)) {
++                    summary = undefined;
++                    budgetError = "Summarization failed: no model context budget for the next history segment";
++                    break;
++                }
++                const messages = [
++                    { role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now },
++                    { role: "user", content: [{ type: "text", text: prompt(transcript.slice(offset, end)) }], timestamp: now },
++                ];
++                message = await runtime.models.completeSimple(model, { messages }, options);
++                // An abort mark or close: the abort invocation or the reopened task handles the committed state.
++                runtime.signal.throwIfAborted();
++                replies.push(message);
++                summary = summaryText(message);
++                if (summary === undefined)
++                    break;
++                offset = end;
++            } while (offset < transcript.length);
+             const policy = runtime.settings.retry;
+-            const retry = message.stopReason === "error" &&
++            const retry = budgetError === undefined && message?.stopReason === "error" &&
+                 isRetryableAssistantError(message) &&
+                 policy.enabled &&
+                 attempt <= policy.maxRetries;
+             const from = runtime.now();
+             const until = retry ? from + retryDelayMs(policy, attempt) : 0;
+             await runtime.commit(async (tx, current) => {
+-                await recordUsage(tx, runtime.conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++                for (const reply of replies)
++                    await recordUsage(tx, runtime.conversationId, "models", `${reply.provider}/${reply.model}`, reply.usage);
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
+                 if (summary !== undefined)
+                     return placeSummary(tx, runtime, current, live, firstKept, summary);
+@@ -153,7 +177,7 @@ export const CompactionTask = defineTask({
+                     const checkpoint = { phase: "retry", ...request, until };
+                     return { status: "sleeping", checkpoint, until };
+                 }
+-                const text = summaryFailure(message);
++                const text = budgetError ?? summaryFailure(message);
+                 failCompactionStatus(live, runtime.taskId, text);
+                 return {
+                     status: "terminal",
+@@ -325,9 +349,40 @@ function summaryFailure(message) {
+     return "Summarization produced no text";
+ }
+ /** The summarizer's user message: the serialized conversation, the prompt, and any instructions. */
+-function summaryPrompt(messages, instructions) {
++function summaryPrompt(transcript, instructions) {
+     const focus = instructions === undefined ? "" : `\n\nAdditional focus: ${instructions}`;
+-    return `<conversation>\n${serializeConversation(messages)}\n</conversation>\n\n${SUMMARIZATION_PROMPT}${focus}`;
++    return `<conversation>\n${transcript}\n</conversation>\n\n${SUMMARIZATION_PROMPT}${focus}`;
++}
++// Provider-neutral estimate: allow three UTF-8 bytes per token, instead of the generic
++// SDK estimator's 3.5 UTF-16 units, and leave room for provider framing. Not a tokenizer.
++const summaryEncoder = new TextEncoder();
++function summaryBytes(text) {
++    return summaryEncoder.encode(text).length;
++}
++function summaryByteBudget(inputBudget, emptyPrompt) {
++    return 3 * (inputBudget - 512) - summaryBytes(SUMMARIZATION_SYSTEM_PROMPT) - summaryBytes(emptyPrompt);
++}
++function summaryChunkEnd(text, start, byteBudget) {
++    if (byteBudget <= 0)
++        return start;
++    let end = start;
++    let used = 0;
++    // Advance one code point at a time so splitting a very large entry never drops data
++    // or breaks a surrogate pair. Prefer a nearby paragraph boundary when it fits.
++    while (end < text.length) {
++        const cp = text.codePointAt(end);
++        const bytes = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
++        if (used + bytes > byteBudget)
++            break;
++        used += bytes;
++        end += cp >= 0x10000 ? 2 : 1;
++    }
++    if (end < text.length && end - start > 2) {
++        const paragraph = text.lastIndexOf("\n\n", end - 2) + 2;
++        if (paragraph > start + (end - start) / 2)
++            return paragraph;
++    }
++    return end;
+ }
+ /**
+  * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
