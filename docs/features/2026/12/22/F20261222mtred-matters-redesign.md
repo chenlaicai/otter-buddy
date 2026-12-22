@@ -12,7 +12,7 @@ intent:
   expected_effect: 同一事项重复 L2 yield 仅产生 1 条 matter（幂等提示返回）；搭档每日读日报即见全部 WAITING_PARTNER 事项与等待天数；等待超 3 天事项随日报自动重发决策卡；面板无任何交互按钮（批准/打回/否决/登记表单全部移除）且等待时长随独立时钟顺延。
   verify_by:
     type: behavior_check
-  solution: 定位重排（面板降级只读透明窗口）+ 到达机制转对话区（日报段+超期重推）+ 登记幂等闸（mergeTarget 强键 + title 归一化弱键 + 人工出口）。
+  solution: 定位重排（面板降级只读透明窗口）+ 到达机制转对话区（日报段+超期重推）+ 登记取代语义（mergeTarget 强键 + 同 PR 非终态旧件 SUPERSEDED，不用 title 弱键）。
 tags: [matter-loop, conversation-layout, ux, decision, idempotency]
 modules:
   - web/src/pages/conversation/MattersPanel.tsx
@@ -75,26 +75,27 @@ supersedes: []
 
 **位置**：`src/usecases/matter/register-matter.ts`（usecase 层）+ `src/interface-adapters/agent-runtime/tools/tool-factory.ts`（路径 1 调用点文案）。
 
-**只认强键（mergeTarget.number），且按旧件状态三分支——不用 title 弱键**（首版方案的 title 归一化弱键在缺省标题下会把无关 L2 决定并成一件（审思獭发现 2，tool-factory.ts:418-433 实证），删除）：
+**只认强键（mergeTarget.number），且同 PR 非终态旧件一律取代——不分支、不用 title 弱键**（title 弱键在缺省标题下会把无关 L2 决定并成一件（审思獭发现 2，tool-factory.ts:418-433 实证），已删；二版「WAITING_OTTER 不吞」分支自相矛盾——同一 PR 的打回→处置→再呈报是**同一流程的新一轮**，不存在「獭在办的事与新请求是两件事」，审思獭三轮发现 1 实证，删）：
 
-- **分支 A（取代）**：旧件 state ∈ WAITING_PARTNER / DONE_PENDING_CONFIRM 且 mergeTarget.number 相同 → 旧件迁 SUPERSEDED（被新呈报取代），新件正常登记。语义：同一 PR 的新拍板请求到达时，搭档清单只显示当前有效请求——打回后修订再呈报不会被吞，也不会新旧两条并存迷惑搭档。
-- **分支 B（不吞）**：旧件 state ∈ OPEN / WAITING_OTTER（獭处置中）→ 新件正常登记。语义：獭在办的事与搭档的新拍板请求是两件事，互不吞并。
-- **分支 C（无旧件）**：正常登记。
+- **取代规则（唯一规则）**：存在 mergeTarget.number 相同（repository+number 复合键）且 state 非终态（OPEN / WAITING_OTTER / WAITING_PARTNER / DONE_PENDING_CONFIRM）的旧件 → 旧件迁 SUPERSEDED（被新一轮拍板请求取代），新件正常登记。覆盖：打回重呈报（旧件 WAITING_OTTER → SUPERSEDED）、等拍板中再呈报（旧件 WAITING_PARTNER → SUPERSEDED）、确认中再呈报（DONE_PENDING_CONFIRM → SUPERSEDED）。
+- **无旧件** → 正常登记。
 - **无 mergeTarget 的 L2 yield 不做幂等**：数量低频（PR 终审外仅产品裁决类），title 匹配误杀面大于收益；留观察，若再现重复再立项。
 
-**原子性（建议发现处置）**：查重、旧件 SUPERSEDED、新件 INSERT 包在同一 SQLite 事务（单写者串行），天然原子；装配层不变量在实现时以 matter-terminal-repository.test.ts:100 同款事务测试锁定。跨仓同号碰撞用 repository+number 复合键防。
+**口径统一（三轮发现 1）**：「搭档等待清单」= state ∈ WAITING_PARTNER / DONE_PENDING_CONFIRM 的视图，取代后**恒为 1 条**（新请求）；台账总记录含 SUPERSEDED 留痕（旧件+新件并存于历史，可追溯）。所有验收断言按视图口径书写。
+
+**原子性（建议发现处置）**：查重、旧件 SUPERSEDED、新件 INSERT 包在同一 SQLite 事务（单写者串行），天然原子；装配层不变量在实现时以 tests/frameworks/db/matter/matter-terminal-repository.test.ts:100 同款事务测试锁定。跨仓同号碰撞用 repository+number 复合键防。
 
 **实现要点**：`MatterRepository.findByConversation` 已存在；SUPERSEDED 迁移走既有 transition 矩阵（internal 侧）；幂等结果返回旧件与新件短锚。
 
-**测试判别力要求**（先红后绿）：重复 L2 yield 场景（同 PR 两次呈报）在旧代码上产出 2 条 matter（红），新代码产出 1 条 + 幂等提示（绿）。
+**测试判别力要求**（先红后绿）：同一 PR 打回（旧件迁 WAITING_OTTER）→ 修订 → 再呈报场景：旧代码产出第 2 条 WAITING_PARTNER 且旧件滞留 WAITING_OTTER（红）；新代码旧件 SUPERSEDED + 等待清单视图仅新请求 1 条（绿）。
 
 ### M2 日报「等你决定」段：数据面先行（回应门控论点二：不在缺失的数据面上加 prompt 渲染）
 
 **现状缺口（审思獭发现 3/4 实证）**：list_matters 只见本对话且有 50 件截断（matter-tools.ts:55-89）；matters 表无「本轮等待起点」字段——createdAt 是登记年龄、updatedAt 是最近任意更新，都不是等待起点。数据面不补，日报就是假的。
 
-**2a 等待起点字段**：schema 迁移 `ALTER TABLE matters ADD COLUMN waiting_since TEXT`（复用 closure_kind 迁移模式，schema.ts:1045 先例）；transition 进入 WAITING_PARTNER 时写入（transition-matter.ts 单一入口），回迁/重开时重置。
+**2a 等待起点字段**：schema 迁移 `ALTER TABLE matters ADD COLUMN waiting_since TEXT`（复用 closure_kind 迁移模式，schema.ts:1045 先例）。**写入点全清单**（三轮发现 4）：① register-matter.ts 建行——initialState=WAITING_PARTNER（路径 1 主路径，register-matter.ts:32,56）时 waiting_since=now，OPEN → NULL（此路径不经 transition，漏写即主路径失效）；② transition-matter.ts——迁入 WAITING_PARTNER 时写入、重开时重置（transition 单一入口）；③ 实体与类型：entities/matter/ 实体字段、sqlite-matter-repository.ts INSERT/UPDATE 写集；④ DTO 链：api-contract、web client 类型、mappers（MattersPanel 时钟基准消费）。存量行 NULL，前端回退 createdAt。
 
-**2b 跨对话全量查询**：repository 新方法 `findWaitingOnPartner()`（SQL 直查 state ∈ WAITING_PARTNER / DONE_PENDING_CONFIRM，绕开 per-conversation 边界与 50 件截断）+ 薄 usecase 供日报獭工具面调用。
+**2b 跨对话全量查询与新工具**：repository 新方法 `findWaitingOnPartner()`（SQL 直查 state ∈ WAITING_PARTNER / DONE_PENDING_CONFIRM，绕开 per-conversation 边界与 50 件截断）+ 薄 usecase + **新只读工具 `list_partner_pending_matters`**（三轮发现 3：日报獭的调用入口）——注册于 tool-factory 工具装配（全部对话可用，只读）；输出契约：`[{ shortId, title, state, waitingSince, level, mergeTarget: {repository, number} | null, conversationId, ownerOtterId }]`（按 waitingSince 升序——等最久的在前）。
 
 **2c 日报 prompt**：新增「等你决定」段指令——基于 2b 输出渲染：每行 `<事项短描述> · 自 <waiting_since> 已等 N 天 · 需要你：<动作话术>`，按等待时长降序；对等待 > 3 天的 L2 事项额外重发决策卡（html-card + otterCard.submit，importance="high"）——**这同时就是 T3 超期重推**（每天到达即每天重推，机械化于 prompt 指令）。
 
@@ -106,7 +107,7 @@ supersedes: []
 
 **移除**：WAITING_PARTNER 按钮组（批准/打回/否决，:79-88）、DONE_PENDING_CONFIRM 确认按钮组（:95-100）、「+」登记表单（路径 2 UI 入口）、CLOSED 列表的翻案按钮（写入口完整清单——审思獭发现 6）、useMatters 内上述按钮对应的回执合成与发送函数（死代码随功能删除，非保留路径）。
 
-**测试退役与迁移**：`matter-confirm-scope.capability.test.ts`（#2212 遗留）锁定的是确认窗口行为——随功能删除而退役；transition 链路的对等保障由 tests/usecases/matter/ 既有事务测试 + 新增「对话区代执行确认只关本件」断言承载（实现时核对覆盖缺口，缺则补）。
+**测试改写与迁移**：`matter-confirm-scope.capability.test.ts`（#2212 遗留）锁定的是确认窗口行为——原文件随功能删除移除，「确认后不续做/不关别件」场景按 M5.3 改写为对话区代执行形态的能力测试（行为验证不降级）；transition 链路的对等保障由 tests/usecases/matter/ 既有事务测试承载。
 
 **保留（只读）**：
 
@@ -122,9 +123,13 @@ supersedes: []
 - `register_matter` 描述更新：路径 2 标注「面板入口已移除（2026-12-22 定位重排），搭档登记走对话区让獭代登；partner_board 载体保留兼容既有回执处理，新登记强制 scheduled_task/issue 载体」。
 - 其余工具（list/transition/sweep）描述不动。
 
-### M5 确认收尾语义的去面板化承载
+### M5 确认收尾语义的全通道承载
 
-原 #2212 的「确认窗口写明只关本件、不授权续做」语义，在新形态下的承载：**SYSTEM.md 待办裁决纪律已有**（「识别不到明确锚点就不强行迁移」「代执行必须附搭档原话」）——本方案在其上补一条日报话术约定：日报「等你拍板」段每行只写本事项的动作话术，不写范围外授权暗示（模板约束进 M2 的 prompt 指令）。
+原 #2212「确认窗口写明只关本件、不授权续做」语义，在新形态下的承载是**两条**：
+
+1. **日报话术约束**（M2c 模板内）：每行只写本事项的动作话术，不写范围外授权暗示。
+2. **SYSTEM.md 待办裁决纪律补一行**：「代执行确认只关被锚定的具体事项，不引申授权范围」（对话区普通确认通道的约束——审思獭发现 7）。**注入面清单**：`.pi/SYSTEM.md` 待办裁决纪律段（大獭/小獭统一注入文件，唯一注入点——裁决权恒在大獭，小獭不执行裁决，注入一处即完备）。注意：这是 SYSTEM.md 改动（高杠杆路径）——按爆炸半径调制如实归档：本方案已走 PR + 对抗审视 + 重对抗门，实现 PR 沿用同一审视门槛。
+3. **行为验证不降级**（三轮发现 7）：#2212 的 `matter-confirm-scope.capability.test.ts` 不做简单删除退役——「确认后不续做/不关别件」场景改写为**对话区代执行形态的能力测试**（新文件 `matter-dialog-confirm-scope.capability.test.ts`，同场景断言：代执行确认只关被锚定事项、不关闭同对话其他事项、不产生范围外授权回执）；原文件随面板按钮删除移除。
 
 ## 影响范围
 
@@ -136,7 +141,8 @@ supersedes: []
 ## 风险与约束
 
 - **面板交互移除是破坏性 UI 变更**：html-matter-action 回执通道从 UI 消失。实证风险低（搭档零按钮使用），但 transition_matter 的 partner 专属迁移从此完全依赖对话区代执行（on_behalf_of='partner' + 原话）——该路径已是全部实际闭环的路径，非新增依赖。
-- **幂等弱键误杀**：不同事项归一化后同 title（可能：两件同名「等待搭档裁决」泛化登记）——出口已留（幂等提示引导显式重登）；强键（mergeTarget.number）不受此影响。
+- **取代语义误取代新事项**：仅同 PR（repository+number 复合键）非终态旧件触发，跨仓同号不碰撞；不同 PR 天然不受影响——无额外出口需求（误取代可由翻案通道回溯，台账留痕完整）。
+- **title 弱键已删**：不存在弱键误杀面（三轮发现 2 残留清理）。
 - **日报变长**：新增段与重推卡增加日报长度——模板预算约束（M2 写后核对）+ 段落折叠呈递纪律（html-card 折叠态摘要行）。
 - **prompt 指令遵循度**：日报獭可能漏渲染段——纪律锁测试扩展（断言 prompt 含段指令与话术模板）+ 首期真实日报人工抽验（次日 7:30）。
 
@@ -152,7 +158,7 @@ supersedes: []
 | 人界面主通道 | 对话区（决策卡 + 日报段 + 超期重推） | 面板交互增强（#2212 路线） | 搭档实证零面板使用、全部闭环经对话区；#2212 已按搭档指令关闭 |
 | 面板形态 | 只读透明窗口 | 删除面板 | 透明度价值保留（任何人打开能看懂獭在等什么）；删除损失可见性 |
 | 超期重推 | 日报 prompt 指令（每天到达即每天重推 >3 天项） | sweep 新增提醒规则 + 獭按点名执行的纪律 | 更机械：prompt 指令确定性执行；不加新定时机制、不依赖獭自觉 |
-| 幂等键 | mergeTarget.number 强键 + 状态三分支（取代/不吞/正常） | title 弱键（首版，已删）；仅 originMessageId（现状） | 缺省标题碰撞实证（审思獭发现 2）；originMessageId 每轮 yield 必不同结构性防不了；取代语义保打回重呈报可见 |
+| 幂等键 | mergeTarget.number 强键 + 同 PR 非终态旧件一律取代（唯一规则） | title 弱键（首版，已删）；仅 originMessageId（现状）；WAITING_OTTER 不吞分支（二版，自相矛盾已删） | 缺省标题碰撞实证（审思獭发现 2）；originMessageId 每轮必不同；打回重呈报是同一流程新一轮，取代语义才是自洽 |
 | 无 mergeTarget 的 L2 | 不做幂等，留观察 | title 弱键兜底 | 误杀面大于收益；低频；獭写 title 纪律已有 |
 | 等待起点数据 | waiting_since 字段（迁移）+ 跨对话全量查询 | 复用 createdAt/updatedAt 估算 | 两者都不是本轮等待起点（审思獭发现 4 实证）；估算是猜，不是事实 |
 | 确认语义承载 | 日报话术 + SYSTEM.md 纪律双通道 | 仅日报话术（首版） | 普通对话区确认无 prompt 载体（审思獭发现 7） |
@@ -176,18 +182,18 @@ supersedes: []
 
 **重对抗门回应（对首轮门控「疑似治标」三论点的逐条处置）**：
 
-1. 「决策身份简化为 PR 号/标题」→ M1 重做为状态三分支取代语义（不吞打回重呈报、不并无关事项、删 title 弱键）；
+1. 「决策身份简化为 PR 号/标题」→ M1 重做为取代语义唯一规则（同 PR 非终态旧件一律 SUPERSEDED，打回重呈报可见、无关事项不并、删 title 弱键）；
 2. 「数据面不存在时加 prompt 渲染」→ M2 重做为数据面先行（waiting_since 迁移 + 跨对话全量查询），prompt 只渲染既有事实；
-3. 「写入口移除不完整」→ M3 补 useMatters 合成链删除、翻案按钮、matter-confirm-scope 退役安排，改动范围表同步。
+3. 「写入口移除不完整」→ M3 补 useMatters 合成链删除、翻案按钮、matter-confirm-scope 改写安排（行为验证不降级，见 M5.3），改动范围表同步。
 
 门控复判请求：请按修订版重新给出治本/治标结论。
 
 ## 验证
 
-1. **幂等闸先红后绿**：取代语义三分支单测——分支 A（同 PR 旧件 WAITING_PARTNER → 旧件 SUPERSEDED + 新件登记）、分支 B（旧件 WAITING_OTTER → 双件并存）、分支 C（无旧件）、跨仓同号复合键——旧代码红 / 新代码绿；事务原子性测试（同 matter-terminal-repository.test.ts:100 模式）；`npm test` 全绿。
+1. **取代语义先红后绿**：单测——同 PR 旧件 WAITING_PARTNER / WAITING_OTTER / DONE_PENDING_CONFIRM 三种非终态均 → 旧件 SUPERSEDED + 新件登记 + 等待清单视图仅 1 条；无旧件正常登记；跨仓同号复合键不碰撞——旧代码红 / 新代码绿；事务原子性测试（tests/frameworks/db/matter/matter-terminal-repository.test.ts:100 模式）；`npm test` 全绿。
 2. **waiting_since 迁移**：进态写入/重开重置单测；存量行 NULL 回退策略（前端回退 createdAt——与 M3 时钟回退一致）。
 3. **跨对话查询**：repository 新方法单测（绕开 per-conversation 边界的实证断言）。
-4. **面板改写**：组件测试——交互按钮断言移除、翻案按钮断言移除、只读展示断言保留、独立时钟用例迁移（含 mock hook 零重渲染判别用例，实测旧实现红）；web 全量绿；tsc/eslint 干净；matter-confirm-scope 退役记录。
+4. **面板改写**：组件测试——交互按钮断言移除、翻案按钮断言移除、只读展示断言保留、独立时钟用例迁移（含 mock hook 零重渲染判别用例，实测旧实现红）；web 全量绿；tsc/eslint 干净；matter-confirm-scope 改写记录（新文件 matter-dialog-confirm-scope 同场景绿）。
 5. **日报段**：prompt 纪律测试扩展绿（断言含「等你决定」段指令、>3 天重推指令、话术模板约束——路径 tests/usecases/scheduler/daily-health-check-prompt-discipline.test.ts）；预算量测报告（2d 出口未触发时附精简置换说明）；首期真实日报人工抽验。
 6. **端到端**：测试对话同一 PR 打回→修订→再呈报 → 旧件 SUPERSEDED、搭档清单仅新请求一条。
 
@@ -200,12 +206,15 @@ supersedes: []
 | web/src/pages/conversation/hooks/useMatters.ts | 修改 | 回执合成/发送链删除（审思獭发现 6），拉取保留 |
 | src/frameworks/db/schema.ts | 修改 | waiting_since 列迁移（schema.ts:1045 先例模式） |
 | src/entities/matter/matter-transitions.ts | 修改 | WAITING_PARTNER 进态写 waiting_since、重开重置 |
-| src/usecases/matter/register-matter.ts | 修改 | 取代语义三分支 + 事务原子化 |
-| src/usecases/matter/register-matter.test.ts | 新增/修改 | 三分支单测（先红后绿）+ 原子性测试 |
-| src/frameworks/db/matter/sqlite-matter-repository.ts | 修改 | findWaitingOnPartner 全量查询 |
-| src/interface-adapters/agent-runtime/tools/tool-factory.ts | 修改 | registerMatterOnTaggedYield 幂等返回文案 |
+| src/usecases/matter/register-matter.ts | 修改 | 取代语义唯一规则（建行写 waiting_since）+ 事务原子化 |
+| src/usecases/matter/register-matter.test.ts | 新增/修改 | 取代语义单测（先红后绿）+ 原子性测试 |
+| src/frameworks/db/matter/sqlite-matter-repository.ts | 修改 | findWaitingOnPartner 全量查询 + waiting_since 读写集 |
+| src/entities/matter/*.ts | 修改 | 实体 waiting_since 字段与类型 |
+| src/interface-adapters/agent-runtime/tools/tool-factory.ts | 修改 | registerMatterOnTaggedYield 取代文案 + 新工具 list_partner_pending_matters 注册 |
 | src/interface-adapters/agent-runtime/tools/matter-tools.ts | 修改 | register_matter 描述更新（路径 2 deprecated） |
 | prompts/scheduled/daily-health-check.md | 修改 | 「等你决定」段 + >3 天重推指令 + 话术模板（预算策略见 2d） |
 | tests/usecases/scheduler/daily-health-check-prompt-discipline.test.ts | 修改 | 断言扩展（段指令存在性） |
 | SYSTEM.md | 修改 | 待办裁决纪律补一行：代执行确认只关被锚定事项（高杠杆——按爆炸半径调制归档，审视门槛同本方案） |
-| tests/capability/matter-confirm-scope.capability.test.ts | 删除 | 确认窗口功能随面板移除退役（#2212 遗留），对等保障迁移至 usecases 层断言（实现时核对覆盖缺口） |
+| tests/capability/matter-confirm-scope.capability.test.ts | 删除→改写 | 原文件随面板按钮删除移除；「确认后不续做/不关别件」场景改写为 matter-dialog-confirm-scope.capability.test.ts（对话区代执行形态，行为验证不降级） |
+| tests/capability/matter-dialog-confirm-scope.capability.test.ts | 新增 | 代执行确认只关被锚定事项、不关别件、无范围外授权回执 |
+| api-contract / web client 类型 / mappers | 修改 | MatterDTO 增加 waiting_since（面板时钟基准消费） |
