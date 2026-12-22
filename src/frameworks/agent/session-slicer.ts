@@ -1,13 +1,13 @@
 /**
- * jsonl 对话切片器——保留段简化为「最近 4 条 speak」。
+ * jsonl 对话切片器——保留段简化为「最近 3 条 speak」。
  *
  * 演进史（同一领域三度返工，本版为终局形态）：
  * - 自实现 SDK 同款 token 预算切片（findCutPoint 组合）。
  * - 中文密度校准（×1.25 预算换算 + 密度告警）——只校准不拦截。
  * - （本版）：token 估算路线整体退役。生产实证（9/28 三倍超预算 
  *   9/29 保留段 12.4 万字符致 kimi-256k 换世爆窗）证明「预算弹性」在此场景是结构性
- *   出错源；搭档拍板极简形态：保留段 = 最近 4 条 speak 的纯 text，单条超 1500 字符
- *   截断，硬顶 ≈6.3K 字符——体量与 turn 大小/工具调用密度/文本语言全部解耦。
+ *   出错源；搭档拍板极简形态：保留段 = 最近 3 条 speak 的纯 text，单条超 1500 字符
+ *   截断——体量与 turn 大小/工具调用密度/文本语言全部解耦。
  *   估算器/密度告警/turn 切片/回放节截断四机制净退役（判定见特性文档「设计取舍」节）。
  *
  * 权威源：session jsonl（agent 视角完整记录）。旧文件在磁盘上永存——截断只发生在
@@ -27,11 +27,11 @@ import type { SessionEntry, SessionManager } from "@earendil-works/pi-coding-age
  *  结构兼容：sessionEntryToContextMessages 的返回值满足本形状即可流转） */
 export type SlicerMessage = { role: string; content?: unknown };
 
-/** 保留段窗口刻度——最近 4 条 speak（assistant 纯 text 消息）。
+/** 保留段窗口刻度——最近 3 条 speak（assistant 纯 text 消息）。
  *  Why 条数刻度：speak 是獭的产出面，天然不含 toolResult 碎屑与注入包；turn 体量
  *  方差太大（摸鱼 turn 2 条 entry vs 干活 turn 163 条）不是安全刻度（实测否定，
  *  见特性文档「中间形态留痕」节）。硬编码不设配置项——要改先改特性文档。 */
-const KEEP_SPEAK_COUNT = 4;
+export const KEEP_SPEAK_COUNT = 3;
 
 /** 单条 speak 截断阈值与头尾保留（沿用 回放节截断的同一套常量：
  *  只有一种东西要截，就只需要一套数；1500/750/750 零迁移成本）。要改先改特性文档。 */
@@ -69,14 +69,11 @@ export const HANDOFF_DEGRADE_REASON_TEXT: Record<HandoffDegradeReason, string> =
 
 /** 切片产出（契约：cutPoint 概念退役，四字段语义重新定义，见各字段注释） */
 export interface JsonlSlice {
-  /** 最近 4 条 speak 中最老一条的 entry id（保留段起点——观测/追溯用；
+  /** 最近 3 条 speak 中最老一条的 entry id（保留段起点——观测/追溯用；
    *  无 speak 时为 undefined，保留段展示节据此标注「前世无发言」） */
   firstKeptEntryId: string | undefined;
-  /** 叙事合成原料——起语义为「保留段（最近 4 条 speak）之外的全量消息」：
-   *  倒序取满 4 条 speak 后，从头到此 4 条之前的全部消息。Why 改口径：旧「第 4 条 speak
-   *  之前」会把 gap 消息（toolCall 与 toolResult 对）拦腰切断、且与保留段可能陈旧倒挂
-   *  （mimo 盘点独家发现）——改为「保留段之外」后原料完整、与保留段天然不重不漏。
-   *  无 speak 时 = 全量消息（纯工具前世原料照送合成，不再连坐跳过）。 */
+  /** 叙事合成原料：最老保留发言之前的消息；没有保留发言时取全量。
+   *  保留段不含发言之间的工具或用户消息，这里也不从这些间隙拼接片段。 */
   messagesToSummarize: SlicerMessage[];
   /** 恒空数组——cutPoint 概念退役，不存在「切点所在 turn 的前缀」 */
   turnPrefixMessages: SlicerMessage[];
@@ -86,15 +83,15 @@ export interface JsonlSlice {
   previousSummary: string | undefined;
   /** 切片前上下文 token 估算（纯观测用途保留——不再参与任何行为决策） */
   tokensBefore: number;
-  /** 近期保留段：最近 4 条 speak（重构造为纯 text 消息——剥 thinking/toolCall 后截断） */
+  /** 近期保留段：最近 3 条 speak（重构造为纯 text 消息——剥 thinking/toolCall 后截断） */
   keptEntries: SessionEntry[];
 }
 
 /**
- * 从 session entries 算统一切片（倒序找 4 条 speak）。
+ * 从 session entries 算统一切片（倒序找 3 条 speak）。
  *
  * 与旧算法的行为差异（有意为之，见特性文档「影响范围」节）：
- * - 保留段从「预算窗口内全部消息」收窄为「最近 4 条 speak 的纯 text」——
+ * - 保留段从「预算窗口内全部消息」收窄为「最近 3 条 speak 的纯 text」——
  *   user 消息/注入包/toolResult/thinking/toolCall 参数一律不进保留段
  * （thinking/toolCall 由检视 实证为日常破顶源）。
  * - 恒返回结构——只有「session 真空（0 条 entry）」返回 undefined；
