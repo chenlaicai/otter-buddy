@@ -41,6 +41,36 @@ gh run view 123456789 -R owner/name --json status,conclusion
 
 不要把这条 JSON 查询放进 `wait until` 等成功：普通命令的 `until` 只认退出码，不会替你比较 JSON 字段。
 
+- [连接器配对后的源码搜索检查](#connector-search-preflight)
+
+<a id="connector-search-preflight"></a>
+
+## 连接器配对后的源码搜索检查
+
+在中枢选中新接入的在线机器，给 `bash` 明确传该机器的 `machine` ID。以下检查都用这个 `bash` 通道在该机器执行，不用中枢本机终端代跑。先把 `TARGET_REPO` 换成该机器上经批准可读的 **otter-buddy 源码仓绝对路径**，核对 `git rev-parse --show-toplevel` 回传的是预期仓根，再从同一仓根做检查。
+
+```bash
+cd "$TARGET_REPO" && git rev-parse --show-toplevel
+```
+
+每次调用都重新指定仓根；工具的 `cd` 不跨调用保留。将下列命令放在同一次 `bash` 调用中，避免把某一步的输出误当成全部通过：
+
+```bash
+cd "$TARGET_REPO" || exit 1
+command -v rg
+rg --version
+rg -n -F -e 'export class ConnectorActionDispatcher' -- src/connector/action-dispatcher.ts
+```
+
+分别记录实际可执行路径、版本、定向搜索是否命中（预期为指定源码文件中的类定义；行号可随版本变化）。路径存在或能输出版本，都不能替代实际命中。`rg` 是源码检索便利项，不是连接器依赖：缺装不阻止配对，也不自动安装。若需要补装，由有权限的人员另行从该设备批准的包源处理。
+
+如暂时没有 `rg`，可在同一 Git 仓根用下面的只读替代。它只适用于 Git 跟踪的内容，不能验证未跟踪文件，也不能算 `rg` 验收通过：
+
+```bash
+cd "$TARGET_REPO" || exit 1
+git grep -n -F -e 'export class ConnectorActionDispatcher' -- src/connector/action-dispatcher.ts
+```
+
 ## 硬规则（启动时校验器强制，违反不入库）
 
 这些规则在 `src/entities/document/frontmatter-validator.ts` 编码，启动 sync 时强制校验。**文档创建时就要看到它们**——否则写完跑 sync 才知道违规，反馈延迟到运行时。
