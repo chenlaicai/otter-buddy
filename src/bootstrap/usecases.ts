@@ -34,6 +34,7 @@ import { CreateOtter } from "@usecases/otter/create-otter";
 import { ManageConversation } from "@usecases/conversation/manage-conversation";
 import { ManageSession } from "@usecases/otter/manage-session";
 import { DissolveOtter } from "@usecases/otter/dissolve-otter";
+import type { RoutineRetirement } from "@usecases/otter/routine-retirement";
 import { ManageContext } from "@usecases/otter/manage-context";
 import { ManageScheduledTask } from "@usecases/scheduled-task/manage-scheduled-task";
 import { ManageConnection } from "@usecases/im/manage-connection";
@@ -64,6 +65,7 @@ export interface UseCaseDeps {
   otterConfigProvider?: OtterConfigProvider;
   /** 模型池（有效模型解析 / session 快照 / restart 切模型）。未注入时 //降级 */
   modelPool?: ModelPoolLike;
+  routineRetirement?: RoutineRetirement;
 }
 
 export function initUseCases(deps: UseCaseDeps): UseCases {
@@ -91,7 +93,7 @@ export function initUseCases(deps: UseCaseDeps): UseCases {
   const manageSession = new ManageSession(
     repos.otter, agentGateway, manageConversation, manageMemory, logger, otterConfigProvider, modelPool,
   );
-  const dissolveOtter = buildDissolveOtter(repos, agentGateway, manageSession, logger);
+  const dissolveOtter = buildDissolveOtter(repos, agentGateway, manageSession, logger, deps.routineRetirement);
   const manageContext = new ManageContext(repos.otterContext);
   const manageScheduledTask = new ManageScheduledTask(repos.scheduledTask);
   const manageConnection = new ManageConnection(repos.connection, repos.conversation, logger);
@@ -149,8 +151,10 @@ function buildDissolveOtter(
   agentGateway: PiSessionFactory,
   manageSession: ManageSession,
   logger: Logger,
+  routineRetirement?: RoutineRetirement,
 ): DissolveOtter {
   return new DissolveOtter(repos.otter, agentGateway, manageSession, {
+    routineRetirement,
     // 旧台账退役——settle/abort 清账随 main 批次退役
     /** 派工台账 dissolve 记账钩子 */
     markDispatchDissolved: async (otterId: string) => repos.dispatchRecord.markDissolved(otterId),

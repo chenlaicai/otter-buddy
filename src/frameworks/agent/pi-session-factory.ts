@@ -134,6 +134,7 @@ import type { CircuitBreakerConfig } from "./tool-call-circuit-breaker";
 import { getConfig } from "@frameworks/config";
 import type { OtterConfigProvider } from "@usecases/ports/otter-config-provider";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
+import type { RetirementSnapshot, RoutineRetirementScope } from "@usecases/otter/routine-retirement";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 import type { SignalEventRepository } from "@usecases/signal/signal-event-repository";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
@@ -397,7 +398,7 @@ export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
   return batchMaxSeq > 0;
 }
 
-import type { HandoffWriteFence } from './handoff-write-fence';
+import { confirmLegacyRetirementIdle, type HandoffWriteFence } from './handoff-write-fence';
 
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;
@@ -777,6 +778,12 @@ export class PiSessionFactory implements AgentGateway {
     this.assertNotRunningForReset(otterId);
     this.pool.markStale(otterId);
     this.poolMeta.delete(otterId);
+  }
+
+  async confirmIdle(scope: RoutineRetirementScope, read: RetirementSnapshot): Promise<boolean> {
+    if (read.roomEpoch !== null) return this.roomRuntime.confirmRetirementIdle(scope, read);
+    const file = this.durableFile(scope.otterId);
+    return confirmLegacyRetirementIdle(file, read.lastInvoke !== null);
   }
 
   holdsGenerationWrite(otterId: string): boolean {

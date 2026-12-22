@@ -3,6 +3,7 @@ import { DomainError } from "@entities/errors";
 import type { OtterRepository } from "./otter-repository";
 import type { AgentGateway } from "./agent-gateway";
 import type { ManageSession, ArchiveSessionInput } from "./manage-session";
+import { preserveOtter, type RoutineRetirement, type RoutineRetirementScope } from "./routine-retirement";
 
 export class DissolveOtter {
   constructor(
@@ -29,6 +30,7 @@ export class DissolveOtter {
        *  matter 自动转回 OPEN 待重派（消灭无声悬挂；每日扫描兜底）。可选注入，失败仅日志。 */
       reopenMattersForDissolvedOwner?: (otterId: string) => Promise<number>;
       logger?: { warn(message: string, context?: Record<string, unknown>): void; info?: (message: string, context?: Record<string, unknown>) => void };
+      routineRetirement?: RoutineRetirement;
     },
   ) {}
 
@@ -74,7 +76,31 @@ export class DissolveOtter {
 
     /** 4. 更新状态为 dissolved（回归守护） */
     await this.repo.dissolve(otterId, new Date().toISOString());
+    await this.cleanupDissolved(otterId);
+  }
 
+  /** The tool uses only this path; explicit administrative operations retain execute(). */
+  async retireRoutine(scope: RoutineRetirementScope): Promise<string[]> {
+    const { otterId } = scope;
+    if (!this.deps?.routineRetirement) preserveOtter(otterId, "例行退场的运行时证明不可用");
+    await this.deps.routineRetirement.commit(scope);
+    // Host archive + participant departure + non-admittable status are committed.
+    // Do not change the whole conversation's memory layer for a single temporary actor.
+    const warnings: string[] = [];
+    try { await this.agentGateway.reset(otterId); }
+    catch (error) {
+      warnings.push("执行体上下文清理未确认");
+      this.deps.logger?.warn("Routine retirement reset failed after archive", { otterId, error: String(error) });
+    }
+    try { await this.cleanupDissolved(otterId); }
+    catch (error) {
+      warnings.push("执行体回收未确认");
+      this.deps.logger?.warn("Routine retirement cleanup failed after archive", { otterId, error: String(error) });
+    }
+    return warnings;
+  }
+
+  private async cleanupDissolved(otterId: string): Promise<void> {
     /** 派工台账记账——该獭名下全部派工记录落 dissolved 终态
      *  （dissolve 销毁獭本体，全局事件不分对话）。失败仅日志：台账是记账面不是控制面，
      *  与 4.5/4.6/4.7 清账同模式，不阻断 dissolve 主流程。 */

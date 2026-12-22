@@ -1,6 +1,7 @@
 import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
 import { bindRoomUserAttempt as bindRoomUserAttemptWrite, completeRoomUserAttempt as completeRoomUserAttemptWrite, markRoomUserEndUnconfirmed as markRoomUserEndUnconfirmedWrite } from "./sqlite-room-user-writes";
 import { failInFlightEntries as failInFlightEntriesWrite } from "./sqlite-inflight-writes";
+import { assertNotRetired } from "../otter/assert-not-retired";
 import type Database from "better-sqlite3";
 import { claimAbnormalInvokeEnd, claimYieldCommit, claimYieldedInvokeEnd, hasOpenCompletedContinuation, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
@@ -467,6 +468,11 @@ export class SqliteEntryRepository implements EntryRepository {
   }
 
   private indexCreatedEntry(entry: Entry, options?: CreateEntryOptions): void {
+    // We already hold the host write transaction. Reject explicit target signals
+    // before attachment/FTS/projection writes; this rolls back the entry and its route.
+    if (entry.yieldTargets && (entry.entryType === "user" || entry.entryType === "system" || entry.entryType === "yield")) {
+      assertNotRetired(this.db, entry.yieldTargets);
+    }
     const intent = options?.attachmentIds === undefined ? options?.attachmentIntentIds
       : (options.allowAttachmentBindingFailure ? bindEntryAttachmentsBestEffort : bindEntryAttachments)(this.db, entry.id, options.attachmentIds);
     this.upsertEntryFts(entry.id, entry.body ?? "", intent);

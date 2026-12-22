@@ -60,6 +60,8 @@ import { setupDelayedReconcile, createInvokeOrphanReconcileDuty } from "./bootst
 import { createMemoryIndex, syncDocuments, createAndStartRetryWorker, createEntryProjectionWorker } from "./bootstrap/memory";
 import { initUseCases } from "./bootstrap/usecases";
 import { QueryOtterProfile } from "@usecases/otter/query-otter-profile";
+import { RoutineRetirement } from "@usecases/otter/routine-retirement";
+import { SqliteRoutineRetirement } from "@frameworks/db/otter/sqlite-routine-retirement";
 import { SqliteStatsQuery } from "@frameworks/db/stats/sqlite-stats-query";
 import { buildOtterToolClient, capSyncErrorDetails } from "./bootstrap/clients";
 import {
@@ -483,6 +485,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     repos, entryRepo: repos.entry, invokeRepo: repos.invoke, agentGateway,
     embeddingService: queryEmbedding, memoryIndex, appConfig: config, logger,
     workspaceGateway, otterConfigProvider, modelPool,
+    routineRetirement: new RoutineRetirement(new SqliteRoutineRetirement(db), agentGateway),
     onEntryProjectionEnqueued: () => {
       const worker = projectionWorkerRef.current;
       if (!worker) return;

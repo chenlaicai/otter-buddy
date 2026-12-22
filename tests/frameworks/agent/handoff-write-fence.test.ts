@@ -13,7 +13,7 @@ import { createTestExecutionMachineRegistry } from '../../helpers/execution-mach
 import { createTestLogger } from '../../helpers/logger';
 import { DurableSession } from '@frameworks/agent/durable-session';
 import { createInvokeRegister } from '@frameworks/agent/tool-builder';
-import { HandoffWriteBlocked, HandoffWriteFence } from '@frameworks/agent/handoff-write-fence';
+import { HandoffWriteBlocked, HandoffWriteFence, confirmLegacyRetirementIdle } from '@frameworks/agent/handoff-write-fence';
 import { PiSessionFactory } from '@frameworks/agent/pi-session-factory';
 import { SqliteOtterRepository } from '@frameworks/db/otter/sqlite-otter-repository';
 import { SqliteOtterConfigProvider } from '@frameworks/db/otter/sqlite-otter-config-provider';
@@ -54,6 +54,15 @@ function fixture() {
 }
 
 describe('prototype: Pi writer ownership', () => {
+  it('only treats a missing transcript as idle for a never-invoked temporary actor', async () => {
+    const f = fixture();
+    expect(await confirmLegacyRetirementIdle(f.file, false)).toBe(true);
+    expect(await confirmLegacyRetirementIdle(f.file, true)).toBe(false);
+    const session = await f.openSession();
+    await session.close(ctx);
+    expect(await confirmLegacyRetirementIdle(f.file, true)).toBe(true);
+  });
+
   it('does not reserve with an in-flight writer and prevents real writer-open after the idle check', async () => {
     const f = fixture();
     const seed = await f.openSession(); await seed.close(ctx);
