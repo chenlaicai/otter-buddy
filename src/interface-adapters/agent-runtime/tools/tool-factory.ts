@@ -650,7 +650,7 @@ const FULL_YIELD_PARAMETERS = {
       description: "本次派工角色；派给独立检视者时传 reviewer。角色随本次 yield 传递，完成交回后系统自动累计检视轮次，无需额外上报。",
     },
     terminate: { type: "boolean", description: "默认 false，仅路由。确定本次调用没有后续工作时，可单独调用 yield 并设 true 请求结束。不要与其他工具并行调用。" },
-    replyToYield: { type: "string", description: "只在交回已实际接收的某件工作时填写该件交棒 ID；结果只交原派工方，不会变成新派工。" },
+    replyToYield: { type: "string", description: "按本次派工指引：支持关联回执时填原派工的交棒 ID，只交给原派工者；指引为普通回报时不填。" },
     expects_partner_decision: {
       type: "boolean",
       description: "（仅 to 包含 'user' 时有意义）true = 本交棒是 L2 显式拍板项（必须等搭档显式动作，不是默认通过模式）——系统自动登记 matter 到本对话待办板（state=WAITING_PARTNER，owner=你），板上钉住不被消息流顶走。R8 默认通过模式（『我推荐 X，今天内无异议就开工』）与待办互斥：携带默认通过语义的 yield 不打标、不登记。",

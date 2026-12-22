@@ -99,7 +99,11 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
           ...(scenario === "reviewer" && { assignmentRole: "reviewer" }) }, `${id}-yield`);
       },
       () => { ++requests[id]; return response("派工方自然结束"); },
-      () => tool("speak", { body: `${id}已收到回执` }, `receipt-speak-${id}`),
+      context => {
+        const text = context.messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)).join("\n");
+        recipientInputs.push({ id, text });
+        return tool("speak", { body: `${id}已收到回执` }, `receipt-speak-${id}`);
+      },
       () => tool("yield", { to: ["user"] }, `receipt-yield-${id}`),
       () => response("回执自然结束"),
     ]);
@@ -141,7 +145,7 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
       undefined, undefined, undefined, undefined, undefined, repos.conversation, undefined, undefined,
       undefined, undefined, undefined, sendEntry, repos.invoke,
     );
-    const dispositions: Array<{ mode: string; state: string }> = [];
+    const dispositions: Array<{ id: string; mode: string; state: string }> = [];
     const published = new Set<string>();
     const engine = new DispatchChainEngine({
       conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
@@ -150,7 +154,7 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
       isRunning: (id, conversationId) => factory.isRunning(id, conversationId),
       admitCommittedYield: async input => {
         const result = await factory.admitCommittedYield(input);
-        dispositions.push({ mode: input.mode, state: result.state });
+        dispositions.push({ id: input.yieldEntryId, mode: input.mode, state: result.state });
         return result;
       },
       followUp: (id, text, options) => factory.followUp(id, text, { ...options, delegated: true as const, delegatedOptions: options }),

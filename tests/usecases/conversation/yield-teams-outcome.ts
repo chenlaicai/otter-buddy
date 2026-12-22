@@ -18,7 +18,7 @@ type Input = {
   requests: { big: number };
   placed: PlacedInput[];
   modelUserInputs: ModelInput[];
-  dispositions: Array<{ mode: string; state: string }>;
+  dispositions: Array<{ id: string; mode: string; state: string }>;
   observedRoomResults: Array<{ key: string; projectedSpeech?: string; resultEntry?: string }>;
   readBackModes: string[];
   wrong: boolean;
@@ -80,6 +80,8 @@ function verifyIdle(input: Input): boolean {
     }
     expect(input.placed.map(p => p.tag)).toEqual([input.tags[0]]);
     expect(input.receipts.map(x => [x.metadata?.replyToYield, x.yieldTargets])).toEqual([[input.committed[0].id, ["small"]]]);
+    expect(input.recipientInputs[0]?.text).toContain("关联回执（不是新派工，无需再回执）");
+    expect(input.recipientInputs[0]?.text).not.toContain("回复此项时填 replyToYield");
     expect(input.starts.map(x => x.id)).toEqual(["small", "big", "small"]);
   }
   return true;
@@ -116,7 +118,13 @@ function verifyProtected(input: Input): void {
   expect(input.bigInvokes.map(i => i.status)).toEqual(["completed", "completed"]);
   expect(input.modelUserInputs.flatMap(p => p.tags)).toEqual([input.tags[0]]);
   if (input.scenario !== "reviewer" && input.scenario !== "machine") return;
-  expect(input.dispositions).toHaveLength(0);
+  const returned = input.ordered.filter(e => e.entryType === "yield" && e.invokeId === input.bigInvokes[1].id);
+  expect(returned.map(e => [e.yieldTargets, e.metadata?.replyToYield])).toEqual([[["small"], undefined]]);
+  expect(input.receipts).toEqual([]);
+  expect(input.starts.map(h => h.id)).toEqual(["big", "small", "big", "small"]);
+  expect(input.recipientInputs.map(({ id }) => id)).toEqual(["small"]);
+  expect(input.recipientInputs[0]?.text).toContain(`看见 ${input.tags[0]}`);
+  expect(input.dispositions.filter(({ id }) => id === input.committed[0].id)).toEqual([]);
   expect(input.followUpCallCount).toBe(0);
   expect(input.steerCallCount).toBe(0);
   const protectedStart = input.starts.find(h => h.id === "big" && h.source === input.committed[0].id);
