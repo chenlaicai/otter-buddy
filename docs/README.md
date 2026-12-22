@@ -2,6 +2,45 @@
 
 项目文档库。`features/` 存特性文档（F），`research/` 存研究文档（R）。
 
+- [等待 PR 检查与一次性查询 workflow 状态](#wait-probes)
+
+<a id="wait-probes"></a>
+
+## 等 PR 检查与查询 workflow 状态
+
+### 等 PR 检查：用 `wait` 的条件探针
+
+`wait` 的 `until` 条件探针仅大獭可用。大獭可传入以下参数。把 `ONLINE_MACHINE_ID` 换成执行机列表中在线的机器 ID，`123` 换成 PR 号，`owner/name` 换成目标仓库。所选机器须有已认证的 `gh`（2.89 或以上），不会继承中枢的目录或认证。
+
+```json
+{
+  "seconds": 120,
+  "reason": "等 PR 检查给出结果",
+  "machine": "ONLINE_MACHINE_ID",
+  "until": "gh pr checks 123 --repo owner/name"
+}
+```
+
+用普通检查表格，不加 `--json` 或 `--watch`：`wait` 自己轮询，`until` 只执行一条命令，不支持 shell 管道、引号和变量展开。
+
+- **就绪**：退出码是 0，且完整表格至少有一项 `pass`，其余只能是 `pass` 或 `skipping`。全跳过不算通过。
+- **确认未通过**：工具从检查表格确认失败或取消时会提前停止。按返回的检查项和链接确认结果；不能仅凭非零退出码断言 CI 失败。
+- **未就绪或未知**：检查尚在排队或运行会在总预算内再探测。若退出码为 0 但表格不足以判定，工具会停止并报告未确认。**单次探测超时或未收到执行回执，不代表 CI 成功或失败**；本次等待结束。总预算耗尽也不等于 CI 失败。确需另查一次时，用下面的一次性查询核对实际状态，不用 Bash 循环或连续重试刷屏。
+
+### 读一次 workflow run：用 `bash` 查询 GitHub
+
+不能使用条件探针的协作者，如果有 `bash` 权限，也可以对同一仓库、同一 PR 做一次查询：用普通 `gh pr checks 123 --repo owner/name` 看 PR 检查，或用下面的命令读一次对应的 workflow run。未就绪则用纯计时 `wait`，不要在 Bash 中轮询。
+
+用 `bash` 明确指定在线且已认证的 `machine`，单次执行以下命令；把 `123456789` 换成 **workflow run ID**（不是 PR 号），并填写实际仓库：
+
+```sh
+gh run view 123456789 -R owner/name --json status,conclusion
+```
+
+用返回内容判断：`status=completed` 且 `conclusion=success` 才表示该 run 成功；`completed` 配 `failure` 或 `cancelled` 分别表示失败或取消，尚未 `completed` 则未结束。查询出错或没拿到字段时结果未确认。命令退出码 0 只表示这次查询成功，不表示 workflow 或某个 job 已通过。单个 run 成功也不等于 PR 所有检查都已就绪。
+
+不要把这条 JSON 查询放进 `wait until` 等成功：普通命令的 `until` 只认退出码，不会替你比较 JSON 字段。
+
 ## 硬规则（启动时校验器强制，违反不入库）
 
 这些规则在 `src/entities/document/frontmatter-validator.ts` 编码，启动 sync 时强制校验。**文档创建时就要看到它们**——否则写完跑 sync 才知道违规，反馈延迟到运行时。
