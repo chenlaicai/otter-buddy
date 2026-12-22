@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { ClipboardList, Plus, ChevronDown, ChevronRight } from 'lucide-react'
 import type { MatterDTO } from '../../api/client'
 import { OTTER_GRADIENT } from '../../lib/otter-colors'
@@ -293,8 +293,21 @@ export function MattersPanel({
 }) {
   const { matters, loading, loadError, recentClosed, pending, act, register } = useMatters(conversationId, onRouteToOtter)
   const [showClosed, setShowClosed] = useState(false)
-  /** 走秒时钟复用容器 tickNow 太贵——这里用惰性 Date.now() 渲染即可（30s 轮询驱动重渲染） */
-  const tickNow = Date.now()
+  /** 独立等待时钟：每分钟走一格 + 回前台/聚焦立即刷新（搭档 2026-12-22 反馈：挂置多日的「已等 X 天」要顺延到今日）。
+   *  不能靠数据轮询的重渲染刷新——挂置多日数据不变的 matter，在请求静默失败或标签页后台节流时不重渲染，
+   *  惰性 Date.now() 会把等待时长冻结在旧值。每分钟一跳 + 可见性切换立即校正，成本远低于走秒时钟。 */
+  const [tickNow, setTickNow] = useState(() => Date.now())
+  useEffect(() => {
+    const bump = () => setTickNow(Date.now())
+    const timer = setInterval(bump, 60_000)
+    window.addEventListener('visibilitychange', bump)
+    window.addEventListener('focus', bump)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('visibilitychange', bump)
+      window.removeEventListener('focus', bump)
+    }
+  }, [])
 
   const sorted = [...matters].sort((a, b) =>
     (STATE_ORDER[a.state] ?? 9) - (STATE_ORDER[b.state] ?? 9) ||

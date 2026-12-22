@@ -47,9 +47,9 @@ function matter(partial: Partial<MatterDTO> & { id: string }): MatterDTO {
   }
 }
 
-/** mock fetch：listMatters 返回 open / 含 closed 两路数据 */
+/** mock fetch：listMatters 返回 open / 含 closed 两路数据；返回 spy 供调用计数断言 */
 function mockFetchAll(open: MatterDTO[], all: MatterDTO[]) {
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+  const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     const body = url.includes('includeClosed=1') ? all : open
     return {
@@ -57,7 +57,9 @@ function mockFetchAll(open: MatterDTO[], all: MatterDTO[]) {
       status: 200,
       json: async () => body,
     } as Response
-  }))
+  })
+  vi.stubGlobal('fetch', fetchSpy)
+  return fetchSpy
 }
 
 function renderPanel(onRoute?: MatterRouteFn) {
@@ -85,6 +87,58 @@ afterEach(() => {
   act(() => { root.unmount() })
   container.remove()
   vi.unstubAllGlobals()
+})
+
+describe('MattersPanel 等待时长独立时钟（搭档 2026-12-22 反馈：挂置多日须顺延到今日）', () => {
+  it('数据轮询静默失败后，等待时长仍随独立时钟顺延跨档（23 小时 → 1 天）', async () => {
+    vi.useFakeTimers()
+    try {
+      const registeredAt = new Date('2026-12-20T00:00:00Z').getTime()
+      vi.setSystemTime(registeredAt + 23.9 * 3600_000) // 登记 23.9h → 「已等 23 小时」
+      // 首拉成功、之后全部拒绝——模拟 API 故障：useMatters .catch 静默，数据轮询不再触发重渲染
+      const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+        if (fetchSpy.mock.calls.length > 2) throw new Error('api down')
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const body = url.includes('includeClosed=1')
+          ? []
+          : [matter({ id: 'dddd4444-0000-4000-8000-000000000004', title: '挂置事项', createdAt: new Date(registeredAt).toISOString() })]
+        return { ok: true, status: 200, json: async () => body } as Response
+      })
+      vi.stubGlobal('fetch', fetchSpy)
+      renderPanel()
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(container.textContent).toContain('已等 23 小时')
+      // 推进 90 分钟：跨过 24h 边界；期间数据轮询全部失败（无重渲染来源），等待时长仍顺延
+      await act(async () => { await vi.advanceTimersByTimeAsync(90 * 60_000) })
+      expect(container.textContent).toContain('已等 1 天')
+      expect(container.textContent).not.toContain('已等 23 小时')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('标签页后台节流后回前台（visibilitychange）立即校正等待时长', async () => {
+    vi.useFakeTimers()
+    try {
+      const registeredAt = new Date('2026-12-20T00:00:00Z').getTime()
+      // 模拟后台标签页：interval 被冻结在登记后 1 小时，回到前台时真实时间已是 2 天后
+      vi.setSystemTime(registeredAt + 3600_000)
+      const fetchSpy = mockFetchAll(
+        [matter({ id: 'eeee5555-0000-4000-8000-000000000005', title: '后台挂置', createdAt: new Date(registeredAt).toISOString() })],
+        [],
+      )
+      renderPanel()
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(container.textContent).toContain('已等 1 小时')
+      const callsAfterMount = fetchSpy.mock.calls.length
+      vi.setSystemTime(registeredAt + 2 * 24 * 3600_000 + 3600_000)
+      await act(async () => { window.dispatchEvent(new Event('visibilitychange')) })
+      expect(container.textContent).toContain('已等 2 天')
+      expect(fetchSpy.mock.calls.length).toBe(callsAfterMount)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('MattersPanel 板上裁决（回执代执行）', () => {
