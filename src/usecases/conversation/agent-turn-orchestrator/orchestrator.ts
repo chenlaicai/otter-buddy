@@ -825,7 +825,10 @@ export class AgentTurnOrchestrator {
       if (failBody) {
         try {
           await callbacks.sendSystem(input.conversationId, failBody);
-        } catch { /* 通知性 IO——失败仅留痕，终态已落库。 */ }
+        } catch (err) {
+          // 通知性 IO——失败仅留痕，终态已落库；死因随异常丢失时至少有日志可查。
+          this.logger.warn('failed terminal system notice write failed', { invokeId: input.invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
       }
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
@@ -1104,11 +1107,12 @@ export class AgentTurnOrchestrator {
     // 发言石回传触发者（终态时无 yield 目标）
     const recorded = await this.finalizeInvokeFailedWithTsp(ctx.input, failBody, [ctx.input.senderId], ctx.callbacks, ctx.startTime);
     if (!recorded) return { invokeId: ctx.input.invokeId, duration: Date.now() - ctx.startTime };
-    // entry.failed 补 otter 身份（前端 failed 气泡 upsert 占位用）
+    // entry.failed 补 otter 身份（前端 failed 占位消息/重试按钮数据源）——body 置空，死因只走系统消息通道，
+    // 否则实时处理器会把 body 投影成挂獭名下的 otter 气泡（与落库通道同一归属问题）。
     const failOtter = await ctx.callbacks.getOtterById(ctx.input.otterId).catch(() => null);
     this.safeEmitEvent(ctx.callbacks, {
       event: 'entry.failed',
-      data: { entryId: ctx.input.invokeId, invokeId: ctx.input.invokeId, otterId: ctx.input.otterId, body: failBody, otterName: failOtter?.name, otterType: failOtter?.type, otterColor: failOtter?.color ?? null },
+      data: { entryId: ctx.input.invokeId, invokeId: ctx.input.invokeId, otterId: ctx.input.otterId, body: '', otterName: failOtter?.name, otterType: failOtter?.type, otterColor: failOtter?.color ?? null },
     });
 
     return {
@@ -1137,7 +1141,10 @@ export class AgentTurnOrchestrator {
       if (failBody) {
         try {
           await callbacks.sendSystem(input.conversationId, failBody);
-        } catch { /* 通知性 IO——失败仅留痕，终态已落库。 */ }
+        } catch (err) {
+          // 通知性 IO——失败仅留痕，终态已落库；死因随异常丢失时至少有日志可查。
+          this.logger.warn('failed terminal system notice write failed', { invokeId: input.invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
       }
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
@@ -1295,7 +1302,9 @@ export class AgentTurnOrchestrator {
       if (endEntry) {
         try {
           await callbacks.sendSystem(input.conversationId, `[错误] ${errorMessage}`);
-        } catch { /* 通知性 IO——失败仅留痕，终态已落库。 */ }
+        } catch (err) {
+          this.logger.warn('failed terminal system notice write failed', { invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
       }
       if (endEntry) {
         const endOtter = await callbacks.getOtterById(otterId).catch(() => null);
@@ -1317,7 +1326,11 @@ export class AgentTurnOrchestrator {
       const failure=await callbacks.createInvokeEndEntry(input.invokeId,'failed','');
       if (failure) {
         persisted=true;
-        try { await callbacks.sendSystem(input.conversationId, body); } catch { /* 通知性 IO——终态已落库。 */ }
+        try {
+          await callbacks.sendSystem(input.conversationId, body);
+        } catch (err) {
+          this.logger.warn('unconfirmed terminal system notice write failed', { invokeId: input.invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
         try { callbacks.emitInvokeEnd(input.invokeId,'failed',duration,{invokeEndEntryId:failure.entryId,endBody:failure.body}); } catch { /* DB is authoritative. */ }
       }
     } catch (error) {

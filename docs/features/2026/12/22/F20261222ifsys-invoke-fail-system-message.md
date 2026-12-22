@@ -22,7 +22,9 @@ intent:
 
 修法决策树①（既有机制语义内修），Modification-Class: narrow-fix。机制识别检查点：新配置项？无。新持久化状态？无。新信号/通知通道？无（sendSystem 是既有通道，自动重试提醒、熔断告警、守卫回发均已在用）。新存储/台账？无。判定：全部未命中，不触发机制预算四问。
 
-四处失败写入点统一改造（`orchestrator.ts`）：`finalizeInvokeFailed`（熔断/degenerate）、`finalizeInvokeFailedWithTsp`（no_yield 耗尽/超限/守卫终态）、`finalizeErrorEnd`（异常兜底）、`settleRoomUserEndUnconfirmed`（交棒未确认）——invoke_end body 传空串，failBody 经 `callbacks.sendSystem` 写入对话流。sendSystem 失败仅留痕不放弃终态落库（通知性 IO，同既有先例）。
+四处失败写入点统一改造（`orchestrator.ts`）：`finalizeInvokeFailed`（熔断/degenerate）、`finalizeInvokeFailedWithTsp`（no_yield 耗尽/超限/守卫终态）、`finalizeErrorEnd`（异常兜底）、`settleRoomUserEndUnconfirmed`（交棒未确认）——invoke_end body 传空串，failBody 经 `callbacks.sendSystem` 写入对话流。sendSystem 失败经 `logger.warn` 留痕、不放弃终态落库（通知性 IO）。
+
+SSE 实时通道同步改造：`entry.failed` 事件（唯一发射点 orchestrator.ts no_yield 终态段）的 body 同样置空——前端实时处理器用该 body 构造 st=otter 的占位消息，不置空会在实时页面重新投影出挂獭名下的死因气泡（首轮检视发现 1 实证）；body 置空后前端回退「[未完成]」占位（重试按钮数据源不受影响），死因由随后的系统消息呈现。
 
 空 body 的回退行为是既有机制：`makeInvokeEndEntry`（invoke-end-entry.ts:11）对空 body 兜底「🦦 xx行动失败」，前端 `centeredEntryText` 空 content 回退状态文案——无需前端改动。重试按钮数据源是 `metadata.invokeStatus`（非 body），不受影响。SSE 实时路径 `endBody` 传空，invoke-tracker 回退「先休息一下」类文案。
 
@@ -35,6 +37,7 @@ intent:
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | no_yield 耗尽（有工具调用） | 跑 toolcall-count-fallback 测试 | 死因文案进 sendSystem（systemBodies），invoke_end body 为空串 |
+| SSE 实时载荷 | 同上 | entry.failed 事件 body 为空，前端不再投影獭名死因气泡 |
 | no_yield 耗尽（零工具调用） | 同上 | 「重试后仍未调用 yield 工具」文案进 systemBodies，invoke_end body 空 |
 | API 异常终态 | 跑 agent-invoker.test.ts api_error 用例 | invoke_end body 空，「API exploded」进 systemBodies |
 | 截断死因 | 跑 watermark-blindness 断点3 | 截断文案进 systemBodies，invoke_end body 空 |

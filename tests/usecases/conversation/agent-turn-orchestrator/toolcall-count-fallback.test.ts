@@ -38,12 +38,14 @@ function makeInput(): TurnInput {
 interface Captured {
   endBodies: string[];
   systemBodies: string[];
+  failedEvents: Array<{ body?: string }>;
   invokeEnds: Array<{ status: string; toolCallCount?: number }>;
 }
 
 function makeCallbacks(): TurnCallbacks & Captured {
   const endBodies: string[] = [];
   const systemBodies: string[] = [];
+  const failedEvents: Array<{ body?: string }> = [];
   const invokeEnds: Captured["invokeEnds"] = [];
   const noop = async () => undefined;
   return {
@@ -67,11 +69,14 @@ function makeCallbacks(): TurnCallbacks & Captured {
     },
     getOtterById: async () => ({ name: "小獭", type: "small" }),
     getPartnerLabel: async () => "搭档",
-    emitEvent: () => {},
+    emitEvent: (evt: { event?: string; data?: { body?: string } }) => {
+      if (evt?.event === 'entry.failed') failedEvents.push(evt.data ?? {});
+    },
     getInvokeCount: async () => 3,
     logger: createTestLogger(),
     endBodies,
     systemBodies,
+    failedEvents,
     invokeEnds,
   } as unknown as TurnCallbacks & Captured;
 }
@@ -145,6 +150,9 @@ describe("no_yield 终态文案用跨 attempt 累计工具调用数（12/09 实�
     expect(callbacks.endBodies.every((b) => !b.includes("未形成有效交棒"))).toBe(true);
     expect(callbacks.endBodies.every((b) => !b.includes("重试后仍未调用 yield 工具"))).toBe(true);
     expect(callbacks.endBodies.every((b) => b === "")).toBe(true);
+    // SSE 实时载荷同样不得携带死因（前端会把 body 投影成獭气泡）——死因只走系统消息通道
+    expect(callbacks.failedEvents.length).toBeGreaterThan(0);
+    expect(callbacks.failedEvents.every((e) => !e.body)).toBe(true);
   });
 
   it("两次 attempt 均无工具调用 → 保留「重试后仍未调用 yield 工具」原文案", async () => {
