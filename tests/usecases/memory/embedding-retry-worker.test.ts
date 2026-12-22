@@ -1,7 +1,7 @@
 /**
  * embedding 重试 worker 测试
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import Database from "better-sqlite3";
 import { load as loadSqliteVec } from "sqlite-vec";
 import { SqliteMemoryRepository } from "@frameworks/db/memory/sqlite-memory-repository";
@@ -96,7 +96,7 @@ function insertEntry(id: string, content: string): void {
   db.prepare(`
     INSERT INTO memory_entries (id, layer, content_type, source_id, source_table,
       conversation_id, granularity, content, metadata, created_at)
-    VALUES (?, 'working', 'message', ?, 'messages', NULL, 'fine', ?, NULL, ?)
+    VALUES (?, 'working', 'fact', ?, 'messages', NULL, 'fine', ?, NULL, ?)
   `).run(id, id, content, now);
   db.prepare(`INSERT INTO memory_fts_jieba (memory_entry_id, content) VALUES (?, ?)`).run(id, content);
   db.prepare(`
@@ -115,6 +115,37 @@ function getTaskStatus(entryId: string): { status: string; attempts: number } | 
 function getVecCount(): number {
   return (db.prepare(`SELECT COUNT(*) AS c FROM memory_vec`).get() as { c: number }).c;
 }
+
+describe("message FTS-only retry policy", () => {
+  it("既有 message 任务不认领也不报警，队列空闲时只补登 fact", async () => {
+    for (const id of ["legacy-pending", "legacy-dead"]) {
+      insertEntry(id, `legacy message ${id}`);
+      await repo.enqueueRetry(id, new Error("old code queued it"));
+    }
+    db.exec("UPDATE memory_entries SET content_type = 'message' WHERE id LIKE 'legacy-%'");
+    db.exec("UPDATE embedding_tasks SET status = 'dead' WHERE entry_id = 'legacy-dead'");
+    insertEntry("fresh-message", "fresh fts-only message");
+    db.exec("UPDATE memory_entries SET content_type = 'message' WHERE id = 'fresh-message'");
+    await repo.enqueueRetry("fresh-message", new Error("must not enqueue"));
+
+    expect(await repo.getEmbeddingQueueHealth()).toEqual({ pending: 0, dead: 0, oldestAgeSeconds: null });
+    expect(await repo.claimPendingTasks(10)).toEqual([]);
+    expect(await repo.claimPendingTasks(10, 8192)).toEqual([]);
+    expect(getTaskStatus("legacy-pending")).toEqual({ status: "pending", attempts: 0 });
+
+    insertEntry("fresh-fact", "eligible missing vector");
+    const embed = vi.fn(async () => SAMPLE_VEC);
+    const worker = trackedWorker({ available: true, embed });
+    await worker.tickNow();
+    expect(getTaskStatus("fresh-message")).toBeNull();
+    expect(getTaskStatus("fresh-fact")).toEqual({ status: "pending", attempts: 0 });
+    await worker.tickNow();
+    await waitForDrain(() => getVecCount() === 1);
+    expect(await repo.hasEmbeddings(["fresh-fact", "fresh-message", "legacy-pending"]))
+      .toEqual(new Map([["fresh-fact", true], ["fresh-message", false], ["legacy-pending", false]]));
+    expect(getTaskStatus("legacy-pending")).toEqual({ status: "pending", attempts: 0 });
+  });
+});
 
 describe("EmbeddingRetryWorker - F20260812mrcq Part 1", () => {
   it("P1-AT-1: enqueueRetry 入队，attempts=0", async () => {
@@ -394,20 +425,20 @@ describe("EmbeddingRetryWorker - F20260812mrcq Part 1", () => {
 });
 
 describe("F20260812mrcq Part 1 审视 M3 - createAndStartRetryWorker 存量迁移", () => {
-  it("P1-AT-9: 启动时把存量暗化条目批量入队", async () => {
+  it("P1-AT-9: 启动时只把需要向量的存量暗化条目入队", async () => {
     // 用独立 db 装配完整 repo
     const migDb = new Database(":memory:");
     try { loadSqliteVec(migDb); } catch { /* skip */ }
     initSchema(migDb);
     const migRepo = new SqliteMemoryRepository(migDb);
 
-    // 制造 3 条存量暗化条目（有 entries 无 vec 索引）
-    for (let i = 0; i < 3; i++) {
+    // 三条缺向量 fact 和一条按策略不生成向量的 message
+    for (let i = 0; i < 4; i++) {
       migDb.prepare(`
         INSERT INTO memory_entries (id, layer, content_type, source_id, source_table,
           conversation_id, granularity, content, metadata, created_at)
-        VALUES (?, 'working', 'message', ?, 'messages', NULL, 'fine', ?, NULL, ?)
-      `).run(`mig-${i}`, `mig-${i}`, `content-${i}`, `2026-08-12T00:00:0${i}Z`);
+        VALUES (?, 'working', ?, ?, 'messages', NULL, 'fine', ?, NULL, ?)
+      `).run(`mig-${i}`, i === 3 ? 'message' : 'fact', `mig-${i}`, `content-${i}`, `2026-08-12T00:00:0${i}Z`);
     }
     // 验证存量暗化存在
     const before = await migRepo.scanDarkEntries();

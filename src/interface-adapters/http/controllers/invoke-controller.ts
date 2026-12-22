@@ -10,6 +10,15 @@ import type { MessageBroadcaster } from "@usecases/im/message-broadcaster";
 import { streamEvents } from "../sse-streamer";
 import type { SSEEvent } from "@contract/sse/events";
 
+function isRestrictedExternalInvoke(invoke: Invoke): boolean {
+  return invoke.metadata?.externalProfile === "restricted";
+}
+
+function roomReplayBlocked(invoke: Invoke): boolean {
+  return invoke.metadata?.roomUserYieldCommitted === 1 || invoke.metadata?.roomRestartReviewReason === "restart_provenance_missing" ||
+    typeof invoke.metadata?.roomTeamAttempt === "string" || invoke.metadata?.roomYieldFence !== undefined;
+}
+
 /**
  * invoke 只读查询端点。
  * Session 弹窗（invoke 列表 + 流式过程展开）与右侧栏状态面板刷新的数据源。
@@ -91,7 +100,9 @@ export class InvokeController {
         return c.json({ error: "agent invoker not configured" }, 500);
       }
       // invokeId 兼任 SDK session 键控（agent-invoker 已把 messageId 语义切到 invokeId）
-      this.agentInvoker.abort(invoke.otterId, invokeId);
+      if (this.agentInvoker.abort(invoke.otterId, invokeId) === false) {
+        return c.json({ error: "Stop was not accepted during host shutdown", code: "invoke_stop_unavailable" }, 503);
+      }
       return c.json({ status: "aborted" }, 202);
     } catch (err) {
       return handleError(c, err, this.logger);
@@ -109,7 +120,7 @@ export class InvokeController {
       if (!invoke) {
         return c.json({ error: "invoke not found" }, 404);
       }
-      if (invoke.metadata?.externalProfile === 'restricted') {
+      if (isRestrictedExternalInvoke(invoke)) {
         return c.json({
           error: 'restricted external invokes cannot be retried; send a new external event',
           code: 'external_invoke_retry_unsupported',
@@ -125,6 +136,7 @@ export class InvokeController {
         this.logger.warn("通用 retry 请求被忙碌判重拦截", { invokeId, otterId: invoke.otterId, status: invoke.status });
         return c.json({ error: "Otter is busy, retry later", code: "otter_invoke_running" }, 409);
       }
+      if (roomReplayBlocked(invoke)) return c.json({error:"交棒已提交，请核实效果，不要直接重放。",code:"room_yield_replay_blocked"},409);
       return this.retryOtter(c, invoke.conversationId, invoke.otterId, invokeId);
     } catch (err) {
       return handleError(c, err, this.logger);
@@ -156,7 +168,7 @@ export class InvokeController {
       if (!latest) {
         return c.json({ error: "no invoke found for this otter" }, 404);
       }
-      if (latest.metadata?.externalProfile === 'restricted') {
+      if (isRestrictedExternalInvoke(latest)) {
         return c.json({
           error: 'restricted external invokes cannot be retried; send a new external event',
           code: 'external_invoke_retry_unsupported',
@@ -184,6 +196,7 @@ export class InvokeController {
       if (latest.status === "completed") {
         return c.json({ error: `otter's latest invoke is not in a retryable status: ${latest.status}` }, 409);
       }
+      if (roomReplayBlocked(latest)) return c.json({error:"交棒已提交，请核实效果，不要直接重放。",code:"room_yield_replay_blocked"},409);
       return this.retryOtter(c, conversationId, otterId, latest.id);
     } catch (err) {
       return handleError(c, err, this.logger);
@@ -241,6 +254,7 @@ function toInvokeDTO(inv: Invoke): InvokeDTO {
     conversationId: inv.conversationId,
     otterId: inv.otterId,
     status: inv.status,
+    ...(inv.metadata?.roomRestartReviewReason === "restart_provenance_missing" ? { recoveryReviewReason: "restart_provenance_missing" as const } : {}),
     triggerEntryId: inv.triggerEntryId,
     talkingStonePassedTo: inv.talkingStonePassedTo,
     startedAt: inv.startedAt,

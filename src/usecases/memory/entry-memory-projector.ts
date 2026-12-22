@@ -1,4 +1,4 @@
-import type { MemoryEntry } from "@entities/memory/memory-entry";
+import type { MemoryContentType, MemoryEntry } from "@entities/memory/memory-entry";
 import type { ProjectionDecision } from "./entry-projection-policy";
 import type { EmbeddingGeneration } from "./memory-types";
 
@@ -13,7 +13,7 @@ export interface EntryProjectionStore {
 export type EntryProjectionApplyResult =
   | { kind: "skipped"; reason: "external" | "unsupported-type" | "empty" }
   | { kind: "unchanged"; entryId: string }
-  | ({ kind: "projected"; entryId: string; content: string } & EmbeddingGeneration);
+  | ({ kind: "projected"; entryId: string; content: string; contentType: MemoryContentType } & EmbeddingGeneration);
 
 /** 直接路径、老库回填和未来 outbox worker 的共同应用入口。 */
 export class EntryMemoryProjector {
@@ -39,7 +39,7 @@ export class EntryMemoryProjector {
     };
     const { contentChanged, generation, contentHash } = this.store.upsertEntryProjection(entry);
     return contentChanged
-      ? { kind: "projected", entryId: entry.id, content: entry.content, generation, contentHash }
+      ? { kind: "projected", entryId: entry.id, content: entry.content, contentType: entry.contentType, generation, contentHash }
       : { kind: "unchanged", entryId: entry.id };
   }
 }

@@ -49,6 +49,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     expect(before.carrierlessOpen.map(m => m.id)).toContain(matter.id);
 
     const updated = await new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: matter.id, to: 'OPEN', actor: 'otter-owner',
       carrierKind: 'scheduled_task', carrierRef: 'a15eb464-a3c9-49b6-b598-fd5e47373047',
     });
@@ -65,6 +66,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
       carrierKind: 'issue', carrierRef: '#2157',
     });
     const updated = await new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: seeded.id, to: 'OPEN', actor: 'otter-owner',
       carrierKind: 'partner_board',
     });
@@ -75,10 +77,12 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
   it('carrier_ref 单传不搭配 carrier_kind：报错', async () => {
     const matter = await seedCarrierlessOpen();
     await expect(new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: matter.id, to: 'OPEN', actor: 'otter-owner',
       carrierRef: '#2157',
     })).rejects.toThrow(DomainError);
     await expect(new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: matter.id, to: 'OPEN', actor: 'otter-owner',
       carrierRef: '#2157',
     })).rejects.toThrow(/必须搭配 carrier_kind/);
@@ -90,6 +94,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
       carrierKind: 'issue', carrierRef: '#2157',
     });
     const updated = await new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: seeded.id, to: 'WAITING_OTTER', actor: 'otter-owner',
     });
     expect(updated.state).toBe('WAITING_OTTER');
@@ -100,6 +105,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
   it('补救形态非法照拒：scheduled_task 配非 hex ref', async () => {
     const matter = await seedCarrierlessOpen();
     await expect(new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: matter.id, to: 'OPEN', actor: 'otter-owner',
       carrierKind: 'scheduled_task', carrierRef: 'not-a-task',
     })).rejects.toThrow(/形态非法/);
@@ -108,6 +114,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
   it('补救与其他迁移同行（认领 OPEN→WAITING_OTTER 携载体 patch）', async () => {
     const matter = await seedCarrierlessOpen();
     const updated = await new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: matter.id, to: 'WAITING_OTTER', actor: 'otter-owner',
       carrierKind: 'issue', carrierRef: '#2157',
     });
@@ -129,9 +136,10 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     ];
     for (const extra of forbidden) {
       await expect(transition.execute({
+        conversationId: 'conv-1',
         matterId: matter.id, to: 'OPEN', actor: 'otter-other',
         carrierKind: 'issue', carrierRef: '#2157', ...extra,
-      })).rejects.toThrow(/同态补救只接受 carrier_kind\/carrier_ref 两列/);
+      })).rejects.toThrow(/同态补救只接受/);
     }
     // 全部未落库——载体与原字段均无变化
     const after = await repo.findById(matter.id);
@@ -150,6 +158,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     const transition = new TransitionMatter(repo);
     // 第一步：同态 patch 预写 fact（宣告权分流输入）——被白名单拒绝
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: seeded.id, to: 'WAITING_PARTNER', actor: 'otter-owner',
       carrierKind: 'issue', carrierRef: '#2157', closureKind: 'fact',
     })).rejects.toThrow(/同态补救只接受/);
@@ -157,6 +166,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     expect((await repo.findById(seeded.id))!.closureKind).toBeNull();
     // 第二步：真迁 CLOSED 携机器证据——decision 型 WAITING_PARTNER 直关仍被宣告权拒绝
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: seeded.id, to: 'CLOSED', actor: 'otter-owner', resolution: '#2164',
     })).rejects.toThrow(/宣告权拒绝/);
     expect((await repo.findById(seeded.id))!.state).toBe('WAITING_PARTNER');
@@ -168,6 +178,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
       carrierKind: 'issue', carrierRef: '#2157',
     });
     await expect(new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: seeded.id, to: 'OPEN', actor: 'otter-owner',
       carrierKind: null,
     })).rejects.toThrow(/清空载体不是补救/);
@@ -183,6 +194,7 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
       payload: '{"brief":"三层"}',
     });
     const updated = await new TransitionMatter(repo).execute({
+      conversationId: 'conv-1',
       matterId: seeded.id, to: 'OPEN', actor: 'otter-owner',
       carrierKind: 'scheduled_task', carrierRef: 'a15eb464',
     });

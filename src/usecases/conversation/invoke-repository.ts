@@ -110,6 +110,7 @@ export interface InvokeRepository {
       metadata: Record<string, unknown> | null;
       /** Already reconciled against its original exact key; do not create a legacy child. */
       exactRecovery?: "reopened" | "blocked";
+      committedYield?: boolean;
     }>
   >;
 

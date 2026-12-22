@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createTestDb } from "../../../helpers/db";
 import { createTestLogger } from "../../../helpers/logger";
+import { createEntryProjectionWorker, MemoryIndexAdapter } from "../../../../src/bootstrap/memory";
+import { StoreMemory } from "@usecases/memory/store-memory";
 import type { Entry } from "@entities/conversation/entry";
 import { SqliteEntryRepository } from "@frameworks/db/conversation/sqlite-entry-repository";
 import { initSchema } from "@frameworks/db/schema";
@@ -107,6 +109,35 @@ function memoryRow(database: Database.Database, id: string) {
     content_hash: string;
   } | undefined;
 }
+
+describe("message FTS-only projection", () => {
+  it("直接投影和 outbox 都写入 message FTS，不写向量或 embedding_tasks", async () => {
+    const database = db();
+    seedConversation(database);
+    const memory = new SqliteMemoryRepository(database);
+    const embed = vi.fn(async () => new Float32Array(1024));
+    const gateway = { available: true, embed };
+    const logger = createTestLogger();
+    const adapter = new MemoryIndexAdapter(new StoreMemory(memory, memory, gateway, logger, false), memory);
+    const repos = { memoryWriter: memory, memoryQueue: memory, entryProjection: memory };
+    const worker = createEntryProjectionWorker(database, repos, gateway, logger);
+    try {
+      const source = new SqliteEntryRepository(database);
+      await source.createEntryAtomic(entry("outbox-msg", { body: "outboxmessage searchable" }));
+      await worker.tickNow();
+      await source.createEntryAtomic(entry("direct-msg", { body: "directmessage searchable" }));
+      const input = readEntryProjectionInput(database, "direct-msg");
+      await adapter.indexEntry(input!);
+      expect((await memory.searchFTS("outboxmessage", {})).map(hit => hit.entryId)).toEqual(["outbox-msg"]);
+      expect((await memory.searchFTS("directmessage", {})).map(hit => hit.entryId)).toEqual(["direct-msg"]);
+      expect(embed).not.toHaveBeenCalled();
+      expect(database.prepare("SELECT * FROM memory_vec").all()).toEqual([]);
+      expect(database.prepare("SELECT * FROM embedding_tasks").all()).toEqual([]);
+    } finally {
+      await worker.stop();
+    }
+  });
+});
 
 describe("source projection outbox", () => {
   it("commits entry, FTS and body-free outbox atomically and requeues body changes", async () => {

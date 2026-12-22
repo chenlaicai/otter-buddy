@@ -83,23 +83,25 @@ export async function probeUntil(target: WaitProbeTarget, remainingWaitMs: numbe
       : `已达到单次探测上限（${PROBE_TIMEOUT_MS / 1000} 秒）`;
     controller.abort(new Error(`${limit}，已请求停止探针；未确认结果，不继续轮询。`));
   }, timeoutMs);
+  let outputSkipped = false;
   try {
     const result = await awaitAbortable(
-      () => runProbeAction(target, timeoutMs, abortSignal, (text, { stream }) => {
+      () => runProbeAction(target, timeoutMs, abortSignal, (text, { stream, skipped }) => {
+        if (skipped && (skipped.bytes > 0 || skipped.newlines > 0)) outputSkipped = true;
         if (!abortSignal.aborted) append(text, stream);
       }),
       abortSignal,
     );
     abortSignal.throwIfAborted();
     if (!Number.isInteger(result.exitCode)) throw new Error("执行机未返回有效退出码；未确认条件。");
-    return formatProbeResult(target.argv[0]!, result.exitCode, out.stdout.text.trim(), out.stderr.text.trim());
+    return { ...formatProbeResult(target.argv[0]!, result.exitCode, out.stdout.text, out.stderr.text.trim()), outputSkipped };
   } finally {
     clearTimeout(deadline);
   }
 }
 
 function formatProbeResult(cmd: string, exitCode: number, stdout: string, stderr: string) {
-  const out = stdout.slice(0, OUTPUT_LIMIT_CHARS);
+  const out = stdout.trim().slice(0, OUTPUT_LIMIT_CHARS);
   const err = stderr.slice(0, OUTPUT_LIMIT_CHARS);
   const ready = exitCode === 0;
   return {

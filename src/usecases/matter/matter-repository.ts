@@ -1,4 +1,4 @@
-import type { Matter, MatterQueryFilter } from '@entities/matter/matter';
+import type { Matter, MatterMergeTarget, MatterQueryFilter } from '@entities/matter/matter';
 import type { MatterSweepStall, MatterSweepStalledRow } from './matter-sweep';
 
 /**
@@ -10,25 +10,52 @@ import type { MatterSweepStall, MatterSweepStalledRow } from './matter-sweep';
  * 每列消费方声明见⑥纪律。
  */
 
+export interface MatterPageCursor {
+  updatedAt: string;
+  id: string;
+}
+
+export interface MatterPage {
+  rows: Matter[];
+  hasMore: boolean;
+  nextCursor: MatterPageCursor | null;
+}
+
+/** sourceRef 所需的最小原始条目证据，避免把完整时间线仓储泄漏给 matter usecase。 */
+export interface MatterEvidenceEntry {
+  id: string;
+  conversationId: string;
+  entryType: string;
+  body: string | null;
+}
+
+export type MatterMergeTargetIdentity = Omit<MatterMergeTarget, 'sourceRef'>;
+
 export interface MatterRepository {
   create(matter: Matter): Promise<void>;
   findById(id: string): Promise<Matter | null>;
+  /** 原始证据只读查询；sourceRef 的真实性与会话归属在 usecase 校验。 */
+  findEntryEvidence(id: string): Promise<MatterEvidenceEntry | null>;
+  /** 合入成功提示的精确关联查询；只读，不做任何状态迁移。 */
+  findByMergeTarget(target: MatterMergeTargetIdentity): Promise<Matter[]>;
+  /** WAITING_PARTNER 全集键集分页，扫描中修改只会令行后移重扫，不漏未改行。 */
+  waitingPartnerPage(after?: MatterPageCursor, limit?: number): Promise<MatterPage>;
   /** 按对话查询（可选 state/openOnly/owner/waitingOn 过滤），created_at 倒序 */
   findByConversation(conversationId: string, filter?: MatterQueryFilter, limit?: number): Promise<Matter[]>;
   /**
-   * 状态迁移写路径（单入口的物理落点）：
-   * 条件更新（WHERE state = ?）——并发迁移只有一方成功，另一方读到 changes=0
-   * 走幂等/冲突语义（与 SqliteSignalEventRepository.resolve 同模式）。
-   * @returns 更新后的实体；id 不存在或状态已迁走返回 null（乐观锁防重）
+   * 状态迁移写路径（单入口的物理落点）。条件更新同时锁定状态与合入关联；
+   * 状态未变不代表关联未变，后者也必须防旧快照覆写。
+   * @returns 更新后的实体；目标已迁走时可返回当前实体，由 usecase 判定幂等或冲突
    */
   transition(
     id: string,
     fromState: Matter['state'],
     /** 可迁移字段（与 SQL UPDATE 列一一对应——勿加字段不留 SQL 列：接口-实现漂移即潜伏缺陷）。
-     * closure_kind：迁移补标留痕，patch 未传时 SQLite 端 COALESCE 保留存量值。
-     * carrier_kind/carrier_ref：补救通道——patch 里永远是最终值（usecase 层兜底存量），
-     * SQL 直接写，显式清空（partner_board 清 ref）可表达 */
-    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef'>> & { updatedAt: string; closedAt?: string | null },
+     * patch 中未出现的列不进入 SQL 写集，保留数据库当前值，避免旧快照覆写并发补救。
+     * closure_kind/carrier/merge_target 均只在调用者显式提交时更新。
+     */
+    patch: Partial<Pick<Matter, 'state' | 'waitingOn' | 'waitingFor' | 'payload' | 'resolution' | 'resolvedBy' | 'closureKind' | 'carrierKind' | 'carrierRef' | 'mergeTarget'>> & { updatedAt: string; closedAt?: string | null },
+    expectedMergeTarget: Matter['mergeTarget'],
   ): Promise<Matter | null>;
   /**
    * 等待方消亡规则（等待方生命周期规则①）：owner 獭被解散 →

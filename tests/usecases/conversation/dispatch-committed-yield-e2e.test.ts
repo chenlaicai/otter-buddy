@@ -756,7 +756,7 @@ function expectLiveYieldAdmissions(scenario: typeof liveYieldScenarios[number], 
     expect(admits.map(a => a.state)).toEqual(["not-accepted", "not-accepted"]);
     return;
   }
-  expect(admits.map(a => a.state)).toEqual([scenario.startsWith("throw-") ? "unknown" : "accepted", "accepted"]);
+  expect(admits.map(a => a.state)).toEqual([scenario === "throw-before-write" ? "unknown" : "accepted", "accepted"]);
   expect(admits.map(a => a.holder)).toEqual([ownerId, ownerId]);
 }
 
@@ -777,10 +777,11 @@ async function verifyActualSteerEntryPoints(factory: PiSessionFactory, input: Pa
     steer.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     await expect(factory.steerSession(input.otterId, "探测外会话权限", { wakeWaitInConversationId: "other-conversation" })).resolves.toBe(true);
     await expect(factory.steerSession(input.otterId, "探测同会话权限", { wakeWaitInConversationId: input.conversationId })).resolves.toBe(true);
-    expect(steer).toHaveBeenNthCalledWith(1, "探测外会话权限", expect.anything(), { wakeWait: false });
-    expect(steer).toHaveBeenNthCalledWith(2, "探测同会话权限", expect.anything(), { wakeWait: true });
+    expect(steer.mock.calls.map(([text, , options]) => ({ text, wakeWait: options?.wakeWait }))).toEqual([
+      { text: "探测外会话权限", wakeWait: false },
+      { text: "探测同会话权限", wakeWait: true },
+    ]);
     const result = await factory.admitCommittedYield(input);
-    expect(steer).toHaveBeenNthCalledWith(3, input.text, expect.anything());
     return result;
   } finally {
     steer.mockRestore();
@@ -867,29 +868,33 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     dataDir: dir, identityPromptDir: join(process.cwd(), "prompts", "identity"), promptAssetRoot: process.cwd(),
   }, logger);
   const originalPrompt = DurableSession.prototype.prompt;
-  const originalFollowUp = DurableSession.prototype.followUp;
+  const originalAdmission = DurableSession.prototype.admitLegacyTeamInput;
   let heldIdle = false;
   const admissionExceptions: string[] = [];
   vi.spyOn(DurableSession.prototype, "prompt").mockImplementation(async function (this: DurableSession, ...args) {
-    await originalPrompt.apply(this, args);
+    const result = await originalPrompt.apply(this, args);
     if (scenario === "idle-before-admit" && this.model.provider === owner.getModel().provider && !heldIdle) {
       heldIdle = true;
       idle.resolve();
       await settle.promise;
     }
+    return result;
   });
-  vi.spyOn(DurableSession.prototype, "followUp").mockImplementation(async function (this: DurableSession, ...args) {
-    if (args[0].includes(reports[0]) && scenario === "throw-before-write") throw new Error("fixture: admission outcome unavailable");
-    const result = await originalFollowUp.apply(this, args).catch((error: Error) => {
+  vi.spyOn(DurableSession.prototype, "admitLegacyTeamInput").mockImplementation(async function (this: DurableSession, ...args) {
+    if (args[0].text.includes(reports[0]) && scenario === "throw-before-write") throw new Error("fixture: admission outcome unavailable");
+    const result = await originalAdmission.apply(this, args).catch((error: Error) => {
       admissionExceptions.push(error.name);
       throw error;
     });
-    if (args[0].includes(reports[0]) && scenario === "throw-after-write") throw new Error("fixture: admission outcome unavailable");
+    if (args[0].text.includes(reports[0]) && scenario === "throw-after-write") throw new Error("fixture: admission outcome unavailable");
     return result;
   });
-  const healingSpy = scenario === "bookkeeping"
-    ? vi.spyOn(repos.healingEvent, "create").mockRejectedValue(new Error("fixture: healing write unavailable"))
-    : undefined;
+  const acceptanceLogs: unknown[] = [];
+  logger.info = (message, context) => {
+    if (message !== "Committed yield admitted") return;
+    acceptanceLogs.push(context);
+    if (scenario === "bookkeeping") throw new Error("fixture: admission info logger unavailable");
+  };
   try {
     await factory.warmup();
     for (const [id] of providers) await factory.create(id, { systemPrompt: id, modelAlias: id, context: { otterType: id === "a" ? "big" : "small" } });
@@ -964,7 +969,7 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     expect(speaks.map(row => row.body)).toEqual(expect.arrayContaining(seenReports.map(report => `已处理 ${report}`)));
     expect(ownerYields.map(row => row.yieldTargets)).toEqual(expect.arrayContaining(seenReports.map(report => [report === reports[0] ? "c" : "p4"])));
     expect(ownerYields).toHaveLength(seenReports.length);
-    if (scenario.startsWith("throw-")) {
+    if (scenario === "throw-before-write") {
       const sender = db.prepare("SELECT id FROM invokes WHERE otter_id='c' ORDER BY rowid").get() as { id: string };
       const sourceYield = yields.find(row => row.invokeId === sender.id && row.yieldTargets?.includes("a"));
       const notices = await repos.entry.getEntries("conv", { entryType: "system" });
@@ -972,7 +977,16 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
         expect.stringContaining(`${sourceYield!.id}）接纳状态不明，接收运行：${invokes[0].id}`),
       ]);
     }
-    if (healingSpy) expect(healingSpy.mock.calls.filter(([event]) => event.context?.reason === "chain-delegated")).toHaveLength(2);
+    if (["queue", "interrupt", "bookkeeping"].includes(scenario)) {
+      const returns = yields.filter(row => row.yieldTargets?.includes("a")).sort((a, b) => a.sequenceNum! - b.sequenceNum!);
+      expect(returns).toHaveLength(2);
+      expect(acceptanceLogs).toEqual(returns.map((row, i) => ({
+        conversationId: "conv", otterId: "a", yieldEntryId: row.id, holderInvokeId: invokes[0].id,
+        mode: i === 0 && scenario === "interrupt" ? "interrupt" : "queue",
+      })));
+      const healing = await repos.healingEvent.findByConversation("conv");
+      expect(healing.filter(event => event.otterId === "a" && event.messageId === invokes[0].id)).toEqual([]);
+    }
   } finally {
     release.resolve(); settle.resolve(); p4Entered.resolve();
     vi.restoreAllMocks();

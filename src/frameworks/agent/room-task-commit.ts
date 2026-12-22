@@ -1,6 +1,7 @@
+import type { JsonValue } from "@earendil-works/chord/json";
 import {
-  ConversationBusy, InboxDoc, LiveDoc, SubmissionSettled, defineDoc, defineDocFamily, defineTask,
-  type Cursor, type Conversation, type ConversationId, type EntryId, type SubmissionId, type TaskId, type Tx,
+  ConversationBusy, GenerationTask, InboxDoc, LiveDoc, SubmissionSettled, defineDoc, defineDocFamily, defineTask,
+  type Cursor, type Conversation, type ConversationId, type EntryId, type LiveState, type SubmissionId, type TaskId, type TaskRecord, type Tx,
 } from "@earendil-works/pi-durable";
 
 export type RoomAssignment = {
@@ -15,7 +16,7 @@ export type RoomAssignment = {
 };
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
-type FormalAttempt = { key: string; submissionId: SubmissionId };
+type FormalAttempt = { key: string; submissionId: SubmissionId; hotInvokeId?: string; hotMode?: "queue" | "interrupt"; hotText?: string };
 type Workflow = {
   accepted: Accepted | null;
   attempt: FormalAttempt | null;
@@ -24,6 +25,8 @@ type Workflow = {
 };
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
 export type PermissionCheck = () => boolean;
+type ClaimOptions = { current?: PermissionCheck; content?: unknown; freshYieldId?: string };
+type SettlementOptions = { current: PermissionCheck; projection?: { entryId: string; text: string }; requireReceipt?: boolean; expectedHotInvokeId?: string };
 
 function assertCurrent(check?: PermissionCheck): void {
   if (check && !check()) throw new Error("Current room authorization denied");
@@ -75,40 +78,82 @@ function assertAdmittable(state: Workflow) {
   if (state.hold) throw new Error("Assignment is held; no submission may be admitted");
 }
 
-/** A stable retry returns the existing claim without calling admit (which wakes the scheduler). */
-export async function claimRoomAssignment(
-  tx: Tx,
-  target: Conversation,
-  key: string,
-  current?: PermissionCheck,
-  content?: unknown,
-): Promise<FormalAttempt> {
-  const state = await tx.doc(RoomWorkflows, key, null);
-  if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
-  const requestId = `otter.formal:${key}`;
-  assertAdmittable(state);
-  if (state.attempt) {
-    assertCurrent(current);
-    const submission = await tx.submission(state.attempt.submissionId);
-    if (submission?.conversationId !== target.id || submission.requestId !== requestId) throw new Error("Formal claim is missing its submission");
-    return { ...state.attempt };
-  }
+async function existingSerialClaim(tx: Tx, target: Conversation, state: Workflow, requestId: string, current?: PermissionCheck): Promise<FormalAttempt> {
+  if (state.attempt?.hotInvokeId) throw new Error("Hot work is already bound to its original invoke");
+  assertCurrent(current);
+  const submission = await tx.submission(state.attempt!.submissionId);
+  if (submission?.conversationId !== target.id || submission.requestId !== requestId) throw new Error("Formal claim is missing its submission");
+  return { ...state.attempt! };
+}
+
+async function assertIdleFormalSlot(tx: Tx, target: Conversation): Promise<void> {
   const slot = await tx.doc(RoomFormalSlot, target.id);
   // SDK reject mode sees active Runs, not a residual inbox on its own.
   if (slot.key !== null || (await tx.doc(LiveDoc, target.id)).run || (await tx.doc(InboxDoc, target.id)).items.length) {
     throw new ConversationBusy(target.id);
   }
+}
+
+/** A stable retry returns the existing claim without calling admit (which wakes the scheduler). */
+export async function claimRoomAssignment(tx: Tx, target: Conversation, key: string, options: ClaimOptions = {}): Promise<FormalAttempt> {
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!state.accepted || state.accepted.assignee !== target.id) throw new Error("Assignment is not bound to this conversation");
+  const requestId = `otter.formal:${key}`;
+  assertAdmittable(state);
+  if (options.freshYieldId && (state.attempt || state.accepted.yieldEntryId !== options.freshYieldId)) throw new Error("Serial room work is already claimed or has a different source");
+  if (state.attempt) return existingSerialClaim(tx, target, state, requestId, options.current);
+  await assertIdleFormalSlot(tx, target);
   // A submission without its paired workflow state is inconsistent, not permission to adopt a Run.
   if (await tx.submissionByRequest(target.id, requestId)) throw new Error("Formal submission is missing its claim");
   // admit must precede the first SDK table write. Durable docs can be changed afterwards.
-  assertCurrent(current);
-  const submissionId = await target.admit(tx, { type: "input", content: (content ?? state.accepted.instruction) as never, whenBusy: "reject", requestId });
+  assertCurrent(options.current);
+  const submissionId = await target.admit(tx, { type: "input", content: (options.content ?? state.accepted.instruction) as never, whenBusy: "reject", requestId });
   state.attempt = { key, submissionId };
-  slot.key = key;
+  (await tx.doc(RoomFormalSlot, target.id)).key = key;
   return { key, submissionId };
 }
 
-async function hasNaturalAnswer(tx: Tx, conversationId: ConversationId, answer: EntryId): Promise<boolean> {
+function sameHotAttempt(attempt: FormalAttempt | null, record: { id: SubmissionId } | undefined, input: { text: string; mode: "queue" | "interrupt" }): attempt is FormalAttempt & { hotInvokeId: string } {
+  return !!attempt?.hotInvokeId && attempt.submissionId === record?.id && attempt.hotMode === input.mode && attempt.hotText === input.text;
+}
+
+export async function readHotRoomAssignment(tx: Tx, target: Conversation, input: {
+  key: string; yieldEntryId: string; text: string; mode: "queue" | "interrupt";
+}, current: PermissionCheck): Promise<string | undefined> {
+  assertCurrent(current);
+  const state = await tx.doc(RoomWorkflows, input.key, null);
+  if (state.accepted?.assignee !== target.id || state.accepted.yieldEntryId !== input.yieldEntryId) throw new Error("Unverified room work");
+  const record = await tx.submissionByRequest(target.id, `otter.formal:${input.key}`);
+  if (!state.attempt && !record && !state.hold && !state.result) return;
+  if (!sameHotAttempt(state.attempt, record, input)) throw new Error("Room work has an incompatible prior admission");
+  return state.attempt.hotInvokeId;
+}
+
+/** Read-back and commit share the stable key with cold/serial admission. Never move an existing claim. */
+export async function admitHotRoomAssignment(tx: Tx, target: Conversation, input: {
+  key: string; yieldEntryId: string; invokeId: string; text: string; mode: "queue" | "interrupt";
+}, current: PermissionCheck): Promise<string> {
+  const state = await tx.doc(RoomWorkflows, input.key, null);
+  if (!state.accepted || state.accepted.assignee !== target.id || state.accepted.yieldEntryId !== input.yieldEntryId) {
+    throw new Error("Hot work is not bound to this actor and yield");
+  }
+  assertAdmittable(state);
+  const requestId = `otter.formal:${input.key}`;
+  assertCurrent(current);
+  const existing = await tx.submissionByRequest(target.id, requestId);
+  if (state.attempt || existing) {
+    if (!sameHotAttempt(state.attempt, existing, input)) throw new Error("Work already has a different admission");
+    return state.attempt.hotInvokeId;
+  }
+  assertCurrent(current);
+  const submissionId = await target.admit(tx, {
+    type: "input", content: input.text, requestId, whenIdle: "reject", whenBusy: input.mode === "interrupt" ? "steer" : "followUp",
+  });
+  state.attempt = { key: input.key, submissionId, hotInvokeId: input.invokeId, hotMode: input.mode, hotText: input.text };
+  return input.invokeId;
+}
+
+export async function hasNaturalAnswer(tx: Tx, conversationId: ConversationId, answer: EntryId): Promise<boolean> {
   let cursor: Cursor | undefined;
   let matches = 0;
   // Bound the transaction; inability to prove uniqueness must not produce a result.
@@ -145,20 +190,36 @@ async function resultText(
   actor: ConversationId,
   answer: EntryId,
   projection?: { entryId: string; text: string },
+  explicitHot = false,
 ): Promise<{ natural: boolean; text?: string }> {
-  const natural = await hasNaturalAnswer(tx, actor, answer);
+  // A bound explicit receipt is the result; it need not share a unique SDK answer with other hot work.
+  const natural = explicitHot && projection ? true : await hasNaturalAnswer(tx, actor, answer);
   if (projection) return { natural, text: projection.text };
   return { natural, text: natural ? await savedAnswerText(tx, actor, answer) : undefined };
 }
 
+async function holdMissingReceipt(tx: Tx, anchor: ConversationId, key: string, state: Workflow, current: PermissionCheck): Promise<void> {
+  assertCurrent(current);
+  state.hold = "needs_review";
+  if (!state.attempt?.hotInvokeId) (await tx.doc(RoomFormalSlot, state.accepted!.assignee)).key = null;
+  await tx.appendEntry(anchor, { kind: "otter.result-held", data: { key, reason: "explicit_receipt_missing" } });
+}
+
+function assertSettlementOwner(state: Workflow, slotKey: string | null, key: string, expectedHotInvokeId?: string): void {
+  const hotInvokeId = state.attempt?.hotInvokeId;
+  if (hotInvokeId) {
+    if (!expectedHotInvokeId || hotInvokeId !== expectedHotInvokeId) throw new Error("Hot result belongs to a different invoke");
+    return;
+  }
+  if (slotKey !== key) throw new Error("Settled submission has no matching formal slot");
+}
+
+function hasProvenText(natural: boolean, text: string | undefined): text is string {
+  return natural && !!text?.trim();
+}
+
 /** SDK completion alone is not a result. Materialize the exact answer and outbox atomically. */
-export async function settleRoomAssignment(
-  tx: Tx,
-  anchor: ConversationId,
-  key: string,
-  current: PermissionCheck,
-  projection?: { entryId: string; text: string },
-): Promise<RoomResult | undefined> {
+export async function settleRoomAssignment(tx: Tx, anchor: ConversationId, key: string, options: SettlementOptions): Promise<RoomResult | undefined> {
   const state = await tx.doc(RoomWorkflows, key, null);
   if (state.result) return { ...state.result };
   if (state.hold || !state.accepted || !state.attempt) return;
@@ -166,19 +227,111 @@ export async function settleRoomAssignment(
   const answer = await settledAnswer(tx, actor, state.attempt);
   if (!answer) return;
   const slot = await tx.doc(RoomFormalSlot, actor);
-  if (slot.key !== key) throw new Error("Settled submission has no matching formal slot");
-  const { natural, text } = await resultText(tx, actor, answer, projection);
-  assertCurrent(current);
-  if (!natural || !text?.trim()) {
+  assertSettlementOwner(state, slot.key, key, options.expectedHotInvokeId);
+  if (options.requireReceipt && !options.projection) {
+    await holdMissingReceipt(tx, anchor, key, state, options.current);
+    return;
+  }
+  const { natural, text } = await resultText(tx, actor, answer, options.projection, !!state.attempt.hotInvokeId);
+  assertCurrent(options.current);
+  if (!hasProvenText(natural, text)) {
     state.hold = "needs_review";
     await tx.appendEntry(anchor, { kind: "otter.result-held", data: { key, reason: "natural_answer_unproven", answer } });
     return;
   }
-  const entry = await tx.appendEntry(anchor, { kind: "otter.result", data: { key, answer, text, ...(projection ? { applicationEntryId: projection.entryId } : {}) } });
-  const result = { key, answer, entryId: entry.id, text, projected: projection !== undefined };
+  const entry = await tx.appendEntry(anchor, { kind: "otter.result", data: { key, answer, text, ...(options.projection ? { applicationEntryId: options.projection.entryId } : {}) } });
+  const result = { key, answer, entryId: entry.id, text, projected: options.projection !== undefined };
   state.result = result;
-  slot.key = null;
+  if (!state.attempt.hotInvokeId) slot.key = null;
   return result;
+}
+
+
+export type RoomModelFailure = { key: string; yieldEntryId: string; submissionId: SubmissionId };
+
+function isInactiveRoomActor(live: LiveState): boolean {
+  return !live.run && !live.generation && !live.tools && !live.nestedTools && !live.compactions?.length;
+}
+
+function isRecord(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function unownedTask(task: TaskRecord<JsonValue, JsonValue, JsonValue>, conversation: ConversationId): boolean {
+  return task.conversationId === conversation && !task.owner && !("abort" in task);
+}
+
+async function exactFailedGeneration(tx: Tx, actor: ConversationId, submissionId: SubmissionId) {
+  const { runFailure } = await tx.doc(LiveDoc, actor);
+  if (runFailure?.reason !== "model_error" || runFailure.inputs.length !== 1 || runFailure.inputs[0] !== submissionId) return;
+  const task = await tx.task(runFailure.taskId);
+  if (!task || !unownedTask(task, actor) || task.background || task.kind !== GenerationTask.definition.name ||
+      task.version !== GenerationTask.definition.version) return;
+  return endedByModelError(task) ? task.id : undefined;
+}
+
+function endedByModelError(task: TaskRecord<JsonValue, JsonValue, JsonValue>): boolean {
+  if (task.state.status !== "terminal" || task.state.outcome.status !== "failed") return false;
+  const detail = task.state.outcome.error.detail;
+  return isRecord(detail) && detail.reason === "model_error";
+}
+
+async function isInertWorkflow(tx: Tx, anchor: ConversationId, task: TaskRecord<JsonValue, JsonValue, JsonValue>): Promise<boolean> {
+  if (!unownedTask(task, anchor) || !task.background || task.kind !== RoomWorkflowTask.definition.name ||
+      task.version !== RoomWorkflowTask.definition.version) return false;
+  const { checkpoint } = task.state;
+  const { input } = task;
+  if (!isRecord(checkpoint) || checkpoint.phase !== "awaitHost" || !isRecord(input) || typeof input.key !== "string") return false;
+  return (await tx.doc(RoomWorkflows, input.key, null)).accepted?.taskId === task.id;
+}
+
+async function roomHasNoUnsettledEffects(tx: Tx, anchor: ConversationId, receiver: ConversationId): Promise<boolean> {
+  // The cold-open invariant excludes unattached queued/placed records. On this writer, SDK admission and
+  // boundaries write queued/inbox and placed/run-inputs together. Recheck all conversations, not just the failed actor.
+  const rooms = await tx.scanConversations({}, 128);
+  if (rooms.next) return false;
+  for (const { id } of rooms.items) {
+    if (!isInactiveRoomActor(await tx.doc(LiveDoc, id)) || (await tx.doc(InboxDoc, id)).items.length) return false;
+    if (id !== receiver && (await tx.doc(RoomFormalSlot, id)).key !== null) return false;
+  }
+  // Only our inert, root-owned awaitHost tasks can survive the check. No other actor, child, hook, tool,
+  // abort cleanup, or pending completion can be left to execute when a future admission wakes the room.
+  for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
+    const page = await tx.scanTasks({ status }, 128);
+    if (page.next) return false;
+    for (const task of page.items) {
+      if (!await isInertWorkflow(tx, anchor, task)) return false;
+    }
+  }
+  return true;
+}
+
+function matchesFailedAttempt(state: Workflow, actor: ConversationId, failure: RoomModelFailure): boolean {
+  const { accepted, attempt, hold, result } = state;
+  return !hold && !result && accepted?.assignee === actor && accepted.yieldEntryId === failure.yieldEntryId &&
+    attempt?.key === failure.key && !attempt.hotInvokeId && attempt.submissionId === failure.submissionId;
+}
+
+async function hasExactFailureSubmission(tx: Tx, actor: ConversationId, { key, submissionId }: RoomModelFailure): Promise<boolean> {
+  const record = await tx.submissionByRequest(actor, `otter.formal:${key}`);
+  return record?.id === submissionId && record.type === "input" && record.status === "unanswered" &&
+    record.reason === "model_error" && record.entry !== undefined;
+}
+
+/** Only called on the writer that opened clean and admitted this fresh serial attempt. Never wakes scheduling. */
+export async function settleRoomModelFailure(tx: Tx, anchor: ConversationId, actor: ConversationId, failure: RoomModelFailure, current: PermissionCheck): Promise<void> {
+  const { key, submissionId } = failure;
+  if (!current() || (await tx.doc(RoomRetirement)).retired) return;
+  const state = await tx.doc(RoomWorkflows, key, null);
+  if (!matchesFailedAttempt(state, actor, failure)) return;
+  const slot = await tx.doc(RoomFormalSlot, actor);
+  if (slot.key !== key || !await hasExactFailureSubmission(tx, actor, failure)) return;
+  const taskId = await exactFailedGeneration(tx, actor, submissionId);
+  if (taskId === undefined || !await roomHasNoUnsettledEffects(tx, anchor, actor) || !current()) return;
+  await tx.appendEntry(anchor, { kind: "otter.result-held", data: { key, reason: "model_error", submissionId, taskId } });
+  assertCurrent(current); // If authorization changed while staging the audit, roll back the entire commit.
+  state.hold = "needs_review";
+  slot.key = null;
 }
 
 

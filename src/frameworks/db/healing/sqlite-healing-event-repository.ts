@@ -1,3 +1,4 @@
+import { parseHealingTimestamp } from '@entities/healing/healing-timestamp';
 import type Database from 'better-sqlite3';
 import type { HealingEvent, HealingEventStats, HealingEventStatus, HealingResolution } from '@entities/healing/healing-event';
 import type { HealingEventRepository, HealingEventBatchFilter, BatchResolveResult, BatchBindResult } from '@usecases/healing/healing-event-repository';
@@ -5,7 +6,15 @@ import { rowToHealingEvent, eventToRow, type HealingEventRow } from './healing-e
 import { assertUpdated } from '../assert-updated';
 
 export class SqliteHealingEventRepository implements HealingEventRepository {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: Database.Database) {
+    db.function('healing_created_at_ms', { deterministic: true }, (value: unknown) => {
+      // schema 的 datetime('now') 默认值是空格分隔的 UTC 秒；仅为存量读口识别此格式。
+      if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) && value.length === 19) {
+        return parseHealingTimestamp(`${value.replace(' ', 'T')}Z`);
+      }
+      return parseHealingTimestamp(value);
+    });
+  }
 
   async create(event: HealingEvent): Promise<void> {
     // （M-f7148deb 第 1 条）：bound_issue/bound_at 入 INSERT 列清单。
@@ -211,17 +220,22 @@ export class SqliteHealingEventRepository implements HealingEventRepository {
       clauses.push('error_type = ?');
       params.push(filter.errorType);
     }
-    if (filter.createdBefore) {
-      clauses.push('created_at < ?');
-      params.push(filter.createdBefore);
-    }
-    if (filter.createdAfter) {
-      clauses.push('created_at > ?');
-      params.push(filter.createdAfter);
-    }
+    this.appendTimeFilters(filter, clauses, params);
     if (filter.severity) {
       clauses.push('severity = ?');
       params.push(filter.severity);
+    }
+  }
+
+  /** 同一时点谓词供预览、更新和高危预检使用；无效值的 NULL 不会匹配。 */
+  private appendTimeFilters(filter: HealingEventBatchFilter, clauses: string[], params: unknown[]): void {
+    if (filter.createdBefore !== undefined) {
+      clauses.push('healing_created_at_ms(created_at) < ?');
+      params.push(parseHealingTimestamp(filter.createdBefore));
+    }
+    if (filter.createdAfter !== undefined) {
+      clauses.push('healing_created_at_ms(created_at) > ?');
+      params.push(parseHealingTimestamp(filter.createdAfter));
     }
   }
 

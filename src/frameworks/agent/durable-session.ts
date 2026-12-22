@@ -1,98 +1,72 @@
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
+import type { RoomUserAttempt } from '@usecases/conversation/entry-repository';
+import { RoomUserAttemptObserver } from './room-user-attempt-observer';
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { WatchHandle } from "@earendil-works/chord/watch";
-import type { ConversationId, EntryId, UserInput } from "@earendil-works/pi-durable";
+import type { ConversationId, UserInput } from "@earendil-works/pi-durable";
 import {
   Harness, GenerationTask, InboxDoc, LiveDoc, ToolTask, UsageDoc, createRegistry,
-  defineExtension, hook, section, type AgentChange, type Conversation, type ConversationView,
-  type Registry, type ToolHooks, type ToolRegistration, type HarnessOptions,
+  defineExtension, hook, section, type AgentChange, type Conversation,
+  type Registry, type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { createMachineScopedCodingTools } from "./machine-scoped-coding-tools";
-import type { ExecutionMachinePoolSnapshot } from "@usecases/ports/execution-machine";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { Api, Model, Models } from "@earendil-works/pi-ai";
-import type { Logger } from "@usecases/ports/logger";
-import { stripEmptyAssistantText, aggregateFragmentedToolCalls } from "./assistant-message-sanitizer";
-import { externalizeHistoricalImages } from "./image-externalizer";
-import { externalizeHistoricalToolResults } from "./toolresult-externalizer";
-import { hasProjectionCandidate, resolveHistoricalPredicate } from "./durable-history-projection";
-import type { ExecutionMachineResolver } from "@usecases/ports/execution-machine";
-import { bashGuardGate, haltToolCallGuard, loopBlockGuard, otterInvokeStorage } from "./model-runtime-registry";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { projectBeforeRequest } from "./durable-request-projection";
+import { otterInvokeStorage } from "./model-runtime-registry";
+import { beforeDurableTool } from "./durable-tool-guard";
 import { DurableWaitSteer } from "./durable-wait-steer";
-import { toDurableTool } from "./durable-tool-registry";
-import { DurableEventStream, DurableLiveEdges, contextTokensFromUsage } from "./durable-event-stream";
+import { toDurableTool, type DurableToolIdentity, type LegacyTool } from "./durable-tool-registry";
+import { contextTokensFromUsage, type DurableEventStream } from "./durable-event-stream";
+import { DurableConversationWatcher } from "./durable-conversation-watcher";
 import { DurableToolSearch } from "./durable-tool-search";
-import type { InvokeRegister } from "./tool-builder";
-import { accumulateTokenUsage, diffTokenUsage, emptyTokenUsage, type TokenUsage } from "@usecases/conversation/token-usage";
+import type { TokenUsage } from "@usecases/conversation/token-usage";
+import { measureInvocationUsage as measureUsage, promptInput as buildPromptInput, recoverAfterReopen as recoverSession, reconcileToolsAfterReopen as reconcileTools, resetForGeneration as resetGeneration } from "./durable-session-lifecycle";
 import type { RoomSessionAttachment } from "./room-runtime";
+import type { YieldExitWitness } from "./yield-exit-evidence";
+import { executeDurableYield } from "./durable-yield-execution";
+import { settleDurablePromptOutcome, settleFormalModelFailure } from "./durable-prompt-outcome";
+import { admitPrompt as admitDurablePrompt } from "./durable-prompt-admission";
+import { admitHotRoomAssignment as admitHotTeamInput, admitLegacyTeamInput as admitLegacyInput, isLiveTeamTool as isLiveTeamInput, isLiveTool as isLiveInput, readCommittedTeamInput as readCommittedInput, verifyPlacedTeamInput as verifyPlacedInput } from "./durable-team-input";
 import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
+import { buildAgentChange } from "./durable-agent-change";
 
-export interface DurablePromptOptions {
-  images?: Array<{ type: "image"; data: string; mimeType: string }>;
-  beforeSubmit?: () => void;
-}
-export type DurableSessionState = "running" | "idle" | "failed" | "closed";
+import type { DurablePromptOptions, DurableSessionOptions, DurableSessionState } from "./durable-session-types";
+export type { DurablePromptOptions, DurableSessionOptions, DurableSessionState, DurableToolBundle } from "./durable-session-types";
 
-export interface DurableToolBundle {
-  customTools: Parameters<typeof toDurableTool>[0][];
-  codingTools: string[];
-  readOnly?: boolean;
-  toolExposure?: Record<string, "direct" | "deferred">;
-}
-
-import type { HandoffWriteFence } from "./handoff-write-fence";
-
-export interface DurableSessionOptions {
-  handoffWriteFence?: HandoffWriteFence;
-  otterId: string;
-  file: string;
-  models: Models;
-  model: Model<Api>;
-  thinkingLevel?: string;
-  cwd: string;
-  executionMachines: ExecutionMachineResolver;
-  tools: DurableToolBundle;
-  logger: Logger;
-  register: InvokeRegister;
-  invokeId?: string;
-  context: Context;
-  mcp?: { registrations(signal?: AbortSignal): Promise<ToolRegistration[]>; instructions(): string; close(): Promise<void> };
-  haltRegistry?: { takeForBlock(otterId: string): any[]; isHalted(otterId: string): boolean };
-  haltSignal?: { addHook(otterId: string, hook: () => void): void };
-  onHaltFirstBlock?: (directive: unknown) => void;
-  /** Host hook seam for tool-result boundary tests and observability. */
-  afterTool?: ToolHooks["afterTool"];
-  /** 执行机池快照回调（机器必选参数的 fail-closed 校验清单源；缺省时 gate 降级文案）。 */
-  machinePool?: () => Promise<ExecutionMachinePoolSnapshot>;
-  room?: {
-    attach(input: {
-      harness: Pick<HarnessOptions, "registry" | "env" | "settings">;
-      agent: AgentChange;
-      context: Context;
-    }): Promise<RoomSessionAttachment>;
-  };
-  /** Stable assignment issued by the committed room yield for this invoke. */
-  roomAssignmentKey?: string;
-}
+type PromptPreparation = {
+  invokeId: string;
+  scope: ReturnType<typeof otterInvokeStorage.getStore>;
+  before: Awaited<ReturnType<DurableSession["usage"]>>;
+  watch: Awaited<ReturnType<DurableConversationWatcher["start"]>>;
+  waitSteer: DurableWaitSteer;
+  observer?: RoomUserAttemptObserver;
+};
 
 /** One per-otter store/writer. Never share a conversation across otters. */
 export class DurableSession {
+  private activePrompt?: { finished: Promise<RoomUserAttempt | undefined>; hostAborted: boolean; interrupted: boolean };
+  private aborting = 0;
   private harness!: Harness;
   private conversation!: Conversation;
-  private watcher?: WatchHandle<ConversationView>;
+  private conversationWatcher?: DurableConversationWatcher;
   private _state: DurableSessionState = "idle";
   private closeRequested = false;
   private promptWatch?: DurableEventStream;
   private waitSteer?: DurableWaitSteer;
-  private watcherStarted = false;
-  private readonly liveEdges = new DurableLiveEdges(event => {
-    // 分发到当前轮也会经过 session 订阅总线；没有调用方时仍通知订阅者。
-    if (this.promptWatch) this.promptWatch.dispatch(event);
-    else this.emit(event);
-  });
-  private lastWatchedEntry?: number;
+  private teamAttempt?: string;
+  private explicitYieldExits?: YieldExitWitness[];
+  private ordinaryRoomDispatch = false;
+  roomTeamNaturalEnd?: string;
+  private currentTeamInputs?: Map<string, { requestId: string; holder: string }>;
+  private teamInputsForSettlement?: Map<string, { requestId: string; holder: string }>;
+
+  async verifyPlacedTeamInput(yieldId: string, invokeId: string): Promise<boolean> {
+    return verifyPlacedInput(this.teamInputDeps(), yieldId, invokeId, this.currentInvokeId);
+  }
   /** 当前 prompt 的四分量增量；undefined=本次尚未完成测量，绝不复用上一轮或伪造零。 */
   private invocationTokens?: TokenUsage;
   private totalTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -113,6 +87,7 @@ export class DurableSession {
   private hasBoundInvoke = false;
   private renderedPrompt = "";
   private extraTools: ToolRegistration[] = [];
+  private roomUserObserver?: RoomUserAttemptObserver;
   private roomAttachment?: RoomSessionAttachment;
 
   private constructor(private readonly options: DurableSessionOptions) {
@@ -131,30 +106,7 @@ export class DurableSession {
         beforeTool: (call) => this.beforeTool(call),
         ...(options.afterTool ? { afterTool: options.afterTool } : {}),
       }), hook(GenerationTask, {
-        // kimi 流式缺陷的两层净化（出口恒净，存量中毒 session 一并痊愈；历史记录不动、可审计）：
-        // 1) kimi 会把一次 function call 拆成多个碎片 item（仅首个带 call_id/name），
-        //    碎片以空 call_id 落库，回放时多条 `call_id:""` 被 kimi 判 400 duplicated
-        //    ——先聚合恢复参数、剔除碎片与孤儿 error。
-        // 2) kimi 会在 toolCall 响应里附带空 text 块，回放时插在
-        //    function_call 与其 output 之间触发 kimi /responses 邻接校验 400（session 每轮必死）——再剥空 text 块。
-        beforeRequest: async ({ messages }, api, context) => {
-          const aggregated = aggregateFragmentedToolCalls(messages);
-          const cleaned = stripEmptyAssistantText(aggregated ?? messages);
-          // 发送层历史投影：净化（kimi 协议邻接）先行，投影（历史图片外置 + 长文本收缩）后置——
-          // 投影只替换块内容，不动角色序列与邻接，顺序安全。历史边界不用角色索引猜：以 SDK 持久化的
-          // run 归属逐条证明（LiveDoc.run + ContextView 可见 entries/contributions 配对）——
-          // 任一同 key 证据属当前活跃 run 就保留；证据全属已结束 run 才投影；证不出的保留。
-          // 零拷贝保持：三段全未变 → undefined 不替换。
-          const stage = cleaned ?? aggregated ?? messages;
-          let projected: readonly unknown[] = stage;
-          if (hasProjectionCandidate(stage)) {
-            const isHist = await resolveHistoricalPredicate(api, context, stage, () => this.conversation.context(context));
-            if (isHist) {
-              projected = externalizeHistoricalToolResults(externalizeHistoricalImages(stage as any[], isHist), isHist);
-            }
-          }
-          return projected === messages ? undefined : { messages: projected as typeof messages };
-        },
+        beforeRequest: ({ messages }, api, context) => projectBeforeRequest(messages, api, context, () => this.conversation.context(context)),
       })],
     });
     this.codingTools = options.machinePool
@@ -221,31 +173,8 @@ export class DurableSession {
     return session;
   }
 
-  // harness.root 只在 root conversation 首次创建时应用 agent（重开直接返回），因此重开必须自己在 configure 里
-  // 把 tools/modelTools 对账到当前配置：direct 白名单与 modelTools 基底随工作区 MCP 配置而变，只 configure 会变
-  // 字段会留下旧 state.tools/modelTools——同一个持久库从 direct-only MCP 变为 deferred MCP 时，重开得到
-  // offered/deferred 双双为空且没有 tool_search。
-  // 但不能无条件全量覆盖：上一 session 已通过 tool_search 加载的 deferred 工具名持久化在 state.tools 白名单里，
-  // 粗暴重置会让冷启动重开后这些工具重新 not available。对账规则：resolved agent 里「已 offer 且 deferred」
-  // 的工具 = 已加载且当前仍为 deferred 的工具，把它们并回当前 direct 白名单与 modelTools 基底——刷新配置面，
-  // 同时保留合法加载。prompt() 轮内不再 configure，该加载在会话内不会被任何 configure 抹掉。
   private async reconcileToolsAfterReopen(change: AgentChange, context: Context): Promise<void> {
-    const before = await this.conversation.agent(context);
-    const loadedDeferred = before.tools.filter(tool => tool.deferred === true);
-    const tools = Array.isArray(change.tools) ? [...change.tools] : [];
-    const modelToolsAdd = change.modelTools && "add" in change.modelTools ? [...(change.modelTools.add ?? [])] : [];
-    for (const tool of loadedDeferred) {
-      if (!tools.some(t => t.name === tool.name)) tools.push(tool);
-      if (!modelToolsAdd.some(t => t.name === tool.name)) modelToolsAdd.push(tool);
-    }
-    await this.conversation.configure({
-      model: change.model,
-      ...(change.thinkingLevel ? { thinkingLevel: change.thinkingLevel } : {}),
-      extensions: change.extensions,
-      tools,
-      modelTools: { add: modelToolsAdd },
-      cwd: change.cwd,
-    }, context);
+    return reconcileTools(this.conversation, change, context);
   }
 
   private async ensureDir(): Promise<void> {
@@ -258,32 +187,47 @@ export class DurableSession {
   }
 
   private agentChange(): AgentChange {
-    const searchTools = this.toolSearchExtension?.tools ?? [];
-    return {
-      model: { provider: this.options.model.provider, modelId: this.options.model.id },
-      ...(this.options.thinkingLevel ? { thinkingLevel: this.options.thinkingLevel as never } : {}),
-      extensions: this.options.room
-        ? [this.codingExtension, this.otterExtension, ...(this.toolSearchExtension ? [this.toolSearchExtension] : []), ...(this.options.mcp ? [defineExtension({ name: `mcp-native:${this.options.otterId}`, tools: this.extraTools })] : [])]
-        : { add: [this.codingExtension, this.otterExtension, ...(this.toolSearchExtension ? [this.toolSearchExtension] : []), ...(this.options.mcp ? [defineExtension({ name: "mcp-native", tools: this.extraTools })] : [])] },
-      tools: [
-        ...(this.codingTools.tools ?? []).filter(tool => this.options.tools.codingTools.includes(tool.name)),
-        ...this.customToolRegistrations().filter(tool => this.options.tools.toolExposure?.[tool.name] !== "deferred"),
-        ...searchTools,
-        ...this.extraTools.filter(tool => !tool.deferred),
-      ],
-      modelTools: { add: [...this.customToolRegistrations(), ...searchTools, ...this.extraTools] },
-      cwd: this.options.cwd,
-    };
+    return buildAgentChange({
+      options: this.options, codingExtension: this.codingExtension, otterExtension: this.otterExtension,
+      toolSearchExtension: this.toolSearchExtension, codingTools: this.codingTools,
+      customTools: this.customToolRegistrations(), extraTools: this.extraTools,
+    });
   }
 
   private customToolRegistrations(): ToolRegistration[] {
-    return this.options.tools.customTools.map(tool => toDurableTool(tool.name !== "wait" ? tool : {
+    return this.options.tools.customTools.map(tool => toDurableTool(tool.name === "yield" ? {...tool, executeWithDurableIdentity: (identity,args,signal) =>
+      this.executeYieldTool(tool, identity, args, signal)
+    } : tool.name !== "wait" ? tool : {
       ...tool,
       execute: (id, args, signal) => {
         const scope = this.waitSteer;
         return scope ? scope.run(waitSignal => tool.execute(id, args, waitSignal), signal, args.until) : tool.execute(id, args, signal);
       },
     }));
+  }
+
+  private executeYieldTool(tool: LegacyTool, identity: DurableToolIdentity, args: Record<string, unknown>, signal?: AbortSignal): ReturnType<LegacyTool["execute"]> {
+    const invokeId = this.currentInvokeId;
+    const witnessList = this.explicitYieldExits;
+    const teamInputs = this.currentTeamInputs;
+    const observer = this.roomUserObserver;
+    return executeDurableYield({
+      harness: this.harness, conversation: this.conversation, invokeId, witnessList,
+      currentTeamInputs: teamInputs, teamAttempt: this.teamAttempt,
+      ordinaryRoomDispatch: this.ordinaryRoomDispatch, roomUserObserver: observer,
+      isCurrent: (expectedInvoke, expectedWitnesses) => expectedInvoke === this.currentInvokeId &&
+        expectedWitnesses === this.explicitYieldExits && teamInputs === this.currentTeamInputs && observer === this.roomUserObserver,
+      isLiveTool: id => this.isLiveTool(id),
+      isLiveTeamTool: (id, yieldId) => this.isLiveTeamTool(id, yieldId),
+    }, tool, identity, args, signal);
+  }
+
+  private async isLiveTeamTool(identity: DurableToolIdentity, yieldId: string): Promise<boolean> {
+    return isLiveTeamInput(this.teamInputDeps(), identity, yieldId, this.currentInvokeId);
+  }
+
+  private async isLiveTool(identity: DurableToolIdentity): Promise<boolean> {
+    return isLiveInput(this.teamInputDeps(), identity);
   }
 
   /** tool_search 检索候选：deferred customTools + deferred MCP extraTools（与 SDK candidates=agent.deferred 对齐）。 */
@@ -294,35 +238,14 @@ export class DurableSession {
     ];
   }
 
-  // Durable tool admission keeps the physical gates that must run BEFORE execution:
-  // invoke ownership, halt, loop blacklist, bash guard. The behavioral guards
-  // (circuit breaker / orchestration / per-event watchdog / output guard) consume
-  // tool_execution_* events through the multicast subscribe channel instead —
-  // wiring both feeds would double-count the breaker sliding window.
   private async beforeTool(call: { name: string; arguments: Record<string, unknown>; id: string }): Promise<{ block: string } | undefined> {
-    const ctx = otterInvokeStorage.getStore();
-    if (!this.currentInvokeId) return { block: "Durable tool execution requires currentInvokeId; refusing side effect." };
-    const halt = haltToolCallGuard(ctx, this.options.haltRegistry as never, call.name);
-    const guard = await halt ?? loopBlockGuard(ctx, call.name, call.arguments) ?? bashGuardGate(ctx, call.name, call.arguments);
-    if (guard) return { block: guard.reason };
-    // 守卫放行后才写入当前工具调用 id（SUGG-4：被拦截的 call.id 不应
-    // 残留到下一枚覆盖前——那会让非工具期的 env 动作误归属到被拦调用）。
-    if (ctx) ctx.currentToolCallId = call.id;
-    return undefined;
+    return beforeDurableTool(call, this.currentInvokeId, this.options.haltRegistry);
   }
 
   // Multicast event bus: guards (circuit breaker, output guard, orchestration check)
   // and future consumers each own their subscription; emitting to the current
   // DurableEventStream outlet replaces the single-listener override the SDK had.
   private readonly listeners = new Set<(event: unknown) => void>();
-
-  private async watchConversation(): Promise<WatchHandle<ConversationView>> {
-    if (!this.watcher) {
-      this.watcher = await this.conversation.watch(BACKGROUND_CONTEXT, { min: 100, max: 200 });
-      this.liveEdges.seed(this.watcher.value);
-    }
-    return this.watcher;
-  }
 
   emit(event: unknown): void {
     for (const listener of this.listeners) {
@@ -346,99 +269,128 @@ export class DurableSession {
     return this.options.mcp?.instructions() ?? "";
   }
 
-  // A turn owns watch, admission, settlement and usage accounting as one boundary.
-  // eslint-disable-next-line max-statements
-  async prompt(text: string, options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<void> {
+  private async preparePrompt(options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<PromptPreparation> {
     this.invocationTokens = undefined;
     const scope = otterInvokeStorage.getStore();
-    // 原 scope.currentInvokeId fallback 分支是死代码（store 每次 execute 新建、
-    // 此前无人写入）——摘除，避免本阶段写入后跨 prompt 复用旧值。
     const invokeId = this.hasBoundInvoke ? this.currentInvokeId : (this.options.invokeId ?? this.options.register.currentInvokeId);
     if (!invokeId) throw new Error("Durable prompt requires currentInvokeId");
     this.currentInvokeId = invokeId;
-    // invoke id 写入 ALS store——动作台账归属（RemoteExecutionMachine 读取）；
-    // 工具调用 id 由 beforeTool 逐枚覆盖。
     if (scope) scope.currentInvokeId = invokeId;
-    // 不再每轮 configure(agentChange())——它会把 state.tools 重置为初始激活集，
-    // 覆盖 tool_search `control.addTools` 的加载结果（deferred 工具跨 invoke 报 not available）。
-    // 初始 tools/modelTools 由 open() 的 harness.root 首次创建时写入（重开时只刷新会变字段）；
-    // prompt/identity 经 otterExtension section 的动态 render 即时生效，无需 configure。
     const before = await this.usage(BACKGROUND_CONTEXT);
-    // 检视处置（严亟 1）：事件单一源在 watch→sink 路径——派生事件先上 session 事件总线
-    // （熔断器/看门狗/编排守卫/outputGuard 经 subscribe 消费），再分发到调用方 stream；
-    // sink 同时是派生状态（lastMessage/lastUsage）真相源，promptWatch 指向 sink。
-    // 不依赖 factory 层包装：任何直接调 prompt 的路径（含测试）守卫均在场。
-    const watcher = await this.watchConversation();
-    // 初始值含历史条目；历史工具调用和压缩摘要都不属于当前轮次。
-    const entryBoundary = Math.max(0, ...watcher.value.entries.map(entry => Number(entry.id)));
-    const sink = new DurableEventStream(event => { this.emit(event); stream.dispatch(event); }, undefined, entryBoundary);
-    this.promptWatch = sink;
-    // alpha 实测修复（bug4）：chord Watch.start() 不允许二次调用，watcher 只能 start 一次；
-    // 回调经 this.promptWatch 动态分发到当前 sink（闭包捕获首次 sink 会把后续轮事件送进旧流）。
-    // 修复前同进程同獭第二次 invoke 必炸「Watch is already started」。
-    if (!this.watcherStarted) {
-      this.watcherStarted = true;
-      watcher.start(async (call: { kind: string; value?: ConversationView; ops?: readonly unknown[] }) => {
-        if (call.kind === "value" && call.value) {
-          this.liveEdges.observe(call.value);
-          const before = this.lastWatchedEntry;
-          const ids = call.value.entries.map(entry => Number(entry.id));
-          const newest = Math.max(0, ...ids);
-          if (before !== undefined && (call.value.before === undefined || Number(call.value.before) < before)) {
-            const missed = await this.conversation.entries({ minEntryId: (before + 1) as EntryId, order: "ascending" }, 1000, undefined, BACKGROUND_CONTEXT);
-            await this.promptWatch?.apply({ ...call.value, entries: missed.items }, []);
-          }
-          this.lastWatchedEntry = Math.max(before ?? 0, newest);
-          await this.promptWatch?.apply(call.value, call.ops);
-        }
-      });
-    }
+    this.conversationWatcher ??= new DurableConversationWatcher(this.conversation, event => this.emit(event));
+    const watch = await this.conversationWatcher.start(stream);
+    this.promptWatch = watch.sink;
     this._state = "running";
     const readInbox = () => this.harness.snapshot(InboxDoc, this.conversation.id, BACKGROUND_CONTEXT);
     const waitSteer = new DurableWaitSteer(readInbox, this.options.logger);
     this.waitSteer = waitSteer;
-    // 异常生命周期（同一边界）：submit/wait/waitForIdle/usage 任一阶段抛错，
-    // running 状态与当前工具调用 id 都必须在 finally 清回——残留的 running
-    // 会让 isStreaming 误报、残留的 toolCallId 会把后续非工具期动作误归属到旧调用。
-    try {
-    const input = this.promptInput(text, options);
-    const submission = await this.admitPrompt(input, context, options);
+    this.currentTeamInputs = new Map();
+    this.teamInputsForSettlement = undefined;
+    this.teamAttempt = randomUUID();
+    this.explicitYieldExits = [];
+    this.ordinaryRoomDispatch = !!options?.ordinaryRoomDispatch;
+    this.roomTeamNaturalEnd = undefined;
+    const observer = options?.observeRoomUserAttempt && this.roomAttachment && !this.options.roomAssignmentKey
+      ? new RoomUserAttemptObserver(invokeId, this.harness, this.conversation, context) : undefined;
+    return { invokeId, scope, before, watch, waitSteer, observer };
+  }
+
+  private teamRequest(options: DurablePromptOptions | undefined, observer?: RoomUserAttemptObserver): string | undefined {
+    const sourceId = options?.teamSourceId;
+    if (!sourceId) return observer?.requestId;
+    const request = this.options.roomAssignmentKey ? `otter.formal:${this.options.roomAssignmentKey}` : `otter.team:${sourceId}:${this.conversation.id}`;
+    return observer?.requestId ?? request;
+  }
+
+  private async submitPrompt(text: string, options: DurablePromptOptions | undefined, prepared: PromptPreparation, context: Context): Promise<RoomUserAttempt | undefined> {
+    const { invokeId, scope, before, watch, observer } = prepared;
+    await observer?.start();
+    this.roomUserObserver = observer;
+    const sourceId = options?.teamSourceId;
+    const teamRequest = this.teamRequest(options, observer);
+    const assignmentKey = this.options.roomAssignmentKey;
+    const active = this.activePrompt;
+    if (sourceId && teamRequest) this.currentTeamInputs!.set(sourceId, { holder: invokeId, requestId: teamRequest });
+    const submission = await this.admitPrompt(buildPromptInput(text, options), context, options, teamRequest);
     const settled = await submission.wait(context);
+    if (this.activePrompt?.hostAborted && settled.status === "unanswered" && settled.reason === "aborted") {
+      throw new HostShutdownInterruption();
+    }
     // A final terminate boundary can place queued inputs and start a successor run.
-    // Keep the current invoke/abort/tool ownership alive until durable has drained it .
+    // Keep the current invoke/abort/tool ownership alive until durable has drained it.
     await this.conversation.waitForIdle(context);
     this._state = "idle";
-    await sink.apply(watcher.value, []);
-    // （dspro RESIDUAL-3）：回合结束即清除当前工具调用 id（置于 unanswered
-    // 抛错之前——异常回合同样清除，非工具期 env 动作不误归属）。
+    await watch.sink.apply(watch.watcher.value, []);
     if (scope) scope.currentToolCallId = undefined;
-    const after = await this.usage(BACKGROUND_CONTEXT);
-    this.invocationTokens = this.measureInvocationUsage(before, after);
-    if (settled.status === "unanswered") throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
-    } finally {
-      waitSteer.clear();
-      if (this.waitSteer === waitSteer) this.waitSteer = undefined;
-      // 幂等收口：正常路径已在上方清理，异常路径在此兑付；重复清理无副作用。
-      this._state = "idle";
-      if (scope) scope.currentToolCallId = undefined;
+    this.invocationTokens = measureUsage(before, await this.usage(BACKGROUND_CONTEXT), this.totalTokens);
+    if (settled.status === "unanswered") {
+      const uninterrupted = () => this.activePrompt === active && active?.interrupted === false && !this.closeRequested;
+      await settleFormalModelFailure({ key: assignmentKey, settled, options, room: this.roomAttachment, uninterrupted, logger: this.options.logger, context });
+      throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
+    }
+    const outcome = await settleDurablePromptOutcome({
+      harness: this.harness, conversation: this.conversation, context, settled,
+      explicitExits: this.explicitYieldExits!, observer, roomAttachment: this.roomAttachment,
+      currentTeamInputs: this.currentTeamInputs!, ordinaryRoomDispatch: this.ordinaryRoomDispatch, teamAttempt: this.teamAttempt,
+    });
+    this.roomTeamNaturalEnd = outcome.roomTeamNaturalEnd;
+    this.teamInputsForSettlement = new Map(this.currentTeamInputs!);
+    return outcome.roomUserAttempt;
+  }
+
+  private cleanupPrompt(prepared: PromptPreparation): void {
+    const { scope, waitSteer, observer } = prepared;
+    observer?.close();
+    if (this.roomUserObserver === observer) this.roomUserObserver = undefined;
+    waitSteer.clear();
+    if (this.waitSteer === waitSteer) {
+      this.waitSteer = undefined;
+      this.currentTeamInputs = undefined;
+      this.teamAttempt = undefined;
+      this.explicitYieldExits = undefined;
+      this.ordinaryRoomDispatch = false;
+    }
+    this._state = "idle";
+    if (scope) scope.currentToolCallId = undefined;
+  }
+
+  // A turn owns watch, admission, settlement and usage accounting as one boundary.
+  async prompt(text: string, options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<RoomUserAttempt | undefined> {
+    const prepared = await this.preparePrompt(options, stream, context);
+    const active = { finished: this.submitPrompt(text, options, prepared, context), hostAborted: false, interrupted: false };
+    this.activePrompt = active;
+    try { return await active.finished; }
+    finally {
+      if (this.activePrompt === active) this.activePrompt = undefined;
+      this.cleanupPrompt(prepared);
     }
   }
 
-  private async admitPrompt(input: UserInput, context: Context, options?: DurablePromptOptions) {
-    if (options?.beforeSubmit) {
-      this.options.logger.debug("Submitting exact input to durable conversation", { invokeId: this.currentInvokeId });
-      options.beforeSubmit();
-    }
-    return this.roomAttachment && this.options.roomAssignmentKey
-      ? this.reacquireRoomSubmission(this.options.roomAssignmentKey, input, context)
-      : this.conversation.submit({ type: "input", content: input, whenBusy: "reject" }, context);
+  private async admitPrompt(input: UserInput, context: Context, options?: DurablePromptOptions, requestId?: string) {
+    return admitDurablePrompt({
+      harness: this.harness, conversation: this.conversation, roomAttachment: this.roomAttachment,
+      roomAssignmentKey: this.options.roomAssignmentKey, logger: this.options.logger, invokeId: this.currentInvokeId,
+    }, input, context, options, requestId);
   }
 
-  private async reacquireRoomSubmission(key: string, input: UserInput, context: Context) {
-    const submissionId = await this.roomAttachment!.claim(key, input, context);
-    const submission = await this.harness.submission(submissionId, context);
-    if (!submission) throw new Error(`Room claim has no submission: ${key}`);
-    return submission;
+  private teamInputDeps() {
+    return {
+      harness: this.harness, conversation: this.conversation, roomAttachment: this.roomAttachment,
+      teamInputs: () => this.currentTeamInputs,
+      writeInBinding: <T>(run: () => Promise<T>) => this.writeInBinding(run),
+    };
+  }
+
+  async admitLegacyTeamInput(input: { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; invokeId: string }, owns: () => boolean): Promise<void> {
+    return admitLegacyInput(this.teamInputDeps(), input, owns);
+  }
+
+  async readCommittedTeamInput(input: { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; roomAssignmentKey?: string }): Promise<string | undefined> {
+    return readCommittedInput(this.teamInputDeps(), input);
+  }
+
+  async admitHotRoomAssignment(input: Parameters<RoomSessionAttachment["admitHot"]>[0], owns: () => boolean): Promise<string> {
+    return admitHotTeamInput(this.teamInputDeps(), input, owns);
   }
 
   async acceptRoomAssignment(assignment: Omit<RoomAssignment, "from">, context: Context = BACKGROUND_CONTEXT) {
@@ -449,30 +401,23 @@ export class DurableSession {
     if (!this.roomAttachment) throw new Error("Not attached to a room"); await this.roomAttachment.progress(key, text, context);
   }
 
-  async settleRoomAssignment(key: string, projection: { entryId: string; text: string } | undefined, context: Context = BACKGROUND_CONTEXT): Promise<RoomResult | undefined> {
-    if (!this.roomAttachment) throw new Error("Not attached to a room"); return this.roomAttachment.settle(key, projection, context);
+  async settleRoomAssignment(key: string, projection: { entryId: string; text: string } | undefined, context: Context = BACKGROUND_CONTEXT, requireReceipt = false, expectedHotInvokeId?: string): Promise<RoomResult | undefined> {
+    if (!this.roomAttachment) throw new Error("Not attached to a room");
+    return this.roomAttachment.settle(key, projection, context, requireReceipt, expectedHotInvokeId);
+  }
+
+  async settleHotRoomAssignments(projection: (yieldEntryId: string) => { entryId: string; text: string } | undefined): Promise<RoomResult[]> {
+    const results: RoomResult[] = [];
+    for (const [yieldEntryId, binding] of this.teamInputsForSettlement ?? []) {
+      if (!binding.requestId.startsWith("otter.formal:")) continue;
+      const key = binding.requestId.slice("otter.formal:".length);
+      const result = await this.settleRoomAssignment(key, projection(yieldEntryId), BACKGROUND_CONTEXT, true, this.currentInvokeId);
+      if (result) results.push(result);
+    }
+    return results;
   }
 
   get roomConversationId(): ConversationId | undefined { return this.roomAttachment?.conversation.id; }
-
-  private measureInvocationUsage(
-    before: Awaited<ReturnType<DurableSession["usage"]>>,
-    after: Awaited<ReturnType<DurableSession["usage"]>>,
-  ): Required<TokenUsage> {
-    const invocationTokens: Required<TokenUsage> = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    for (const bucket of ["models", "tools"] as const) for (const [key, usage] of Object.entries(after?.[bucket] ?? {})) {
-      const previous = before?.[bucket]?.[key] ?? emptyTokenUsage();
-      const delta = diffTokenUsage(previous, usage) ?? emptyTokenUsage();
-      accumulateTokenUsage(invocationTokens, delta);
-      accumulateTokenUsage(this.totalTokens, delta);
-    }
-    return invocationTokens;
-  }
-
-  private promptInput(text: string, options?: DurablePromptOptions): UserInput {
-    if (!options?.images?.length) return text;
-    return [{ type: "text", text }, ...options.images];
-  }
 
   private writeInBinding<T>(run: () => Promise<T>): Promise<T> {
     const fence = this.options.room ? undefined : this.options.handoffWriteFence;
@@ -485,18 +430,31 @@ export class DurableSession {
     if (scope && scope === this.waitSteer) scope.accepted(admission.id);
   }
 
+  async steerRoomUser(text: string, owns: () => boolean): Promise<boolean> {
+    const scope = this.waitSteer;
+    if (!scope || !this.roomAttachment) return false;
+    const accepted = await this.roomAttachment.steerUser(text, () => scope === this.waitSteer && owns(), BACKGROUND_CONTEXT);
+    if (accepted === undefined) return false;
+    if (scope === this.waitSteer && owns()) scope.accepted(accepted);
+    return true;
+  }
+
   async followUp(text: string, context: Context): Promise<"queued"> {
     await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context));
     return "queued";
   }
 
   async abort(context: Context = BACKGROUND_CONTEXT): Promise<void> {
+    if (this.activePrompt) this.activePrompt.interrupted = true;
     this.closeRequested = false;
     // Stop optional wakes before the SDK withdraws inputs and propagates the real abort.
     this.waitSteer?.clear();
     this.waitSteer = undefined;
-    await this.conversation.abort(context);
-    this._state = "idle";
+    this.aborting++;
+    try {
+      await this.conversation.abort(context);
+      this._state = "idle";
+    } finally { this.aborting--; }
   }
 
   async compact(instructions?: string): Promise<void> {
@@ -505,12 +463,7 @@ export class DurableSession {
   }
 
   async recoverAfterReopen(): Promise<void> {
-    const pending = await this.harness.inspect(BACKGROUND_CONTEXT);
-    const active = pending.tasks.filter(item => item.record.state.status !== "terminal" && item.record.state.status !== "completing");
-    if (!active.length) return;
-    this.options.logger.warn("durable checkpoint has unfinished tasks; aborting before a new otter invoke", { otterId: this.options.otterId, tasks: active.map(item => item.record.id) });
-    await this.conversation.abort(BACKGROUND_CONTEXT, { background: true });
-    await this.conversation.waitForIdle(BACKGROUND_CONTEXT);
+    return recoverSession({ harness: this.harness, conversation: this.conversation, logger: this.options.logger, otterId: this.options.otterId });
   }
 
   setCwd(cwd: string, context: Context): Promise<void> { return this.conversation.configure({ cwd }, context); }
@@ -532,33 +485,30 @@ export class DurableSession {
   /** 只读视图：当前 durable agent 配置（model/cwd/thinkingLevel/tools）——测试与诊断用。 */
   async agentView(context: Context = BACKGROUND_CONTEXT) { return this.conversation.agent(context); }
 
-  /** M-9af49d4a 换世根因修复：同库世代 reset——写 pi.reset entry + head 指针，
-   *  模型上下文自此清零（前世 = reset 点之前的 entries，同库可审计）。
-   *  档案仍由既有首注入链路交付（pendingIdentity），与 reset 解耦。
-   * 守护：reset 落盘后校验边界真实存在（最新可见 entry 为 pi.reset 且 head 非空），
-   * 不满足即抛错——式「静默空转」必须变成响亮失败，由 unifiedHandoff 向搭档显式报错。 */
+  /** Reset writes a generation boundary and proves its head before returning. */
   async resetForGeneration(context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    if (this.isStreaming) {
-      throw new Error(`durable generation reset refused while running (otter=${this.options.otterId})`);
+    return resetGeneration({ conversation: this.conversation, isStreaming: this.isStreaming,
+      otterId: this.options.otterId, writeInBinding: run => this.writeInBinding(run) }, context);
+  }
+
+  async closeForHostShutdown(context: Context): Promise<void> {
+    const active = this.activePrompt;
+    if (!this.roomAttachment && this.isStreaming && active && this.aborting === 0) {
+      active.hostAborted = true;
+      // Let the SDK return the real settlement before closing its storage. An already
+      // answered prompt (or a different failure) still follows the normal terminal path.
+      const aborted = await this.abort(context).then(() => true, () => false);
+      if (aborted) await active.finished.catch(() => undefined);
     }
-    await this.writeInBinding(() => this.conversation.reset(undefined, context));
-    const page = await this.conversation.entries({ order: "descending" }, 1, undefined, context);
-    const newest = page.items[0];
-    if (!newest || newest.kind !== "pi.reset" || newest.head == null) {
-      // 审视复核澄清：abort **不撤回** queued write（上游 withdrawQueuedInputs 跳过
-      // write 模式，reset 正是 queued write）——此处 abort 仅作活流收尾，残余 queued
-      // reset 若在下一边界落盘，效果等同一次合法世代边界（无害）；守护的职责是
-      // 响亮失败，不是补偿。busy 前置拒绝（pi.live.run 检查）归入 后续防御层。
-      await this.conversation.abort(context).catch(() => undefined);
-      throw new Error(`durable generation reset guard failed: no pi.reset head boundary after reset (otter=${this.options.otterId}, newest=${newest?.kind ?? "none"})`);
-    }
+    await this.close(context);
   }
 
   async close(context: Context): Promise<void> {
+    if (this.activePrompt) this.activePrompt.interrupted = true;
     if (this.closeRequested) return;
     this.closeRequested = true;
     if (this.isStreaming) await this.abort(context).catch(() => undefined);
-    await this.watcher?.stop();
+    await this.conversationWatcher?.close();
     if (this.roomAttachment) await this.roomAttachment.release();
     else await this.harness.close(context);
     await this.options.mcp?.close();

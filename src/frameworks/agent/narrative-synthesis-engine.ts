@@ -15,7 +15,7 @@
 
 import { serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
-import { HANDOFF_DEGRADE_REASON_TEXT } from "@frameworks/agent/session-slicer";
+import { HANDOFF_DEGRADE_REASON_TEXT, KEEP_SPEAK_COUNT } from "@frameworks/agent/session-slicer";
 
 /** 合成超时上界（ms）：兜底异常语义——防 LLM 卡死/网络挂起，不是质量闸门。
  *  实证分布（9/23 日志配对统计）：正常 20-65s，最大真实案例 146s（956k chars prompt）。
@@ -538,7 +538,7 @@ export function assembleHandoffArchive(params: {
     parts.push('');
   }
   if (params.recencyWindow) {
-    parts.push('### ④ 机械供料：近期保留段（前世最近 4 条 speak，单条超长已截断）');
+    parts.push(`### ④ 机械供料：近期保留段（前世最近最多 ${KEEP_SPEAK_COUNT} 条发言，单条超长已截断）`);
     parts.push(params.recencyWindow);
     parts.push('');
   }

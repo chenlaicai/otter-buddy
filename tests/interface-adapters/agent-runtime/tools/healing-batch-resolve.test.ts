@@ -43,7 +43,7 @@ describe('manage_healing_events batch_resolve 工具层', () => {
   it('dryRun 返回匹配数不执行 resolve', async () => {
     await repo.create(seedEvent({ id: 'evt-1' }));
     await repo.create(seedEvent({ id: 'evt-2' }));
-    const result = await tool.execute('call-1', { action: 'batch_resolve', dryRun: true });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure', dryRun: true });
     expect(result.isError).toBeUndefined();
     const body = JSON.parse(result.content[0].text);
     expect(body.dryRun).toBe(true);
@@ -54,7 +54,7 @@ describe('manage_healing_events batch_resolve 工具层', () => {
 
   it('真实执行返回 resolved + truncated', async () => {
     for (let i = 0; i < 150; i++) await repo.create(seedEvent({ id: 'evt-' + i }));
-    const result = await tool.execute('call-1', { action: 'batch_resolve' });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure' });
     const body = JSON.parse(result.content[0].text);
     expect(body.matched).toBe(100);
     expect(body.resolved).toBe(100);
@@ -66,7 +66,7 @@ describe('manage_healing_events batch_resolve 工具层', () => {
 
   it('未截断时 truncated=false', async () => {
     await repo.create(seedEvent({ id: 'evt-1' }));
-    const result = await tool.execute('call-1', { action: 'batch_resolve' });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure' });
     const body = JSON.parse(result.content[0].text);
     expect(body.matched).toBe(1);
     expect(body.truncated).toBe(false);
@@ -96,7 +96,7 @@ describe('manage_healing_events batch_resolve 工具层', () => {
   });
 
   it('空结果返回 matched=0', async () => {
-    const result = await tool.execute('call-1', { action: 'batch_resolve' });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure' });
     const body = JSON.parse(result.content[0].text);
     expect(body.matched).toBe(0);
     expect(body.resolved).toBe(0);

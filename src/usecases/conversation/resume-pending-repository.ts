@@ -8,7 +8,11 @@ import type { PendingResume, ResumePendingStatus } from "@entities/conversation/
  * - crash-resilience（pending 状态跨重启持久，恢复流程自身崩溃可重拾）
  * - attempts 上限（updateResumeStatus 到 exhausted，防配额耗尽型 429 无限重试）
  */
+export type ResumeClaimResult = 'claimed' | 'source-not-eligible' | 'not-claimed';
+export type ResumeClaim = { token: string; bootEpoch: number; pid: number };
+
 export interface ResumePendingRepository {
+  settleRoomPendingReview?(invokeId: string): Promise<boolean>;
   /** 取全部 pending 队列项（恢复服务消费入口） */
   getPendingResumes(): Promise<PendingResume[]>;
   /** 原子认领（绑定 claim token + boot epoch；补 pid）：
@@ -17,7 +21,8 @@ export interface ResumePendingRepository {
    *  同 boot 内已认领拒重认领（防双窗口双跑）；旧纪元残留可重认领（恢复者崩溃不留死锁，
    *  重认领前由服务层做旧持有者 pid liveness 预检——仍存活则不抢）。
    *  只在恢复入口调用一次（attempts 语义 = 跨重启恢复次数，进程内 429 退避不重认领） */
-  claimPendingResume(invokeId: string, claim: { token: string; bootEpoch: number; pid: number }): Promise<boolean>;
+  claimPendingResume(invokeId: string, claim: ResumeClaim): Promise<boolean>;
+  claimPendingResumeResult(invokeId: string, claim: ResumeClaim): Promise<ResumeClaimResult>;
   /** Finish a pre-entry exact claim; CAS must require this token and no recovery invoke. */
   finishUnenteredSignalClaim?(key: string, token: string, outcome: "retry" | "failed"): Promise<boolean>;
   /** （改追加式）：追加本恢复轮点火的 invoke id

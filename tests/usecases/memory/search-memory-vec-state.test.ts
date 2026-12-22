@@ -87,6 +87,29 @@ describe("vec 检索状态与降级", () => {
     }
   });
 
+  it("FTS 命中的新 message 不计暗化，查相似明确报告源向量缺失", async () => {
+    const { db, repo, search } = await setup(successfulEmbedding());
+    try {
+      const query = { query: "vectorstatemarker", limit: 5 };
+      expect((await search.search(query)).vecCoverage).toMatchObject({ total: 1, withVec: 0, policyExcluded: 1, ratio: 1 });
+      const fact = { ...(await repo.getById("entry-1"))!, id: "dark-fact", sourceId: "dark-fact", contentType: "fact" as const };
+      await repo.storeEntry(fact);
+      expect((await search.search(query)).vecCoverage).toMatchObject({ total: 2, withVec: 0, policyExcluded: 1, ratio: 0 });
+      const searchVec = vi.spyOn(repo, "searchVec");
+      expect(await search.searchSimilar("entry-1", 5)).toMatchObject({ entries: [], similarityUnavailable: "source_vector_missing" });
+      expect(searchVec).not.toHaveBeenCalled();
+
+      // 旧消息向量仍可作为相似查找入口，也计入 topK 覆盖率。
+      await repo.storeEmbedding("entry-1", 1, hashEntryProjectionContent(fact.content), new Float32Array(1024).fill(0.25));
+      const similar = await search.searchSimilar("entry-1", 5);
+      expect(similar.similarityUnavailable).toBeUndefined();
+      expect(similar.vecState).toBe("ok");
+      expect((await search.search(query)).vecCoverage).toMatchObject({ total: 2, withVec: 1, ratio: 0.5 });
+    } finally {
+      db.close();
+    }
+  });
+
   it("searchSimilar 的 vec 查询异步拒绝时降级为空结果而不抛出", async () => {
     const { db, repo, search } = await setup(successfulEmbedding());
     try {

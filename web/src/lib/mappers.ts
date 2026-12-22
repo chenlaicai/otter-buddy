@@ -86,6 +86,7 @@ export interface LocalAttachment {
 
 /** 前端本地 Message 类型 */
 export interface LocalMessage {
+  verifiedCardId?: string;
   id: string
   st: 'user' | 'otter' | 'system'
   si: string
@@ -282,7 +283,9 @@ export function mapMessageDTO(dto: MessageDTO): LocalMessage {
  *  居中条目（invoke 边界/yield）的 content 用 entry.body（后端已填约定文案）。 */
 export function mapEntryDTO(dto: EntryDTO): LocalMessage {
   const isCentered = dto.entryType === 'invoke_start' || dto.entryType === 'invoke_end' || dto.entryType === 'yield'
+  const confirmation = dto.metadata?.verifiedMergeCard as { cardId?: unknown } | undefined
   return {
+    ...(typeof confirmation?.cardId === 'string' && { verifiedCardId: confirmation.cardId }),
     id: dto.id,
     st: dto.senderType ?? (isCentered ? 'system' : 'otter'),
     si: dto.senderId ?? '',

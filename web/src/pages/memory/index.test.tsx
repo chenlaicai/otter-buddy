@@ -71,7 +71,7 @@ function render() {
 
 describe('结果操作交互（F20260929mrui 补：搭档终审要求，点击 → 断言请求 + 弹窗/状态响应）', () => {
   /** 操作端点精确 mock：捕获全部请求（url/method/body）供断言 */
-  function mockWithActions() {
+  function mockWithActions(similarityUnavailable = false) {
     const calls: { url: string; method: string; body?: string }[] = []
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -100,6 +100,12 @@ describe('结果操作交互（F20260929mrui 补：搭档终审要求，点击 �
         }), { status: 200 })
       }
       if (url.includes('/api/memory/search/similar')) {
+        if (similarityUnavailable) {
+          return new Response(JSON.stringify({
+            entries: [], total: 0, vecCoverage: { total: 0, withVec: 0, ratio: 0 },
+            similarityUnavailable: 'source_vector_missing',
+          }), { status: 200 })
+        }
         return new Response(JSON.stringify({
           total: 1, vecCoverage: { total: 1, withVec: 1, ratio: 1 },
           entries: [{
@@ -178,6 +184,17 @@ describe('结果操作交互（F20260929mrui 补：搭档终审要求，点击 �
     const dialog = document.body.querySelector('[role="dialog"][aria-label="相似记忆"]')
     expect(dialog).toBeTruthy()
     expect(dialog!.textContent).toContain('与锤点相似的事实条目')
+  })
+
+  it('源条目没有语义向量时在相似记忆弹窗明确提示', async () => {
+    mockWithActions(true)
+    await searchOnce()
+    const btn = [...container.querySelectorAll('[data-entry-id="fact1"] button')]
+      .find(b => b.textContent === '查找相似') as HTMLElement
+    act(() => { btn.click() })
+    await act(async () => {})
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="相似记忆"]')
+    expect(dialog?.textContent).toContain('该条目没有语义向量')
   })
 })
 

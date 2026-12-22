@@ -10,9 +10,9 @@ These dimensions are checked for every PR, regardless of size or complexity. The
 
 Is the PR's CI passing?
 
-- Check CI status: `gh run list --limit 1` or review CI status in PR
-- If CI fails, identify which tests/jobs failed
-- CI failure must be reported as a 严重发现 in the review report (cannot proceed until fixed). 严重发现不可延后——见 `author-response-protocol.md`
+- 按当前 head 核对：`gh run list --commit <head-sha>` 并对照 PR 必需检查。未登记、排队或运行中记「待验证」，不妨碍继续代码检视、反馈发现或按现有状态表留 PR 回执。代码检视结论不替代 CI 结果。
+- 必需检查实际失败：定位失败的 job／步骤，按严重发现反馈作者处置，不阻塞反馈其他代码发现。留痕闸只因正式回执尚缺而未通过时，先按协议留痕再复验，不误报为其他检查失败。
+- 同一 head 的必需 CI 未通过不得呈合入；换 head 后重新取证。
 
 ### B2. Documentation Completeness
 
@@ -56,7 +56,7 @@ Verification depends on PR type:
 
 End-to-end verification failure must be reported as a 严重发现 in the review report.
 
-**pre-existing 声明核验**：作者自检报告中的「pre-existing / 与本次变更无关」失败声明，若未附 `git stash -u` 复跑或 `origin/main` 基线对照证据，直接打回——无证据 = 未验证（历史现场：5 个自引入失败被误报为与己无关）。检视者可自行抽查：`git stash -u` 或 checkout 基线单跑，验证声明是否成立。
+**pre-existing 声明核验**：按 review-protocol 核实作者的失败归因；无同等条件下的基线对照输出就记未核，不把失败当作无关（历史现场：5 个自引入失败被误报为与己无关）。要抽查可读既有 CI 基线证据，或在独立隔离环境对照，不要求作者开 PR 前有本地报告。
 
 **修复类真跑复现**：修复类 PR 的失败用例证据由 B9 核验真伪与判别力，本维度承接实际环境的端到端复现。按 Verification 子块的最小复现路径执行修复前后对照；需重建重型现场时，降级为「复现步骤与 diff 逻辑一致性核对」，在报告显式记录未真跑与原因，不以 B9 的抽样复跑重复计账。
 
@@ -81,7 +81,7 @@ End-to-end verification failure must be reported as a 严重发现 in the review
 
 > **基础维度必须附验证证据**：每项基础维度的结论必须附实际验证证据（命令输出 / 工具返回 / 文件路径）。你有 bash、read 等编码工具——必须实际运行检查，不可凭印象填"通过"。
 >
-> - B1 CI 状态：实际运行 `gh run list --limit 3`，贴关键输出（通过/失败 + 哪些 job）
+> - B1 CI 状态：实际运行 `gh run list --commit <head-sha>`，贴关键输出（通过／失败／待验证及相关 job）
 > - B2 文档完整性：实际运行 `list_artifacts` 查找特性文档，贴结果；read 特性文档核对实现一致性
 > - B3 全链路验证：实际运行测试或构建命令，贴关键输出
 > - B4 变更标识一致性：从 commit/PR 提取编号，与 `list_artifacts` groupId / 特性文档 frontmatter 对照

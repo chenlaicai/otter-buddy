@@ -123,7 +123,7 @@ describe('lint:intent', () => {
     it('should keep EXEMPT_MAX in sync with list size (ratchet floor)', () => {
       // 清单实际行数不得超过常量上限；同步下调由 lint 主流程在收缩时提示
       expect(EXEMPT_IDS.size).toBeLessThanOrEqual(EXEMPT_MAX);
-      expect(EXEMPT_IDS.size).toBeGreaterThan(200); // 基线 256，防清单意外清空致 gate 失真
+      expect(EXEMPT_IDS.size).toBeGreaterThan(200); // 基线随补全只减不增，防清单意外清空致 gate 失真
     });
 
     it('should require problem/expected_effect with missing change_type (feature fallback)', () => {

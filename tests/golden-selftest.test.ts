@@ -17,6 +17,7 @@ import { describe, it, expect } from "vitest";
 import type { GoldenModule, GoldenSelftest } from "./capability/golden/golden.runner";
 import type { GoldenAssert, GoldenAssertCtx } from "./capability/golden/golden.runner";
 import { runSelftest } from "./capability/golden/golden.runner";
+import * as githubApproval from "./capability/golden/github-routine-approval.golden";
 
 // ──── 最小 mock ────
 
@@ -56,6 +57,11 @@ function makeSelftest(goodOk: boolean, badOk: boolean): GoldenSelftest {
 // ──── 测试 ────
 
 describe("golden selftest 机制", () => {
+  it("R8 的例行留痕场景拦住重复报批、漏批和真的发起审批", async () => {
+    const result = await runSelftest(mockCtx(), githubApproval);
+    expect(result.passed, result.reason).toBe(true);
+  });
+
   describe("runSelftest 判别力校验", () => {
     it("good 过 + bad 拦 → passed=true（正常放行）", async () => {
       const unifiedAssert: GoldenAssert = async (ac: GoldenAssertCtx) => ({

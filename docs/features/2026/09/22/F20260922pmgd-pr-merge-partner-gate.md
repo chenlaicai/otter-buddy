@@ -22,6 +22,11 @@ modules:
   - tests/frameworks/agent/bash-safety-guard.test.ts
 capability_test: "n/a: 工具层守卫 + 新工具（B 类），行为判定走单元测试"
 created_in_conversation: 9c674ed5-5ba4-4d24-8f01-99da6b57a7a2
+intent:
+  problem: "PR 合入必须保留搭档显式授权与可回查审计；后续合入成功提示还须复用真实终态证据，不能把 PR 已合入误当 Matter 已裁决。"
+  expected_effect: "merge_pr 只在既有授权与检视闸通过后执行；成功回执可附只读 Matter 处置提示和统一合入证据，拒绝/失败路径不出现成功提示，且不改变授权决策归属。"
+  verify_by:
+    type: behavior_check
 ---
 
 # F20260922pmgd: PR 合入搭档授权闸

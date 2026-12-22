@@ -166,6 +166,14 @@ export function sendMessage(conversationId: string, body: SendMessageRequestDTO)
   })
 }
 
+export function confirmMergeCard(conversationId: string, confirmation: { cardId: string; pr: number }): Promise<Response> {
+  return fetch(`${BASE}/conversations/${conversationId}/card-confirmations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(confirmation),
+  })
+}
+
 /** 多模态：附件上传（multipart）——后端返回 { attachments: AttachmentDTO[] }（含服务端分配的 id）。
  *  用原生 fetch 不走 request()：multipart 禁止手动设 Content-Type（boundary 由浏览器生成） */
 export function uploadAttachments(conversationId: string, files: File[], uploaderId = 'user'): Promise<UploadAttachmentResponseDTO> {

@@ -12,7 +12,7 @@ intent:
   problem: "迁移矩阵无 WAITING_PARTNER→CLOSED 出边，fact 型（含搭档已裁决的存量 L2 件）从 WAITING_PARTNER 闭环被迫走两步：先 on_behalf_of=partner 迁 DONE_PENDING_CONFIRM 再 CLOSED——批量对账调用量翻倍，且第一步被迫声明「代搭档裁决」，与事实闭环语义混淆（#2069：healing 09f143b5/e16676d3/e10b392d 三次复现；现场：gen8 清账时连续两次非法迁移拒绝）。"
   expected_effect: "fact 型 L2 owner 携机器证据（#PR号/commit sha）可从 WAITING_PARTNER 一步直关 CLOSED；partner 裁决直关放行；L1 獭自关不变；未补标 decision/null 型 owner 直关仍拒且文案给出两步路径（裁决→确认）；补标 fact 视同声明为事实型（既有取舍，审计兜底）；非法迁移面不扩大。"
   verify_by:
-    type: static_only
+    type: behavior_check
     evidence:
       - "npx vitest run tests/usecases/matter/ tests/frameworks/db/matter/：102 全绿（新增 WAITING_PARTNER 一步闭环组 12 用例：fact 一步成功×2、缺证据拒、未补标 decision 闸不放宽×2、null 保守、partner 亲裁/代执行、L1 自关、触发者守卫、补标钉边界×2）。"
 ---

@@ -1,0 +1,34 @@
+# 灰度 Hub 持久 unit 模板。switch-executor-isolation.sh 将 @RELEASE_ROOT@ 与 @HUB_HOME@
+# 渲染为当前受管进程的同一批代码根和 HOME；生效副本不接受额外 drop-in 覆盖。
+[Unit]
+Description=Otter Buddy Gray Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ottergray
+Group=ottergray
+WorkingDirectory=@RELEASE_ROOT@
+Environment=PATH=/opt/node24/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=@HUB_HOME@
+EnvironmentFile=/etc/otter-buddy-gray.env
+# 显式外置执行器；变量键写错时发布门的有效环境检查会失败。
+Environment=OTTER_HUB_CONNECTOR_MODE=external
+ExecStart=/opt/node24/bin/node @RELEASE_ROOT@/dist/src/main.js --config /var/lib/otter-buddy-gray/config.yaml
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 45); do curl -fsS http://127.0.0.1:13100/api/ping >/dev/null 2>&1 && exit 0; sleep 2; done; echo "gray hub /api/ping not ready in 90s" >&2; exit 1'
+Restart=always
+RestartSec=5
+MemoryHigh=440M
+MemoryMax=650M
+MemorySwapMax=320M
+CPUQuota=100%
+TasksMax=128
+ReadWritePaths=/var/lib/otter-buddy-gray
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

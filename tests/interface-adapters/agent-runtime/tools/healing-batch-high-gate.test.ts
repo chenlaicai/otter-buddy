@@ -48,7 +48,7 @@ describe('F20261008gfrc batch_resolve 高危批量闸', () => {
   it('匹配集含 high → 拒绝批量并给出逐条处置指引', async () => {
     await repo.create(seedEvent({ id: 'evt-low', severity: 'low' }));
     await repo.create(seedEvent({ id: 'evt-high', severity: 'high' }));
-    const result = await tool.execute('call-1', { action: 'batch_resolve' });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('1 条 high severity');
     expect(result.content[0].text).toContain('逐条处置');
@@ -59,7 +59,7 @@ describe('F20261008gfrc batch_resolve 高危批量闸', () => {
   it('匹配集全 low/medium → 正常批量 resolve（闸不误伤）', async () => {
     await repo.create(seedEvent({ id: 'evt-low', severity: 'low' }));
     await repo.create(seedEvent({ id: 'evt-med', severity: 'medium' }));
-    const result = await tool.execute('call-1', { action: 'batch_resolve' });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure' });
     expect(result.isError).toBeUndefined();
     const body = JSON.parse(result.content[0].text);
     expect(body.resolved).toBe(2);
@@ -68,7 +68,7 @@ describe('F20261008gfrc batch_resolve 高危批量闸', () => {
 
   it('dryRun 预览不触发闸', async () => {
     await repo.create(seedEvent({ id: 'evt-high', severity: 'high' }));
-    const result = await tool.execute('call-1', { action: 'batch_resolve', dryRun: true });
+    const result = await tool.execute('call-1', { action: 'batch_resolve', filterErrorType: 'tool_failure', dryRun: true });
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(result.content[0].text).matched).toBe(1);
   });

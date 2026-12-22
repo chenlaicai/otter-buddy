@@ -32,11 +32,14 @@ import type { SignalRouterSessionFactory } from "@usecases/conversation/signal-r
 import { AttachmentInjectionService } from "@usecases/conversation/attachment-injection-service";
 import { ResumeInterruptedService } from "@usecases/conversation/resume-interrupted-service";
 
+import { listenNativeConnector, verifyMacPeer } from "@frameworks/execution/native-mcp-connector";
+import { isolatedMcpOAuthDir, nativeMcpDeployment, trustedMacPixsoEnabled } from "@frameworks/agent/mcp-oauth-deployment";
 import { NodeWorkspaceGateway } from "@frameworks/file-system/node-workspace-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import { machinePoolSnapshot } from "@usecases/execution/execution-machine-pool";
 import type { ExecutionMachine } from "@usecases/ports/execution-machine";
 import { HubConnectorSupervisor } from "@frameworks/execution/hub-connector-supervisor";
+import { parseHubConnectorMode } from "@frameworks/execution/hub-connector-mode";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
 import { ConnectorWsGateway } from "@frameworks/execution/connector-ws-gateway";
 import { RemoteExecutionMachine } from "@frameworks/execution/remote-execution-machine";
@@ -57,6 +60,8 @@ import { setupDelayedReconcile, createInvokeOrphanReconcileDuty } from "./bootst
 import { createMemoryIndex, syncDocuments, createAndStartRetryWorker, createEntryProjectionWorker } from "./bootstrap/memory";
 import { initUseCases } from "./bootstrap/usecases";
 import { QueryOtterProfile } from "@usecases/otter/query-otter-profile";
+import { RoutineRetirement } from "@usecases/otter/routine-retirement";
+import { SqliteRoutineRetirement } from "@frameworks/db/otter/sqlite-routine-retirement";
 import { SqliteStatsQuery } from "@frameworks/db/stats/sqlite-stats-query";
 import { buildOtterToolClient, capSyncErrorDetails } from "./bootstrap/clients";
 import {
@@ -256,8 +261,14 @@ function createRhiScanWorker(deps: {
 }
 // eslint-disable-next-line max-lines-per-function, max-statements, complexity -- Composition Root 集中装配逻辑
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
+  // Why：部署枚举先于文件、数据库与监听等副作用解析，错误配置不能半启动后静默回退受管模式。
+  const hubConnectorMode = parseHubConnectorMode(process.env.OTTER_HUB_CONNECTOR_MODE);
+  const trustedLocalPixso = trustedMacPixsoEnabled();
+  const mcpOAuthDir = isolatedMcpOAuthDir();
+  const nativeMcp = mcpOAuthDir && process.platform === "darwin" ? nativeMcpDeployment(process.env) : undefined;
+  const verifyPeer = nativeMcp ? verifyMacPeer(nativeMcp.executorUid) : undefined;
   const dataDir = options.dataDir ?? "./data";
-  const sessionDir = options.sessionDir ?? path.join(dataDir, "sessions");
+  const sessionDir = options.sessionDir ?? (mcpOAuthDir && process.platform === "linux" ? "/data/sessions" : path.join(dataDir, "sessions"));
   const logger = options.logger ?? createLogger(path.join(dataDir, "logs"));
 
   /** initConfig 必须先于一切 init：PiSessionFactory 构造时捕获全局 config 单例的 circuitBreaker */
@@ -461,7 +472,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const handoffWriteFence = admitNewWatermarks || hasAcceptedHandoffWork(db) ? new HandoffWriteFence(db) : undefined;
   const { agentGateway, resolveOtterToolClient, resolveManageScheduledTask, resolveAttachmentUpload } = await createAgentGateway({
     repos, otterConfigProvider, model, modelPool, db, logger,
-    handoffWriteFence, sessionDir,
+    handoffWriteFence, sessionDir, mcpOAuthDir, trustedLocalPixso,
     identityPromptDir: options.identityPromptDir,
     // 执行机池感知数据源：与 /api/execution-machines 同源
     // （connectorRegistry 设备全量含离线），单一投影实现在 usecases 层。
@@ -474,6 +485,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     repos, entryRepo: repos.entry, invokeRepo: repos.invoke, agentGateway,
     embeddingService: queryEmbedding, memoryIndex, appConfig: config, logger,
     workspaceGateway, otterConfigProvider, modelPool,
+    routineRetirement: new RoutineRetirement(new SqliteRoutineRetirement(db), agentGateway),
     onEntryProjectionEnqueued: () => {
       const worker = projectionWorkerRef.current;
       if (!worker) return;
@@ -488,10 +500,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // （同 setOtterToolClient 时序先例），闭包经 ref 读最新值
   const agentInvokerRef: { current?: Pick<AgentInvoker, "restartWithUnifiedHandoff"> } = {};
   resolveOtterToolClient(buildOtterToolClient(uc, {
-    syncDocs: async (rootDir?: string) => {
-      // 显式传非主仓 rootDir（worktree）时归档自动禁用
-      // （canonical 守卫，防 worktree 部分检出误归档主仓文档→归档-复活振荡重灌）
-      const r = await syncDocuments(repos, memoryIndex, logger, rootDir ?? options.rootDir ?? process.cwd(), { canonicalRootDir: appRootDir });
+    syncDocs: async (rootDir, filePath) => {
+      // canonical 守卫仍由同步用例掌握，避免 worktree 或单篇视角误归档主仓文档。
+      const r = await syncDocuments(repos, memoryIndex, logger, rootDir ?? options.rootDir ?? process.cwd(), {
+        canonicalRootDir: appRootDir, filePath,
+      });
       return {
         synced: r.synced, updated: r.updated, skipped: r.skipped, archived: r.archived,
         errors: r.errors.length,
@@ -583,6 +596,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     // 整合轮修复：显式 adapter 替代 as unknown as 双重绕过——三个方法
     // 编译期可见，再丢（如合并误删）tsc 直接报错（steerSession 曾被合并丢过，靠运行时才发现）
     factory: {
+      isRoomConversation: (id) => agentGateway.isRoomConversation(id),
       isRunning: (otterId: string) => agentGateway.isRunning(otterId),
       followUp: (otterId: string, text: string) => agentGateway.followUp(otterId, text),
       steerSession: (otterId, text, options) => agentGateway.steerSession(otterId, text, options),
@@ -888,6 +902,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       try {
         const identity = JSON.parse(await fs.promises.readFile(hubConnectorIdentityFile, "utf8")) as { deviceId?: string };
         if (identity.deviceId !== deviceId) return; // 非中枢本机 connector，不告警
+        const externallyManaged = hubConnectorMode === "external";
         await repos.healingEvent.create({
           id: crypto.randomUUID(),
           // 系统级事件：messageId 列语义锚 invoke——无 invoke 上下文用固定占位（TEXT 列无约束）
@@ -896,9 +911,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           otterId: "system",
           errorType: "tool_failure",
           severity: "high",
-          description: `中枢本机 connector 会话下线（reason=${reason}）——统一注册制下中枢机器执行能力受影响（supervisor 自动重启兑底；重启窗口内动作 fail-closed 报错含机器池清单）`,
-          suggestion: "查看中枢日志 hub-connector 段；反复掉线时排查端口可达性/凭据撤销/子进程崩溃原因（连败 ≥5 另有 supervisor 告警）",
-          context: { deviceId, reason, layer: "hub-connector-supervisor" },
+          description: externallyManaged
+            ? `中枢本机 connector 会话下线（reason=${reason}）——统一注册制下中枢机器执行能力受影响（外部 unit 恢复窗口内动作 fail-closed 报错含机器池清单）`
+            : `中枢本机 connector 会话下线（reason=${reason}）——统一注册制下中枢机器执行能力受影响（supervisor 自动重启兑底；重启窗口内动作 fail-closed 报错含机器池清单）`,
+          suggestion: externallyManaged
+            ? "检查外部 connector unit 状态与 journal，排查端口可达性、凭据撤销、协议版本和资源限额；本进程不会拉起受管副本"
+            : "查看中枢日志 hub-connector 段；反复掉线时排查端口可达性/凭据撤销/子进程崩溃原因（连败 ≥5 另有 supervisor 告警）",
+          context: { deviceId, reason, layer: externallyManaged ? "hub-connector-external" : "hub-connector-supervisor" },
           status: "open",
           resolution: null,
           createdAt: new Date().toISOString(),
@@ -911,6 +930,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   };
   const connectorGateway = new ConnectorWsGateway(connectorRepo, executionMachines, logger, {
     allowedOrigins: wsAllowedOrigins,
+    verifyPeer,
     onDeviceOffline: reportHubConnectorOffline,
     makeMachineProjection: (deviceId: string, deviceName: string): ExecutionMachine => {
       const existing = remoteMachines.get(deviceId);
@@ -1101,14 +1121,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       });
     });
     // 先挂上线重查再拉起受管 connector，避免首次 hello 早于监听器而丢恢复触发。
-    await hubConnectorSupervisor.start().catch((err) => {
-      logger.error("hub connector supervisor start failed (machine pool without hub machine until restart)", err instanceof Error ? err : new Error(String(err)));
-    });
+    if (hubConnectorMode === "managed") {
+      await hubConnectorSupervisor.start().catch((err) => {
+        logger.error("hub connector supervisor start failed (machine pool without hub machine until restart)", err instanceof Error ? err : new Error(String(err)));
+      });
+    } else {
+      logger.info("hub connector is externally managed; supervisor start skipped");
+    }
     resumeService.resume().catch((err) => {
       logger.error("Resume interrupted service failed", err instanceof Error ? err : new Error(String(err)));
     });
   }
 
+  const closeNativeConnector = nativeMcp ? await listenNativeConnector(nativeMcp.socket, connectorGateway) : () => undefined;
+  const closeAgentRuntime = async () => {
+    agentInvoker.beginHostShutdown();
+    await agentGateway.close().catch(error => logger.warn('Agent gateway shutdown failed', {
+      error: error instanceof Error ? error.message : String(error),
+    }));
+    await agentInvoker.drainAcceptedStops();
+  };
   let disposed = false;
   return {
     app, db, config, logger, controllers,
@@ -1125,10 +1157,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       disposed = true;
       // 停延迟 reconcile 定时器（防进程退出后回调炸）
       if (delayedReconcileTimer) clearTimeout(delayedReconcileTimer);
-      // 停中枢本机 connector supervisor（级联终止子进程——正常退出路径的孤儿保险）
-      await hubConnectorSupervisor.stop().catch(() => { /* 子进程兜底走 ppid watch */ });
+      // 只停自己拉起的受管子进程；外部 unit 由 systemd 独立管理，Hub 退出不得连带停止。
+      if (hubConnectorMode === "managed") {
+        await hubConnectorSupervisor.stop().catch(() => { /* 子进程兜底走 ppid watch */ });
+      }
       // 关 connector WSS 网关（在途连接 hub-restart 收尾 + 停扫描定时器）
       try { connectorGateway.dispose(); } catch { /* best-effort */ }
+      closeNativeConnector();
       // 停飞书长连接 WSClient（重连机制会阻止退出，根因之四）
       feishuScan.disposeAll(); // 扫码线持有全部飞书 WS 句柄，dispose 时统一停（原 feishuStop 随静态线退役）
       // 停微信长轮询通道——否则 SIGINT/SIGTERM 时
@@ -1154,9 +1189,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       } catch (err) {
         logger.error("Metrics dispose failed", err instanceof Error ? err : undefined);
       }
-      await agentGateway.close().catch(error => logger.warn('Agent gateway shutdown failed', {
-        error: error instanceof Error ? error.message : String(error),
-      }));
+      await closeAgentRuntime();
       disposeEmbedding();
       shutdownDatabase(db, logger);
       if ("flush" in logger && typeof logger.flush === "function") { (logger as PinoLogger).flush(); }

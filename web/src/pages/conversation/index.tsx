@@ -562,9 +562,9 @@ export default function ConversationPage() {
     // 彻底切换：事件分发器——单通道（entry.* / invoke.*；message.* 已退役）
     const handlers: Record<string, (data: Record<string, unknown>) => void> = {
       'entry.user': (data) => {
-        const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[] }
+        const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[]; verifiedCardId?: string }
         const userMsg: LocalMessage = {
-          id: d.entryId, st: 'user', si: d.senderId || 'user',
+          id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
           content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
           // 收尾：yieldTargets = 发言石目标（user 气泡「→ 目标」传递行）
           yieldTargets: d.yieldTargets ?? null,
@@ -964,7 +964,7 @@ export default function ConversationPage() {
     }
   }, [activeId, activeMessages.length, ackActiveRead])
 
-  const handleSend = useCallback(async (text: string, mentionOtterIds?: string[], attachments?: import('./hooks/useAttachmentStaging').StagedAttachment[], mode?: 'steer' | 'followUp') => {
+  const handleSend = useCallback(async (text: string, mentionOtterIds?: string[], attachments?: import('./hooks/useAttachmentStaging').StagedAttachment[], mode?: 'steer' | 'followUp', confirmation?: { cardId: string; pr: number }) => {
     if (!activeId) return
     /** 发言 = 已看完全部（聊天通用语义）——立即 ack 到当前最新 +
      *  强制回底部 + 清未读分隔线，消除「分隔线定位 × 自动滚底门控」竞争导致的视口上跳。
@@ -994,14 +994,14 @@ export default function ConversationPage() {
     }))
 
     try {
-      const response = await api.sendMessage(activeId, {
+      const response = confirmation ? await api.confirmMergeCard(activeId, confirmation) : await api.sendMessage(activeId, {
         senderId: 'user', talkingStonePassedTo: targetOtterIds, body: text,
         ...(mode && { mode }),
         ...(attachmentIds && attachmentIds.length > 0 && { attachmentIds }),
       })
       /** 修复：失败 rethrow 给调用方（ChatView）——此前失败只 toast 不抛出，
        *  ChatView 的 clearAll 无法区分成败，会在失败时也清空中转区、附件 blob 被 revoke、用户无法重试。 */
-      if (!response.ok) { removeTmpMsg(); showToast('发送失败', 'error'); throw new Error('sendMessage failed') }
+      if (!response.ok) { removeTmpMsg(); showToast(confirmation ? '卡片确认未被受理，请刷新或让海獭重呈' : '发送失败', 'error'); throw new Error('sendMessage failed') }
 
       // test12：Magic Word「停下」全场急停——后端 202 { status: 'halted', halted }
       //（不落库不点火）；前端移除 tmp 气泡 + 提示，被停 invoke 的终态条目经常驻通道到达
@@ -1021,11 +1021,13 @@ export default function ConversationPage() {
         'entry.user': (data) => {
           // 补漏：POST 流收到的 entry.user = 后端确认落库——替换 tmp 气泡
           //（真实 entryId + seq 接管排序；常驻通道同款去重逻辑幂等）
-          const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[] }
+          const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[]; verifiedCardId?: string }
           batchUpdateMessages(activeId!, (current) => {
-            if (current.some(m => m.id === d.entryId)) return current
+            if (current.some(m => m.id === d.entryId)) {
+              return d.verifiedCardId ? current.map(m => m.id === d.entryId ? { ...m, verifiedCardId: d.verifiedCardId } : m) : current
+            }
             const realMsg: LocalMessage = {
-              id: d.entryId, st: 'user', si: d.senderId || 'user',
+              id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
               content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
               // 收尾：yieldTargets = 发言石目标（user 气泡「→ 目标」传递行）
               yieldTargets: d.yieldTargets ?? null,
@@ -1167,6 +1169,18 @@ export default function ConversationPage() {
         },
         'agent.idle': () => { /* 信息性事件 */ },
       }
+      if (confirmation && response.headers.get('content-type')?.includes('application/json')) {
+        const recorded = await response.json() as { status?: string; entry?: Record<string, unknown> }
+        if (recorded.status !== 'already_recorded' || !recorded.entry || recorded.entry.verifiedCardId !== confirmation.cardId) {
+          throw new Error('Missing recorded card confirmation')
+        }
+        // This is persistence readback only; do not restart the dispatch stream.
+        postHandlers['entry.user']!(recorded.entry)
+        removeTmpMsg()
+        showToast('确认已记录', 'info')
+        return
+      }
+
       consumeSSE(response, postHandlers, { onError: () => {
         showToast('SSE 连接中断', 'error')
         /** SSE 中断不代表发言停止（刷新≠停止）：拉取快照播种进行中消息，让轮询续看接管 */
@@ -1199,7 +1213,9 @@ export default function ConversationPage() {
   const { cardPreview, confirmCardPreview, rejectCardPreview } = useCardBridge({
     activeId,
     messages: activeMessages,
-    onSendReply: (body, authorId) => { handleSend(body, authorId ? [authorId] : undefined) },
+    onSendReply: (body, authorId, confirmation) => {
+      void handleSend(body, authorId ? [authorId] : undefined, undefined, undefined, confirmation).catch(() => { /* 已提示 */ })
+    },
   })
 
   /** 彻底切换：停止按钮——abort invoke（invokeId 锚）。

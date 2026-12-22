@@ -3,7 +3,7 @@
  *
  * 覆盖：
  * - narrative-synthesis-engine：prompt 组装（三源原料 + selfSummary 独立层）+ 档案结构（V2 golden）
- * - session-slicer：最近 4 条 speak 切片（token 预算/turn 切片退役）
+ * - session-slicer：最近 3 条 speak 切片（token 预算/turn 切片退役）
  * - SimpleLockManager.setHandoffMode：V3 冻结窗口锁超时对齐（30s → 120s）
  * - archiveReasonToSessionStatus：V4 血缘（compaction → restarted）
  */
@@ -34,7 +34,7 @@ function makeMessageEntry(id: string, role: "user" | "assistant", text: string, 
   } as never;
 }
 
-describe("sliceSessionEntries（F20260929kws1：最近 4 条 speak）", () => {
+describe("sliceSessionEntries（F20260929kws1：最近 3 条 speak）", () => {
   it("有 speak 的短历史保留全部 speak；原料 = 保留段之外的消息（F20260930hsfx 口径）", () => {
     const entries = [makeMessageEntry("e1", "user", "你好"), makeMessageEntry("e2", "assistant", "在的")];
     const slice = sliceSessionEntries(entries);
@@ -66,7 +66,7 @@ describe("sliceSessionEntries（F20260929kws1：最近 4 条 speak）", () => {
     expect(sliceSessionEntries([])).toBeUndefined();
   });
 
-  it("长历史 → 只保留最近 4 条 speak，切出待压缩段与保留段，firstKeptEntryId 有值", () => {
+  it("长历史 → 只保留最近 3 条 speak，切出待压缩段与保留段，firstKeptEntryId 有值", () => {
     const entries: never[] = [];
     for (let i = 0; i < 80; i++) {
       entries.push(makeMessageEntry(`e${i}`, "user", `用户消息 ${i} ${"x".repeat(2000)}`));
@@ -74,7 +74,7 @@ describe("sliceSessionEntries（F20260929kws1：最近 4 条 speak）", () => {
     }
     const slice = sliceSessionEntries(entries);
     expect(slice).toBeDefined();
-    expect(slice!.keptEntries.length).toBe(4);
+    expect(slice!.keptEntries.length).toBe(3);
     expect(slice!.messagesToSummarize.length).toBeGreaterThan(0);
     expect(slice!.firstKeptEntryId).toBeTruthy();
   });

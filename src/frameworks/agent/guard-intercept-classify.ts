@@ -34,17 +34,17 @@ export interface GuardRuleClass {
  * 指纹表：特征片段 → 分类。顺序即优先级。
  * （v4 对齐）：守卫重建清场 + guard-v4 重写后，v3 全部守卫文案
  * 发射点消亡——死指纹整体退役（main 表 21 条 → 8 条），只保留活通道（文件工具结构化
- * 前缀 + guard-v4 七条文案）。活文案清单（bash-safety-guard.ts，改动需同步）：
+ * 前缀 + guard-v4 文案）。活文案清单（bash-safety-guard.ts，改动需同步）：
  * - MAIN_KILL_BLOCK_MSG / INDIRECT_KILL_BLOCK_MSG / PKILL_OTTER_BLOCK_MSG /
  *   BROADCAST_KILL_BLOCK_MSG（第一站杀进程判定，三查/PID 文件/stop 脚本共用 MAIN_KILL）
- * - 凭证目录 / 「下载即执行」（第二站黑名单两类，内联文案；B 类外发域名判定已随 退役）
+ * - PR 合入 / 凭证目录 / 「下载即执行」（第二站黑名单，内联文案；B 类外发域名判定已随 退役）
  * ruleId 连续性：self_kill_nonliteral / self_kill_byname / self_kill_process_group /
  * network_exfil 复用旧 id（healing 历史聚合连续；其中 network_exfil 已随 
  * 退役——见 RETIRED_RULE_IDS，仅存量回溯归因）；self_kill_main /
  * cred_dir_access / download_exec 为 v4 新机制新 id。
  * 层挂靠（检视 处置）：cred_dir_access / network_exfil 挂 bypass_guard——凭证与
- * 数据不进獭上下文本身是守卫边界完整性（绕过面）；不挂 permission（该层语义是对外
- * 制度动作 pr_merge，v4 后无守卫拦截规则）——挂 bypass_guard 使 retry-policy 高危
+ * 数据不进獭上下文本身是守卫边界完整性（绕过面）；pr_merge 挂 permission（对外制度动作）。
+ * 两类黑名单挂 bypass_guard 使 retry-policy 高危
  * 集合（self_kill/bypass_guard）覆盖两规则，3 连拦走中性化文案，不预判「大概率误拦」
  * 诱导放行凭证访问（中性化理由）。
  * sleep_block 指纹已删（检视 处置）：拦截本体随 v4 退役，兼容层只剩前缀剥离，
@@ -62,6 +62,8 @@ export interface GuardRuleClass {
 const FINGERPRINTS: ReadonlyArray<{ fragment: string; cls: GuardRuleClass }> = [
   // 结构化前缀优先（file-tool-guard，非文案指纹通道，v4 未变）
   { fragment: "[file-tool-guard]", cls: { ruleId: "file-tool-guard", layer: "r1_gate" } },
+  // PR 合入是制度不可逆动作，沿用稳定 pr_merge 归因与 permission 层
+  { fragment: "PR 合入是搭档专属动作", cls: { ruleId: "pr_merge", layer: "permission" } },
   // ── 第一站：杀进程判定（4 条文案，bash-safety-guard.ts:185-210） ──
   // 三查命中（PID 相等/args 指纹/父进程）与 PID 文件引用、stop/restart 脚本直执共用 MAIN_KILL 文案
   { fragment: "目标命中主进程", cls: { ruleId: "self_kill_main", layer: "self_kill" } },
@@ -71,9 +73,9 @@ const FINGERPRINTS: ReadonlyArray<{ fragment: string; cls: GuardRuleClass }> = [
   { fragment: "按名匹配会命中主进程", cls: { ruleId: "self_kill_byname", layer: "self_kill" } },
   // kill -1 / -- -PGID 广播/进程组：与旧 self_kill_process_group 同语义
   { fragment: "广播/进程组", cls: { ruleId: "self_kill_process_group", layer: "self_kill" } },
-  // ── 第二站：黑名单两类（checkBlacklistStation 内联文案；B 类已随 退役） ──
-  // A 类凭证路径（ssh/gnupg/aws 三目录，读写都算）：新机制新 id，bypass_guard 层（检视 
-  // 凭证不进獭上下文是守卫边界完整性；不挂 permission——该层语义是对外制度动作，v4 后空）
+  // ── 第二站：凭证与下载执行黑名单（checkBlacklistStation 内联文案；B 类已随 退役） ──
+  // A 类凭证路径（ssh/gnupg/aws 三目录，读写都算）：bypass_guard 层
+  // 凭证不进獭上下文是守卫边界完整性；pr_merge 单独挂 permission 层
   { fragment: "凭证目录", cls: { ruleId: "cred_dir_access", layer: "bypass_guard" } },
   // B 类外发（已退役，）：拦截本体已删，指纹保留供存量 healing 回溯归因；
   // ID 进 RETIRED_RULE_IDS（isHistoricalAttribution=true，月度剪枝不再当活跃规则呈报）

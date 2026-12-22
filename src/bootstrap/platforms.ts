@@ -139,6 +139,8 @@ export async function createAgentGateway(options: {
   handoffWriteFence?: HandoffWriteFence;
   /** pi session 文件目录（默认 ./data/sessions，测试指向临时目录） */
   sessionDir?: string;
+  mcpOAuthDir?: string;
+  trustedLocalPixso?: boolean;
   /** Otter 身份文案目录（默认 ./prompts/identity） */
   identityPromptDir?: string;
   /** OS/工作区动作执行机路由（组合根已注册内置 local；SDK env 构造面恒走此实例） */
@@ -166,6 +168,8 @@ export async function createAgentGateway(options: {
     machinePool: options.machinePool,
     otterToolClient: null,
     sessionDir: options.sessionDir,
+    mcpOAuthDir: options.mcpOAuthDir,
+    trustedLocalPixso: options.trustedLocalPixso,
     // Why: 默认目录基于代码位置解析；注入参数 override 优先
     identityPromptDir: options.identityPromptDir ?? path.resolve(getRepoRoot(), "prompts/identity"),
     createTools: (ctx, repo, log) => buildOtterTools(ctx, repo, log, options, lateRefs),
@@ -221,6 +225,7 @@ function chainDelivery(gateway?: PiSessionFactory): Partial<ConstructorParameter
 
 export function createDispatchChainEngine(repos: Repositories, uc: UseCases, appConfig: AppConfig, logger: Logger, options?: { agentMetrics?: AgentMetricsPort; agentGateway?: PiSessionFactory; /** 渲染链 resolver 外置注入（全局实例——飞书扫码首号运行时写入 addPartnerId）；缺省内部构造（行为不变） */ partnerResolver?: PartnerResolver }): DispatchChainEngine {
   return new DispatchChainEngine({
+    readCommittedYieldIds: repos.entry.getCommittedYieldIds?.bind(repos.entry),
     conversationRepo: repos.conversation,
     queryOtter: uc.queryOtter,
     logger,

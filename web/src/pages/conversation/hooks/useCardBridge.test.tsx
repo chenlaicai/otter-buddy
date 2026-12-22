@@ -202,6 +202,23 @@ describe('已回复集合（历史派生）', () => {
     expect(hookResult.cardPreview?.cardId).toBe('msg-1:1')
   })
 
+  it('合入预览只由服务器确认关闭；历史回执正文不关闭', () => {
+    const receipt: LocalMessage = {
+      id: 'r-merge', st: 'user', si: 'user-1', ts: '2026-07-28', dur: null,
+      content: '12合入\n\n```html-card-reply card="msg-1:0"\n{"pr":12}\n```',
+    }
+    const payload = { summary: '12合入', data: { pr: 12 } }
+    render(makeMessages([receipt]))
+    submit(WIN_A, 'msg-1:0', payload)
+    expect(hookResult.cardPreview?.summary).toBe('12合入')
+    act(() => { hookResult.confirmCardPreview() })
+    expect(onSendReply.mock.calls[0]?.at(2)).toEqual({ cardId: 'msg-1:0', pr: 12 })
+    render(makeMessages([{ ...receipt, verifiedCardId: 'msg-1:0' }]))
+    vi.advanceTimersByTime(300)
+    submit(WIN_A, 'msg-1:0', payload)
+    expect(hookResult.cardPreview).toBeNull()
+  })
+
   it('确认后回执进消息流：同卡再提交被已回复集合拦截', () => {
     submit(WIN_A, 'msg-1:0')
     act(() => { hookResult.confirmCardPreview() })

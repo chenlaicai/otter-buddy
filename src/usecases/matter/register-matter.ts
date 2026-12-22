@@ -13,8 +13,9 @@
  */
 
 import { DomainError } from '@entities/errors';
-import type { Matter, MatterCarrierKind, MatterClosureKind, MatterLevel, MatterState } from '@entities/matter/matter';
+import type { Matter, MatterCarrierKind, MatterClosureKind, MatterLevel, MatterMergeTarget, MatterState } from '@entities/matter/matter';
 import type { MatterRepository } from './matter-repository';
+import { assertMergeTargetEvidence } from './merge-target';
 
 /** 登记输入 */
 export interface RegisterMatterInput {
@@ -38,6 +39,8 @@ export interface RegisterMatterInput {
   carrierKind?: MatterCarrierKind | null;
   /** 载体引用：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 必须为 null */
   carrierRef?: string | null;
+  /** 仅服务端在唯一合入授权目标及原始证据均明确时传入；不从工具自由参数推断。 */
+  mergeTarget?: MatterMergeTarget | null;
   /** 登记来源：'partner-manual' 仅搭档手动登记回执（板上「+」）——partner_board 载体的合法前提；
    * 獭主动登记（不传）时 partner_board 被拒（强制真载体——标记存在可区分，偷懒通道收窄） */
   origin?: string | null;
@@ -138,6 +141,9 @@ export class RegisterMatter {
 
   async execute(input: RegisterMatterInput): Promise<Matter> {
     assertRegisterInput(input);
+    const mergeTarget = input.mergeTarget == null
+      ? null
+      : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
 
     const now = new Date().toISOString();
     const matter: Matter = {
@@ -149,6 +155,7 @@ export class RegisterMatter {
       level: input.level ?? null,
       closureKind: input.closureKind ?? null,
       ...resolveRegisterCarrier(input),
+      mergeTarget,
       state: input.initialState,
       waitingOn: input.waitingOn ?? (input.initialState === 'WAITING_PARTNER' ? 'partner' : null),
       waitingFor: input.waitingFor ?? null,

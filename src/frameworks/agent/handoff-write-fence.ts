@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { basename, dirname, join, resolve } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import type Database from 'better-sqlite3';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai';
@@ -133,7 +134,7 @@ export class HandoffWriteFence {
     let done!: () => void;
     state.inspection = new Promise(resolve => { done = resolve; });
     try {
-      if (!await this.idle(file)) return false;
+      if (!await readLegacyIdle(file)) return false;
       await afterIdle?.();
       return this.db.transaction(() => {
         const inserted = this.db.prepare(`INSERT OR IGNORE INTO prototype_handoff_reservations
@@ -148,15 +149,27 @@ export class HandoffWriteFence {
     }
   }
 
-  private async idle(file: string): Promise<boolean> {
-    const ctx = BACKGROUND_CONTEXT;
-    const storage = await openExistingDurableStorageReadOnly(file);
-    const harness = await Harness.open(storage, { readOnly: true, models: createModels(), registry: createRegistry() }, ctx);
-    try {
-      if ((await harness.inspect(ctx)).tasks.length) return false;
-      const conversation = await harness.root(ctx);
-      return conversation.commit(async tx => !(await tx.doc(LiveDoc, conversation.id)).run
-        && (await tx.doc(InboxDoc, conversation.id)).items.length === 0, ctx);
-    } finally { await harness.close(ctx); }
+}
+
+/** Read-only proof is required even in installations with watermark admission disabled. */
+export async function confirmLegacyRetirementIdle(file: string, hasInvocations: boolean): Promise<boolean> {
+  try {
+    if (!(await lstat(file)).isFile()) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return !hasInvocations;
+    throw error;
   }
+  return readLegacyIdle(file);
+}
+
+async function readLegacyIdle(file: string): Promise<boolean> {
+  const ctx = BACKGROUND_CONTEXT;
+  const storage = await openExistingDurableStorageReadOnly(file);
+  const harness = await Harness.open(storage, { readOnly: true, models: createModels(), registry: createRegistry() }, ctx);
+  try {
+    if ((await harness.inspect(ctx)).tasks.length) return false;
+    const conversation = await harness.root(ctx);
+    return conversation.commit(async tx => !(await tx.doc(LiveDoc, conversation.id)).run
+      && (await tx.doc(InboxDoc, conversation.id)).items.length === 0, ctx);
+  } finally { await harness.close(ctx); }
 }

@@ -128,6 +128,7 @@ export interface AgentTool {
  */
 export interface ToolContext {
   onYieldCommitted?: YieldCommitted;
+  verifyPlacedTeamInput?: (yieldId: string, invokeId: string) => Promise<boolean>;
   client: OtterToolClient;
   otterId: string;
   conversationId: string;

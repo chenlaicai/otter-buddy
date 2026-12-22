@@ -30,9 +30,14 @@ export function deriveAllowedConfig(truth) {
     // 未登记路径保持 fail-closed——与 BIG_OTTER.md 单文件登记同型）：
     // SYSTEM.md 无 frontmatter——空 allowed = 路径面放行、任何新增键 fail-closed。
     { glob: ".pi/SYSTEM.md", allowed: [] },
-    // Existing repository prose: allow these two paths, not any metadata.
+    // Existing repository prose: allow these paths, not any metadata.
     { glob: ".github/pull_request_template.md", allowed: [] },
     { glob: "docs/README.md", allowed: [] },
+    { glob: "docs/designs/bash-guard-constitution.md", allowed: [] },
+    { glob: "deploy/ecs/README.md", allowed: [], operation: "M" },
+    // Retired CoLink prose: authorize removal, never (re)introduction.
+    { glob: "extensions/colink-agent-app/README.md", allowed: [], operation: "D" },
+    { glob: "extensions/colink-agent-app/vendor/app-sdk/README.md", allowed: [], operation: "D" },
     { glob: "prompts/identity/SMALL_OTTER.md", allowed: ["name", "description"] },
     { glob: "prompts/scheduled/daily-ai-radar.md", allowed: ["task_name"] },
     { glob: "prompts/scheduled/daily-health-check.md", allowed: ["task_name", "budget_bytes"] },

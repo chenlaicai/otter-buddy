@@ -2,30 +2,37 @@ import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  Harness, createRegistry, defineExtension, type AgentChange, type Conversation,
-  type EntryId, type HarnessOptions, type Registry, type SubmissionId,
+  Harness, InboxDoc, LiveDoc, createRegistry, defineExtension, type AgentChange, type Conversation,
+  type ConversationId, type EntryId, type HarnessOptions, type Registry, type SubmissionId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type Database from "better-sqlite3";
 import type { Logger } from "@usecases/ports/logger";
 import type { Models } from "@earendil-works/pi-ai";
-import { bindRoomSession } from "./room-session-binding";
-import { markColdTask, readColdInventory } from "./room-cold-open";
+import { bindRoomSession, readRoomActorBinding } from "./room-session-binding";
+import type { RetirementSnapshot, RoutineRetirementScope } from "@usecases/otter/routine-retirement";
+import { isRootWorkflowTask, markColdTask, readColdInventory } from "./room-cold-open";
 import {
-  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, claimRoomAssignment, recordRoomProgress,
-  settleRoomAssignment, type PermissionCheck, type RoomAssignment, type RoomResult,
+  RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
+  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult,
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 
+const ROOM_STEER_STALE = new Error("Room Steer owner changed during admission");
+
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
-type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; closing?: Promise<void> };
+type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; cleanOpen: boolean; closing?: Promise<void> };
 
 export interface RoomSessionAttachment {
   readonly harness: OpenHarness;
   readonly conversation: Conversation;
   accept(assignment: Omit<RoomAssignment, "from">, context: Context): Promise<unknown>;
-  claim(key: string, content: unknown, context: Context): Promise<SubmissionId>;
-  settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context): Promise<RoomResult | undefined>;
+  readHot(input: Parameters<typeof readHotRoomAssignment>[2], context: Context): Promise<string | undefined>;
+  admitHot(input: Parameters<typeof admitHotRoomAssignment>[2], current: PermissionCheck, context: Context): Promise<string>;
+  steerUser(text: string, owns: PermissionCheck, context: Context): Promise<SubmissionId | undefined>;
+  claim(key: string, content: unknown, context: Context, freshYieldId?: string): Promise<SubmissionId>;
+  settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context, requireReceipt?: boolean, expectedHotInvokeId?: string): Promise<RoomResult | undefined>;
+  settleModelFailure(failure: RoomModelFailure, owns: PermissionCheck, context: Context): Promise<void>;
   progress(key: string, text: string, context: Context): Promise<void>;
   release(): Promise<void>;
 }
@@ -66,6 +73,7 @@ export class RoomRuntimeManager {
     agent: AgentChange;
     context: Context;
   }): Promise<RoomSessionAttachment> {
+    const routeEpoch = this.route(input.conversationId)?.epoch;
     const file = this.roomFile(input.conversationId);
     const entry = await this.#acquire(file, input);
     try {
@@ -74,6 +82,7 @@ export class RoomRuntimeManager {
         otterId: input.otterId, generation: input.generation,
       }, input.agent, input.context);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
+      const sameRoute = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch;
       return {
         harness: entry.harness,
         conversation,
@@ -83,12 +92,29 @@ export class RoomRuntimeManager {
             ...assignment, from: conversation.id,
           }), context);
         }),
-        claim: (key, content, context) => this.#run(entry,
-          async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, current, content), context)).submissionId),
-        settle: (key, projection, context) => this.#run(entry, async () => {
-          const root = await entry.harness.root(context);
-          return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, current, projection), context);
+        readHot: (input, context) => this.#run(entry, () =>
+          entry.harness.commit(tx => readHotRoomAssignment(tx, conversation, input, current), context)),
+        admitHot: (input, owns, context) => this.#run(entry, () =>
+          entry.harness.commit(tx => admitHotRoomAssignment(tx, conversation, input, () => current() && owns()), context)),
+        steerUser: (text, owns, context) => this.#run(entry, () => entry.harness.commit(async tx => {
+          const eligible = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch && current() && owns();
+          if (!eligible()) return;
+          const accepted = await conversation.admit(tx, { type: "input", content: text, whenBusy: "steer", whenIdle: "reject" });
+          // Roll back the SDK write if the holder changed across its async admission.
+          if (!eligible()) throw ROOM_STEER_STALE;
+          return accepted;
+        }, context)).catch((error: unknown) => {
+          if (error === ROOM_STEER_STALE) return undefined;
+          throw error;
         }),
+        claim: (key, content, context, freshYieldId) => this.#run(entry,
+          async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, { current, content, freshYieldId }), context)).submissionId),
+        settle: (key, projection, context, requireReceipt, expectedHotInvokeId) => this.#run(entry, async () => {
+          const root = await entry.harness.root(context);
+          return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, { current, projection, requireReceipt, expectedHotInvokeId }), context);
+        }),
+        settleModelFailure: (failure, owns, context) => this.#settleModelFailure(entry, conversation, failure,
+          () => !entry.closing && owns() && current() && sameRoute(), context),
         progress: (key, text, context) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
           await entry.harness.commit(tx => recordRoomProgress(tx, root.id, key, text, current), context);
@@ -99,6 +125,12 @@ export class RoomRuntimeManager {
       await this.#release(file, entry);
       throw error;
     }
+  }
+
+  async #settleModelFailure(entry: RuntimeEntry, actor: Conversation, failure: RoomModelFailure, current: PermissionCheck, context: Context) {
+    if (!entry.cleanOpen || !current()) return;
+    const root = await entry.harness.root(context);
+    await entry.harness.commit(tx => settleRoomModelFailure(tx, root.id, actor.id, failure, current), context);
   }
 
   #authorization(conversationId: string, otterId: string, generation: string): PermissionCheck {
@@ -166,13 +198,18 @@ export class RoomRuntimeManager {
       harness = await Harness.open(storage, {
         models: this.models, ...input.harness, registry, readOnly: false,
       }, input.context);
-      await harness.root(input.context, { agent: input.agent });
+      const root = await harness.root(input.context, { agent: input.agent });
       for (const finding of unknown) await markColdTask(harness, finding, input.context);
-      if ((await harness.inspect(input.context)).scheduling !== "paused") {
+      const inventory = await harness.inspect(input.context);
+      if (inventory.scheduling !== "paused") {
         throw new Error("Room scheduler started before cold-open verification finished");
       }
       this.logger.info("Room harness opened", { file: canonical, coldFindings: unknown.length });
-      return { harness, registry, refs: 0 };
+      // Before sharing the writer, certify that no legacy input lacks its SDK run/inbox mapping.
+      // A cold mark is not cleanup; even an already-aborted finding disqualifies this writer.
+      const cleanOpen = unknown.length === 0 && inventory.submissions.length === 0 &&
+        inventory.tasks.every(({ record }) => isRootWorkflowTask(record, root.id) && !("abort" in record));
+      return { harness, registry, refs: 0, cleanOpen };
     } catch (error) {
       if (harness) await harness.close(BACKGROUND_CONTEXT);
       else await storage.close(BACKGROUND_CONTEXT);
@@ -201,6 +238,19 @@ export class RoomRuntimeManager {
     this.#entries.clear();
   }
 
+  /** Read the exact assignment keys from the host snapshot, never the filtered recovery inventory. */
+  async confirmRetirementIdle(scope: RoutineRetirementScope, snapshot: RetirementSnapshot): Promise<boolean> {
+    const route = this.route(scope.conversationId);
+    if (!route || route.epoch !== snapshot.roomEpoch) return false;
+    const storage = await openExistingDurableStorageReadOnly(this.roomFile(scope.conversationId));
+    const reader = await Harness.open(storage, { models: this.models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
+    try {
+      return await confirmRetiredActorWork(reader, scope, snapshot);
+    } finally {
+      await reader.close(BACKGROUND_CONTEXT);
+    }
+  }
+
   /** Read-only discovery never opens a writer and never resumes a room. */
   async recoverableAssignments(): Promise<Array<RecoverableRoomAssignment & { conversationId: string }>> {
     const routes = this.db.prepare(
@@ -219,6 +269,35 @@ export class RoomRuntimeManager {
     }
     return out;
   }
+}
+
+async function confirmRetiredActorWork(reader: OpenHarness, scope: RoutineRetirementScope, snapshot: RetirementSnapshot): Promise<boolean> {
+  const { otterId, callerOtterId } = scope;
+  const actors = new Set<ConversationId>();
+  const current = await readRoomActorBinding(reader, { otterId, generation: snapshot.generation }, BACKGROUND_CONTEXT);
+  if (current) actors.add(current);
+  for (const key of snapshot.roomKeys) {
+    const actor = await readSettledRoomActor(reader, key, otterId, key === snapshot.roomDeliveryKey ? callerOtterId : undefined);
+    if (!actor) return false;
+    actors.add(actor);
+  }
+  for (const actor of actors) if (!(await isRoomActorDrained(reader, actor))) return false;
+  return true;
+}
+
+async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: string, recipient?: string) {
+  const state = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
+  if (!state?.accepted || state.accepted.assigneeOtterId !== otterId || state.accepted.key !== key
+    || state.hold || state.result?.key !== key || !state.result.projected) return undefined;
+  if (recipient !== undefined && (state.accepted.recipientId ?? state.accepted.fromOtterId) !== recipient) return undefined;
+  return state.accepted.assignee;
+}
+
+async function isRoomActorDrained(reader: OpenHarness, actor: ConversationId): Promise<boolean> {
+  return !!(await reader.conversation(actor, BACKGROUND_CONTEXT))
+    && !(await reader.snapshot(RoomFormalSlot, actor, BACKGROUND_CONTEXT))?.key
+    && !(await reader.snapshot(LiveDoc, actor, BACKGROUND_CONTEXT))?.run
+    && !(await reader.snapshot(InboxDoc, actor, BACKGROUND_CONTEXT))?.items.length;
 }
 
 async function readRecoverableAssignments(file: string, models: Models): Promise<RecoverableRoomAssignment[]> {
