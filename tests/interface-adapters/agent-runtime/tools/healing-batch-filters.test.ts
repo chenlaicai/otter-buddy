@@ -59,6 +59,7 @@ describe('自愈批量入口拒绝不明确的筛选范围', () => {
     ['batch_resolve', { filterCreatedBefore: '2026-02-30T00:00:00Z' }, 'filterCreatedBefore'],
     ['batch_resolve', { filterCreatedBefore: '2026-12-01T00:00:00' }, 'filterCreatedBefore'],
     ['batch_resolve', { filterCreatedBefore: '2026-12-01T00:00:00-00:00' }, 'filterCreatedBefore'],
+    ['batch_bind', { issueNumber: 1 }, '至少一个过滤条件'],
     ['batch_bind', { issueNumber: 1, filterSeverity: 'low', filterCreatedAfter: '2026-12-01T00:00:00.0001Z' }, 'filterCreatedAfter'],
     ['batch_bind', { issueNumber: 1, filterCreatedBefore: '2026-12-30T00:00:00Z', dryRun: true }, '至少一个过滤条件'],
     ['batch_bind', { issueNumber: 1, filterSeverity: 'HIGH' }, 'filterSeverity'],
