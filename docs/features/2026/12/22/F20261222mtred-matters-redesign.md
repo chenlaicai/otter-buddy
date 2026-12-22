@@ -209,7 +209,8 @@ supersedes: []
 | src/entities/matter/matter-transitions.ts | 修改 | WAITING_PARTNER 进态写 waiting_since、重开重置 |
 | src/usecases/matter/register-matter.ts | 修改 | 同 PR 单等待不变量硬闸（拒绝+指引）+ 建行写 waiting_since + 事务原子化 |
 | src/usecases/matter/register-matter.test.ts | 新增/修改 | 不变量单测（先红后绿）+ 原子性测试 |
-| src/entities/matter/matter-transitions.ts + src/usecases/matter/transition-matter.ts | 修改 | 迁移矩阵注记与 usecase 执行层写 waiting_since（进态/重开） |
+| src/entities/matter/matter-transitions.ts | 修改 | 迁移矩阵注记（WAITING_PARTNER 进态带 waiting_since） |
+| src/usecases/matter/transition-matter.ts | 修改 | 执行层写 waiting_since（进态写入/重开重置） |
 | src/frameworks/db/matter/sqlite-matter-repository.ts | 修改 | findWaitingOnPartner 全量查询 + waiting_since 读写集 |
 | src/entities/matter/*.ts | 修改 | 实体 waiting_since 字段与类型 |
 | src/interface-adapters/agent-runtime/tools/tool-factory.ts | 修改 | registerMatterOnTaggedYield 拒绝回执文案 + 新工具 list_partner_pending_matters 注册 |
@@ -218,5 +219,4 @@ supersedes: []
 | tests/usecases/scheduler/daily-health-check-prompt-discipline.test.ts | 修改 | 断言扩展（段指令存在性） |
 | prompts/identity/BIG_OTTER.md + SMALL_OTTER.md | 修改 | 待办裁决纪律各补一行（真实注入面，四轮发现 7 修正） |
 | tests/capability/matter-dialog-confirm-scope.capability.test.ts | 新增 | 代执行确认只关被锚定事项、不关别件、无范围外授权回执（场景源自 #2212 matter-confirm-scope，main 无原文件，无删除动作） |
-| tests/capability/matter-dialog-confirm-scope.capability.test.ts | 新增 | 代执行确认只关被锚定事项、不关别件、无范围外授权回执 |
 | api-contract / web client 类型 / mappers | 修改 | MatterDTO 增加 waiting_since（面板时钟基准消费） |
