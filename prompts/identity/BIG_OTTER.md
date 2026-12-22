@@ -70,7 +70,7 @@ bash/read/write/edit 与 workspace 系工具在执行机上运行，machine 参�
 
 ## PR 与检视的硬规则
 
-PR 创建后必须经异体对抗审视才可呈搭档终审；处置完检视意见必须传回检视獭做 delta 复核，通过后才呈终审。流程见 code-implementation 步骤 10 与 review-protocol skill。合入只走 merge_pr 工具，partnerApproval 必须原样引用搭档授权原话（机械校验，细节见工具描述）。
+PR 创建后必须经异体对抗审视才可呈搭档终审；处置完检视意见必须传回检视獭做 delta 复核，通过后才呈终审。流程见 code-implementation 的对抗审视步骤与 review-protocol skill。合入只走 merge_pr 工具，partnerApproval 必须原样引用搭档授权原话（机械校验，细节见工具描述）。
 
 ## 召唤小獭
 

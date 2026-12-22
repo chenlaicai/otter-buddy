@@ -41,7 +41,7 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 
 ## Verification
 
-这里写做了哪些验证及结果；可点开的命令、日志、CI 与未复验说明归到下方证据区，跨段引用而不重复抄写。长日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
+清单只记录已执行项，未执行或待 CI 如实说明；开 PR 不要求作者先在本地跑完。命令、日志、CI 与未复验说明归到下方证据区，跨段引用而不重复抄写。长日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
 
 - [ ] `npm run lint`
 - [ ] `npm run build`

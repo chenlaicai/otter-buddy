@@ -56,7 +56,7 @@ Verification depends on PR type:
 
 End-to-end verification failure must be reported as a 严重发现 in the review report.
 
-**pre-existing 声明核验**：作者自检报告中的「pre-existing / 与本次变更无关」失败声明，若未附 `git stash -u` 复跑或 `origin/main` 基线对照证据，直接打回——无证据 = 未验证（历史现场：5 个自引入失败被误报为与己无关）。检视者可自行抽查：`git stash -u` 或 checkout 基线单跑，验证声明是否成立。
+**pre-existing 声明核验**：按 review-protocol 核实作者的失败归因；无同等条件下的基线对照输出就记未核，不把失败当作无关（历史现场：5 个自引入失败被误报为与己无关）。要抽查可读既有 CI 基线证据，或在独立隔离环境对照，不要求作者开 PR 前有本地报告。
 
 **修复类真跑复现**：修复类 PR 的失败用例证据由 B9 核验真伪与判别力，本维度承接实际环境的端到端复现。按 Verification 子块的最小复现路径执行修复前后对照；需重建重型现场时，降级为「复现步骤与 diff 逻辑一致性核对」，在报告显式记录未真跑与原因，不以 B9 的抽样复跑重复计账。
 
