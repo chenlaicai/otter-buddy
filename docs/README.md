@@ -47,29 +47,33 @@ gh run view 123456789 -R owner/name --json status,conclusion
 
 ## 连接器配对后的源码搜索检查
 
-在中枢选中新接入的在线机器，给 `bash` 明确传该机器的 `machine` ID。以下检查都用这个 `bash` 通道在该机器执行，不用中枢本机终端代跑。先把 `TARGET_REPO` 换成该机器上经批准可读的 **otter-buddy 源码仓绝对路径**，核对 `git rev-parse --show-toplevel` 回传的是预期仓根，再从同一仓根做检查。
+在中枢选中新接入的在线机器，给 `bash` 明确传该机器的 `machine` ID；不要用中枢的本机终端代跑。复制下方整段，**在当次调用取消首行注释，并将示例路径替换为该机器上经批准可读的 otter-buddy 源码仓绝对路径**。每次都重新填写，不依赖前一次调用的变量或目录。
 
 ```bash
-cd "$TARGET_REPO" && git rev-parse --show-toplevel
+# TARGET_REPO='/absolute/path/to/otter-buddy'
+case "${TARGET_REPO:-}" in
+  /*) ;;
+  *) printf '%s\n' '请把 TARGET_REPO 设为目标源码仓的绝对路径。' >&2; exit 2 ;;
+esac
+cd -P -- "$TARGET_REPO" || exit 2
+actual_root=$(git rev-parse --show-toplevel) || exit 2
+if [ "$actual_root" != "$(pwd -P)" ]; then
+  printf '%s\n' 'TARGET_REPO 必须指向源码仓根目录，不能是子目录。' >&2
+  exit 2
+fi
+printf '仓根：%s\n' "$actual_root"
+
+if command -v rg; then
+  rg --version || exit 1
+  rg -n -F -e 'export class ConnectorActionDispatcher' -- src/connector/action-dispatcher.ts
+else
+  printf '%s\n' '未找到 rg；以下仅检查 Git 跟踪内容，不算 rg 验收。' >&2
+  git grep -n -F -e 'export class ConnectorActionDispatcher' -- src/connector/action-dispatcher.ts || exit $?
+  exit 127
+fi
 ```
 
-每次调用都重新指定仓根；工具的 `cd` 不跨调用保留。将下列命令放在同一次 `bash` 调用中，避免把某一步的输出误当成全部通过：
-
-```bash
-cd "$TARGET_REPO" || exit 1
-command -v rg
-rg --version
-rg -n -F -e 'export class ConnectorActionDispatcher' -- src/connector/action-dispatcher.ts
-```
-
-分别记录实际可执行路径、版本、定向搜索是否命中（预期为指定源码文件中的类定义；行号可随版本变化）。路径存在或能输出版本，都不能替代实际命中。`rg` 是源码检索便利项，不是连接器依赖：缺装不阻止配对，也不自动安装。若需要补装，由有权限的人员另行从该设备批准的包源处理。
-
-如暂时没有 `rg`，可在同一 Git 仓根用下面的只读替代。它只适用于 Git 跟踪的内容，不能验证未跟踪文件，也不能算 `rg` 验收通过：
-
-```bash
-cd "$TARGET_REPO" || exit 1
-git grep -n -F -e 'export class ConnectorActionDispatcher' -- src/connector/action-dispatcher.ts
-```
+先核对打印的仓根是预期仓库。再分别记录 `rg` 的可执行路径、版本和定向搜索是否命中（预期为指定文件中的类定义；行号可随版本变化）。路径或版本不能替代实际命中。缺装时 `git grep` 只覆盖 Git 跟踪内容，不能检查未跟踪文件；即使替代查询命中，本段仍退出 127，表示 `rg` 未验收。`rg` 不是连接器依赖：缺装不阻止配对，也不自动安装。若需要补装，由有权限的人员另行从该设备批准的包源处理。
 
 ## 硬规则（启动时校验器强制，违反不入库）
 
