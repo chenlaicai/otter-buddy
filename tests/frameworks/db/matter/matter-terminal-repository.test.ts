@@ -97,6 +97,8 @@ describe('SqliteMatterRepository 终态对账端口', () => {
   it('可空列幂等补建保留数据、表结构与真实读写能力', async () => {
     const existing = makeMatter();
     await repo.create(existing);
+    // 模拟存量旧库：既无列也无依赖该列的表达式索引（DROP COLUMN 会被索引挡住）
+    db.prepare('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target').run();
     db.prepare('ALTER TABLE matters DROP COLUMN merge_target').run();
 
     initSchema(db);

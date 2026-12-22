@@ -175,4 +175,5 @@ describe('同 PR 单等待不变量硬闸（登记拒绝 + 獭显式处置）', 
     });
     expect(claimed.waitingSince).toBeNull();
   });
+
 });

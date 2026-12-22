@@ -73,7 +73,8 @@ describe('MatterSweep 终态对账', () => {
       makeMatter({ id: '00000000-0000-4000-8000-000000000003', mergeTarget: target(3) }),
       makeMatter({ id: '00000000-0000-4000-8000-000000000004', mergeTarget: target(4) }),
       makeMatter({ id: '00000000-0000-4000-8000-000000000005', mergeTarget: null }),
-      makeMatter({ id: '00000000-0000-4000-8000-000000000006', state: 'DONE_PENDING_CONFIRM', mergeTarget: target(1) }),
+      // 同 PR 双非终态会被单等待唯一索引拒绝——DPC 用独立 PR 号，验证点不变（DPC 不进终态对账）
+      makeMatter({ id: '00000000-0000-4000-8000-000000000006', state: 'DONE_PENDING_CONFIRM', mergeTarget: target(6) }),
     ];
     for (const matter of matters) await repo.create(matter);
     const before = db.prepare('SELECT * FROM matters ORDER BY id').all();

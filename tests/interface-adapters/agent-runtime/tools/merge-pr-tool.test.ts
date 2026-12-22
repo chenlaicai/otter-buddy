@@ -710,11 +710,11 @@ describe('merge_pr 成功后的 Matter 处置提示', () => {
   const mergeTarget = {
     host: 'github.com' as const, repository: 'chenlaicai/otter-buddy', number: 1095, sourceRef: 'speak-1',
   };
-  function matter(conversationId: string): Matter {
+  function matter(conversationId: string, prNumber = 1095, state: Matter['state'] = 'WAITING_PARTNER'): Matter {
     return {
       id: crypto.randomUUID(), conversationId, title: '合入后待处置', originMessageId: null,
       ownerOtterId: 'otter-owner', level: 'L2', closureKind: 'fact', carrierKind: 'partner_board', carrierRef: null,
-      mergeTarget, state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: '合入后确认', payload: null,
+      mergeTarget: prNumber === 1095 ? mergeTarget : { ...mergeTarget, number: prNumber }, state, waitingOn: 'partner', waitingFor: '合入后确认', payload: null,
       resolution: null, resolvedBy: null, waitingSince: null, createdAt: '2026-12-16T00:00:00.000Z',
       updatedAt: '2026-12-16T00:00:00.000Z', closedAt: null,
     };
@@ -749,7 +749,8 @@ describe('merge_pr 成功后的 Matter 处置提示', () => {
     const db = createTestDb();
     const repo = new SqliteMatterRepository(db);
     const local = matter('conv-1');
-    const remote = matter('conv-other');
+    // 同 PR 全局唯一（单等待不变量库级索引）——跨对话夹具用已终态行（提示的跨对话分支对终态行仍生效）
+    const remote = matter('conv-other', 1095, 'SUPERSEDED');
     await repo.create(local);
     await repo.create(remote);
     stubMergedEvidence();
@@ -763,7 +764,7 @@ describe('merge_pr 成功后的 Matter 处置提示', () => {
     expect(text).toContain('原对话=conv-other');
     expect(text).not.toContain(`M-${remote.id.slice(0, 8)}`);
     expect((await repo.findById(local.id))!.state).toBe('WAITING_PARTNER');
-    expect((await repo.findById(remote.id))!.state).toBe('WAITING_PARTNER');
+    expect((await repo.findById(remote.id))!.state).toBe('SUPERSEDED');
     db.close();
   });
 

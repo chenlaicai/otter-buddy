@@ -449,7 +449,7 @@ async function registerMatterOnTaggedYield(
 }
 
 /** 单等待预检（yield 提交前拦截）：L2 打标且本轮 speak 能解析出 PR 目标时，
- *  同对话已有该 PR 的非终态事项则拒绝交棒——硬闸必须在交棒发生前生效，
+ *  已有该 PR 的非终态事项（全局口径）则拒绝交棒——硬闸必须在交棒发生前生效，
  *  否则重复决定已经早退搭档而台账上只有旧件，「先处置旧件再重登」流程无从发生。
  *  解析不出 PR（非 PR 呈递）不拦——预检只管它确定性拦得住的形态。 */
 async function validateSingleWaitingPreflight(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
@@ -458,10 +458,10 @@ async function validateSingleWaitingPreflight(ctx: ToolContext, params: Record<s
   if (!sourceRef) return null;
   const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef).catch(() => null);
   if (!mergeTarget) return null;
-  const conflict = await findSingleWaitingConflict(ctx.matterRepo, ctx.conversationId, mergeTarget);
+  const conflict = await findSingleWaitingConflict(ctx.matterRepo, mergeTarget);
   if (!conflict) return null;
   return `登记前置拦截（同 PR 单等待不变量）：本轮拍板对应的 PR #${mergeTarget.number} 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
-    + `（state=${conflict.state}，登记于 ${conflict.createdAt}），交棒被拒绝——重复决定不登记、不交棒。`
+    + `（对话 ${conflict.conversationId.slice(0, 8)}，state=${conflict.state}，登记于 ${conflict.createdAt}），交棒被拒绝——重复决定不登记、不交棒。`
     + `先显式处置旧件再重交：①同一决定的更新呈报：transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）后重新 yield；`
     + `②旧件已有结论：按实际结论终态化后重新 yield。`
     + `旧件 originMessageId=${conflict.originMessageId ?? '无'}、payload 摘要前 120 字=${(conflict.payload ?? '').slice(0, 120) || '无'} 供核对。`;

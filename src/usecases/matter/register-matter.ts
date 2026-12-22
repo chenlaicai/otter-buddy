@@ -139,16 +139,16 @@ function assertRegisterInput(input: RegisterMatterInput): void {
 /** 同 PR 单等待不变量硬闸：登记 fail-closed，语义判断归獭显式处置。
  *  首版自动取代被四轮审视否决：SUPERSEDED 无出边不可恢复，同 PR ≠ 同一决定。
  *  查重走 merge_target 精确索引（全量无截断）——列表查询默认 LIMIT 50，
- *  旧冲突事项落在截断区外时会被漏放，绕开不变量。 */
+ *  旧冲突事项落在截断区外时会被漏放，绕开不变量。
+ *  语义为全局唯一（与库级部分唯一索引同口径）：PR 是全局资源，
+ *  两个对话各自为同一 PR 挂等待 = 搭档被重复打扰，日报也重复渲染。 */
 export async function findSingleWaitingConflict(
   repo: MatterRepository,
-  conversationId: string,
   mergeTarget: MatterMergeTarget,
 ): Promise<Matter | null> {
   const candidates = await repo.findByMergeTarget(mergeTarget);
   return candidates.find(m =>
-    m.conversationId === conversationId
-    && m.mergeTarget?.repository === mergeTarget.repository
+    m.mergeTarget?.repository === mergeTarget.repository
     && m.mergeTarget?.number === mergeTarget.number
     && m.state !== 'CLOSED' && m.state !== 'SUPERSEDED' && m.state !== 'ABANDONED',
   ) ?? null;
@@ -156,14 +156,13 @@ export async function findSingleWaitingConflict(
 
 async function assertSingleWaitingPerTarget(
   repo: MatterRepository,
-  conversationId: string,
   mergeTarget: MatterMergeTarget,
 ): Promise<void> {
-  const conflict = await findSingleWaitingConflict(repo, conversationId, mergeTarget);
+  const conflict = await findSingleWaitingConflict(repo, mergeTarget);
   if (!conflict) return;
   throw new DomainError(
     `登记拒绝（同 PR 单等待不变量）：该 PR 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
-    + `（state=${conflict.state}，登记于 ${conflict.createdAt}）。同一 PR 同时只能有一条未终态事项——`
+    + `（对话 ${conflict.conversationId.slice(0, 8)}，state=${conflict.state}，登记于 ${conflict.createdAt}）。同一 PR 全局同时只能有一条未终态事项——`
     + `①同一决定的更新呈报：先 transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）再重新登记；`
     + `②不同决定/旧件已有结论：按实际结论显式终态化旧件后登记新件。`
     + `旧件 originMessageId=${conflict.originMessageId ?? '无'}、payload 摘要前 120 字=${(conflict.payload ?? '').slice(0, 120) || '无'} 供核对。`,
@@ -223,9 +222,9 @@ export class RegisterMatter {
       ? null
       : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
 
-    // 同 PR 单等待不变量硬闸
+    // 同 PR 单等待不变量硬闸（全局口径）
     if (mergeTarget) {
-      await assertSingleWaitingPerTarget(this.repo, input.conversationId, mergeTarget);
+      await assertSingleWaitingPerTarget(this.repo, mergeTarget);
     }
 
     const matter = buildMatterRecord(input, mergeTarget, new Date().toISOString());
