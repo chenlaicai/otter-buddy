@@ -540,10 +540,11 @@ describe("AgentInvoker（F20260913ctlv 彻底切换：invoke 状态机）", () =
     expect(invoke.status).toBe("failed");
     const end = events.find(e => e.event === "invoke.end");
     expect(end?.data.status).toBe("failed");
-    // invoke_end entry 已建（含错误文案）
+    // invoke_end entry 已建（错误文案已迁系统消息通道，2026-12-22）
     const endEntry = sendEntry.store.invokeEndCalls.find(c => c.invokeId === invoke.id);
     expect(endEntry?.status).toBe("failed");
-    expect(endEntry?.body).toContain("API exploded");
+    expect(endEntry?.body).toBe("");
+    expect(sendEntry.store.systemBodies.some(b => b.includes("API exploded"))).toBe(true);
   });
 
   it("no_yield 重试：首轮发 entry.retry（attempt=1），耗尽后 invoke failed", async () => {

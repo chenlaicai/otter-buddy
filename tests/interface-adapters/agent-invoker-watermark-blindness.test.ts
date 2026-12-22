@@ -186,6 +186,9 @@ describe("水位失明修复失败证据（F20260922wbfx）", () => {
     const endEntry = sendEntry.store.invokeEndCalls.find(c => c.status === "failed");
     expect(endEntry).toBeDefined();
     // 文案必须暴露真实死因（截断），不能只有误导性的「未调用 yield」
-    expect(endEntry!.body).toMatch(/截断|length|token/);
+    // 失败说明已迁系统消息通道（2026-12-22）：死因文案落 systemBodies，invoke_end body 置空
+    expect(endEntry!.body).toBe("");
+    const sysMsg = sendEntry.store.systemBodies.find(b => /截断|length|token/.test(b));
+    expect(sysMsg).toBeTruthy();
   });
 });
