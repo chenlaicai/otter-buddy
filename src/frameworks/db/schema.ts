@@ -1091,8 +1091,14 @@ function createMattersTable(db: Database.Database): void {
       WHERE merge_target IS NOT NULL
         AND state IN ('OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
     `);
-  } catch {
-    // 存量库存在同 PR 多条非终态行：索引建不起来，应用层查重闸继续兜底（退化但不失效）
+  } catch (err) {
+    // 存量库存在同 PR 多条非终态行：索引建不起来。退化不静默——显式告警提醒清理重复行；
+    // 应用层闸不失效：createWithSingleWaitingGuard 的事务化查重+插入不依赖索引（原子性在事务不在索引）。
+    console.warn(
+      `[schema] idx_matters_single_waiting_per_target 创建失败（存量同 PR 重复行），`
+        + `库级最终防线缺位但应用层事务化守卫仍生效；建议清理 matters 表同 PR 非终态重复行后重启：`,
+      err instanceof Error ? err.message : err,
+    );
   }
 }
 

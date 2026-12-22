@@ -142,13 +142,14 @@ supersedes: []
 > 5. **M5 capability 改造**：原用例直接调 usecase（不验行为）——重写为脚本驱动真对话形态（RecordingGateway 回放 + 真 orchestrator/工具执行环境，CI 可跑）：①确认只关锚定事项；②重复拍板预检拦截。另保留 LLM 采样用例（llmAvailable 才跑）验 prompt 纪律下模型真实行为。
 > 6. 注释编号禁绝 39 处清零；web MatterDTO 补齐 mergeTarget（CI TS2353）；PR 标题改方案+实现。
 
-- **M1 硬闸落点**：`register-matter.ts` 新增 `assertSingleWaitingPerTarget`——mergeTarget（repository+number 复合键）命中同对话非终态旧件即 DomainError 拒绝（回执含旧件锚点/state/登记时间/originMessageId/payload 摘要与两条处置路径）；查重+INSERT 同事务原子化。建行写 `waitingSince`（initialState=WAITING_PARTNER → now；OPEN → NULL）。
-- **M2a 写链**：schema.ts 迁移（closure_kind 幂等模式）；transition-matter.ts `resolveWaitingSincePatch`（进 WAITING_PARTNER 写 now / 离开等待搭档态置 NULL / 其他迁移保留）；sqlite 读写集 + 接口 Pick 同步（顺带修正接口缺 ownerOtterId 的既有漂移）。
-- **M2b 工具**：`list_partner_pending_matters`（matter-partner-pending-tool.ts 独立文件——matter-tools.ts 行数上限；注册于 tool-factory matterRepo 块 + manifest small tools + fallback 名单）；输出 COALESCE(waiting_since, created_at) 排序、NULL 行 `waitingSinceFallback=true` 标注、>3 天 ⚠️ 标记、payload/originMessageId/mergeTarget.sourceRef 全字段。
-- **M2c/d 日报**：daily-health-check.md 新增「等你决定」段（渲染话术/降序/payload 原文重放/fallback 同口径/空态显式）；per-file budget_bytes 11000→11800（正文贴限 0 余量，override 理由即本方案 2d——lint 允许 per-file override；DB 字符口径余量 3233 充足）。
+- **M1 硬闸落点**：`register-matter.ts` 新增 `assertSingleWaitingPerTarget`——mergeTarget（repository+number 复合键）命中同 PR 非终态旧件（全局口径，订正段 1）即 DomainError 拒绝（回执含旧件锚点/state/登记时间/originMessageId/payload 摘要与两条处置路径）；查重走 merge_target 精确索引无截断；写入走 `createWithSingleWaitingGuard`（二轮 delta：事务化守卫插入，查重与 INSERT 同同步事务，原子性不依赖索引）。建行写 `waitingSince`（initialState=WAITING_PARTNER → now；OPEN → NULL）。
+- **M2a 写链**：schema.ts 迁移（closure_kind 幂等模式）；transition-matter.ts `resolveWaitingSincePatch`（进 WAITING_PARTNER 写 now / 离开等待搭档态置 NULL / WP→DONE_PENDING_CONFIRM 保留本轮起点（订正段 3）/ 其他迁移保留）；sqlite 读写集 + 接口 Pick 同步（顺带修正接口缺 ownerOtterId 的既有漂移）。
+- **M2b 工具**：`list_partner_pending_matters`（matter-partner-pending-tool.ts 独立文件——matter-tools.ts 行数上限；注册于 tool-factory matterRepo 块 + fallback 名单仅 big 型，订正段 4）；输出 COALESCE(waiting_since, created_at) 排序、NULL 行 `waitingSinceFallback=true` 标注、超期按经过时长直判（>72h 即标）⚠️ 标记、payload/originMessageId/mergeTarget.sourceRef 全字段。
+- **M2c/d 日报**：daily-health-check.md 新增「等你决定」段（渲染话术/降序/分级重发口径：PR 事项经 sourceRef 下钻重放原卡、非 PR 事项据实复述不伪造按钮（订正段 4）/fallback 同口径/空态显式）；per-file budget_bytes 11000→11800（正文贴限 0 余量，override 理由即本方案 2d——lint 允许 per-file override；DB 字符口径余量 3233 充足）。
 - **M3 面板**：MattersPanel.tsx 重写只读版（交互/表单/回执合成全删；独立时钟迁移；waiting_since 基准 NULL 回退 createdAt；「等你决定」条目附对话区处理引导）；useMatters.ts 删 act/register/回执构造（方案外顺带修正：interface transition Pick 补 ownerOtterId 既有漂移）；RightPanel/index 断开 onRouteToOtter 链；`data-testid="matters-panel"` 保留（既有契约）。
 - **M4**：register_matter 描述更新（路径 2 deprecated + 硬闸指引⑥）。
-- **M5**：BIG_OTTER.md/SMALL_OTTER.md 各补一行「代执行确认只关被锚定事项」——**等量出清**：删除面板按钮退役后的死纪律（html-matter-action 回执段，BIG 408B/SMALL 161B）；新增 `matter-dialog-confirm-scope.capability.test.ts`（确认只关被锚定事项/不关别件/resolution 无范围外授权词——#2212 场景在对话区代执行形态下的行为验证，验证不降级）。
+- **M5**：BIG_OTTER.md/SMALL_OTTER.md 各补一行「代执行确认只关被锚定事项」——**等量出清**：删除面板按钮退役后的死纪律（html-matter-action 回执段，BIG 408B/SMALL 161B）；新增 `matter-dialog-confirm-scope.capability.test.ts` 脚本驱动真对话形态（订正段 5：真 orchestrator + RecordingGateway，确认只关被锚定事项/重复拍板预检拦截两用例 + LLM 采样用例分层）。
+- **二轮 delta 修复（审思獭 delta 复核 2 严重）**：①预检 fail-closed——证据/冲突查询异常拒绝交棒（原 catch 放行会退回「先交棒、后置未入台账」老路），非 PR 呈递是唯一合法放行路径（yield-single-waiting-preflight.test.ts 5/5）；②`createWithSingleWaitingGuard` 事务化守卫插入——查重与写入同一同步事务，原子性不依赖唯一索引存在，存量重复行致索引创建失败时应用层并发闸仍成立；索引创建失败改显式 console.warn（退化不静默，提示清理重复行）。
 
 ### 验证证据
 

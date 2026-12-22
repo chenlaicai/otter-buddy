@@ -196,21 +196,10 @@ function buildMatterRecord(input: RegisterMatterInput, mergeTarget: Matter['merg
   };
 }
 
-/** 写入 + 库级唯一索引兑底（拆出控 execute 复杂度）：查重与写入之间的并发窗口由
- *  部分唯一索引捉住，转成同款拒绝语义（fail-closed，不漏放） */
+/** 原子守卫写入（拆出控 execute 复杂度）：并发窗口由事务化守卫插入捉住（不依赖索引），
+ *  部分唯一索引在时再叠加库级最终防线；冲突统一 DomainError 拒绝语义（fail-closed，不漏放） */
 async function createWithInvariantFallback(repo: MatterRepository, matter: Matter): Promise<void> {
-  try {
-    await repo.create(matter);
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('idx_matters_single_waiting_per_target')) {
-      throw new DomainError(
-        `登记拒绝（同 PR 单等待不变量）：并发窗口内另一请求已登记同一 PR 的等待事项。`
-        + `请先 list_matters 核对该 PR 现有事项，按显式处置路径处理后再登记。`,
-        'validation',
-      );
-    }
-    throw err;
-  }
+  await repo.createWithSingleWaitingGuard(matter);
 }
 
 export class RegisterMatter {

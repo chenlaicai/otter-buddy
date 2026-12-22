@@ -17,7 +17,7 @@ import type { HealingEventRepository } from "@usecases/healing/healing-event-rep
 import { FACT_CONTENT_MAX_LENGTH, FACT_CONTENT_TOO_LONG_MESSAGE, GROUP_ID_REQUIRED_TYPES, GROUP_ID_REQUIRED_MESSAGE_PREFIX } from "@usecases/conversation/manage-key-info";
 import type { Logger } from "@usecases/ports/logger";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
-import type { MatterMergeTarget } from "@entities/matter/matter";
+import type { Matter, MatterMergeTarget } from "@entities/matter/matter";
 import { isTimerWait, isWaitDuration, WAIT_SECONDS_MIN, WAIT_SECONDS_MAX, WAIT_SECONDS_MAX_WITH_UNTIL } from "@entities/execution/wait-budget";
 import { probeUntil, type WaitProbeTarget } from "./wait-probe";
 import { parseHealingParam, persistHealingIssues, SPEAK_HEALING_PARAM_SCHEMA, createManageHealingEventsTool } from "./healing-tools";
@@ -451,14 +451,24 @@ async function registerMatterOnTaggedYield(
 /** 单等待预检（yield 提交前拦截）：L2 打标且本轮 speak 能解析出 PR 目标时，
  *  已有该 PR 的非终态事项（全局口径）则拒绝交棒——硬闸必须在交棒发生前生效，
  *  否则重复决定已经早退搭档而台账上只有旧件，「先处置旧件再重登」流程无从发生。
- *  解析不出 PR（非 PR 呈递）不拦——预检只管它确定性拦得住的形态。 */
-async function validateSingleWaitingPreflight(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
+ *  放行与拒绝的边界：非 PR 呈递（解析不出 PR 目标）是合法放行路径；
+ *  证据/冲突查询异常则 fail-closed 拒绝交棒（安全闸查询失败时不知道有无冲突，
+ *  吞异常放行会退回「先交棒、后置未入台账」的老路）。 */
+export async function validateSingleWaitingPreflight(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
   if (params.expects_partner_decision !== true || !ctx.matterRepo) return null;
   const sourceRef = ctx.lastSpeakMessageId;
   if (!sourceRef) return null;
-  const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef).catch(() => null);
-  if (!mergeTarget) return null;
-  const conflict = await findSingleWaitingConflict(ctx.matterRepo, mergeTarget);
+  let mergeTarget: Awaited<ReturnType<typeof resolveYieldMergeTarget>>;
+  let conflict: Matter | null;
+  try {
+    mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef);
+    if (!mergeTarget) return null; // 非 PR 呈递：合法放行
+    conflict = await findSingleWaitingConflict(ctx.matterRepo, mergeTarget);
+  } catch (err) {
+    // fail-closed：预检查询失败时不放行交棒，让獭稍后重试或先用 list_matters 核对
+    return `登记前置拦截（预检查询失败，fail-closed）：核对同 PR 等待事项时出错（${err instanceof Error ? err.message : String(err)}），`
+      + `交棒被拒绝——安全闸不确定时不开闸。请稍后重试；若持续失败，先用 list_matters 核对该 PR 是否已有等待中的事项再人工判断。`;
+  }
   if (!conflict) return null;
   return `登记前置拦截（同 PR 单等待不变量）：本轮拍板对应的 PR #${mergeTarget.number} 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
     + `（对话 ${conflict.conversationId.slice(0, 8)}，state=${conflict.state}，登记于 ${conflict.createdAt}），交棒被拒绝——重复决定不登记、不交棒。`
@@ -699,8 +709,9 @@ async function validateYieldExecution(ctx: ToolContext, params: Record<string, u
   if (prCardGateError) return { error: errorResponse(prCardGateError), prRemind: {} };
   const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
   if (reviewClosureError) return { error: errorResponse(reviewClosureError), prRemind: {} };
-  // 同等待预检：重复 L2 拍板在提交前拦截（交棒后再挡就晚了——决定已经早退搭档）
-  const singleWaitingError = await validateSingleWaitingPreflight(ctx, params).catch(() => null);
+  // 同等待预检：重复 L2 拍板在提交前拦截（交棒后再挡就晚了——决定已经早退搭档）。
+  // 预检内部自带 fail-closed（查询异常返回拒绝文案），此处不再吞异常。
+  const singleWaitingError = await validateSingleWaitingPreflight(ctx, params);
   if (singleWaitingError) return { error: errorResponse(singleWaitingError), prRemind: {} };
   // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
   const prRemind = await runYieldPrRemindGate(ctx, logger);

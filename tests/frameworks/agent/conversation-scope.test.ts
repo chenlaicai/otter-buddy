@@ -36,6 +36,9 @@ describe("F20261124cnvsc ConversationScope", () => {
       create: vi.fn(async (matter: { conversationId: string }) => {
         matterConversations.push(matter.conversationId);
       }),
+      createWithSingleWaitingGuard: vi.fn(async (matter: { conversationId: string }) => {
+        matterConversations.push(matter.conversationId);
+      }),
     };
     const actionRunner = {
       run: vi.fn(async (action: { input: { conversationId: string } }) => {

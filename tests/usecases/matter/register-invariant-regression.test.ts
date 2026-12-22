@@ -8,7 +8,7 @@
  * - WP → DPC 保留本轮等待起点（决定已做等确认收尾，仍属等待搭档清单）
  */
 import Database from 'better-sqlite3';
-import { beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { initSchema } from '@frameworks/db/schema';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
 import { RegisterMatter } from '@usecases/matter/register-matter';
@@ -173,5 +173,62 @@ describe('单等待硬闸回归：截断绕闸 / 并发 / 库级索引 / DPC 等
       resolution: '已核完残余义务',
     });
     expect(done.waitingSince).toBeTruthy();
+  });
+
+  it('索引创建失败退化形态：无索引时事务化守卫插入仍原子（并发恰一成功 + 直插拦截）', async () => {
+    seedEvidence('e0003009-0000-4000-8000-000000000001', 'conv-1', 3009);
+    seedEvidence('e0003009-0000-4000-8000-000000000002', 'conv-1', 3009);
+    // 模拟存量脏数据形态：索引不可用（如建索引前已有重复行导致创建失败）
+    db.prepare('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target').run();
+    // 守卫插入本身原子：第二条同 PR 非终态被事务内查重拦截
+    await expect(repo.createWithSingleWaitingGuard({
+      id: 'gg000000-0000-4000-8000-00000000000A', conversationId: 'conv-1', title: '守卫 A',
+      originMessageId: null, ownerOtterId: null, level: 'L2', closureKind: null,
+      carrierKind: 'partner_board', carrierRef: null,
+      mergeTarget: target(3009, 'e0003009-0000-4000-8000-000000000001'),
+      state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: null, payload: null,
+      resolution: null, resolvedBy: null, waitingSince: '2026-12-22T00:00:00.000Z',
+      createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', closedAt: null,
+    } as never)).resolves.toBeUndefined();
+    await expect(repo.createWithSingleWaitingGuard({
+      id: 'gg000000-0000-4000-8000-00000000000B', conversationId: 'conv-1', title: '守卫 B',
+      originMessageId: null, ownerOtterId: null, level: 'L2', closureKind: null,
+      carrierKind: 'partner_board', carrierRef: null,
+      mergeTarget: target(3009, 'e0003009-0000-4000-8000-000000000002'),
+      state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: null, payload: null,
+      resolution: null, resolvedBy: null, waitingSince: '2026-12-22T00:00:00.000Z',
+      createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', closedAt: null,
+    } as never)).rejects.toMatchObject({ message: expect.stringMatching(/同 PR 单等待不变量/) });
+    expect(await repo.findWaitingOnPartner()).toHaveLength(1);
+    // 索引缺失不影响正常路径：SUPERSEDED 后同 PR 可重登
+    await transition.execute({ conversationId: 'conv-1', matterId: 'gg000000-0000-4000-8000-00000000000A', to: 'SUPERSEDED', actor: 'otter-owner', resolution: '被新呈报取代' });
+    const again = await register.execute({ ...baseInput, title: '守卫 C', mergeTarget: target(3009, 'e0003009-0000-4000-8000-000000000002'), originMessageId: 'yield-c' });
+    expect(again.state).toBe('WAITING_PARTNER');
+  });
+
+  it('存量重复行导致索引创建失败时：initSchema 幂等不担启动且显式告警（退化不静默）', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // 造出同 PR 双非终态的「存量脏库」：先绕过索引直插两条
+      db.prepare('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target').run();
+      const dup = db.prepare(`
+        INSERT INTO matters (
+          id, conversation_id, title, origin_message_id, owner_otter_id, level, closure_kind,
+          carrier_kind, carrier_ref, merge_target, state, waiting_on, waiting_for, payload,
+          resolution, resolved_by, waiting_since, created_at, updated_at, closed_at
+        ) VALUES (?, 'conv-1', '脏数据', NULL, NULL, 'L2', NULL, 'partner_board', NULL, ?,
+          'WAITING_PARTNER', 'partner', NULL, NULL, NULL, NULL, NULL, ?, ?, NULL)
+      `);
+      const dupTarget = JSON.stringify(target(3010, 'e0003010-0000-4000-8000-000000000001'));
+      dup.run('dd000000-0000-4000-8000-00000000000A', dupTarget, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z');
+      dup.run('dd000000-0000-4000-8000-00000000000B', dupTarget, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z');
+      // 重复 initSchema：索引创建失败但启动不担、告警发出
+      expect(() => initSchema(db)).not.toThrow();
+      const warned = warnSpy.mock.calls.map(args => args.map(String).join(' ')).join('\n');
+      expect(warned).toContain('idx_matters_single_waiting_per_target 创建失败');
+      expect(warned).toContain('UNIQUE');
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

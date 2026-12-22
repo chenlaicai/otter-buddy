@@ -33,6 +33,8 @@ export type MatterMergeTargetIdentity = Omit<MatterMergeTarget, 'sourceRef'>;
 
 export interface MatterRepository {
   create(matter: Matter): Promise<void>;
+  /** 带「同 PR 单等待守卫」的原子插入：查重与写入在同一同步事务内，不依赖唯一索引存在。 */
+  createWithSingleWaitingGuard(matter: Matter): Promise<void>;
   findById(id: string): Promise<Matter | null>;
   /** 原始证据只读查询；sourceRef 的真实性与会话归属在 usecase 校验。 */
   findEntryEvidence(id: string): Promise<MatterEvidenceEntry | null>;
