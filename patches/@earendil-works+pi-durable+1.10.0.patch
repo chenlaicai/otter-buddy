@@ -32,16 +32,20 @@ index 118ab7a..a300bac 100644
                      child.stdin?.on("error", () => { });
                      child.stdin?.end(stdinCommand);
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
-index a3b43dff6..e2588acc9 100644
+index a3b43df..7508481 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
-@@ -1,3 +1,6 @@
+@@ -1,6 +1,9 @@
 +import { thinkingBudgetForLevel } from "@earendil-works/pi-ai/api/simple-options";
 +import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 +import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
  import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
  import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
- import { CompactionEntry } from "../entries.js";
+-import { CompactionEntry } from "../entries.js";
++import { CompactionEntry, SystemEntry } from "../entries.js";
+ import { defineTask } from "../tasks.js";
+ import { orderToolResults } from "./context.js";
+ import { addCompactionStatus, compactionStatus, cutOffCount, cutOffTooOften, failCompactionStatus, LiveDoc, removeCompactionStatus, } from "./live.js";
 @@ -9,6 +12,12 @@ import { admitSubmission } from "./submissions.js";
  import { recordUsage } from "./usage.js";
  /** Longest tool result text a serialized summary source keeps. */
@@ -271,7 +275,7 @@ index a3b43dff6..e2588acc9 100644
  /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
  export function summarizedMessages(view, cut) {
      return orderToolResults(view.contributions.slice(0, cut).flat());
-@@ -325,9 +349,84 @@ function summaryFailure(message) {
+@@ -325,9 +349,124 @@ function summaryFailure(message) {
      return "Summarization produced no text";
  }
  /** The summarizer's user message: the serialized conversation, the prompt, and any instructions. */
@@ -314,20 +318,60 @@ index a3b43dff6..e2588acc9 100644
 +export function ordinaryPlanningReserve(model, options, policy) {
 +    return Math.min(options?.maxTokens ?? Infinity, model.maxTokens > 0 ? model.maxTokens : Infinity, policy.reserveTokens);
 +}
++function planningMessage(message) {
++    const requested = requestMessage(message);
++    if (!Array.isArray(requested.content)) return requested;
++    // Base64 is a transport encoding, not prompt text. Ordinary media keep their provider path; a compressed
++    // candidate is still checked against its complete final payload before any head is committed.
++    return { ...requested, content: requested.content.map(block => {
++        if (block?.type !== "image") return block;
++        const { data: _data, ...metadata } = block;
++        return metadata;
++    }) };
++}
 +export function fitsContinuation(model, full, kept, reserve, summary) {
 +    const system = getCurrentSystemMessage(full);
-+    const content = kept.filter(message => message.role !== "system").map(requestMessage);
++    const content = kept.filter(message => message.role !== "system").map(planningMessage);
 +    if (summary !== undefined) content.unshift({ role: "user", content: `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}` });
 +    return fitsJson(model, { system, messages: content }, reserve);
 +}
 +export function isRequestBudgetError(text) {
 +    return typeof text === "string" && text.includes(BUDGET_ERROR);
 +}
++/** The exact user message a deferred blocking candidate places before its retained tail. */
++export function compactionCandidateMessage(candidate) {
++    return { role: "user", content: [{ type: "text", text: `${SUMMARY_PREFIX}${candidate.summary}${SUMMARY_SUFFIX}` }], timestamp: candidate.timestamp };
++}
++/** Whether a retry already committed this candidate before its interrupted request. */
++export function isCompactionCandidateCommitted(view, candidate) {
++    return candidate !== undefined && view.head !== undefined && view.head.head === candidate.firstKept &&
++        view.head.data?.reason === candidate.reason &&
++        JSON.stringify(view.head.model) === JSON.stringify([compactionCandidateMessage(candidate)]);
++}
++/** Commit only after the generation's final payload gate; no request has been sent at this point. */
++export async function commitCompactionCandidate(tx, runtime, taskId, candidate, systemEntry, expected) {
++    if (await tx.latestEntryId(runtime.conversationId) !== expected.cutoff)
++        throw new Error("Compaction candidate is stale: conversation tail changed");
++    const head = await tx.latestHeadMarker(runtime.conversationId);
++    if ((head?.id ?? null) !== expected.head)
++        throw new Error("Compaction candidate is stale: active head changed");
++    const owner = await tx.task(runtime.taskId);
++    if (owner === undefined || owner.abortRequested)
++        throw new Error("Compaction candidate is stale: owning generation is unavailable or aborted");
++    const live = await tx.doc(LiveDoc, runtime.conversationId);
++    removeCompactionStatus(live, taskId);
++    delete live.compactionFailure;
++    const entry = compactionEntry(candidate, candidate.firstKept);
++    await tx.appendEntry(runtime.conversationId, entry);
++    if (systemEntry !== undefined)
++        return (await tx.appendEntry(SystemEntry, runtime.conversationId, systemEntry)).id;
++    return expected.cutoff;
++}
 +export function assertPayloadBudget(model, payload, fallbackReserve, maxBytes = Infinity) {
 +    if (payload === null || typeof payload !== "object") return;
 +    const reserve = payload.max_tokens ?? payload.max_completion_tokens ?? payload.max_output_tokens ??
 +        payload.inferenceConfig?.maxTokens ?? payload.generationConfig?.maxOutputTokens ?? payload.config?.maxOutputTokens ??
-+        payload.maxTokens ?? fallbackReserve;
++        payload.generation_config?.max_output_tokens ?? payload.maxTokens ?? fallbackReserve;
 +    if (jsonBytes(payload) > maxBytes || !fitsJson(model, payload, reserve))
 +        throw new Error(`${BUDGET_ERROR} prepared provider request exceeds the context window estimate`);
 +}
@@ -358,59 +402,197 @@ index a3b43dff6..e2588acc9 100644
  }
  /**
   * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
+@@ -387,21 +526,24 @@ async function place(runtime, firstKept, summary, context) {
+  * idle, otherwise at the next boundary, or settled `stale`.
+  * REMINDER: nothing else may append to a busy conversation, so every non-blocking summary goes through admission.
+  */
+-async function placeSummary(tx, runtime, current, live, firstKept, summary) {
+-    removeCompactionStatus(live, runtime.taskId);
+-    delete live.compactionFailure;
+-    const text = `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}`;
+-    const entry = {
++function compactionEntry(candidate, firstKept) {
++    return {
+         kind: CompactionEntry.kind,
+         head: firstKept,
+-        model: [{ role: "user", content: [{ type: "text", text }], timestamp: runtime.now() }],
+-        data: { reason: current.input.reason },
++        model: [compactionCandidateMessage(candidate)],
++        data: { reason: candidate.reason },
+     };
++}
++async function placeSummary(tx, runtime, current, live, firstKept, summary) {
++    removeCompactionStatus(live, runtime.taskId);
++    delete live.compactionFailure;
++    const candidate = { firstKept, summary, reason: current.input.reason, timestamp: runtime.now() };
+     const result = current.owner === undefined
+         ? {
+-            submissionId: (await admitSubmission(tx, runtime.conversationId, { type: "write", requestId: `compaction:${runtime.taskId}`, entry }, runtime.now(), runtime.settings)).id,
++            submissionId: (await admitSubmission(tx, runtime.conversationId, { type: "write", requestId: `compaction:${runtime.taskId}`, entry: compactionEntry(candidate, firstKept) }, runtime.now(), runtime.settings)).id,
+         }
+-        : { entryId: (await tx.appendEntry(runtime.conversationId, entry)).id };
++        // The owning generation commits this candidate at its final payload gate, immediately before sending.
++        : { candidate };
+     return { status: "terminal", outcome: { status: "completed", result } };
+ }
+ /** Remove the status and complete without a summary. */
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
-index e456da6c6..8532d5742 100644
+index e456da6..d4e98c7 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
-@@ -5,7 +5,7 @@ import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
- import { AssistantEntry, ResetEntry, SystemEntry, UserEntry } from "../entries.js";
+@@ -2,10 +2,11 @@ import { copyJson } from "@earendil-works/chord/json";
+ import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
+ import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
+ import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+-import { AssistantEntry, ResetEntry, SystemEntry, UserEntry } from "../entries.js";
++import { AssistantEntry, CompactionEntry, ResetEntry, SystemEntry, UserEntry } from "../entries.js";
  import { defineTask } from "../tasks.js";
  import { addTools, agentHooks, sectionExtension } from "./agent.js";
 -import { CompactionTask, compactionPolicy, createCompaction, estimateContext, selectCut } from "./compaction.js";
-+import { assertPayloadBudget, CompactionTask, compactionPolicy, createCompaction, estimateContext, fitsContinuation, isRequestBudgetError, ordinaryPlanningReserve, protectedStart, selectCut } from "./compaction.js";
++import { assertPayloadBudget, commitCompactionCandidate, compactionCandidateMessage, CompactionTask, compactionPolicy, createCompaction, estimateContext, fitsContinuation, isCompactionCandidateCommitted, isRequestBudgetError, ordinaryPlanningReserve, protectedStart, selectCut } from "./compaction.js";
++import { orderToolResults } from "./context.js";
  import { applyBoundary, hasQueuedReset, prepareBoundary, withdrawQueuedInputs } from "./inbox.js";
  import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvageable, } from "./live.js";
  import { PartialChanges } from "./partial-changes.js";
-@@ -52,7 +52,7 @@ export const GenerationTask = defineTask({
+@@ -22,11 +23,12 @@ const DEFAULT_POLL_AFTER_MS = 5000;
+  */
+ export const GenerationTask = defineTask({
+     name: "pi.generation",
+-    version: 3,
++    version: 4,
+     initial: () => ({ phase: "prepare", attempt: 1 }),
+     // Version 2 leaves calls to tools not offered in a sequential round's `pending`, flagged `unoffered` in their slots.
+     // A version 1 Harness would start their tool tasks unflagged, resolving the name, so it leaves version 2 blocked
+-    // instead. Version 3 adds the `afterTools` and `yield` phases. Older checkpoints are kept as they are.
++    // instead. Version 3 adds the `afterTools` and `yield` phases. Version 4 defers a blocking compaction head until
++    // the final payload gate; an older runner refuses these checkpoints instead of sending the uncompacted view.
+     migrate: (input, checkpoint) => ({
+         input: input,
+         checkpoint: checkpoint,
+@@ -49,28 +51,31 @@ export const GenerationTask = defineTask({
+             if (model === undefined || resolved === undefined)
+                 return failNoModel(runtime, model, context);
+             const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
++            const [compactionOutcome] = compacted === undefined ? [] : await runtime.outcomes([compacted], context);
++            const deferred = compactionOutcome?.status === "completed" ? compactionOutcome.result.candidate : undefined;
              if (compacted !== undefined && overflow !== undefined) {
-                 const [outcome] = await runtime.outcomes([compacted], context);
-                 if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
+-                const [outcome] = await runtime.outcomes([compacted], context);
+-                if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
 -                    return failModelError(runtime, overflow, context);
-+                    return failModelError(runtime, outcome?.status === "failed" && isRequestBudgetError(outcome.error.message) ? outcome.error.message : overflow, context);
++                if (compactionOutcome?.status !== "completed" ||
++                    (compactionOutcome.result.entryId === undefined && deferred === undefined)) {
++                    return failModelError(runtime, compactionOutcome?.status === "failed" && isRequestBudgetError(compactionOutcome.error.message) ? compactionOutcome.error.message : overflow, context);
                  }
              }
              // A threshold compaction that found nothing to compact or was declined leaves a request that may still fit. One
-@@ -86,8 +86,14 @@ export const GenerationTask = defineTask({
+             // that failed left a context it judged too large: sending it would at best leave no room for the answer.
+             if (compacted !== undefined && blocked === true) {
+-                const [outcome] = await runtime.outcomes([compacted], context);
+-                if (outcome !== undefined && outcome.status !== "completed") {
+-                    return failModelError(runtime, compactionFailure(outcome), context);
++                if (compactionOutcome !== undefined && compactionOutcome.status !== "completed") {
++                    return failModelError(runtime, compactionFailure(compactionOutcome), context);
+                 }
+             }
+             const view = await runtime.context(conversationId, context);
++            const candidate = deferred !== undefined && !isCompactionCandidateCommitted(view, deferred) ? deferred : undefined;
++            const planningView = candidate === undefined ? view : deferredCompactionView(view, candidate);
+             // The model owes an answer only to a context ending in a user message or tool results; system messages say
+             // nothing it answers. Otherwise, as for a continue after an answer or in an empty conversation, end the run
+             // before any request.
+-            const last = view.messages.findLast((message) => message.role !== "system");
++            const last = planningView.messages.findLast((message) => message.role !== "system");
+             if (last?.role !== "user" && last?.role !== "toolResult")
+                 return failNothingToAnswer(runtime, context);
+-            const shown = replaySections(view.messages);
++            const shown = replaySections(planningView.messages);
+             let env;
+             try {
+                 env = await runtime.env(context);
+@@ -85,10 +90,18 @@ export const GenerationTask = defineTask({
+                 kind: "extension",
                  ...optionalExtension(sectionExtension(agent, section.key)),
              }), context);
-             const entry = planSystemEntry(view, desired, agent.tools, runtime.now());
+-            const entry = planSystemEntry(view, desired, agent.tools, runtime.now());
++            const entry = planSystemEntry(planningView, desired, agent.tools, runtime.now());
 +            const policy = compactionPolicy(settings, model, agent.compaction);
 +            const pending = protectedStart(view);
 +            const replay = [...view.messages, ...(entry?.model ?? [])];
 +            const reserve = ordinaryPlanningReserve(resolved, settings.stream, policy);
-+            if (pending !== undefined && !fitsContinuation(resolved, replay, view.contributions.slice(pending).flat(), reserve))
-+                return failModelError(runtime, "[context-budget] protected user and tool turn exceeds the context window", context);
              const threshold = compacted === undefined
 -                ? thresholdCompaction(view, entry, resolved.contextWindow, compactionPolicy(settings, model, agent.compaction))
 +                ? thresholdCompaction(view, entry, resolved.contextWindow, policy)
                  : undefined;
++            // Planning excludes image transport bytes rather than treating base64 as prompt tokens. A deferred
++            // candidate still gets its exact complete-payload check before the head is committed.
++            if (pending !== undefined && !fitsContinuation(resolved, replay, view.contributions.slice(pending).flat(), reserve))
++                return failModelError(runtime, "[context-budget] protected user and tool turn exceeds the context window", context);
              if (threshold === "blocking") {
                  // Compact first and prepare again; the transcript is unchanged until the compaction appends.
-@@ -151,7 +157,12 @@ export const GenerationTask = defineTask({
+                 await runtime.commit(async (tx) => {
+@@ -101,7 +114,7 @@ export const GenerationTask = defineTask({
+             await runtime.commit(async (tx) => {
+                 // The context ends in a message the model answers, so the conversation has an entry.
+                 let cutoff = (await tx.latestEntryId(conversationId));
+-                if (entry !== undefined)
++                if (entry !== undefined && candidate === undefined)
+                     cutoff = (await tx.appendEntry(SystemEntry, conversationId, entry)).id;
+                 // Checked in this commit, so a compaction admitted during preparation counts.
+                 if (threshold === "background" && (await tx.doc(LiveDoc, conversationId)).compactions === undefined) {
+@@ -114,6 +127,7 @@ export const GenerationTask = defineTask({
+                     thinkingLevel,
+                     streamOptions: settings.stream,
+                     cutoff,
++                    ...(candidate === undefined ? {} : { candidate: { ...candidate, system: entry } }),
+                 };
+                 return { status: "running", checkpoint: { phase: "request", ...request } };
+             }, context);
+@@ -125,7 +139,7 @@ export const GenerationTask = defineTask({
+             // The host stopped while this request was in flight: a failed attempt, not a resend (spec §8.3).
+             if (task.restarts !== undefined)
+                 return interrupted(runtime, task.state.checkpoint, context);
+-            const { attempt, compacted, model: ref, thinkingLevel, streamOptions, cutoff } = task.state.checkpoint;
++            const { attempt, compacted, model: ref, thinkingLevel, streamOptions, cutoff, candidate } = task.state.checkpoint;
+             const conversationId = runtime.conversationId;
+             // The attempt shown is presentation, stored like progress (`PROGRESS_COMMIT`); converting a partial left by an
+             // interrupted attempt appends an entry, which makes the commit immediate.
+@@ -139,7 +153,9 @@ export const GenerationTask = defineTask({
+             if (model === undefined)
+                 return failNoModel(runtime, ref, context);
+             const view = await runtime.context(conversationId, context, { at: cutoff });
+-            let messages = view.messages;
++            const requestView = candidate === undefined ? view : deferredCompactionView(view, candidate, candidate.system);
++            let messages = requestView.messages;
++            let committedCutoff;
+             await runtime.hooks.each("beforeRequest", async (hook) => {
+                 const replaced = await hook({ messages }, runtime, context);
+                 if (replaced !== undefined)
+@@ -151,10 +167,22 @@ export const GenerationTask = defineTask({
                  telemetry: context.telemetry,
                  sessionId: await ensureProviderSessionId(runtime, context),
                  ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
 -                onPayload: (payload) => providerPayload(runtime, model, payload, context),
 +                onPayload: async (payload) => {
 +                    const final = await providerPayload(runtime, model, payload, context);
-+                    const policy = compactionPolicy(runtime.settings, ref, (await runtime.agent(context)).compaction);
-+                    assertPayloadBudget(model, final, streamOptions.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : policy.reserveTokens));
++                    if (candidate !== undefined) {
++                        const policy = compactionPolicy(runtime.settings, ref, (await runtime.agent(context)).compaction);
++                        assertPayloadBudget(model, final, streamOptions.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : policy.reserveTokens));
++                        runtime.signal.throwIfAborted();
++                        await runtime.commit(async (tx) => {
++                            committedCutoff = await commitCompactionCandidate(tx, runtime, compacted, candidate, candidate.system, { cutoff, head: view.head?.id ?? null });
++                            return undefined;
++                        }, context);
++                    }
 +                    return final;
 +                },
              };
              const message = await streamResponse(runtime, model, messages, options, attempt, context);
-             const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, messages: view.messages };
-@@ -356,7 +367,7 @@ function thresholdCompaction(view, planned, contextWindow, policy) {
+-            const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, messages: view.messages };
++            const request = { attempt, compacted, model: ref, thinkingLevel, cutoff: committedCutoff ?? cutoff, messages: requestView.messages };
+             await classify(runtime, request, message, context);
+         },
+         /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
+@@ -356,7 +384,7 @@ function thresholdCompaction(view, planned, contextWindow, policy) {
      const blocking = contextWindow - policy.reserveTokens;
      const background = blocking - policy.backgroundTokens;
      const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
@@ -419,7 +601,35 @@ index e456da6c6..8532d5742 100644
          return undefined;
      return over;
  }
-@@ -650,13 +661,13 @@ async function classify(runtime, request, message, context) {
+@@ -533,6 +561,27 @@ export async function convertPartial(tx, live, conversationId) {
+     const message = copyJson(partial);
+     await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
+ }
++/** Build the exact post-compaction projection without placing its head. The fake head sorts after every real ID, so
++ * `planSystemEntry` creates the same fresh baseline that a real newly appended head requires. */
++function deferredCompactionView(view, candidate, systemEntry) {
++    const cut = view.entries.findIndex(entry => entry.id === candidate.firstKept);
++    if (cut < 0)
++        throw new Error("Compaction candidate is stale: first kept entry is not active");
++    const summary = compactionCandidateMessage(candidate);
++    const head = { id: "~compaction-candidate", kind: CompactionEntry.kind, head: candidate.firstKept,
++        model: [summary], data: { reason: candidate.reason } };
++    const retainedEntries = view.entries.slice(cut);
++    const entries = [head, ...retainedEntries];
++    const omitted = new Set((systemEntry?.edits ?? []).filter(edit => edit.action === "omit").map(edit => edit.target));
++    const retained = view.contributions.slice(cut).map((messages, index) => omitted.has(retainedEntries[index].id) ? [] : messages);
++    const contributions = [[summary], ...retained];
++    if (systemEntry === undefined)
++        return { ...view, head, entries, contributions, messages: orderToolResults(contributions.flat()) };
++    const ordered = orderToolResults([...contributions.flat(), ...systemEntry.model]);
++    const baseline = ordered.findIndex(message => message.role === "system");
++    const messages = baseline <= 0 ? ordered : [ordered[baseline], ...ordered.slice(0, baseline), ...ordered.slice(baseline + 1)];
++    return { ...view, head, entries, contributions, messages };
++}
+ /** The `beforeProviderRequest` replacement chain over one provider request body. */
+ async function providerPayload(runtime, model, payload, context) {
+     let current = payload;
+@@ -650,13 +699,13 @@ async function classify(runtime, request, message, context) {
      }
      // The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
      const settings = runtime.settings;
@@ -436,7 +646,7 @@ index e456da6c6..8532d5742 100644
              await runtime.commit(async (tx) => {
                  const live = await tx.doc(LiveDoc, conversationId);
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts b/node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts
-index 3f8cb4c52..cf66f9391 100644
+index 3f8cb4c..c69575c 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts
 @@ -635,6 +635,8 @@ export type CompactionPolicy = {
@@ -448,3 +658,17 @@ index 3f8cb4c52..cf66f9391 100644
      /** Approximate size of the recent context a summary keeps verbatim. */
      keepRecentTokens: number;
      /** Background compaction starts `backgroundTokens` below the blocking threshold; `0` disables it. */
+@@ -674,6 +676,13 @@ export type CompactionReason = "manual" | "threshold" | "overflow";
+ export type CompactionResult = {
+     entryId?: EntryId;
+     submissionId?: SubmissionId;
++    /** Blocking candidates are committed by the owning generation only after its final payload budget passes. */
++    candidate?: {
++        firstKept: EntryId;
++        summary: string;
++        reason: CompactionReason;
++        timestamp: number;
++    };
+ };
+ /** Harness-wide run policy. Read at every resolution and never copied; getters are fine. Synchronous: some readers run on the Session line. */
+ export type HarnessSettings = {

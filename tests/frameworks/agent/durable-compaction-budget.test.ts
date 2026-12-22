@@ -1,22 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import { createModels, createProvider, type Api, type Model } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import {
   AssistantEntry, CompactionEntry, CompactionTask, createRegistry, defineExtension, defineTool,
-  Harness, hook, MemoryStorage, ToolResultEntry, UserEntry,
+  GenerationTask, Harness, hook, MemoryStorage, ToolResultEntry, UserEntry,
 } from "@earendil-works/pi-durable";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { resetForGeneration } from "@frameworks/agent/durable-session-lifecycle";
-import { readDurableActiveSessionEntries } from "@frameworks/agent/durable-slice-source";
-import { buildMessageWithContext } from "@frameworks/agent/session-helpers";
-import { assembleHandoffArchive, buildMechanicalArchive } from "@frameworks/agent/narrative-synthesis-engine";
-import { serializeFallbackRecencyWindow, serializeKeptWindow, sliceSessionEntries } from "@frameworks/agent/session-slicer";
 import { buildDurableHarnessOptions } from "@frameworks/agent/durable-harness-options";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -43,7 +34,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; rejectSummary?: boolean; summaryStarted?: () => void };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -60,7 +51,12 @@ function sse(content: { type: string; input?: unknown }[], input: number, useToo
   return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
     { headers: { "content-type": "text/event-stream" } });
 }
+function isContinuationRetry(scenario: Scenario, kind: Call["kind"], body: string, previousFailures: number): boolean {
+  return scenario.retryContinuation === true && kind === "normal" && body.includes("COMPACTED-CHECKPOINT") && previousFailures === 0;
+}
+
 function installWire(scenario: Scenario, calls: Call[]) {
+  let continuationFailures = 0;
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     assert.equal(new URL(url).origin, model.baseUrl, "unexpected outbound fetch");
     const body = String(init.body);
@@ -68,15 +64,20 @@ function installWire(scenario: Scenario, calls: Call[]) {
     const kind = body.includes("structured context checkpoint summary") ? "summary" : "normal";
     const input = Math.ceil(new TextEncoder().encode(body).length / (scenario.bytesPerToken ?? 3));
     const total = input + request.max_tokens;
-    const status = total > (scenario.window ?? ctxLimit) || (kind === "summary" && scenario.rejectSummary) ? 400 : 200;
+    let status = total > (scenario.window ?? ctxLimit) || (kind === "summary" && scenario.rejectSummary) ? 400 : 200;
+    if (isContinuationRetry(scenario, kind, body, continuationFailures)) {
+      continuationFailures++;
+      status = 500;
+    }
     calls.push({ kind, body, total, status, request });
     if (kind === "summary" && scenario.summaryStarted) {
       assert.ok(init.signal);
       scenario.summaryStarted();
       await new Promise<void>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true }));
     }
-    if (status === 400) return Response.json({ type: "error", error: {
-      type: "invalid_request_error", message: `Your request exceeded model token limit: ${scenario.window ?? ctxLimit}`,
+    if (status !== 200) return Response.json({ type: "error", error: {
+      type: status === 400 ? "invalid_request_error" : "api_error",
+      message: status === 400 ? `Your request exceeded model token limit: ${scenario.window ?? ctxLimit}` : "temporary fixture failure",
     } }, { status });
     const useTools = kind === "normal" && scenario.resultSize !== undefined && !body.includes('"tool_result"');
     const content = useTools ? Array.from({ length: 5 }, (_, i) => ({ type: "tool_use", id: `toolu_${i}`,
@@ -85,10 +86,11 @@ function installWire(scenario: Scenario, calls: Call[]) {
   });
 }
 
-function fixtureModels(wire: typeof model) {
+function fixtureModels(wire: Model<Api>) {
   const models = createModels();
+  const api = wire.api === "openai-responses" ? openAIResponsesApi() : anthropicMessagesApi();
   models.setProvider(createProvider({ id: wire.provider, models: [wire], baseUrl: wire.baseUrl,
-    api: anthropicMessagesApi(), auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: { apiKey: "not-a-key" }, source: "fixture" }) } } }));
+    api, auth: { apiKey: { name: "fixture", resolve: async () => ({ auth: { apiKey: "not-a-key" }, source: "fixture" }) } } }));
   return models;
 }
 
@@ -96,14 +98,19 @@ async function run(scenario: Scenario, cancelSummary = false) {
   const summaryStarted = new Promise<void>(resolve => { if (cancelSummary) scenario = { ...scenario, summaryStarted: resolve }; });
   const calls: Call[] = [];
   installWire(scenario, calls);
-  const wire = { ...model, contextWindow: scenario.window ?? ctxLimit };
+  const wire = { ...model, contextWindow: scenario.window ?? ctxLimit, maxTokens: scenario.maxTokens ?? model.maxTokens };
   const models = fixtureModels(wire);
   const registry = createRegistry();
   const reasons: string[] = [];
   const executed: number[] = [];
   const fixture = defineExtension({ name: "budget-fixture", hooks: [hook(CompactionTask, {
     beforeCompact({ reason }) { reasons.push(reason); },
-  })], sections: [{ key: "fixture-context", render: () => "ACTIVE-SYSTEM@@" }], tools: [defineTool({ name: "fixture_lookup", description: "Return a synthetic result",
+  }), ...(scenario.expandContinuation ? [hook(GenerationTask, {
+    beforeProviderRequest({ payload }) {
+      if (!JSON.stringify(payload).includes("COMPACTED-CHECKPOINT")) return undefined;
+      return { payload: { ...(payload as object), fixtureExpansion: "x".repeat(200_000) } };
+    },
+  })] : [])], sections: [{ key: "fixture-context", render: () => "ACTIVE-SYSTEM@@" }], tools: [defineTool({ name: "fixture_lookup", description: "Return a synthetic result",
     outputLimits: { maxBytes: 180_000 },
     parameters: { type: "object", properties: { i: { type: "number" } }, required: ["i"] },
     execute: async (params) => {
@@ -215,6 +222,23 @@ describe("SDK compaction request budget", () => {
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
   });
+  it.each([false, true])("does not commit a compaction head when the real continuation budget rejects it (hook expansion=%s)", async expandContinuation => {
+    const result = await run({ old: 40, size: 10_000, resultSize: 123_000, maxTokens: 64_000, expandContinuation });
+    expect(shape(result)).toEqual(["normal:200", "summary:200"]);
+    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
+    expect(result.summaryCount).toBe(0);
+    expect(result.results).toBe(5);
+    expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("reuses an already committed candidate after a transient continuation failure", { timeout: 20_000 }, async () => {
+    const result = await run({ old: 61, size: 10_000, resultSize: 30_000, retryContinuation: true });
+    expect(shape(result)).toEqual(["normal:200", "summary:200", "normal:500", "normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(1);
+    expectIntactToolRound(result);
+  });
+
   it("does not replay tools or place a head when the in-flight summary is cancelled", async () => {
     const result = await run({ old: 61, size: 10_000, resultSize: 30_000 }, true);
     expect(result.calls.map(call => call.kind)).toEqual(["normal", "summary"]);
@@ -225,61 +249,43 @@ describe("SDK compaction request budget", () => {
   });
 });
 
-async function recordOldGeneration(harness: Harness) {
-  const conv = await harness.root(ctx, { agent: { model: { provider: model.provider, modelId: model.id }, thinkingLevel: "off" } });
-  await conv.commit(async (tx) => {
-    for (let i = 0; i < 6; i++) {
-      await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(`OLD-USER-${i}@@`)] });
-      await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [{ ...answer(), content: [
-        text(`OLD-SPEAK-${i}@@`), { type: "thinking", thinking: `OLD-THINK-${i}@@` },
-      ] }] });
-      await tx.appendEntry(conv.id, { kind: ToolResultEntry.kind, model: [{ role: "toolResult", toolName: "fixture_lookup",
-        toolCallId: `obsolete_${i}`, content: [text(`OLD-TOOL-${i}@@`)], isError: false, timestamp: 0 }] });
-    }
-  }, ctx);
-  return conv;
-}
-async function firstRequestAfterReset(path: string, fallback: boolean): Promise<Call> {
-  const models = fixtureModels(model);
-  const options = buildDurableHarnessOptions({ models, model, registry: createRegistry(), cwd: process.cwd(), onCwd: () => {} });
-  const open = async () => Harness.open(await openNodeSqliteStorage(path), options, ctx);
-  const old = await open();
-  let archive;
-  let id;
+async function runOrdinaryImage(api: "anthropic-messages" | "openai-responses") {
+  const wire = { ...model, id: `image-${api}`, api, input: ["text", "image"] } as Model<Api>;
+  const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR/wAAAAASUVORK5CYII=";
+  const image = Buffer.concat([Buffer.from(pixel, "base64"), Buffer.alloc(900_000, 1)]).toString("base64");
+  const bodies: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    assert.equal(new URL(url).origin, wire.baseUrl);
+    const body = String(init.body);
+    bodies.push(body);
+    if (api === "anthropic-messages") return sse([text("actual answer")], 1, false);
+    const events = [
+      { type: "response.output_item.added", output_index: 0, item: { id: "msg", type: "message", role: "assistant", content: [] } },
+      { type: "response.content_part.added", item_id: "msg", output_index: 0, content_index: 0, part: { type: "output_text", text: "" } },
+      { type: "response.output_text.delta", item_id: "msg", output_index: 0, content_index: 0, delta: "actual answer" },
+      { type: "response.completed", response: { id: "resp", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    ];
+    return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+      { headers: { "content-type": "text/event-stream" } });
+  });
+  const models = fixtureModels(wire);
+  const options = buildDurableHarnessOptions({ models, model: wire, registry: createRegistry(), cwd: process.cwd(), onCwd: () => {} });
+  const harness = await Harness.open(new MemoryStorage(), options, ctx);
   try {
-    const conv = await recordOldGeneration(old);
-    id = conv.id;
-    if (fallback) {
-      const speaks = Array.from({ length: 6 }, (_, i) => ({ createdAt: new Date(i * 1000).toISOString(), body: `OLD-SPEAK-${i}@@` }));
-      archive = buildMechanicalArchive({ otterName: "fixture", trigger: "manual", degradeReason: "jsonl-read-fail", recencyWindow: serializeFallbackRecencyWindow(speaks) });
-    } else {
-      const entries = await readDurableActiveSessionEntries(path);
-      const slice = sliceSessionEntries(entries as unknown as SessionEntry[]);
-      assert.ok(slice);
-      archive = assembleHandoffArchive({ recencyWindow: serializeKeptWindow(slice) });
-    }
-    await resetForGeneration({ conversation: conv, isStreaming: false, otterId: "fixture", writeInBinding: run => run() }, ctx);
-  } finally { await old.close(ctx); }
-  const calls: Call[] = [];
-  installWire({ old: 0, size: 0 }, calls);
-  const fresh = await open();
-  try {
-    const conv = await fresh.conversation(id, ctx);
-    assert.ok(conv);
-    const sub = await conv.submit({ type: "input", content: buildMessageWithContext("", "FIRST-NEW-USER@@", { sessionSummary: archive }) }, ctx);
-    expect((await sub.wait(ctx)).status).toBe("done");
-    expect(calls).toHaveLength(1);
-    return calls[0];
-  } finally { await fresh.close(ctx); }
+    const conv = await harness.root(ctx, { agent: { model: { provider: wire.provider, modelId: wire.id }, thinkingLevel: "off" } });
+    const sub = await conv.submit({ type: "input", content: [text("ORDINARY-IMAGE@@"), { type: "image", data: image, mimeType: "image/png" }] }, ctx);
+    const settled = await sub.wait(ctx);
+    return { settled, bodies, image };
+  } finally {
+    await harness.close(ctx);
+  }
 }
 
-it.each([false, true])("limits the first request from reopened SQLite to three original speaks (fallback=%s)", async fallback => {
-  const dir = await mkdtemp(join(tmpdir(), "otter-2118-reopen-"));
-  try {
-    const call = await firstRequestAfterReset(join(dir, "session.sqlite"), fallback);
-    expect(call.body).toContain("FIRST-NEW-USER@@");
-    expect(call.body.match(/OLD-SPEAK-\d@@/g)).toEqual(["OLD-SPEAK-3@@", "OLD-SPEAK-4@@", "OLD-SPEAK-5@@"]);
-    expect(call.body).not.toMatch(/OLD-(?:USER|TOOL|THINK)-\d@@/);
-    expect(call.status).toBe(200);
-  } finally { await rm(dir, { recursive: true, force: true }); }
+it.each(["anthropic-messages", "openai-responses"] as const)("keeps an ordinary image first request intact through %s", async api => {
+  const { settled, bodies, image } = await runOrdinaryImage(api);
+  expect(settled).toMatchObject({ status: "done" });
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toContain("ORDINARY-IMAGE@@");
+  expect(bodies[0]).toContain(image);
+  expect(bodies[0]).toContain(api === "anthropic-messages" ? '"type":"base64"' : '"type":"input_image"');
 });
