@@ -134,6 +134,14 @@ supersedes: []
 
 ## 实现要点（单 PR 全量交付，搭档 2026-12-22 指令「一个PR做完，不要分」）
 
+> **首轮审视修复订正（2026-12-22，审思獭 COMMENTED review 6459791974，10 严重全部处置）**：
+> 1. **M1 语义升级为全局唯一**：原实现 per-conversation 查重与库级约束不一致——同 PR 两条跨对话等待 = 搭档被重复打扰，统一为全局唯一（与部分唯一索引同口径）。原「查重+INSERT 同事务」的实现改为「查重走 merge_target 精确索引（无截断）+ 库级部分唯一索引兑底并发」——列表查询默认 LIMIT 50 会漏放截断区外的旧冲突（独立复现实证）；并发窗口由 `idx_matters_single_waiting_per_target`（非终态 + merge_target 表达式唯一）拦截，撞索引发同款 DomainError。
+> 2. **M1 真实入口拦截**：registerMatterOnTaggedYield 原在 yield 提交后登记、异常吞成回执注记——重复 L2 交棒已发生而台账无新件。新增 `validateSingleWaitingPreflight` 在 yield 参数校验链提交前拦截（解析本轮 speak 的 PR 目标命中非终态旧件即拒），后置登记仅作兑底。
+> 3. **M2a 修正**：WP → DONE_PENDING_CONFIRM 保留 waiting_since（等待搭档集合内部迁移；原实现清空导致现行事项被误当存量 fallback）。
+> 4. **M2b 权限收窄**：list_partner_pending_matters 从 manifest small tools 与 fallback 名单移除——跨对话 payload/决策证据仅 big 型（与 matter_sweep 同口径）；超期判定改按经过时长直判（>72h 即标，原 floor 天数比较要满 4 天）；重发口径分级（PR 事项经 sourceRef 下钻重放原卡；非 PR 事项 payload 为摘要，据实复述不伪造按钮）。
+> 5. **M5 capability 改造**：原用例直接调 usecase（不验行为）——重写为脚本驱动真对话形态（RecordingGateway 回放 + 真 orchestrator/工具执行环境，CI 可跑）：①确认只关锚定事项；②重复拍板预检拦截。另保留 LLM 采样用例（llmAvailable 才跑）验 prompt 纪律下模型真实行为。
+> 6. 注释编号禁绝 39 处清零；web MatterDTO 补齐 mergeTarget（CI TS2353）；PR 标题改方案+实现。
+
 - **M1 硬闸落点**：`register-matter.ts` 新增 `assertSingleWaitingPerTarget`——mergeTarget（repository+number 复合键）命中同对话非终态旧件即 DomainError 拒绝（回执含旧件锚点/state/登记时间/originMessageId/payload 摘要与两条处置路径）；查重+INSERT 同事务原子化。建行写 `waitingSince`（initialState=WAITING_PARTNER → now；OPEN → NULL）。
 - **M2a 写链**：schema.ts 迁移（closure_kind 幂等模式）；transition-matter.ts `resolveWaitingSincePatch`（进 WAITING_PARTNER 写 now / 离开等待搭档态置 NULL / 其他迁移保留）；sqlite 读写集 + 接口 Pick 同步（顺带修正接口缺 ownerOtterId 的既有漂移）。
 - **M2b 工具**：`list_partner_pending_matters`（matter-partner-pending-tool.ts 独立文件——matter-tools.ts 行数上限；注册于 tool-factory matterRepo 块 + manifest small tools + fallback 名单）；输出 COALESCE(waiting_since, created_at) 排序、NULL 行 `waitingSinceFallback=true` 标注、>3 天 ⚠️ 标记、payload/originMessageId/mergeTarget.sourceRef 全字段。
@@ -144,8 +152,10 @@ supersedes: []
 
 ### 验证证据
 
-- 单测：register-single-waiting.test.ts 6/6（先红后绿判别：硬闸禁用时恰好 2 个拒绝用例红）；matter-dialog-confirm-scope 2/2；纪律锁 9/9（含等你决定段断言）；matter 相关全量 182/182。
-- 全量：tsc 0 错；根 tests 8242+ pass（基线失败 hub-connector/mcp-oauth 在 main 同样红，与本变更无关）；web 889+ pass（含时钟判别用例迁移）；eslint 0。
+- 单测：register-single-waiting.test.ts 6/6（先红后绿判别：硬闸禁用时恰好 2 个拒绝用例红）；纪律锁 9/9（含等你决定段断言）。
+- **审视修复回归（增量）**：register-invariant-regression.test.ts 5/5——LIMIT 50 截断绕闸（先红后绿）、并发双登记恰一成功一拒（先红后绿）、库级索引直插拦截（先红后绿）、WP→DPC 保留等待起点、WT→DPC 写起点；matter-partner-pending-tool.test.ts 6/6——超期 73h 标/71h 不标、fallback 标注、输出契约全字段、非 PR 复述口径、DPC 在清单、排序。
+- capability：matter-dialog-confirm-scope 脚本驱动 2/2（真 orchestrator + RecordingGateway，LLM 采样用例无 LLM 配额时按设计 skip）。
+- 全量：tsc 0 错；根 tests 8263+ pass（基线失败 hub-connector-external-mode/mcp-oauth 在 origin/main 同样红，与本地 Pixso 部署环境变量相关，本变更不触及）；eslint 0。
 - **真启动验证（schema 迁移硬规则）**：`npm run smoke:boot` 通过——buildApp 全栈装配 + 全新库/存量库双形态（waiting_since 迁移幂等）。
 - lint 链：prompt size（budget 11800 override 后 0 超预算）/ intent / capability ratchet / anchor 全过。
 - db 迁移负向验收：本次变更**新增** schema 列（无既有契约破坏）；面板交互移除为 [Incompatible]（方案已声明，对话区代执行承载全部迁移能力——matter-dialog-confirm-scope 能力测试即其行为证据）。
