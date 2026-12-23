@@ -17,6 +17,9 @@ export interface DurablePromptOptions {
   roomRecovery?: RoomRecoveryAdmission;
   ordinaryRoomDispatch?: boolean;
   ownsRoomFailureSettlement?: () => boolean;
+  /** 发出獭决定的忙碌时投递方式（yield 参数逐层透传）：interrupt=steer 打断，缺省=followUp 排队。
+   *  仅作用于 room 正式认领的原子 admit；忙闲判定由 SDK 原子语义接管，宿主不预检。 */
+  roomYieldMode?: "interrupt";
 }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
 
