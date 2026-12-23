@@ -41,6 +41,18 @@ export interface ConnectorActionChannel {
 }
 import type { OnlineSession } from "@entities/execution/online-session";
 
+/** 事件循环延迟快照：直方图无样本时 mean=NaN、max=0——统一归为 null，
+ *  避免「无数据」被误读成「零延迟」（观测字段语义：null=该窗口无样本）。 */
+export function eventLoopDelaySnapshot(histogram: { count: number; mean: number; max: number }): {
+  eventLoopDelayMeanMs: number | null;
+  eventLoopDelayMaxMs: number | null;
+} {
+  if (histogram.count === 0 || !Number.isFinite(histogram.mean)) {
+    return { eventLoopDelayMeanMs: null, eventLoopDelayMaxMs: null };
+  }
+  return { eventLoopDelayMeanMs: histogram.mean / 1e6, eventLoopDelayMaxMs: histogram.max / 1e6 };
+}
+
 interface LiveConnection {
   socket: WebSocket;
   deviceId: string;
@@ -348,11 +360,7 @@ export class ConnectorWsGateway {
       const now = this.now();
       const sweepIntervalMs = this.lastSweepAt === null ? null : now - this.lastSweepAt;
       this.lastSweepAt = now;
-      const eventLoopDelayMeanNs = this.eventLoopDelay.mean;
-      const eventLoopDelay = {
-        eventLoopDelayMeanMs: Number.isFinite(eventLoopDelayMeanNs) ? eventLoopDelayMeanNs / 1e6 : null,
-        eventLoopDelayMaxMs: this.eventLoopDelay.max / 1e6,
-      };
+      const eventLoopDelay = eventLoopDelaySnapshot(this.eventLoopDelay);
       this.eventLoopDelay.reset();
       const deadline = now - CONNECTOR_HEARTBEAT_TIMEOUT_MS;
       for (const live of [...this.connections.values()]) {

@@ -6,7 +6,7 @@ import { WebSocket } from "ws";
 import type { Duplex } from "node:stream";
 import type { IncomingMessage } from "node:http";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
-import { ConnectorWsGateway, type ConnectorSessionDownReason } from "@frameworks/execution/connector-ws-gateway";
+import { ConnectorWsGateway, eventLoopDelaySnapshot, type ConnectorSessionDownReason } from "@frameworks/execution/connector-ws-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import type { ExecutionMachine } from "@usecases/ports/execution-machine";
 import { CONNECTOR_HEARTBEAT_TIMEOUT_MS, CONNECTOR_PROTOCOL_VERSION, CONNECTOR_WS_SUBPROTOCOL, type ConnectorFrame } from "@entities/execution/connector-protocol";
@@ -88,6 +88,23 @@ function waitClosed(ws: WebSocket): Promise<void> {
     ws.once("close", () => resolve());
   });
 }
+
+describe("eventLoopDelaySnapshot", () => {
+  it("直方图无样本时平均与最大延迟均为 null（不把零样本输出成零延迟或 NaN）", () => {
+    // perf_hooks 空直方图实测：count=0, mean=NaN, max=0
+    expect(eventLoopDelaySnapshot({ count: 0, mean: NaN, max: 0 })).toEqual({
+      eventLoopDelayMeanMs: null,
+      eventLoopDelayMaxMs: null,
+    });
+  });
+
+  it("有样本时换算为毫秒", () => {
+    expect(eventLoopDelaySnapshot({ count: 4, mean: 2_000_000, max: 8_500_000 })).toEqual({
+      eventLoopDelayMeanMs: 2,
+      eventLoopDelayMaxMs: 8.5,
+    });
+  });
+});
 
 describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
   let db: Database.Database;
@@ -344,11 +361,11 @@ describe("ConnectorWsGateway 会话收尾", () => {
         sessionId: old.sid,
         lastSeenAgoMs: CONNECTOR_HEARTBEAT_TIMEOUT_MS + CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3,
         sweepIntervalMs: CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3,
-        eventLoopDelayMaxMs: expect.any(Number),
       });
-      const eventLoopDelayMeanMs = timeoutContext?.eventLoopDelayMeanMs;
-      expect(eventLoopDelayMeanMs === null || (typeof eventLoopDelayMeanMs === "number" && Number.isFinite(eventLoopDelayMeanMs))).toBe(true);
-      expect(Number.isFinite(timeoutContext?.eventLoopDelayMaxMs)).toBe(true);
+      // 事件循环延迟：有样本时是有限数值，无样本时是 null（null=无数据，不伪装成零延迟）
+      for (const value of [timeoutContext?.eventLoopDelayMeanMs, timeoutContext?.eventLoopDelayMaxMs]) {
+        expect(value === null || (typeof value === "number" && Number.isFinite(value))).toBe(true);
+      }
       expect((await repo.getOnlineSession(old.sid))?.disconnectReason).toBe("heartbeat-timeout");
       expect(old.socket.readyState).toBe(WebSocket.OPEN); // 收尾仍被持久化返回阻塞
 

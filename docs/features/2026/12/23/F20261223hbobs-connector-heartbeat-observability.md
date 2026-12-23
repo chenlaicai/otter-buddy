@@ -7,10 +7,11 @@ causal_links:
     - "F20261211wsoff"
     - "#2193"
 change_type: fix
-capability_test: "n/a：确定性日志元数据与调度判定，无 LLM 参与；由 connector 纯函数单测和 connector-ws-gateway 行为测试覆盖"
+capability_test: "n/a：确定性日志元数据与调度判定，无 LLM 参与；由 connector 心跳接线/纯函数单测和 connector-ws-gateway 行为测试覆盖"
 tags: [connector, heartbeat, observability, timeout, websocket]
 modules:
   - src/connector/main.ts
+  - src/connector/heartbeat-loops.ts
   - src/connector/heartbeat-timing.ts
   - src/frameworks/execution/connector-ws-gateway.ts
 created_at: 2026-12-23
@@ -38,14 +39,14 @@ intent:
 
 心跳间隔为 15 秒。逐跳同时落 send 和 ack 会产生 11,520 行/天，与数百行/天上限冲突，因此采纳正常期采样口径：
 
-- 序号为 20 的整数倍时写 `heartbeat sent` / `heartbeat ack received`，约 576 行/天；send 含 seq/sid/sentAt，ack 含 seq/sid/RTT。
+- 按连接内心跳计数每第 20 跳写一对 `heartbeat sent` / `heartbeat ack received`（独立于 wire 序号——序号会被 action 等帧消耗，按序号取模会漂移导致 send/ack 不成对），约 576 行/天；send 含 seq/sid/sentAt，ack 含 seq/sid/RTT。接线实现在 `heartbeat-loops.ts`，采样配对/ack 门控/drift/超时富上下文有行为级单测。
 - 每跳都在当前连接的内存状态更新最后 send/ack/RTT；发送时刻映射只保留尚未 ack 的少量序号，连接收尾时清空。
 - 定时器实际间隔超过理论间隔两倍时写 `heartbeat tick drift`；ack 超时写 `lastAckAgoMs`。两种异常都附最后 send/ack/RTT，不受采样影响。
 
 ## 中枢：超时富上下文与传输事实分离
 
 - 每个 heartbeat 帧调用 debug 日志，记录 seq/sid 和距上一心跳的间隔；默认 `LOG_LEVEL=info` 时这些逐跳 debug 不落盘。
-- 扫描踢下线时记录 `lastSeenAgoMs`、`sweepIntervalMs`、事件循环平均/最大延迟。直方图尚无样本时平均延迟为 `null`，不写 NaN。
+- 扫描踢下线时记录 `lastSeenAgoMs`、`sweepIntervalMs`、事件循环平均/最大延迟。直方图尚无样本时平均与最大延迟均为 `null`（不写 NaN，也不把零样本输出成零延迟——null 语义=该窗口无数据）。
 - `close` 记录真实 close code/reason，`error` 记录真实错误；现有持久化和投影注销仍沿用 `heartbeat-timeout`，日志注明传输事件无法单独判定心跳死因。
 
 # 影响范围与风险
@@ -59,7 +60,7 @@ intent:
 
 - `npm run build`：通过，含主 TypeScript 编译、connector 独立构建与闭包检查、应用/connector 打包。
 - `npm run lint`：通过。
-- `vitest run tests/connector tests/frameworks/execution/connector-ws-gateway.test.ts`：9 文件、91 用例全部通过，覆盖采样边界、漂移阈值、异常末态、超时富上下文、heartbeat 间隔和真实 close/error 元数据。
+- `vitest run tests/connector tests/frameworks/execution/connector-ws-gateway.test.ts`：通过，覆盖采样配对与 ack 门控接线（heartbeat-loops）、采样边界、漂移阈值、异常末态、事件循环 null 语义、超时富上下文、heartbeat 间隔和真实 close/error 元数据（具体文件/用例数以最新 commit 的测试运行为准）。
 - 全量 `npm test`：634 文件通过、2 skipped；8249 用例通过、14 skipped，另有 4 个未触及模块失败（未做 origin/main 基线对照，不归为既有或本 PR 引入），单独复跑结果相同：`hub-connector-external-mode` 的受管模式配置冲突、MCP OAuth 的非隔离路由错误文案，以及 golden-results 与 ECS 文档脚本各一个 5 秒超时。CI 结果在 PR 验证层回填，不以目标套件替代全量状态。
 
 # 回滚

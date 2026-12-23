@@ -40,7 +40,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import {
-  CONNECTOR_HEARTBEAT_INTERVAL_MS,
   CONNECTOR_PROTOCOL_VERSION,
   CONNECTOR_WS_SUBPROTOCOLS,
   HELLO_SUPPORTED_VERSIONS,
@@ -56,7 +55,7 @@ import { acquireInstanceLock, releaseInstanceLock } from "./instance-lock";
 import { askHubUrl, isInteractive, runFirstRunWizard, type DeviceIdentity } from "./first-run-wizard";
 import { ConnectorLogger, connectorLogFilePath } from "./logger";
 import { startOrphanWatchInterval } from "./orphan-watch";
-import { detectHeartbeatTickDrift, heartbeatObservation, isHeartbeatLogSample } from "./heartbeat-timing";
+import { handleHeartbeatAck, startHeartbeatLoops, type HeartbeatLoopState } from "./heartbeat-loops";
 
 interface Args {
   hub?: string;
@@ -70,8 +69,7 @@ interface Args {
   unixSocket?: string;
 }
 
-/** 心跳半开判死：3 个间隔无 ack 即认为通道死（hub 侧 90s 判死，客户端侧更早自愈） */
-const HEARTBEAT_ACK_TIMEOUT_MS = CONNECTOR_HEARTBEAT_INTERVAL_MS * 3;
+/** 心跳半开判死常量随双循环接线迁至 heartbeat-loops（hub 侧 90s 判死，客户端侧更早自愈） */
 /** 重连退避：1s 起，指数翻倍，上限 30s */
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -155,62 +153,31 @@ function log(message: string, meta?: Record<string, unknown>): void {
 
 let seq = 0;
 
-/** 单次连接的共享状态（处理器拆分后经对象传递） */
-interface ConnState {
-  sessionId: string | null;
+/** 单次连接的共享状态（处理器拆分后经对象传递）；心跳观测字段契约见 heartbeat-loops */
+interface ConnState extends HeartbeatLoopState {
   /** hello.ack 协商出的协议版本——此后所有上行帧 v 字段用它（v1 会话发 v1 帧） */
   version: number;
   heartbeat: NodeJS.Timeout | null;
   ackWatch: NodeJS.Timeout | null;
-  lastAckAt: number;
-  lastHeartbeatTickAt: number | null;
-  heartbeatSends: Map<number, { sentAt: number; sample: boolean }>;
-  heartbeatCount: number;
-  lastHeartbeatSeq: number | null;
-  lastHeartbeatSentAt: number | null;
-  lastHeartbeatRttMs: number | null;
-  lastHeartbeatAckSeq: number | null;
   settled: boolean;
 }
 
-/** 心跳双循环：发送间隔 + ack 判死（3 间隔无 ack 主动断开重连——不等 TCP 超时） */
-function startHeartbeatLoops(ws: WebSocket, state: ConnState): void {
-  state.lastHeartbeatTickAt = Date.now();
-  state.heartbeat = setInterval(() => {
-    const tickAt = Date.now();
-    const drift = state.lastHeartbeatTickAt === null
-      ? null
-      : detectHeartbeatTickDrift(CONNECTOR_HEARTBEAT_INTERVAL_MS, state.lastHeartbeatTickAt, tickAt);
-    if (drift) {
-      log("heartbeat tick drift", { level: "warn", sessionId: state.sessionId, ...drift, ...heartbeatObservation(state) });
-    }
-    state.lastHeartbeatTickAt = tickAt;
-    if (ws.readyState === WebSocket.OPEN && state.sessionId) {
+/** 心跳双循环接线收敛在 heartbeat-loops（可独立测试）；此处只注入 wire 序号、版本盖章与 socket 生命周期 */
+function attachHeartbeatLoops(ws: WebSocket, state: ConnState): void {
+  const loops = startHeartbeatLoops(state, {
+    log,
+    nextSeq: () => {
       seq += 1;
-      state.heartbeatCount += 1;
-      const sample = isHeartbeatLogSample(state.heartbeatCount);
-      state.heartbeatSends.set(seq, { sentAt: tickAt, sample });
-      state.lastHeartbeatSeq = seq;
-      state.lastHeartbeatSentAt = tickAt;
-      ws.send(JSON.stringify({ v: state.version, type: "heartbeat", seq, sid: state.sessionId, data: {} }));
-      if (sample) {
-        log("heartbeat sent", { level: "debug", seq, sid: state.sessionId, sentAt: new Date(tickAt).toISOString() });
-      }
-    }
-  }, CONNECTOR_HEARTBEAT_INTERVAL_MS);
-  state.ackWatch = setInterval(() => {
-    const now = Date.now();
-    const lastAckAgoMs = now - state.lastAckAt;
-    if (lastAckAgoMs > HEARTBEAT_ACK_TIMEOUT_MS) {
-      log("heartbeat ack timeout, reconnecting", {
-        level: "warn",
-        sessionId: state.sessionId,
-        lastAckAgoMs,
-        ...heartbeatObservation(state),
-      });
-      ws.terminate();
-    }
-  }, CONNECTOR_HEARTBEAT_INTERVAL_MS);
+      return seq;
+    },
+    send: (frameSeq, sessionId) => {
+      ws.send(JSON.stringify({ v: state.version, type: "heartbeat", seq: frameSeq, sid: sessionId, data: {} }));
+    },
+    canSend: () => ws.readyState === WebSocket.OPEN,
+    terminate: () => ws.terminate(),
+  });
+  state.heartbeat = loops.heartbeat;
+  state.ackWatch = loops.ackWatch;
 }
 
 function attachMessageHandler(ws: WebSocket, identity: DeviceIdentity, state: ConnState, runtime: ConnectorRuntime, settle: (o: "closed" | "fatal") => void): void {
@@ -225,22 +192,9 @@ function attachMessageHandler(ws: WebSocket, identity: DeviceIdentity, state: Co
       log("online", { deviceId: identity.deviceId, sessionId: frame.sid, version: frame.data.version });
       // 会话更替：读器句柄是进程内资源，旧会话代际已死——全量关闭防泄漏
       void runtime.fileExecutor.closeAllResources("session replaced");
-      startHeartbeatLoops(ws, state);
+      attachHeartbeatLoops(ws, state);
     } else if (frame.type === "heartbeat.ack") {
-      const ackAt = Date.now();
-      const heartbeat = state.heartbeatSends.get(frame.seq);
-      state.heartbeatSends.delete(frame.seq);
-      state.lastAckAt = ackAt;
-      state.lastHeartbeatAckSeq = frame.seq;
-      state.lastHeartbeatRttMs = heartbeat === undefined ? null : ackAt - heartbeat.sentAt;
-      if (heartbeat?.sample) {
-        log("heartbeat ack received", {
-          level: "debug",
-          seq: frame.seq,
-          sid: state.sessionId,
-          rttMs: state.lastHeartbeatRttMs,
-        });
-      }
+      handleHeartbeatAck(state, frame.seq, { log });
     } else if (frame.type === "action.request") {
       // 动作执行：fire-and-forget（回执经 sendResultFrame 读当前连接——执行期间重连
       // 则带新 sid 被 hub 旧 sid 校验丢弃，语义正确：旧会话动作对新会话回答无意义）
