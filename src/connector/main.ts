@@ -56,6 +56,7 @@ import { acquireInstanceLock, releaseInstanceLock } from "./instance-lock";
 import { askHubUrl, isInteractive, runFirstRunWizard, type DeviceIdentity } from "./first-run-wizard";
 import { ConnectorLogger, connectorLogFilePath } from "./logger";
 import { startOrphanWatchInterval } from "./orphan-watch";
+import { detectHeartbeatTickDrift, heartbeatObservation, isHeartbeatLogSample } from "./heartbeat-timing";
 
 interface Args {
   hub?: string;
@@ -162,20 +163,51 @@ interface ConnState {
   heartbeat: NodeJS.Timeout | null;
   ackWatch: NodeJS.Timeout | null;
   lastAckAt: number;
+  lastHeartbeatTickAt: number | null;
+  heartbeatSends: Map<number, { sentAt: number; sample: boolean }>;
+  heartbeatCount: number;
+  lastHeartbeatSeq: number | null;
+  lastHeartbeatSentAt: number | null;
+  lastHeartbeatRttMs: number | null;
+  lastHeartbeatAckSeq: number | null;
   settled: boolean;
 }
 
 /** 心跳双循环：发送间隔 + ack 判死（3 间隔无 ack 主动断开重连——不等 TCP 超时） */
 function startHeartbeatLoops(ws: WebSocket, state: ConnState): void {
+  state.lastHeartbeatTickAt = Date.now();
   state.heartbeat = setInterval(() => {
+    const tickAt = Date.now();
+    const drift = state.lastHeartbeatTickAt === null
+      ? null
+      : detectHeartbeatTickDrift(CONNECTOR_HEARTBEAT_INTERVAL_MS, state.lastHeartbeatTickAt, tickAt);
+    if (drift) {
+      log("heartbeat tick drift", { level: "warn", sessionId: state.sessionId, ...drift, ...heartbeatObservation(state) });
+    }
+    state.lastHeartbeatTickAt = tickAt;
     if (ws.readyState === WebSocket.OPEN && state.sessionId) {
       seq += 1;
+      state.heartbeatCount += 1;
+      const sample = isHeartbeatLogSample(state.heartbeatCount);
+      state.heartbeatSends.set(seq, { sentAt: tickAt, sample });
+      state.lastHeartbeatSeq = seq;
+      state.lastHeartbeatSentAt = tickAt;
       ws.send(JSON.stringify({ v: state.version, type: "heartbeat", seq, sid: state.sessionId, data: {} }));
+      if (sample) {
+        log("heartbeat sent", { level: "debug", seq, sid: state.sessionId, sentAt: new Date(tickAt).toISOString() });
+      }
     }
   }, CONNECTOR_HEARTBEAT_INTERVAL_MS);
   state.ackWatch = setInterval(() => {
-    if (Date.now() - state.lastAckAt > HEARTBEAT_ACK_TIMEOUT_MS) {
-      log("heartbeat ack timeout, reconnecting", { sessionId: state.sessionId });
+    const now = Date.now();
+    const lastAckAgoMs = now - state.lastAckAt;
+    if (lastAckAgoMs > HEARTBEAT_ACK_TIMEOUT_MS) {
+      log("heartbeat ack timeout, reconnecting", {
+        level: "warn",
+        sessionId: state.sessionId,
+        lastAckAgoMs,
+        ...heartbeatObservation(state),
+      });
       ws.terminate();
     }
   }, CONNECTOR_HEARTBEAT_INTERVAL_MS);
@@ -195,7 +227,20 @@ function attachMessageHandler(ws: WebSocket, identity: DeviceIdentity, state: Co
       void runtime.fileExecutor.closeAllResources("session replaced");
       startHeartbeatLoops(ws, state);
     } else if (frame.type === "heartbeat.ack") {
-      state.lastAckAt = Date.now();
+      const ackAt = Date.now();
+      const heartbeat = state.heartbeatSends.get(frame.seq);
+      state.heartbeatSends.delete(frame.seq);
+      state.lastAckAt = ackAt;
+      state.lastHeartbeatAckSeq = frame.seq;
+      state.lastHeartbeatRttMs = heartbeat === undefined ? null : ackAt - heartbeat.sentAt;
+      if (heartbeat?.sample) {
+        log("heartbeat ack received", {
+          level: "debug",
+          seq: frame.seq,
+          sid: state.sessionId,
+          rttMs: state.lastHeartbeatRttMs,
+        });
+      }
     } else if (frame.type === "action.request") {
       // 动作执行：fire-and-forget（回执经 sendResultFrame 读当前连接——执行期间重连
       // 则带新 sid 被 hub 旧 sid 校验丢弃，语义正确：旧会话动作对新会话回答无意义）
@@ -343,12 +388,27 @@ function connectOnce(hub: string, identity: DeviceIdentity, runtime: ConnectorRu
     // 子协议 pin 声明（hub 升级层校验；缺声明的旧版客户端会被 hub 拒——升级
     // connector 包即可，配对身份/协议状态机不变）
     const ws = new WebSocket(wsUrl, [...CONNECTOR_WS_SUBPROTOCOLS], { headers: { authorization: `Bearer ${identity.pairToken}` } });
-    const state: ConnState = { sessionId: null, version: CONNECTOR_PROTOCOL_VERSION, heartbeat: null, ackWatch: null, lastAckAt: 0, settled: false };
+    const state: ConnState = {
+      sessionId: null,
+      version: CONNECTOR_PROTOCOL_VERSION,
+      heartbeat: null,
+      ackWatch: null,
+      lastAckAt: 0,
+      lastHeartbeatTickAt: null,
+      heartbeatSends: new Map(),
+      heartbeatCount: 0,
+      lastHeartbeatSeq: null,
+      lastHeartbeatSentAt: null,
+      lastHeartbeatRttMs: null,
+      lastHeartbeatAckSeq: null,
+      settled: false,
+    };
     const settle = (outcome: "closed" | "fatal"): void => {
       if (state.settled) return;
       state.settled = true;
       if (state.heartbeat) clearInterval(state.heartbeat);
       if (state.ackWatch) clearInterval(state.ackWatch);
+      state.heartbeatSends.clear();
       resolve(outcome);
     };
     ws.on("open", () => {
