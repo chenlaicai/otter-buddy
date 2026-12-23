@@ -17,7 +17,7 @@ export type RoomAssignment = {
 
 type Accepted = RoomAssignment & { taskId: TaskId; entryId: EntryId; originalAssignee?: ConversationId };
 type FormalAttempt = { key: string; submissionId: SubmissionId; hotInvokeId?: string; hotMode?: "queue" | "interrupt"; hotText?: string };
-type Workflow = {
+export type Workflow = {
   accepted: Accepted | null;
   attempt: FormalAttempt | null;
   result?: RoomResult;
