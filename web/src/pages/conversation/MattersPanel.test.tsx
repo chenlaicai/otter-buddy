@@ -71,7 +71,24 @@ function stubHookZeroRender(matters: MatterDTO[]): void {
 }
 
 describe('MattersPanel 只读透明窗口', () => {
-  it('同 PR 多决策点相邻分组：组首标注「共 N 个决策点」，无分组的不出现徽章', async () => {
+  it('排序确定可复现：状态优先级（WP→DPC→其他），同状态按等待起点最久在前（全序，四轮检视教训保留）', async () => {
+    // 数据混排入参：DPC / WP（新）/ WP（久）——期望渲染序：久等待 → 新等待 → 等确认
+    stubHookZeroRender([
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000ff', title: '丙-等确认', state: 'DONE_PENDING_CONFIRM', createdAt: '2026-12-01T00:00:00.000Z' }),
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000ee', title: '乙-新等待', state: 'WAITING_PARTNER', createdAt: '2026-12-03T00:00:00.000Z' }),
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000dd', title: '甲-久等待', state: 'WAITING_PARTNER', createdAt: '2026-12-01T00:00:00.000Z' }),
+    ])
+    renderPanel()
+    await act(async () => { await Promise.resolve() })
+    const text = container.textContent ?? ''
+    const pos甲 = text.indexOf('甲-久等待')
+    const pos乙 = text.indexOf('乙-新等待')
+    const pos丙 = text.indexOf('丙-等确认')
+    expect(pos甲).toBeLessThan(pos乙)
+    expect(pos乙).toBeLessThan(pos丙)
+  })
+
+  it('同 PR 多条各自独立成行展示（无分组徽章——待办不做 PR 关联机制）', async () => {
     stubHookZeroRender([
       matter({ id: 'cccc3333-0000-4000-8000-0000000000aa', title: '架构决策点', mergeTarget: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2279, sourceRef: 's-1' } }),
       matter({ id: 'cccc3333-0000-4000-8000-0000000000bb', title: '产品决策点', mergeTarget: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2279, sourceRef: 's-2' } }),
@@ -79,33 +96,12 @@ describe('MattersPanel 只读透明窗口', () => {
     ])
     renderPanel()
     await act(async () => { await Promise.resolve() })
-    const badges = container.querySelectorAll('[data-testid="pr-group-badge"]')
-    expect(badges).toHaveLength(1) // 仅同 PR 组首一条徽章，独立事项无徽章
-    expect(badges[0]!.textContent).toContain('2279')
-    expect(badges[0]!.textContent).toContain('共 2 个决策点')
-    // 两条决策点都在列（各自独立展示）
+    // 无任何 PR 分组徽章（搭档 2026-12-23 裁定：不要跟 PR 关联）
+    expect(container.querySelectorAll('[data-testid="pr-group-badge"]')).toHaveLength(0)
+    // 三条事项都在列，各自独立
     expect(container.textContent).toContain('架构决策点')
     expect(container.textContent).toContain('产品决策点')
     expect(container.textContent).toContain('独立事项')
-  })
-
-  it('排序全序性：同 PR 组不被无 PR 项拆散，组徽章只出现一次（四轮检视复现形态）', async () => {
-    // 复现数据：PR-b(WP) / 非PR(WP) / PR-b(DPC)——旧比较器非传递，PR-b 两条被无 PR 项拆开且双徽章
-    stubHookZeroRender([
-      matter({ id: 'cccc3333-0000-4000-8000-0000000000dd', title: 'PR组-等搭档', state: 'WAITING_PARTNER', mergeTarget: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 3300, sourceRef: 's-1' } }),
-      matter({ id: 'cccc3333-0000-4000-8000-0000000000ee', title: '独立事项-WP', state: 'WAITING_PARTNER', mergeTarget: null }),
-      matter({ id: 'cccc3333-0000-4000-8000-0000000000ff', title: 'PR组-等确认', state: 'DONE_PENDING_CONFIRM', mergeTarget: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 3300, sourceRef: 's-2' } }),
-    ])
-    renderPanel()
-    await act(async () => { await Promise.resolve() })
-    const badges = container.querySelectorAll('[data-testid="pr-group-badge"]')
-    expect(badges).toHaveLength(1) // 只有一条组徽章（旧缺陷：两条各显「共 2 个决策点」）
-    // 全序：同 PR 两条相邻（中间不被独立事项隔开）
-    const text = container.textContent ?? ''
-    const posA = text.indexOf('PR组-等搭档')
-    const posC = text.indexOf('PR组-等确认')
-    const posB = text.indexOf('独立事项-WP')
-    expect(Math.abs(posC - posA)).toBeLessThan(Math.abs(posB - posA))
   })
 
   it('WAITING_PARTNER 条目渲染状态徽章与对话区处理引导（原按钮的替代）', async () => {

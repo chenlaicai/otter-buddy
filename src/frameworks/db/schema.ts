@@ -1076,10 +1076,9 @@ function createMattersTable(db: Database.Database): void {
     // 列已存在，忽略
   }
 
-  // 同 PR 等待软闸化（多角色多决策点合法并存，搭档 2026-12-23 设计裁定）：
-  // 拆除唯一硬拦——旧版曾建 idx_matters_single_waiting_per_target 部分唯一索引，
-  // 会误拦同 PR 的不同决策点（架构/UX/产品各自等待），幂等 DROP 清掉存量库已建的。
-  // 「同一决定不重复呈报」改由登记回执的知情提醒承载（语义判断归獭）+ 展示层按 PR 分组。
+  // 拆除同 PR 唯一索引（搭档 2026-12-23 裁定「不要跟 PR 关联、不要各种闸」）：
+  // 旧版曾建 idx_matters_single_waiting_per_target 部分唯一索引，待办不做 PR 关联的等待机制——
+  // 同一 PR 多条待决策点是正常的多条独立待办，不拦不去重不提醒，幂等 DROP 清掉存量库已建的。
   db.exec('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target');
 }
 

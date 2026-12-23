@@ -62,26 +62,15 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
     }
   }, [])
 
-  // 同 PR 多决策点相邻分组（软闸并存合法，搭档 2026-12-23）——重复观感在展示层合并。
-  // 全序比较器（四轮检视严重 2：先比「有/无 PR」再比键再比状态，避免「有 PR 对无 PR 退化为
-  // 状态比较」造成的非传递——同 PR 组会被无 PR 项拆散且组徽章重复出现）：
+  // 排序：状态优先级 + 等待起点稳定序（最久在前）——与 PR 关联无关（搭档 2026-12-23 裁定：
+  // 待办不做 PR 关联机制）。全序：rank → 时间戳 → id 兜底（排序必须可稳定复现）。
   const sorted = [...matters].sort((a, b) => {
     const rank = (s: string) => (s === 'WAITING_PARTNER' ? 0 : s === 'DONE_PENDING_CONFIRM' ? 1 : 2)
-    const prKey = (m: typeof a) => (m.mergeTarget ? `${m.mergeTarget.host}/${m.mergeTarget.repository}#${m.mergeTarget.number}` : '')
-    const aHas = prKey(a) !== ''
-    const bHas = prKey(b) !== ''
-    if (aHas !== bHas) return aHas ? -1 : 1 // 有 PR 分组整体在前
-    if (aHas && bHas && prKey(a) !== prKey(b)) return prKey(a) < prKey(b) ? -1 : 1
-    return rank(a.state) - rank(b.state)
-  })
-
-  // 组首标注：同 PR 连续出现 ≥2 条时，在第一条上方插「共 N 个决策点」提示
-  const grouped = sorted.map((m, i) => {
-    const prKey = (x: typeof m) => (x.mergeTarget ? `${x.mergeTarget.host}/${x.mergeTarget.repository}#${x.mergeTarget.number}` : '')
-    const key = prKey(m)
-    const sameAsPrev = i > 0 && key !== '' && key === prKey(sorted[i - 1])
-    const groupSize = key === '' ? 1 : sorted.filter(x => prKey(x) === key).length
-    return { matter: m, showGroupBadge: key !== '' && !sameAsPrev && groupSize >= 2, groupSize }
+    if (rank(a.state) !== rank(b.state)) return rank(a.state) - rank(b.state)
+    const sinceA = a.waitingSince ?? a.createdAt
+    const sinceB = b.waitingSince ?? b.createdAt
+    if (sinceA !== sinceB) return sinceA < sinceB ? -1 : 1
+    return a.id < b.id ? -1 : 1
   })
 
   return (
@@ -95,15 +84,8 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
 
       {sorted.length === 0 && <div className="text-[12px] text-stone-400 py-2">板上无未闭环事项</div>}
 
-      {grouped.map(({ matter: m, showGroupBadge, groupSize }) => (
-        <div key={m.id}>
-          {showGroupBadge && (
-            <div className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1 mt-1" data-testid="pr-group-badge">
-              {m.mergeTarget ? `${m.mergeTarget.repository}#${m.mergeTarget.number}` : ''} 共 {groupSize} 个决策点（多角色各自等待，逐条裁决互不影响）
-            </div>
-          )}
-          <MatterItem matter={m} tickNow={tickNow} />
-        </div>
+      {sorted.map(m => (
+        <MatterItem key={m.id} matter={m} tickNow={tickNow} />
       ))}
 
       {recentClosed.length > 0 && (

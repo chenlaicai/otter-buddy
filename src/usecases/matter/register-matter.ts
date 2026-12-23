@@ -136,31 +136,6 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   }
 }
 
-/** 同 PR 等待上下文（软闸）：登记同 PR 第二条等待时不再硬拦（多角色多决策点是合法场景），
- *  改由调用方附知情提醒——「是否同一决定」语义判断归獭（同 PR ≠ 同一决定，
- *  自动取代/硬拦均被审视否决）。查重走 merge_target 精确索引（全量无截断）。
- *  返回非终态旧件（可能多条）；无则返回空数组。 */
-export async function findSameTargetWaiting(
-  repo: MatterRepository,
-  mergeTarget: MatterMergeTarget,
-): Promise<Matter[]> {
-  const candidates = await repo.findByMergeTarget(mergeTarget);
-  return candidates.filter(m =>
-    m.mergeTarget?.repository === mergeTarget.repository
-    && m.mergeTarget?.number === mergeTarget.number
-    && m.state !== 'CLOSED' && m.state !== 'SUPERSEDED' && m.state !== 'ABANDONED');
-}
-
-/** 旧件提醒文案（拆出复用）：附旧件锄点与处置指引，獭在完整信息下自行判断是否重复 */
-export function sameTargetWaitingNotice(existing: Matter[]): string {
-  if (existing.length === 0) return '';
-  const lines = existing.map(m =>
-    `- ${matterShortAnchor(m.id)}「${m.title}」（对话 ${m.conversationId.slice(0, 8)}，state=${m.state}，登记于 ${m.createdAt}）`).join('\n');
-  return `\n[提醒] 该 PR 已有等待中的事项：\n${lines}\n`
-    + `如属同一决定的重复呈报：先 transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）；`
-    + `如属不同决策点（架构/UX/产品等多角色各自决策）：忽略本提醒，多条等待合法并存。`;
-}
-
 /** 登记记录构造（拆出控 execute 复杂度）：字段投影 + 等待起点 stamp */
 function buildMatterRecord(input: RegisterMatterInput, mergeTarget: Matter['mergeTarget'], now: string): Matter {
   return {
@@ -195,8 +170,6 @@ export class RegisterMatter {
     const mergeTarget = input.mergeTarget == null
       ? null
       : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
-
-    // 同 PR 等待软闸：不拦截，登记照常；旧件提醒由调用方经 findSameTargetWaiting/sameTargetWaitingNotice 附在回执
     const matter = buildMatterRecord(input, mergeTarget, new Date().toISOString());
     await this.repo.create(matter);
     return matter;

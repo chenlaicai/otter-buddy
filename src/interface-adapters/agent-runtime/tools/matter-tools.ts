@@ -16,7 +16,7 @@ import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import { ListMatters } from "@usecases/matter/list-matters";
 import { TransitionMatter, type TransitionMatterInput } from "@usecases/matter/transition-matter";
-import { RegisterMatter, matterShortAnchor, findSameTargetWaiting, sameTargetWaitingNotice } from "@usecases/matter/register-matter";
+import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
 import { MatterSweep, type MatterSweepStall, type MatterSweepStalledRow, type MatterTerminalEvidenceReader, type MatterTerminalReconciliationOptions, type MatterTerminalReconciliationResult, type MatterTerminalReconciliationItem } from "@usecases/matter/matter-sweep";
 import type { MatterCarrierKind, MatterMergeTarget, MatterState } from "@entities/matter/matter";
 import { GhPullRequestEvidenceReader } from "@frameworks/github/gh-pull-request-evidence";
@@ -334,11 +334,8 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
         initialState: 'OPEN',
         waitingOn: null,
       });
-      const notice = created.mergeTarget
-        ? sameTargetWaitingNotice((await findSameTargetWaiting(matterRepo, created.mergeTarget)).filter(m => m.id !== created.id))
-        : '';
       return textResponse(
-        `[matter] 已登记 ${matterShortAnchor(created.id)}「${created.title}」（状态 OPEN，owner=${(created.ownerOtterId ?? '').slice(0, 8) || '未指派'}，载体=${formatCarrier(created.carrierKind!, created.carrierRef)}）${notice.replace('[提醒]', '[提醒·同 PR 已有等待事项]')}`,
+        `[matter] 已登记 ${matterShortAnchor(created.id)}「${created.title}」（状态 OPEN，owner=${(created.ownerOtterId ?? '').slice(0, 8) || '未指派'}，载体=${formatCarrier(created.carrierKind!, created.carrierRef)}）`,
       );
     } catch (err) {
       return errorResponse(`[错误] ${err instanceof Error ? err.message : String(err)}`);
@@ -346,7 +343,7 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
   };
   return {
     name: "register_matter",
-    description: "登记本对话一件待办（matters 表——准入路径 2）。When: 獭在对话里识别搭档说「回头再说/记下这件事」时主动登记（initialState=OPEN）. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——面板入口已随定位重排移除（2026-12-22）：搭档登记走对话区让獭代登，本分支保留仅兼容既有回执处理，新登记强制 scheduled_task/issue）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）；⑥同 PR 等待软闸：mergeTarget 命中同 PR 非终态旧件时登记照常成功，回执附旧件提醒——是否属同一决定的重复呈报由你判断（重复则先 transition 旧件 → SUPERSEDED，不同决策点则忽略提醒）",
+    description: "登记本对话一件待办（matters 表——准入路径 2）。When: 獭在对话里识别搭档说「回头再说/记下这件事」时主动登记（initialState=OPEN）. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——面板入口已随定位重排移除（2026-12-22）：搭档登记走对话区让獭代登，本分支保留仅兼容既有回执处理，新登记强制 scheduled_task/issue）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）；⑥待办不做 PR 关联的等待机制（搭档 2026-12-23 裁定）：mergeTarget 仅为登记元数据，不做同 PR 检测/提醒/去重——同一 PR 多条待决策点是正常的多条独立待办",
     parameters: {
       type: "object",
       properties: {

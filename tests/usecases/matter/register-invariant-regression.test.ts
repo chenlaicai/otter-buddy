@@ -1,15 +1,14 @@
 /**
- * 同 PR 等待软闸 + waiting_since 行为回归锚。
+ * 待办登记不变量回归锚（软闸已拆，搭档 2026-12-23 裁定「不要跟 PR 关联、不要各种闸」）。
  *
- * 软闸（搭档 2026-12-23 设计裁定）：同 PR 多决策点并存合法，登记不拦只提醒——
- * 重复呈报的防线=登记回执知情提醒 + 展示层按 PR 分组（语义判断归獭）。
- * 本文件锁定：并存与并发双成功、终态迁移不回退、DPC 等待起点口径。
+ * 本文件锁定：同 PR 并发双登记均成功（无任何唯一约束硬拦）、唯一索引拆除（含存量库
+ * 升级路径的幂等 DROP）、终态迁移不回退、waiting_since 等待起点口径。
  */
 import Database from 'better-sqlite3';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import { initSchema } from '@frameworks/db/schema';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
-import { RegisterMatter, findSameTargetWaiting, sameTargetWaitingNotice } from '@usecases/matter/register-matter';
+import { RegisterMatter } from '@usecases/matter/register-matter';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
 import type { MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterMergeTarget } from '@entities/matter/matter';
@@ -23,7 +22,7 @@ function mergeEvidenceBody(number: number): string {
     + '</script>\n```\n';
 }
 
-describe('软闸回归：并发并存 / 终态迁移 / DPC 等待起点', () => {
+describe('登记不变量回归：并发并存 / 索引拆除 / 等待起点', () => {
   let db: InstanceType<typeof Database>;
   let repo: MatterRepository;
   let register: RegisterMatter;
@@ -64,28 +63,24 @@ describe('软闸回归：并发并存 / 终态迁移 / DPC 等待起点', () => 
     initialState: 'WAITING_PARTNER' as const,
   };
 
-  it('并发双登记（同 PR）：并存合法，双方都成功且双方都能查到对方（提醒信息完整）', async () => {
+  it('并发双登记（同 PR）：并存合法，双方都成功（无任何唯一约束硬拦）', async () => {
     seedEvidence('e0003006-0000-4000-8000-000000000001', 'conv-1', 3006);
     seedEvidence('e0003006-0000-4000-8000-000000000002', 'conv-1', 3006);
     const [first, second] = await Promise.allSettled([
       register.execute({ ...baseInput, title: '并发 A（架构决策点）', mergeTarget: target(3006, 'e0003006-0000-4000-8000-000000000001'), originMessageId: 'yield-a' }),
       register.execute({ ...baseInput, title: '并发 B（产品决策点）', mergeTarget: target(3006, 'e0003006-0000-4000-8000-000000000002'), originMessageId: 'yield-b' }),
     ]);
-    // 多决策点并存合法：并发双成功，无一被拒
+    // 多决策点并存合法：并发双成功，无一被拒——待办不做 PR 关联的等待机制
     expect(first.status).toBe('fulfilled');
     expect(second.status).toBe('fulfilled');
     const a = (first as PromiseFulfilledResult<{ id: string; mergeTarget: MatterMergeTarget }>).value;
     const b = (second as PromiseFulfilledResult<{ id: string; mergeTarget: MatterMergeTarget }>).value;
-    // 双方的等待上下文都包含对方——提醒信息完整，不因并发交错遗漏
-    const waitingFromA = await findSameTargetWaiting(repo, a.mergeTarget);
-    const waitingFromB = await findSameTargetWaiting(repo, b.mergeTarget);
-    expect(waitingFromA).toHaveLength(2);
-    expect(waitingFromB).toHaveLength(2);
-    const noticeForB = sameTargetWaitingNotice(waitingFromB.filter(m => m.id !== b.id));
-    expect(noticeForB).toContain(`M-${a.id.slice(0, 8)}`);
+    // 同 PR 两条等待都在库中（repo 层可查，各自独立）
+    const sameTarget = await repo.findByMergeTarget(a.mergeTarget);
+    expect(sameTarget.map(m => m.id)).toEqual(expect.arrayContaining([a.id, b.id]));
   });
 
-  it('唯一索引已拆除：schema 不再创建 idx_matters_single_waiting_per_target（软闸无库级硬拦）', () => {
+  it('唯一索引已拆除：schema 不再创建 idx_matters_single_waiting_per_target（无库级硬拦）', () => {
     const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_matters_single_waiting_per_target'").all();
     expect(indexes).toHaveLength(0);
     // 存量库若残留旧索引（升级路径），initSchema 幂等 DROP 清理

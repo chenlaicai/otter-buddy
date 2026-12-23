@@ -17,7 +17,7 @@ import type { HealingEventRepository } from "@usecases/healing/healing-event-rep
 import { FACT_CONTENT_MAX_LENGTH, FACT_CONTENT_TOO_LONG_MESSAGE, GROUP_ID_REQUIRED_TYPES, GROUP_ID_REQUIRED_MESSAGE_PREFIX } from "@usecases/conversation/manage-key-info";
 import type { Logger } from "@usecases/ports/logger";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
-import type { Matter, MatterMergeTarget } from "@entities/matter/matter";
+import type { MatterMergeTarget } from "@entities/matter/matter";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import { isTimerWait, isWaitDuration, WAIT_SECONDS_MIN, WAIT_SECONDS_MAX, WAIT_SECONDS_MAX_WITH_UNTIL } from "@entities/execution/wait-budget";
 import { probeUntil, type WaitProbeTarget } from "./wait-probe";
@@ -26,7 +26,7 @@ import { createHaltOtterTool, createQuerySignalsTool, createResolveSignalTool, c
 import { createListMattersTool, createTransitionMatterTool, createRegisterMatterTool, createMatterSweepTool } from "./matter-tools";
 import { createListPartnerPendingMattersTool } from "./matter-partner-pending-tool";
 import { createTrackWorkTool } from "./work-ledger-tools";
-import { RegisterMatter, matterShortAnchor, findSameTargetWaiting, sameTargetWaitingNotice } from "@usecases/matter/register-matter";
+import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
 import { parseMergePresentationTarget } from "@usecases/matter/merge-target";
 import { HANDOFF_SYNTHESIZE_PAST_DEFAULT } from "../agent-invoker";
 import { createTriageSignalTool, createListRhiSignalsTool } from "./rhi-signal-tools";
@@ -452,27 +452,6 @@ export async function buildPartnerDecisionAgenda(
   }
 }
 
-/** 登记回执的提醒与聚合议程（与登记写入分离 try——查询失败降级注记，不误报「未入台账」，
- *  误导重试会制造同一决定的重复件；提醒排除新件自身，议程仅 big 型）。 */
-async function buildRegistrationExtras(
-  ctx: ToolContext,
-  matter: Matter,
-  mergeTarget: MatterMergeTarget | null,
-): Promise<{ notice: string; agenda: string }> {
-  try {
-    const notice = mergeTarget
-      ? sameTargetWaitingNotice((await findSameTargetWaiting(ctx.matterRepo!, mergeTarget)).filter(m => m.id !== matter.id))
-      : '';
-    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo!, matter.id, { forOtterType: ctx.otterType });
-    return { notice, agenda };
-  } catch (queryErr) {
-    return {
-      notice: `\n[提醒] 同 PR 等待事项核对查询失败（不影响登记）：${queryErr instanceof Error ? queryErr.message : String(queryErr)}。可用 list_matters 自查。`,
-      agenda: '',
-    };
-  }
-}
-
 async function registerMatterOnTaggedYield(
   ctx: ToolContext,
   params: Record<string, unknown>,
@@ -507,10 +486,10 @@ async function registerMatterOnTaggedYield(
       : hasUnboundMergeCard(ctx)
         ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
-    // 同 PR 等待软闸：附知情提醒（不拦截）——多角色多决策点是合法场景，是否重复呈报由獭在完整信息下判断
-    // 提醒/议程查询与登记分离（三修检视严重 4）：查询失败只降级注记，不误报「未入台账」。
-    const { notice, agenda } = await buildRegistrationExtras(ctx, matter, mergeTarget);
-    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${notice}${agenda}`;
+    // 联合呈递议程（搭档 2026-12-23 裁定「呈我时把挂在待办上的也一并呈我」）：
+    // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
+    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id, { forOtterType: ctx.otterType });
+    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${agenda}`;
   } catch (err) {
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
     // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。

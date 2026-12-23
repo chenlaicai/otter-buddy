@@ -104,8 +104,8 @@ describe('每日健康检查模板纪律锁（#791 P1）', () => {
     expect(tpl).toContain('>3 天的 L2 事项额外重发决策卡');
     expect(tpl).toContain('下钻原 speak 重放按钮与 submit 参数');
     expect(tpl).toContain('据 payload 摘要复述决策内容，不伪造按钮');
-    // 同 PR 多决策点分组渲染（软闸并存合法，重复观感在展示层合并）
-    expect(tpl).toContain('共 N 个决策点');
+    // 同一 PR 多条各自独立成行（待办不做 PR 关联机制，搭档 2026-12-23 裁定）
+    expect(tpl).toContain('各自独立成行');
     // 存量回退口径同算（五轮建议 1）
     expect(tpl).toContain('waitingSinceFallback=true 行同口径计算天数');
     // 空态显式（不静默省略段）
