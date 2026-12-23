@@ -14,14 +14,14 @@ import type { RetirementSnapshot, RoutineRetirementScope } from "@usecases/otter
 import { isRootWorkflowTask, markColdTask, readColdInventory } from "./room-cold-open";
 import {
   RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
-  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult,
+  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult, type Workflow,
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 
 const ROOM_STEER_STALE = new Error("Room Steer owner changed during admission");
 
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
-type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; cleanOpen: boolean; closing?: Promise<void> };
+type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; cleanOpen: boolean; closing?: Promise<void>; sweptAttachments?: Set<string> };
 
 export interface RoomSessionAttachment {
   readonly harness: OpenHarness;
@@ -73,14 +73,15 @@ export class RoomRuntimeManager {
     agent: AgentChange;
     context: Context;
   }): Promise<RoomSessionAttachment> {
-    const routeEpoch = this.route(input.conversationId)?.epoch;
-    const file = this.roomFile(input.conversationId);
+    const routeEpoch = this.route(input.conversationId)?.epoch, file = this.roomFile(input.conversationId);
     const entry = await this.#acquire(file, input);
     try {
       this.#installActor(entry.registry, input.agent);
       const conversation = await bindRoomSession(entry.harness, {
         otterId: input.otterId, generation: input.generation,
       }, input.agent, input.context);
+      // 换世在驻留期即产生新 stale 绑定，#open 墓碑化每段驻留只跑一次——对「本驻留期首见的 獭:世代」补扫。
+      await this.#sweepStaleOnNewAttachment(entry, input);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
       const sameRoute = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch;
       return {
@@ -125,6 +126,16 @@ export class RoomRuntimeManager {
       await this.#release(file, entry);
       throw error;
     }
+  }
+
+  async #sweepStaleOnNewAttachment(entry: RuntimeEntry, input: { otterId: string; generation: string; context: Context }): Promise<void> {
+    if (!entry.cleanOpen) return;
+    const seen = (entry.sweptAttachments ??= new Set<string>());
+    const attachmentKey = `${input.otterId}:${input.generation}`;
+    if (seen.has(attachmentKey)) return;
+    seen.add(attachmentKey);
+    const root = await entry.harness.root(input.context);
+    await this.#tombstoneStaleBindings(entry.harness, root.id, input.context).catch(() => []);
   }
 
   async #settleModelFailure(entry: RuntimeEntry, actor: Conversation, failure: RoomModelFailure, current: PermissionCheck, context: Context) {
@@ -303,23 +314,27 @@ export class RoomRuntimeManager {
 
   async #tombstoneIfStale(harness: OpenHarness, rootId: ConversationId, key: string, context: Context): Promise<boolean> {
     const state = await harness.snapshot(RoomWorkflows, key, context);
-    if (!state?.accepted || state.attempt || state.result || state.hold) return false;
+    if (!state?.accepted || state.result || state.hold) return false;
     const assigneeOtterId = state.accepted.assigneeOtterId;
     if (!assigneeOtterId) return false;
     const generation = this.#activeGeneration(assigneeOtterId);
     const binding = generation
       ? await readRoomActorBinding(harness, { otterId: assigneeOtterId, generation }, context)
       : undefined;
+    // 绑定未失配（当前世代）时不碰——包括存活的 attempt；一旦失配，attempt 是定义上的
+    // 死 attempt（只有失配会话自己能 existingSerialClaim，而其世代已封存），照常墓碑化。
     if (binding === state.accepted.assignee) return false;
     const staleAssignee = state.accepted.assignee;
+    const orphanedSubmission = state.attempt?.submissionId ?? null;
     await harness.commit(async tx => {
       const current = await tx.doc(RoomWorkflows, key, null);
-      if (!current.accepted || current.attempt || current.result || current.hold) return;
+      if (!current.accepted || current.result || current.hold) return;
       if (current.accepted.assignee !== staleAssignee) return;
       current.hold = "stale_generation";
       await tx.appendEntry(rootId, {
         kind: "otter.assignment-retired",
-        data: { key, reason: "stale_generation", assigneeOtterId, assignee: staleAssignee, currentBinding: binding ?? null },
+        data: { key, reason: "stale_generation", assigneeOtterId, assignee: staleAssignee, currentBinding: binding ?? null,
+          orphanedSubmission },
       });
     }, context);
     return true;
@@ -358,10 +373,17 @@ async function confirmRetiredActorWork(reader: OpenHarness, scope: RoutineRetire
 
 async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: string, recipient?: string) {
   const state = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
-  if (!state?.accepted || state.accepted.assigneeOtterId !== otterId || state.accepted.key !== key
-    || state.hold || state.result?.key !== key || !state.result.projected) return undefined;
+  if (!state?.accepted || state.accepted.assigneeOtterId !== otterId || state.accepted.key !== key) return undefined;
+  // 世代失配墓碑 = 派工终态（永不认领）——视同闭环并继续核验其会话已排空；
+  // needs_review 与未交付的 result 仍然是阻断项。
+  if (state.hold === "stale_generation") return state.accepted.assignee;
+  if (isUndelivered(state, key)) return undefined;
   if (recipient !== undefined && (state.accepted.recipientId ?? state.accepted.fromOtterId) !== recipient) return undefined;
   return state.accepted.assignee;
+}
+
+function isUndelivered(state: Workflow, key: string): boolean {
+  return state.hold !== undefined || state.result?.key !== key || !state.result.projected;
 }
 
 async function isRoomActorDrained(reader: OpenHarness, actor: ConversationId): Promise<boolean> {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { InboxDoc, createRegistry, defineExtension, defineTask } from "@earendil-works/pi-durable";
+import { InboxDoc, createRegistry, defineExtension, defineTask, type SubmissionId } from "@earendil-works/pi-durable";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { afterEach, expect, it, vi } from "vitest";
 import { DurableSession } from "../../../src/frameworks/agent/durable-session";
@@ -359,3 +359,131 @@ it.each(["cold-task", "cold-queued", "cold-placed", "live-task", "live-inbox", "
     }
   },
 );
+
+it("tombstones a claimed-but-orphaned assignment once its binding goes stale", async () => {
+  // 生产事故形态：派工被旧世代认领（attempt 落账）后 submission 死亡（busy 拒收/重启），
+  // 世代切换使绑定失配——墓碑化对 attempt 豁免的话，僵尸永留恢复集且解散闸拒放。
+  const dir = await mkdtemp(join(tmpdir(), "otter-room-stale-claimed-"));
+  dirs.add(dir);
+  const db = createTestDb();
+  const conversationId = "room-stale-claimed";
+  db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES (?,'room','active','now','now')").run(conversationId);
+  db.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES (?,'room',1)").run(conversationId);
+  for (const [id, type] of [["source", "big"], ["target", "small"]] as const) {
+    db.prepare("INSERT INTO otters(id,name,type,created_at) VALUES (?,?,?,'now')").run(id, id, type);
+    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES (?,?,?)").run(`p-${id}`, conversationId, id);
+    db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,?,'now')").run(`generation-${id}`, id, "active");
+  }
+  const models = createModels();
+  const provider = fauxProvider({ provider: "room-stale-claimed" });
+  models.setProvider(provider.provider);
+  const roomFile = (id: string) => join(dir, id, "room.sqlite");
+  const logger = createTestLogger();
+  const manager = new RoomRuntimeManager(db, roomFile, models, logger);
+  const openActor = (otterId: "source" | "target", generation: string) => DurableSession.open({
+    otterId, file: roomFile(conversationId), models, model: provider.getModel(), cwd: dir,
+    executionMachines: createTestExecutionMachineRegistry(), logger,
+    register: createInvokeRegister(), invokeId: `invoke-${otterId}`, context: ctx,
+    tools: { codingTools: [], customTools: [] },
+    room: { attach: input => manager.attach({ conversationId, otterId, generation, ...input }) },
+  });
+  const source = await openActor("source", "generation-source");
+  const target = await openActor("target", "generation-target");
+  try {
+    await source.acceptRoomAssignment({
+      key: "yield-claimed:target", assignee: target.roomConversationId!, instruction: "claimed then orphaned",
+      fromOtterId: "source", assigneeOtterId: "target", yieldEntryId: "yield-claimed",
+    });
+    // 旧世代认领后死亡：attempt 落账，submission 永远不会 settle（busy 拒收/重启杀掉）。
+    const seed = await manager.attach({
+      conversationId, otterId: "target", generation: "generation-target",
+      harness: { registry: createRegistry() }, agent: { extensions: [] }, context: ctx,
+    });
+    try {
+      await seed.harness.commit(async tx => {
+        const doc = await tx.doc(RoomWorkflows, "yield-claimed:target", null);
+        doc.attempt = { key: "yield-claimed:target", submissionId: 987654321 as SubmissionId };
+      }, ctx);
+    } finally {
+      await seed.release();
+    }
+  } finally {
+    await source.close(ctx);
+    await target.close(ctx);
+  }
+
+  db.prepare("UPDATE otter_sessions SET id = 'generation-target-2' WHERE id = 'generation-target'").run();
+
+  // 恢复扫描不得提供僵尸；可写打开应连 attempt 孤儿一起墓碑化。
+  expect(await manager.recoverableAssignments()).toEqual([]);
+  const attached = await manager.attach({
+    conversationId, otterId: "target", generation: "generation-target-2",
+    harness: { registry: createRegistry() }, agent: { extensions: [] }, context: ctx,
+  });
+  try {
+    const workflow = await attached.harness.snapshot(RoomWorkflows, "yield-claimed:target", ctx);
+    expect(workflow?.hold).toBe("stale_generation");
+    // 解散闸的 idle 证明：墓碑化的 key 视同闭环，旧世代会话已排空即通过。
+    const idle = await manager.confirmRetirementIdle(
+      { otterId: "target", callerOtterId: "source", conversationId },
+      { generation: "generation-target-2", roomEpoch: 1, roomKeys: ["yield-claimed:target"],
+        deliveryEntryId: "entry-1", roomDeliveryKey: null, lastInvoke: "1" });
+    expect(idle).toBe(true);
+  } finally {
+    await attached.release();
+    await manager.close();
+    db.close();
+  }
+});
+
+it("re-sweeps stale bindings when a new generation attaches while the room stays resident", async () => {
+  // 生产事故形态：房间驻留期间 restart_otter 换世——#open 的墓碑化不会重跑，
+  // 僵尸要等下次 hub 重启才被冷开扫描发现；期间恢复链反复重放「not bound」报错。
+  const dir = await mkdtemp(join(tmpdir(), "otter-room-stale-resident-"));
+  dirs.add(dir);
+  const db = createTestDb();
+  const conversationId = "room-stale-resident";
+  db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES (?,'room','active','now','now')").run(conversationId);
+  db.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES (?,'room',1)").run(conversationId);
+  for (const [id, type] of [["source", "big"], ["target", "small"]] as const) {
+    db.prepare("INSERT INTO otters(id,name,type,created_at) VALUES (?,?,?,'now')").run(id, id, type);
+    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES (?,?,?)").run(`p-${id}`, conversationId, id);
+    db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,?,'now')").run(`generation-${id}`, id, "active");
+  }
+  const models = createModels();
+  const provider = fauxProvider({ provider: "room-stale-resident" });
+  models.setProvider(provider.provider);
+  const roomFile = (id: string) => join(dir, id, "room.sqlite");
+  const logger = createTestLogger();
+  const manager = new RoomRuntimeManager(db, roomFile, models, logger);
+  const openActor = (otterId: "source" | "target", generation: string) => DurableSession.open({
+    otterId, file: roomFile(conversationId), models, model: provider.getModel(), cwd: dir,
+    executionMachines: createTestExecutionMachineRegistry(), logger,
+    register: createInvokeRegister(), invokeId: `invoke-${otterId}`, context: ctx,
+    tools: { codingTools: [], customTools: [] },
+    room: { attach: input => manager.attach({ conversationId, otterId, generation, ...input }) },
+  });
+  const source = await openActor("source", "generation-source");
+  const target = await openActor("target", "generation-target");
+  let attached;
+  try {
+    await source.acceptRoomAssignment({
+      key: "yield-resident:target", assignee: target.roomConversationId!, instruction: "accepted while resident",
+      fromOtterId: "source", assigneeOtterId: "target", yieldEntryId: "yield-resident",
+    });
+    // 房间保持驻留（不 close），世代切换——驻留期间的 stale 必须被新世代的首次 attach 扫掉。
+    db.prepare("UPDATE otter_sessions SET id = 'generation-target-2' WHERE id = 'generation-target'").run();
+    attached = await manager.attach({
+      conversationId, otterId: "target", generation: "generation-target-2",
+      harness: { registry: createRegistry() }, agent: { extensions: [] }, context: ctx,
+    });
+    const workflow = await attached.harness.snapshot(RoomWorkflows, "yield-resident:target", ctx);
+    expect(workflow?.hold).toBe("stale_generation");
+  } finally {
+    if (attached) await attached.release();
+    await source.close(ctx);
+    await target.close(ctx);
+    await manager.close();
+    db.close();
+  }
+});
