@@ -11,6 +11,7 @@
  * unknown（根不可重建或读失败——临时读失败保持 pending，事件驱动再评估，不误挂）。
  */
 import type { Entry } from '@entities/conversation/entry';
+import type { Invoke } from '@entities/conversation/invoke';
 import type { EntryRepository } from './entry-repository';
 import type { InvokeRepository } from './invoke-repository';
 import { isExactResumeKey } from '@entities/conversation/exact-resume-key';
@@ -44,6 +45,42 @@ function schedulerConstraintOf(entry: Entry): string[] | null {
   return raw.every((v): v is string => typeof v === 'string' && v.length > 0) ? raw : null;
 }
 
+/** 跳解析结果：trigger_entry_id 是多态地址——entry id 或遗留 invoke 祖先 id
+ *  （恢复链老形态，与 recovery-routing 的 getInvokeById→getEntryById 回落同款）。 */
+type Hop = { kind: 'entry'; entry: Entry } | { kind: 'invoke'; invoke: Invoke } | null;
+
+/** 按 id 解析下一跳：先 entry 后遗留 invoke；读抛错与查无行区分（前者 unknown 后者 unrebuildable）。 */
+async function resolveHop(deps: ClassifyDeps, id: string): Promise<Hop | 'read-error'> {
+  const entry = await deps.entryRepo.getEntryById(id).catch(() => 'read-error' as const);
+  if (entry === 'read-error') return 'read-error';
+  if (entry) return { kind: 'entry', entry };
+  const invoke = await deps.invokeRepo.getInvokeById(id).catch(() => 'read-error' as const);
+  if (invoke === 'read-error') return 'read-error';
+  if (invoke) return { kind: 'invoke', invoke };
+  return null;
+}
+
+/** 从遗留 invoke 祖先地址继续上溯（有界）：沿 invoke.triggerEntryId 链找 entry 根。 */
+async function classifyFromLegacyInvoke(
+  deps: ClassifyDeps,
+  start: Invoke,
+  seen: Set<string>,
+): Promise<SchedulerBindingVerdict> {
+  let current: Invoke = start;
+  seen.add(current.id);
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth++) {
+    if (!current.triggerEntryId) return { kind: 'unbound' }; // 到根（旧形态直调）=遗留
+    if (seen.has(current.triggerEntryId)) return { kind: 'unrebuildable' }; // 环
+    seen.add(current.triggerEntryId);
+    const hop = await resolveHop(deps, current.triggerEntryId);
+    if (hop === 'read-error') return { kind: 'unknown' };
+    if (!hop) return { kind: 'unrebuildable' };
+    if (hop.kind === 'entry') return classifyByEntryAncestry(deps, hop.entry, seen);
+    current = hop.invoke;
+  }
+  return { kind: 'unrebuildable' }; // 超深=结构性病态
+}
+
 /** 从 exact key 解析触发 entry id（exact-resume:v1:[conv, otter, entryId]）。 */
 function exactKeyTriggerEntryId(key: string): string | null {
   try {
@@ -61,10 +98,14 @@ async function classifyByTriggerEntry(
   triggerEntryId: string | null,
 ): Promise<SchedulerBindingVerdict> {
   if (!triggerEntryId) return { kind: 'unrebuildable' }; // 地址缺失=确认不可重建
-  const entry = await deps.entryRepo.getEntryById(triggerEntryId)
-    .catch(() => 'read-error' as const);
-  if (entry === 'read-error') return { kind: 'unknown' }; // 临时读失败——保持 pending
-  if (!entry) return { kind: 'unrebuildable' }; // 查询成功但行不存在=确认缺失
+  const hop = await resolveHop(deps, triggerEntryId);
+  if (hop === 'read-error') return { kind: 'unknown' }; // 临时读失败——保持 pending
+  if (!hop) return { kind: 'unrebuildable' }; // 查询成功但行不存在=确认缺失
+  if (hop.kind === 'invoke') {
+    // 遗留 invoke 祖先地址（老恢复链形态）——继续沿其 trigger 链上溯
+    return classifyFromLegacyInvoke(deps, hop.invoke, new Set([triggerEntryId]));
+  }
+  const entry = hop.entry;
   // 触发 entry 自身是 scheduler 锚点 → 直接判定（scheduler 直发触发形态）
   const direct = schedulerConstraintOf(entry);
   if (direct) return { kind: 'bound', machineIds: direct, rootEntry: entry };
@@ -73,26 +114,40 @@ async function classifyByTriggerEntry(
   return classifyByEntryAncestry(deps, entry);
 }
 
+/** 上溯单步结果：下一跳 entry / 遗留 invoke / 终局判定（判别联合控复杂度）。 */
+type AncestryStep = { next: Entry } | { legacy: Invoke } | SchedulerBindingVerdict;
+
+/** 从 entry 经属主 invoke 解析下一跳（环/缺失/读失败在此定生死）。 */
+async function ancestryStep(deps: ClassifyDeps, invokeId: string, seen: Set<string>): Promise<AncestryStep> {
+  const parent = await deps.invokeRepo.getInvokeById(invokeId)
+    .catch(() => 'read-error' as const);
+  if (parent === 'read-error') return { kind: 'unknown' }; // 临时读失败
+  if (!parent?.triggerEntryId) return { kind: 'unrebuildable' }; // 父 invoke 缺失=确认不可重建
+  if (seen.has(parent.triggerEntryId)) return { kind: 'unrebuildable' }; // 环=结构性病态
+  seen.add(parent.triggerEntryId);
+  // trigger_entry_id 多态：entry id 或遗留 invoke 祖先 id
+  const hop = await resolveHop(deps, parent.triggerEntryId);
+  if (hop === 'read-error') return { kind: 'unknown' };
+  if (!hop) return { kind: 'unrebuildable' };
+  return hop.kind === 'invoke' ? { legacy: hop.invoke } : { next: hop.entry };
+}
+
 /** invoke 祖先链上溯（有界）：根 entry 判定。 */
-async function classifyByEntryAncestry(deps: ClassifyDeps, start: Entry): Promise<SchedulerBindingVerdict> {
+async function classifyByEntryAncestry(
+  deps: ClassifyDeps,
+  start: Entry,
+  seen: Set<string> = new Set([start.id]),
+): Promise<SchedulerBindingVerdict> {
   let current: Entry = start;
-  const seen = new Set<string>([current.id]);
   for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth++) {
     const direct = schedulerConstraintOf(current);
     if (direct) return { kind: 'bound', machineIds: direct, rootEntry: current };
     if (current.metadata?.source === 'scheduler') return { kind: 'unbound' };
     if (!current.invokeId) return { kind: 'unbound' }; // 到根（user entry 等无 invoke 属主）
-    const parent = await deps.invokeRepo.getInvokeById(current.invokeId)
-      .catch(() => 'read-error' as const);
-    if (parent === 'read-error') return { kind: 'unknown' }; // 临时读失败
-    if (!parent?.triggerEntryId) return { kind: 'unrebuildable' }; // 父 invoke 缺失=确认不可重建
-    if (seen.has(parent.triggerEntryId)) return { kind: 'unrebuildable' }; // 环=结构性病态
-    seen.add(parent.triggerEntryId);
-    const parentEntry = await deps.entryRepo.getEntryById(parent.triggerEntryId)
-      .catch(() => 'read-error' as const);
-    if (parentEntry === 'read-error') return { kind: 'unknown' };
-    if (!parentEntry) return { kind: 'unrebuildable' };
-    current = parentEntry;
+    const step = await ancestryStep(deps, current.invokeId, seen);
+    if ('next' in step) { current = step.next; continue; }
+    if ('legacy' in step) return classifyFromLegacyInvoke(deps, step.legacy, seen);
+    return step;
   }
   return { kind: 'unrebuildable' }; // 超深=结构性病态（真实獭链远低于上限）
 }
@@ -121,11 +176,11 @@ export async function classifySchedulerBinding(
   if (invoke === 'read-error') return { kind: 'unknown' }; // 临时读失败
   if (!invoke) return { kind: 'unrebuildable' }; // invoke 行不存在=确认缺失
   if (!invoke.triggerEntryId) return { kind: 'unbound' }; // scheduler 直调无锚点（旧形态）=遗留
-  const entry = await deps.entryRepo.getEntryById(invoke.triggerEntryId)
-    .catch(() => 'read-error' as const);
-  if (entry === 'read-error') return { kind: 'unknown' };
-  if (!entry) return { kind: 'unrebuildable' };
-  return classifyByEntryAncestry(deps, entry);
+  const hop = await resolveHop(deps, invoke.triggerEntryId);
+  if (hop === 'read-error') return { kind: 'unknown' };
+  if (!hop) return { kind: 'unrebuildable' };
+  if (hop.kind === 'invoke') return classifyFromLegacyInvoke(deps, hop.invoke, new Set([invoke.id]));
+  return classifyByEntryAncestry(deps, hop.entry);
 }
 
 /** 守卫依赖面（resume-interrupted-service 注入）。 */

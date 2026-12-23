@@ -203,10 +203,12 @@ export class ResumeInterruptedService {
 
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (isExactResumeKey(item.invokeId)) return this.resumeExactItem(item, trigger);
+    // Close/hold unproven old room rows before any routing or execution-device wait.
+    // 既有溯源 fence 先行：源头缺失/不匹配的行先 hold（review 语义），
+    // 不能被 scheduler 绑定守卫抢跑（守卫的 invoke 读会越过 stale-read 闸门）。
+    if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
     // 拍板④：绑定 scheduler 运行中断不自动续跑——根分类后挂起（有声，幂等）
     if (await this.guardSchedulerBoundResume(item)) return "skipped";
-    // Close/hold unproven old room rows before any routing or execution-device wait.
-    if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
     const claimToken = randomUUID();
     const routingDeps = {
       invokeRepo: this.deps.invokeRepo,

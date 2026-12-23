@@ -172,8 +172,9 @@ describe("assertAutoRerunAllowed（重跑守卫三入口先验）", () => {
     const repo = makeTaskRepo();
     repo.executions.set("exec-1", executionFixture({ failureReason: "target_machine_offline" }));
     const { svc } = makeService(repo);
-    const err = await (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask, ex?: string): Promise<void> })
-      .assertAutoRerunAllowed(makeTask(), "exec-current").catch((e: unknown) => e);
+    // 上一笔路径：previousExecutionId（第三参）锚定触发本次重试的那笔
+    const err = await (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask, rerunOf?: string, prev?: string): Promise<void> })
+      .assertAutoRerunAllowed(makeTask(), undefined, "exec-1").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(TargetMachineOfflineError);
     expect((err as TargetMachineOfflineError).reason).toBe("target_machine_offline");
   });
@@ -353,9 +354,15 @@ describe("S3 once 删除守卫（按本次 executionId 精确判定）", () => {
 describe("S2 反例（真实调用序列：证据写失败不得穿透成功与重跑）", () => {
   /** 真实序列：createEvidenceHandle → record（merge 写失败被闸/waiter 吞）→ 旗标必须已置 */
   it("证据写失败被吞 → 句柄旗标仍置位（先置后写）→ completeExecution 不报成功", async () => {
-    const repo = makeTaskRepo({
-      mergeExecutionEvidence: vi.fn(async () => { throw new Error("db write failed"); }),
-    });
+    const repo = makeTaskRepo();
+    // 写失败一次性模拟（闸/waiter 吞错的现场）：首次抛，后续恢复——
+    // 结算降级路径会再写 settlement_unconfirmed，恒抛 mock 会让降级写本身炸穿（非被测行为）
+    const origMerge = repo.mergeExecutionEvidence;
+    let mergeThrown = false;
+    repo.mergeExecutionEvidence = vi.fn(async (executionId: string, reason: string, attemptMachineId: string | null) => {
+      if (!mergeThrown) { mergeThrown = true; throw new Error("db write failed"); }
+      return origMerge(executionId, reason, attemptMachineId);
+    }) as never;
     (repo as ReturnType<typeof makeTaskRepo>).executions.set("exec-1", executionFixture({ failureReason: null }));
     const { svc } = makeService(repo);
     const task = makeTask();

@@ -131,11 +131,11 @@ describe("classifySchedulerBinding（三种地址类型可信根分类）", () =
     expect(verdict.kind).toBe("unknown");
   });
 
-  it("根不可重建（父 invoke 缺失）→ unknown", async () => {
+  it("根不可重建（父 invoke 缺失）→ unrebuildable（查成功但缺失，落终态不误挂）", async () => {
     const orphan = entryFixture({ id: "yield-1", entryType: "yield", invokeId: "ghost-invoke" });
     const deps = makeDeps(new Map([["yield-1", orphan]]), new Map([["invoke-1", invokeFixture({ triggerEntryId: "yield-1" })]]));
     const verdict = await classifySchedulerBinding(deps as never, "invoke-1", null);
-    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind).toBe("unrebuildable");
   });
 
   it("伪造防护：非 scheduler source 的 requiredExecutionMachineIds metadata 不构成 bound", async () => {
@@ -146,13 +146,13 @@ describe("classifySchedulerBinding（三种地址类型可信根分类）", () =
     expect(verdict.kind).toBe("unbound");
   });
 
-  it("并发链不串账：环防御（entry.invokeId 自环）→ unknown 而非死循环", async () => {
+  it("并发链不串账：环防御（entry.invokeId 自环）→ unrebuildable 而非死循环", async () => {
     const loop = entryFixture({ id: "loop-1", entryType: "yield", invokeId: "invoke-1" });
     const deps = makeDeps(
       new Map([["loop-1", loop]]),
       new Map([["invoke-1", invokeFixture({ id: "invoke-1", triggerEntryId: "loop-1" })]]),
     );
     const verdict = await classifySchedulerBinding(deps as never, "invoke-1", null);
-    expect(verdict.kind).toBe("unknown");
+    expect(verdict.kind).toBe("unrebuildable");
   });
 });

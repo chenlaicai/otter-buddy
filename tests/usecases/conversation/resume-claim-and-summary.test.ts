@@ -77,7 +77,7 @@ describe("claim 认领绑定（token + boot epoch + pid）", () => {
     expect((await repo.getByInvokeId("inv-1"))?.recoveryInvokeId).toBe("recovery-inv-1,recovery-inv-2"); // 追加不覆盖
   });
 
-  it("持有校验 settle：持有者可收口、他人不覆盖、无主行可兜底（S1）", async () => {
+  it("持有校验 settle：持有者可收口、他人不覆盖、无主行不得兜底（兼容路径已退役）", async () => {
     const db = createTestDb();
     seedPending(db);
     const repo = new SqliteResumePendingRepository(db);
@@ -88,10 +88,10 @@ describe("claim 认领绑定（token + boot epoch + pid）", () => {
     // 持有者收口成功
     expect(await repo.settleResumeHeld("inv-1", "tok-a", "done", "2026-01-02T00:00:00Z")).toBe(true);
     expect((await repo.getByInvokeId("inv-1"))?.status).toBe("done");
-    // 无主行（从未认领）可被兜底 settle（存量库迁移行兼容）
+    // 无主行（从未认领）不得兜底 settle——无 token 兼容路径退役：未持有认领 token 不得结算
     seedPending(db, "inv-orphan");
-    expect(await repo.settleResumeHeld("inv-orphan", "any-token", "exhausted", "2026-01-02T00:00:00Z")).toBe(true);
-    expect((await repo.getByInvokeId("inv-orphan"))?.status).toBe("exhausted");
+    expect(await repo.settleResumeHeld("inv-orphan", "any-token", "exhausted", "2026-01-02T00:00:00Z")).toBe(false);
+    expect((await repo.getByInvokeId("inv-orphan"))?.status).toBe("pending");
   });
 });
 

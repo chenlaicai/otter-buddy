@@ -1388,6 +1388,14 @@ export class SchedulerService {
       await this.deleteOnceTask(task, `proven success (${context}, executionId=${executionId ?? latest.id})`);
       return;
     }
+    // skipped = 可证未执行（忙判/roster miss：invoke 未发生，执行行本身就是正向证据）——
+    // 守卫拦的是「成功不可证」，不是「未执行已可证」；有声通知已承诺「任务将按 once 语义
+    // 删除」，拦下会让任务变僵尸（过期装载再拦、每 boot 落 healing）。仅限本路径：过期装载
+    // 出口（resolveExpiredOnceDelete）的绑定保留语义不受此放行影响。
+    if (latest?.status === 'skipped') {
+      await this.deleteOnceTask(task, `proven skipped (${context}, executionId=${executionId ?? latest.id})`);
+      return;
+    }
     await this.reportOnceDeleteBlocked(task, context, executionId, latest ?? undefined);
   }
 

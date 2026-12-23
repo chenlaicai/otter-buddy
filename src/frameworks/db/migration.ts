@@ -970,6 +970,9 @@ function ensureInvokesCtxWindowUsedColumn(db: Database.Database, logger: Logger)
 function ensureScheduledOfflineColumns(db: Database.Database, logger: Logger): void {
   const addColumn = (table: string, column: string, ddl: string): void => {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    // 表不存在（messages→entries 批4c drop 后、initSchema 重建前的窗口）——跳过：
+    // schema.ts 的 CREATE 已含全部新列，重建即全量；ALTER 打缺表会炸 no such table。
+    if (cols.length === 0) return;
     if (!cols.some((col) => col.name === column)) {
       db.prepare(`ALTER TABLE ${table} ADD COLUMN ${ddl}`).run();
       logger.info(`Added ${column} column to ${table} table`);

@@ -403,7 +403,9 @@ describe("SignalRouter 绑定信号热池旁路（F20261223schof S1）", () => {
       senderType: "system",
       senderId: "system",
       yieldTargets: ["otter-big"],
-      metadata: { source: "scheduler" }, // 无约束=未绑定
+      // 无约束=未绑定；injectionMode=followUp 才走 followUp 分支（缺省走 steer，
+      // 本用例 steer 置 false——缺 injectionMode 会降级冷执行，不是被测的热池语义）
+      metadata: { source: "scheduler", injectionMode: "followUp" },
     });
     const followUp = vi.fn(async () => true);
     const { router, chainCalls } = makeDeps({

@@ -101,6 +101,8 @@ function createMockTaskRepo(task: ScheduledTask) {
     getExecutions: vi.fn(async () => []),
     getRunningExecutions: vi.fn(async () => []),
     getReconciliationFailedExecutions: vi.fn(async () => []),
+    // 不计连败判定的行回查（拍板②）：null = 行无证据，照原路径计连败
+    getExecutionById: vi.fn(async () => null),
     getExecutionCount: vi.fn(async () => 0),
   } as unknown as ScheduledTaskRepository;
 }

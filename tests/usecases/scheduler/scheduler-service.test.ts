@@ -191,22 +191,28 @@ function createMockTaskRepo() {
         .slice(0, options?.limit ?? 20),
     ),
     getExecutionCount: vi.fn(async () => 0),
+    // stale fail 语义与真库对齐：reason=reconcile_stale + settled_at 同写（不盖已有值）
     failAllRunningExecutions: vi.fn(async (preserveIds: string[] = []) => {
       let changed = 0;
       for (const execution of executions.values()) {
         if (execution.status !== 'running' || preserveIds.includes(execution.id as string)) continue;
+        const staleAt = new Date().toISOString();
         Object.assign(execution, {
-          status: 'failed', completedAt: new Date().toISOString(),
-          errorMessage: '进程重启对账：锚点后无近期产出证据',
+          status: 'failed', completedAt: staleAt,
+          errorMessage: `${execution.errorMessage ? `${execution.errorMessage as string}; ` : ''}进程重启对账：执行被中断，锚点后无近期产出证据`,
+          failureReason: (execution.failureReason as string | null | undefined) ?? 'reconcile_stale',
+          settledAt: (execution.settledAt as string | null | undefined) ?? staleAt,
         });
         changed++;
       }
       return changed;
     }),
-    // 启动对账误标「执行被中断」的 failed 行（对账分级修复回查用）
+    // 启动对账误标「执行被中断」的 failed 行（对账分级修复回查用）——仅打捞遗留行
+    // （failureReason 空）：新对账落 reconcile_stale 的行已有结算决定，不回捞（与真库对齐）
     getReconciliationFailedExecutions: vi.fn(async () =>
       Array.from(executions.values()).filter(e =>
-        e.status === 'failed' && (e.errorMessage as string | null | undefined)?.includes('执行被中断'),
+        e.status === 'failed' && (e.errorMessage as string | null | undefined)?.includes('执行被中断')
+        && (e.failureReason as string | null | undefined) == null,
       ) as never,
     ),
   };
@@ -3644,7 +3650,7 @@ describe('#775 S4a: scheduler 换轨', () => {
     expect(taskRepo.failAllRunningExecutions.mock.calls).toHaveLength(1);
   });
 
-  it('#1510 对账分级：空 messageId 但 invoke_end 已落账的执行翻篇为 completed（不误标「执行被中断」）', async () => {
+  it('#1510 对账分级（语义修订）：invoke_end 已落账但无 settled_at 的 running 行 → stale fail + reconcile_stale', async () => {
     const taskRepo = createMockTaskRepo();
     const entryRepo = createMockEntryRepo();
     taskRepo._store.set('task-1510', makeTask({
@@ -3674,9 +3680,13 @@ describe('#775 S4a: scheduler 换轨', () => {
     });
     await service.start();
     const exec = taskRepo._executions.get('exec-21aef3fc');
-    expect(exec?.status).toBe('completed');
-    expect(exec?.messageId).toBe('anchor-1');
-    expect(exec?.errorMessage).toBeNull();
+    // 语义修订：完成只认结算记录（status+settled_at 联合）——invoke_end 不再构成完成依据；
+    // 重启丢结算的 running 行一律 stale fail + reconcile_stale。「invoke 已收尾回补 completed」
+    // 只适用于历史 failed 遗留行（failure_reason 空），见下一条用例。
+    expect(exec?.status).toBe('failed');
+    expect(exec?.failureReason).toBe('reconcile_stale');
+    expect(exec?.settledAt).toBeTruthy();
+    expect(exec?.errorMessage).toContain('执行被中断');
   });
 
   it('#1510 历史修复：误标「执行被中断」的 failed 行若 invoke 已收尾 → 回补为 completed', async () => {
@@ -5353,6 +5363,22 @@ describe('F20261119reapk 真实 SQLite 集成：kindle 判定链端到端', () =
     }) as unknown as typeof taskRepo.getExecutions;
     // 生产同库双写在测试里的忠实模拟：mock 翻篇/收尾同步写真库 executions 行，
     // 否则 kindle/忙判 covered 的真库查询会看到与 mock 不一致的旧状态。
+    // 生产翻篇已迁移到 settleExecution/mergeExecutionEvidence（原子结算+单调合并证据）——
+    // 桥接同步扩展，镜像 mock 行终态（mock 两方法已与真库语义对齐，单源镜像不重复实现 SQL）。
+    const syncRowToRealDb = (id: string) => {
+      const mockRow = taskRepo._executions.get(id) as Record<string, unknown> | undefined;
+      if (!mockRow || !db.prepare(`SELECT 1 FROM scheduled_task_executions WHERE id = ?`).get(id)) return;
+      db.prepare(`UPDATE scheduled_task_executions SET status = ?, completed_at = ?, settled_at = ?, error_message = ?, failure_reason = ?, attempt_machine_id = ? WHERE id = ?`)
+        .run(
+          String(mockRow.status ?? ''),
+          (mockRow.completedAt as string | null) ?? null,
+          (mockRow.settledAt as string | null) ?? null,
+          (mockRow.errorMessage as string | null) ?? null,
+          (mockRow.failureReason as string | null) ?? null,
+          (mockRow.attemptMachineId as string | null) ?? null,
+          id,
+        );
+    };
     const origUpdate = taskRepo.updateExecutionStatus.bind(taskRepo);
     taskRepo.updateExecutionStatus = vi.fn(async (id: string, updates: Record<string, unknown>) => {
       await origUpdate(id, updates);
@@ -5361,6 +5387,17 @@ describe('F20261119reapk 真实 SQLite 集成：kindle 判定链端到端', () =
           .run(String(updates.status ?? ''), updates.completedAt ?? null, updates.errorMessage ?? null, id);
       }
     }) as unknown as typeof taskRepo.updateExecutionStatus;
+    const origSettle = taskRepo.settleExecution.bind(taskRepo);
+    taskRepo.settleExecution = vi.fn(async (id: string, updates: Record<string, unknown>) => {
+      const ok = await origSettle(id, updates);
+      if (ok) syncRowToRealDb(id);
+      return ok;
+    }) as unknown as typeof taskRepo.settleExecution;
+    const origMerge = taskRepo.mergeExecutionEvidence.bind(taskRepo);
+    taskRepo.mergeExecutionEvidence = vi.fn(async (id: string, reason: string, attemptMachineId: string | null) => {
+      await origMerge(id, reason, attemptMachineId);
+      syncRowToRealDb(id);
+    }) as unknown as typeof taskRepo.mergeExecutionEvidence;
     const agentInvoke = createMockAgentInvoke();
 
     const service = new SchedulerService({

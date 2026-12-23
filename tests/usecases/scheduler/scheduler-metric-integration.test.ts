@@ -79,6 +79,7 @@ interface MockRepo {
   getExecutions: ReturnType<typeof vi.fn>;
   getRunningExecutions: ReturnType<typeof vi.fn>;
   getReconciliationFailedExecutions: ReturnType<typeof vi.fn>;
+  getExecutionById: ReturnType<typeof vi.fn>;
   getExecutionCount: ReturnType<typeof vi.fn>;
 }
 
@@ -111,6 +112,8 @@ function createMockRepo(): MockRepo {
     getExecutions: vi.fn(async () => []),
     getRunningExecutions: vi.fn(async () => []),
     getReconciliationFailedExecutions: vi.fn(async () => []),
+    // 不计连败判定的行回查（拍板②）：按 executions map 查，无行/无证据照原路径
+    getExecutionById: vi.fn(async (id: string) => executions.get(id) ?? null),
     getExecutionCount: vi.fn(async () => 0),
   };
 }

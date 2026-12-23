@@ -136,22 +136,26 @@ describe("F20261223schof 恢复终态合同（restart_pending_resumes）", () =>
     });
 
     it("已认领行不可挂起（claim_token 非 NULL——恢复进行中，不归挂起路径）", async () => {
-      seedPendingRow(db, "invoke-1");
-      await repo.claimPendingResume("invoke-1", { token: "tok-1", bootEpoch: 100, pid: 1234 });
-      const won = await repo.suspendResumeItem("invoke-1", "scheduler-bound:m1", "2026-12-23T09:00:00Z");
+      // 精确恢复钥匙：认领会走源审查（缺 invokes 源行 fail-closed 移 held 表）——
+      // 本组考队列合同不考源审查，用精确钥匙绕开审查让认领真实发生。
+      const key = "exact-resume:v1:invoke-1";
+      seedPendingRow(db, key);
+      expect(await repo.claimPendingResume(key, { token: "tok-1", bootEpoch: 100, pid: 1234 })).toBe(true);
+      const won = await repo.suspendResumeItem(key, "scheduler-bound:m1", "2026-12-23T09:00:00Z");
       expect(won).toBe(false);
-      const row = await repo.getByInvokeId("invoke-1");
+      const row = await repo.getByInvokeId(key);
       expect(row?.status).toBe("pending");
     });
   });
 
   describe("settleResumeHeld 收紧（未持有 token 不得结算 + status='pending' 前置）", () => {
     it("持有者带 token 可结算；settleReason 随终态原子写入", async () => {
-      seedPendingRow(db, "invoke-1");
-      await repo.claimPendingResume("invoke-1", { token: "tok-1", bootEpoch: 100, pid: 1234 });
-      const settled = await repo.settleResumeHeld("invoke-1", "tok-1", "done", "2026-12-23T09:00:00Z");
+      const key = "exact-resume:v1:invoke-1";
+      seedPendingRow(db, key);
+      expect(await repo.claimPendingResume(key, { token: "tok-1", bootEpoch: 100, pid: 1234 })).toBe(true);
+      const settled = await repo.settleResumeHeld(key, "tok-1", "done", "2026-12-23T09:00:00Z");
       expect(settled).toBe(true);
-      const row = await repo.getByInvokeId("invoke-1");
+      const row = await repo.getByInvokeId(key);
       expect(row?.status).toBe("done");
     });
 
@@ -164,21 +168,23 @@ describe("F20261223schof 恢复终态合同（restart_pending_resumes）", () =>
     });
 
     it("错 token 不得结算（他人持有不覆盖）", async () => {
-      seedPendingRow(db, "invoke-1");
-      await repo.claimPendingResume("invoke-1", { token: "tok-owner", bootEpoch: 100, pid: 1234 });
-      const settled = await repo.settleResumeHeld("invoke-1", "tok-other", "failed", "2026-12-23T09:00:00Z");
+      const key = "exact-resume:v1:invoke-1";
+      seedPendingRow(db, key);
+      expect(await repo.claimPendingResume(key, { token: "tok-owner", bootEpoch: 100, pid: 1234 })).toBe(true);
+      const settled = await repo.settleResumeHeld(key, "tok-other", "failed", "2026-12-23T09:00:00Z");
       expect(settled).toBe(false);
-      const row = await repo.getByInvokeId("invoke-1");
+      const row = await repo.getByInvokeId(key);
       expect(row?.status).toBe("pending");
     });
 
     it("已终态行不可再流转（status='pending' 原子前置）", async () => {
-      seedPendingRow(db, "invoke-1");
-      await repo.claimPendingResume("invoke-1", { token: "tok-1", bootEpoch: 100, pid: 1234 });
-      expect(await repo.settleResumeHeld("invoke-1", "tok-1", "done", "2026-12-23T09:00:00Z")).toBe(true);
+      const key = "exact-resume:v1:invoke-1";
+      seedPendingRow(db, key);
+      expect(await repo.claimPendingResume(key, { token: "tok-1", bootEpoch: 100, pid: 1234 })).toBe(true);
+      expect(await repo.settleResumeHeld(key, "tok-1", "done", "2026-12-23T09:00:00Z")).toBe(true);
       // 已 done 的行即便利 token 匹配也不可再写（原子前置）
-      expect(await repo.settleResumeHeld("invoke-1", "tok-1", "failed", "2026-12-23T09:05:00Z")).toBe(false);
-      const row = await repo.getByInvokeId("invoke-1");
+      expect(await repo.settleResumeHeld(key, "tok-1", "failed", "2026-12-23T09:05:00Z")).toBe(false);
+      const row = await repo.getByInvokeId(key);
       expect(row?.status).toBe("done");
     });
   });

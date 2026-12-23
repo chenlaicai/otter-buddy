@@ -75,7 +75,8 @@ function setup(opts: { online?: boolean; timeoutMs?: number } = {}) {
 
 async function seedOnlineSession(repo: SqliteConnectorRegistryRepository, sessionId = "sess-1"): Promise<string> {
   const device: Device = { id: DEVICE_ID, name: "测试连接器", pairToken: "tok-1", createdAt: new Date(T0).toISOString(), lastSeenAt: null };
-  await repo.createDevice(device);
+  // 同库多种子（会话轮换场景）：设备已登记则跳过——pair_token 唯一约束不重复插
+  if (!(await repo.findDeviceByToken("tok-1"))) await repo.createDevice(device);
   const session: OnlineSession = {
     id: sessionId, deviceId: DEVICE_ID, status: "online",
     connectedAt: new Date(T0).toISOString(), disconnectedAt: null, disconnectReason: null,
