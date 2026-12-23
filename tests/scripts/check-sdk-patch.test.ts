@@ -1,17 +1,24 @@
 /**
- * check-sdk-patch 的 git apply 路径语义回归（symlink worktree 假失败 / 两类链接布局假通过）。
+ * check-sdk-patch 的 git apply 路径语义回归（symlink worktree 假失败 / 链接布局假通过 /
+ * TMPDIR 落入仓库子目录假通过）与自愈接线约束。
  *
  * 覆盖：真实目录前后行为不变；整目录 symlink 修复假失败；链接目标改名目录 +
- * 同名诱饵目录时仍核验真实加载副本（不错验诱饵）；链接目标位于某 git 仓库
- * 子目录时不被「跳过条目却退出 0」骗过；版本不符与接口抽样缺失仍 fail-closed；
- * start 入口保持「先校验、失败再补打、补打后复核」接线。
+ * 同名诱饵目录时仍核验真实加载副本；链接目标或沙盒位于 git 仓库内时不被
+ * 「跳过条目却退出 0」骗过；版本不符与接口抽样缺失仍 fail-closed；
+ * 自愈只针对补丁缺失（版本/安装面错误不写 node_modules）；patch-package
+ * 走本地入口不经 npx；start 入口保持「先校验、失败再补打、补打后复核」接线。
  */
 import { describe, it, expect, afterEach } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { checkSdkPatch, buildGitApplyCheck } from "../../scripts/check-sdk-patch.mjs";
+import {
+  checkSdkPatch,
+  buildGitApplyCheck,
+  shouldHeal,
+  patchPackageEntry,
+} from "../../scripts/check-sdk-patch.mjs";
 
 const PATCH = `diff --git a/node_modules/@earendil-works/pi-durable/dist/env/data.js b/node_modules/@earendil-works/pi-durable/dist/env/data.js
 --- a/node_modules/@earendil-works/pi-durable/dist/env/data.js
@@ -50,11 +57,11 @@ function makeFixture(root: string, opts: { patched?: boolean; version?: string; 
   writeFileSync(join(root, "patches/x.patch"), PATCH);
 }
 
-/** 以 from 为蓝本建工作目录，node_modules 是指向 target 的 symlink（target 是含 node_modules 的目录）。 */
-function linkNodeModules(from: string, targetNmParent: string) {
+/** 以 blueprint 为模板建工作目录，node_modules 是指向 targetNmParent/node_modules 的 symlink。 */
+function linkNodeModules(blueprint: string, targetNmParent: string) {
   const cwd = sandbox();
   for (const name of ["package.json", "patches"]) {
-    symlinkSync(join(from, name), join(cwd, name));
+    symlinkSync(join(blueprint, name), join(cwd, name));
   }
   symlinkSync(join(targetNmParent, "node_modules"), join(cwd, "node_modules"));
   return cwd;
@@ -80,16 +87,17 @@ describe("checkSdkPatch 主路径", () => {
     expect(checkSdkPatch(cwd)).toEqual([]);
   });
 
-  it("版本不符 → 失败", () => {
+  it("版本不符 → version 类失败", () => {
     const cwd = sandbox();
     makeFixture(cwd, { version: "9.9.9" });
-    expect(checkSdkPatch(cwd).join("\n")).toContain("missing or inconsistent");
+    const errors = checkSdkPatch(cwd);
+    expect(errors.some((e) => e.kind === "version")).toBe(true);
   });
 
-  it("接口抽样缺失（onSpawn 丢失）→ 失败", () => {
+  it("接口抽样缺失（onSpawn 丢失）→ version 类失败", () => {
     const cwd = sandbox();
     makeFixture(cwd, { dropOnSpawn: true });
-    expect(checkSdkPatch(cwd).join("\n")).toContain("missing or inconsistent");
+    expect(checkSdkPatch(cwd).some((e) => e.kind === "version")).toBe(true);
   });
 });
 
@@ -100,9 +108,7 @@ describe("链接布局假通过防护", () => {
     const base = sandbox();
     const blueprint = sandbox();
     makeFixture(blueprint, { patched: false });
-    // vendor-nm = 未打标的真实副本（改名目录）
     spawnSync("cp", ["-R", join(blueprint, "node_modules"), join(base, "vendor-nm")]);
-    // 诱饵：已打标的同名 node_modules
     const decoySrc = sandbox();
     makeFixture(decoySrc, { patched: true });
     spawnSync("cp", ["-R", join(decoySrc, "node_modules"), join(base, "node_modules")]);
@@ -115,8 +121,6 @@ describe("链接布局假通过防护", () => {
   });
 
   it("链接目标位于 git 仓库子目录 → 不被跳过条目退出 0 骗过（未打标仍报缺）", () => {
-    // 真实副本在某仓库的子目录里（未打标）：旧实现在该父目录跑 git apply，
-    // 条目被仓库边界跳过却退出 0 → 假通过。新实现 cwd 在仓库外、路径绝对，必须报缺。
     const repoRoot = sandbox();
     spawnSync("git", ["init", "-q"], { cwd: repoRoot });
     const sub = join(repoRoot, "sub");
@@ -139,15 +143,51 @@ describe("链接布局假通过防护", () => {
     const cwd = linkNodeModules(blueprint, sub);
     expect(checkSdkPatch(cwd)).toEqual([]);
   });
+
+  it("沙盒 cwd 落在 git 仓库子目录（TMPDIR 被指向仓库内）→ 未打标仍报缺", () => {
+    // 生产路径的沙盒建在 tmpdir 下；把沙盒显式放进仓库子目录，模拟 TMPDIR 被指向仓库的极端布局。
+    const repoRoot = sandbox();
+    spawnSync("git", ["init", "-q"], { cwd: repoRoot });
+    const sandboxDir = join(repoRoot, "sub", "apply-sandbox");
+    mkdirSync(sandboxDir, { recursive: true });
+    const cwd = sandbox();
+    makeFixture(cwd, { patched: false });
+    expect(checkSdkPatch(cwd, sandboxDir).length).toBeGreaterThan(0);
+    const patched = sandbox();
+    makeFixture(patched, { patched: true });
+    expect(checkSdkPatch(patched, sandboxDir)).toEqual([]);
+  });
 });
 
 describe("buildGitApplyCheck 执行环境", () => {
-  it("剥离 GIT_* 环境、cwd 在仓库外并封住仓库向上发现", () => {
-    const { options } = buildGitApplyCheck("/tmp/x.patch", "/tmp/nm");
+  it("剥离 GIT_* 环境、向上发现封顶在沙盒父目录", () => {
+    const { options } = buildGitApplyCheck("/tmp/x.patch", "/tmp/nm", "/tmp/sandbox-dir");
+    expect(options.cwd).toBe("/tmp/sandbox-dir");
     expect(options.env.GIT_DIR).toBeUndefined();
     expect(options.env.GIT_INDEX_FILE).toBeUndefined();
     expect(options.env.GIT_WORK_TREE).toBeUndefined();
-    expect(options.env.GIT_CEILING_DIRECTORIES).toBe(options.cwd);
+    expect(options.env.GIT_CEILING_DIRECTORIES).toBe(dirname("/tmp/sandbox-dir"));
+  });
+});
+
+describe("自愈约束", () => {
+  it("shouldHeal：仅补丁缺失可自愈，版本/安装面错误不写 node_modules", () => {
+    expect(shouldHeal([])).toBe(false);
+    expect(shouldHeal([{ kind: "patch", message: "x" }])).toBe(true);
+    expect(shouldHeal([{ kind: "version", message: "x" }])).toBe(false);
+    expect(shouldHeal([{ kind: "install", message: "x" }])).toBe(false);
+    expect(shouldHeal([
+      { kind: "patch", message: "x" },
+      { kind: "version", message: "y" },
+    ])).toBe(false);
+  });
+
+  it("patchPackageEntry 走本地 node_modules 入口（不经 npx/注册表），缺失返回 null", () => {
+    const cwd = sandbox();
+    expect(patchPackageEntry(cwd)).toBeNull();
+    mkdirSync(join(cwd, "node_modules/patch-package"), { recursive: true });
+    writeFileSync(join(cwd, "node_modules/patch-package/index.js"), "// stub\n");
+    expect(patchPackageEntry(cwd)).toBe(join(cwd, "node_modules/patch-package/index.js"));
   });
 });
 
