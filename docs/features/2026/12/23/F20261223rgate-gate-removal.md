@@ -38,7 +38,7 @@ intent:
 
 # 预注册
 
-- 预期：dissolve_otter 对「派工记录未交回」的小獭放行（仅 isRunning 物理执行中与三禁仍拦）；两只被锁死的小獭（回合修复獭 3f45962b、拆闸开发獭 f0fbc26b）在合入重启后可正常解散。
+- 预期：dissolve_otter 对「派工记录未交回」的小獭放行——仍拦的面：本进程会话物理执行中（isRunning）、三禁（自己/大獭/跨对话）、唯一临时绑定核实、数据库层 running invoke、未投影房间派工、定向工作无精确终态、换世待恢复/预留、未闭环待办、未结束定时任务；已投影的 room 派工不再核查其耐久 slot/run/inbox（原 room-runtime 检查随拆闸移除，何时仍需人工核实见退役接管表）；两只被锁死的小獭（回合修复獭 3f45962b、拆闸开发獭 f0fbc26b）在合入重启后可正常解散。
 - 预期：speak/yield 不再因「缺决策卡/缺残留字样/缺 L2 标/PR 未登记产物」拒绝；卡片预算 2 张→4 张、单卡 256KB→1MB。
 - 预期：transition_matter 矩阵内迁移任何执行者放行（触发者/宣告权守卫删除），closure_kind 降级为留痕标注；register_matter 载体闸不动。
 - 预期：record_belief 四维出处校验降级为日志警告（长度上限/状态迁移/防环仍拒）；healing 批量不再因未归口 high 拦截、batch_bind 不再校验 issue OPEN；archive 对账 fact 证据放宽为「含本 fact PR 号 + MERGED/CLOSED 关键词」；restart 自重启循环防护删除。
@@ -60,11 +60,11 @@ intent:
 | 1 | dissolve 空闲证明闸 | 删除 confirmIdle 证明块（「未向召唤者交回」「无法确证」两类 preserve）；保留 isRunning 与三禁 | usecases/otter/routine-retirement.ts |
 | 2 | pr-card-gate 双闸 | 整文件删除 + tool-factory 全部调用点（含「残留」措辞闸、L2 标强制） | usecases/conversation/pr-card-gate.ts |
 | 3 | dispatch-guard 软闸 | 整文件删除 + 调用点；派工台账记账保留 | usecases/conversation/dispatch-guard.ts |
-| 4 | yield 闭环闸 | 删除 PR 呈递 fail-closed 检视回执查询与「必须打 L2 标」拒绝 | tool-factory.ts |
+| 4 | yield 闭环闸 | 删除 PR 呈递 fail-closed 检视回执查询与「必须打 L2 标」拒绝；yield 边界 PR 三件套复核降级为提醒（不拒绝，检测保留、缺口随交棒回执留声） | tool-factory.ts、speak-pr-remind.ts |
 | 5 | archive 严格模板 | 放宽为「含本 fact PR 号（#N 或 gh pr view N）+ MERGED/CLOSED 关键词」 | entities/conversation/conversation.ts |
 | 6 | 卡片预算 | CARD_MAX_PER_MESSAGE 2→4、CARD_MAX_BYTES 256KB→1MB；base64 拒收保留 | api-contract/api/html-card.ts |
 | 7 | matter 触发者+宣告权守卫 | 删除；迁移矩阵保留为唯一守卫；onBehalfOf 仅留痕；closure_kind 仅留痕标注 | usecases/matter/transition-matter.ts |
-| 8 | belief 四维校验 | 降级为警告（随结果返回+日志）；≤500 字/状态迁移/防环仍拒 | usecases/memory/belief-guard.ts、record-belief.ts |
+| 8 | belief 四维校验 | 降级为日志警告（不随结果返回——工具仅返回 entryId）；≤500 字/状态迁移/防环仍拒 | usecases/memory/belief-guard.ts、record-belief.ts |
 | 9 | healing 批量闸 | 删「未归口 high 禁批量」与 batch_bind「issue 必须 OPEN」校验；保留「至少一个过滤条件」 | healing-tools.ts |
 | 10 | restart 自重启防护 | 删除 isSelfRestartLoop 拦截 | tool-factory.ts |
 

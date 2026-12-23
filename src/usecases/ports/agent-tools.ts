@@ -207,15 +207,10 @@ export interface ToolContext {
   /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
   otterType?: string;
 
-  /** PR 呈递三件套守卫（回合寄存器）：本回合 speak 中出现过的 GitHub PR URL，
+  /** PR 呈递三件套提醒（回合寄存器）：本回合 speak 中出现过的 GitHub PR URL，
    *  分强信号（独占段，unfurl 口径）/弱信号（句中等形态）——yield 边界复核台账，
-   *  缺席拒绝顶回（缺口快照比对，详见 turnYieldPrGapSnapshot）。invoke 入口重置。 */
+   *  缺口提醒随交棒回执留声（不拒绝——2026-12-23 拍板拆闸）。invoke 入口重置。 */
   turnPrUrls?: { strong: string[]; weak: string[]; registered: string[] };
-  /** yield 边界 PR 守卫的拒绝计数（观测用）。invoke 入口重置。 */
-  turnYieldPrRemindCount?: number;
-  /** yield 边界 PR 守卫的缺口快照（上次拒绝时缺口序列化，与当前相同 = 零进展
-   *  放行防死循环；不同 = 拒绝并附完整缺口回执）。invoke 入口重置。 */
-  turnYieldPrGapSnapshot?: string | null;
 
   /** 本回合 speak body 累计（yield 自动绑定 matter 的判定面——同回合累计防拆条规避）。
    *  invoke 级生命周期（与 lastSpeakMessageId 同步重置）。 */

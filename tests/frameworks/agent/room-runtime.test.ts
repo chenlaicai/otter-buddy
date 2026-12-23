@@ -423,12 +423,7 @@ it("tombstones a claimed-but-orphaned assignment once its binding goes stale", a
   try {
     const workflow = await attached.harness.snapshot(RoomWorkflows, "yield-claimed:target", ctx);
     expect(workflow?.hold).toBe("stale_generation");
-    // 解散闸的 idle 证明：墓碑化的 key 视同闭环，旧世代会话已排空即通过。
-    const idle = await manager.confirmRetirementIdle(
-      { otterId: "target", callerOtterId: "source", conversationId },
-      { generation: "generation-target-2", roomEpoch: 1, roomKeys: ["yield-claimed:target"],
-        deliveryEntryId: "entry-1", roomDeliveryKey: null, lastInvoke: "1" });
-    expect(idle).toBe(true);
+    // 墓碑化后解散路径已无 idle 证明闸（闸已随拆闸移除），此处只核墓碑写入本身。
   } finally {
     await attached.release();
     await manager.close();

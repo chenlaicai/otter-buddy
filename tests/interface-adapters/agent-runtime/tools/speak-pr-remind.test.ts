@@ -4,6 +4,7 @@
  * 判别力锚：检测点在 yield 边界（回合自然完成点）——speak 时刻登记必然尚未
  * 发生（正确顺序 speak→登记→yield），故 speak 侧只记录；复核覆盖任意 URL 形态
  * （原事故现场=句中夹带/仅摘要卡，独占段-only 口径会沉默）。
+ * 2026-12-23 拍板拆闸：缺口不再拒绝顶回，提醒附进交棒成功回执留声。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
@@ -113,15 +114,15 @@ describe('纯函数：recordTurnPrUrls / verifyTurnPrsOnYield', () => {
   it('跨仓库同号不吞提醒（完整路径归一比对）', async () => {
     const ctx = makeCtx({ registeredPrUrls: ['https://github.com/a/one/pull/7'] });
     recordTurnPrUrls(ctx, 'https://github.com/Chenlaicai/Otter-Buddy/pull/7');
-    const verdict = await verifyTurnPrsOnYield(ctx);
-    expect(verdict.pass).toBe(false);
+    const { remind } = await verifyTurnPrsOnYield(ctx);
+    expect(remind).toContain('第三步缺席');
   });
 
   it('owner/repo 大小写归一：已登记不误报', async () => {
     const ctx = makeCtx({ registeredPrUrls: [PR_URL] });
     recordTurnPrUrls(ctx, 'https://github.com/Chenlaicai/Otter-Buddy/pull/1947');
-    const verdict = await verifyTurnPrsOnYield(ctx);
-    expect(verdict.pass).toBe(true);
+    const { remind } = await verifyTurnPrsOnYield(ctx);
+    expect(remind).toBeUndefined();
   });
 });
 
@@ -136,56 +137,57 @@ describe('挂接层端到端：speak 记录 → yield 复核', () => {
     expect(y.isError).toBeFalsy();
   });
 
-  it('漏登记流程（独占段强信号）：yield 首次拒绝顶回；补登记后再 yield 放行', async () => {
+  it('漏登记流程（独占段强信号）：yield 不再拒绝——首次即放行并附提醒；补登记后无提醒', async () => {
     const ctx = makeCtx();
     await speak(ctx, `修复完成：\n${PR_URL}`);
-    const rejected = await yieldTo(ctx);
-    expect(rejected.isError).toBe(true);
-    expect(String((rejected as { content: Array<{ text: string }> }).content[0].text)).toContain('三件套未齐');
-    // 补登记（台账出现）→ 同回合二次 yield 复核通过
+    const first = await yieldTo(ctx);
+    expect(first.isError).toBeFalsy();
+    const firstText = String((first as { content: Array<{ text: string }> }).content[0].text);
+    expect(firstText).toContain('交棒成功');
+    expect(firstText).toContain('呈递三件套提醒');
+    expect(firstText).toContain('第三步缺席');
+    // 补登记（台账出现）→ 补 speak 后同回合二次 yield 无提醒
     (ctx.client.resource.list as ReturnType<typeof vi.fn>).mockImplementation(async () => [
       { id: 'res-1', conversationId: 'conv', resourceType: 'pr', url: PR_URL,
         title: null, content: null, category: null, linkedBy: 'big',
         createdAt: '2026-11-19T00:00:00Z', status: 'active' },
     ]);
-    const pass = await yieldTo(ctx);
-    expect(pass.isError).toBeFalsy();
+    await speak(ctx, '已补登记。');
+    const second = await yieldTo(ctx);
+    expect(second.isError).toBeFalsy();
+    expect(String((second as { content: Array<{ text: string }> }).content[0].text)).not.toContain('呈递三件套提醒');
   });
 
-  it('原事故形态（句中夹带弱信号，未登记）：yield 拒绝不再沉默；确认仅提及后二次放行', async () => {
+  it('原事故形态（句中夹带弱信号，未登记）：yield 放行并提醒呈递/提及不明，不再沉默', async () => {
     const ctx = makeCtx();
     await speak(ctx, `PR 已交付：${PR_URL} 请审阅`);
-    const rejected = await yieldTo(ctx);
-    expect(rejected.isError).toBe(true);
-    const text = String((rejected as { content: Array<{ text: string }> }).content[0].text);
+    const y = await yieldTo(ctx);
+    expect(y.isError).toBeFalsy();
+    const text = String((y as { content: Array<{ text: string }> }).content[0].text);
     expect(text).toContain('非独占段形态');
-    expect(text).toContain('重新 yield');
-    const pass = await yieldTo(ctx);
-    expect(pass.isError).toBeFalsy();
+    expect(text).toContain('不阻断交棒');
   });
 
-  it('原事故形态一（句中夹带 + 台账已登记）：不变量二拒绝——无裸链独占段则无 unfurl 卡', async () => {
+  it('原事故形态一（句中夹带 + 台账已登记）：不变量二提醒——无裸链独占段则无 unfurl 卡', async () => {
     const ctx = makeCtx({ registeredPrUrls: [PR_URL] });
     await speak(ctx, `PR 已交付：${PR_URL} 请审阅`);
-    const rejected = await yieldTo(ctx);
-    expect(rejected.isError).toBe(true);
-    const text = String((rejected as { content: Array<{ text: string }> }).content[0].text);
+    const y = await yieldTo(ctx);
+    expect(y.isError).toBeFalsy();
+    const text = String((y as { content: Array<{ text: string }> }).content[0].text);
     expect(text).toContain('无裸链独占段');
     expect(text).toContain('裸写独占一段');
-    const pass = await yieldTo(ctx);
-    expect(pass.isError).toBeFalsy();
   });
 
-  it('原事故形态二（create_linked_resource pr 登记 + 正文无裸链）：不变量二拒绝补裸链（登记侧真实工具路径）', async () => {
+  it('原事故形态二（create_linked_resource pr 登记 + 正文无裸链）：不变量二提醒补裸链（登记侧真实工具路径）', async () => {
     const ctx = makeCtx();
     await speak(ctx, 'PR 已交付，摘要卡已登记。');
     const link = await findTool(ctx, 'create_linked_resource').execute('call-link', {
       resourceType: 'pr', url: PR_URL, groupId: 'F20261119prset',
     });
     expect(link.isError).toBeFalsy();
-    const rejected = await yieldTo(ctx);
-    expect(rejected.isError).toBe(true);
-    const text = String((rejected as { content: Array<{ text: string }> }).content[0].text);
+    const y = await yieldTo(ctx);
+    expect(y.isError).toBeFalsy();
+    const text = String((y as { content: Array<{ text: string }> }).content[0].text);
     expect(text).toContain('无裸链独占段');
     expect(text).toContain('unfurl');
   });
@@ -215,7 +217,7 @@ describe('挂接层端到端：speak 记录 → yield 复核', () => {
   });
 });
 
-describe('delta 2：多 PR 混合缺口与部分修复（缺口快照比对）', () => {
+describe('多 PR 混合缺口与部分修复（提醒完整性）', () => {
   const URL_A = 'https://github.com/chenlaicai/otter-buddy/pull/1962';
   const URL_B = 'https://github.com/chenlaicai/otter-buddy/pull/1964';
 
@@ -229,65 +231,53 @@ describe('delta 2：多 PR 混合缺口与部分修复（缺口快照比对）',
     );
   }
 
-  it('混合缺口首次拒绝：回执同时列出 A 登记缺口与 B 裸链缺口（不吞类）', async () => {
+  it('混合缺口：提醒同时列出 A 登记缺口与 B 裸链缺口（不吞类）', async () => {
     const ctx = makeCtx({ registeredPrUrls: [URL_B] });
     await speak(ctx, `修复 A：\n${URL_A}`);         // A 强信号未登记 → 不变量一
     await speak(ctx, `另 B 已交付：${URL_B} 请审阅`); // B 弱信号已登记 → 不变量二
-    const rejected = await yieldTo(ctx);
-    expect(rejected.isError).toBe(true);
-    const text = String((rejected as { content: Array<{ text: string }> }).content[0].text);
+    const y = await yieldTo(ctx);
+    expect(y.isError).toBeFalsy();
+    const text = String((y as { content: Array<{ text: string }> }).content[0].text);
     expect(text).toContain('第三步缺席');
     expect(text).toContain('无裸链独占段');
     expect(text).toContain('otter-buddy/pull/1962');
     expect(text).toContain('otter-buddy/pull/1964');
   });
 
-  it('部分修复不再假闭环：补 A 登记后二次 yield 仍拒绝，回执只剩 B 裸链缺口', async () => {
+  it('部分修复：补 A 登记后提醒只剩 B 裸链缺口（缺口按现状检测）', async () => {
     const ctx = makeCtx({ registeredPrUrls: [URL_B] });
     await speak(ctx, `修复 A：\n${URL_A}`);
     await speak(ctx, `另 B 已交付：${URL_B} 请审阅`);
-    const first = await yieldTo(ctx);
-    expect(first.isError).toBe(true);
-    mockRegistered(ctx, [URL_A, URL_B]); // 按回执补 A 登记（台账出现）
+    await yieldTo(ctx);
+    mockRegistered(ctx, [URL_A, URL_B]); // 按提醒补 A 登记（台账出现）
+    await speak(ctx, 'A 已补登记。');
     const second = await yieldTo(ctx);
-    expect(second.isError).toBe(true); // 缺口减少 ≠ 零进展 → 继续拒绝
+    expect(second.isError).toBeFalsy();
     const text = String((second as { content: Array<{ text: string }> }).content[0].text);
     expect(text).not.toContain('第三步缺席');
     expect(text).toContain('无裸链独占段');
     expect(text).toContain('otter-buddy/pull/1964');
   });
 
-  it('完全修复放行：补 A 登记 + B 补裸链独占段 → yield 通过', async () => {
+  it('完全修复无提醒：补 A 登记 + B 补裸链独占段 → yield 无提醒', async () => {
     const ctx = makeCtx({ registeredPrUrls: [URL_B] });
     await speak(ctx, `修复 A：\n${URL_A}`);
     await speak(ctx, `另 B：${URL_B}`);
-    await yieldTo(ctx); // 首次拒绝（快照 m:[A] p:[B]）
+    await yieldTo(ctx);
     mockRegistered(ctx, [URL_A, URL_B]); // 补 A 登记
     await speak(ctx, `呈递 B：\n${URL_B}`); // B 升强信号（裸链独占段）
     const pass = await yieldTo(ctx);
     expect(pass.isError).toBeFalsy();
+    expect(String((pass as { content: Array<{ text: string }> }).content[0].text)).not.toContain('呈递三件套提醒');
   });
 
-  it('零进展二次 yield 放行（防死循环出口保留）且交棒回执留声', async () => {
-    const ctx = makeCtx();
-    await speak(ctx, `修复完成：\n${PR_URL}`);
-    const first = await yieldTo(ctx);
-    expect(first.isError).toBe(true);
-    const pass = await yieldTo(ctx); // 未做任何修复 → 缺口与快照相同
-    expect(pass.isError).toBeFalsy();
-    const text = String((pass as { content: Array<{ text: string }> }).content[0].text);
-    expect(text).toContain('交棒成功');
-    expect(text).toContain('视为确认放行');
-    expect(text).toContain('第三步缺席');
-  });
-
-  it('新违反再拒：首次拒绝后 speak 新增未登记独占段 → 二次 yield 拒绝', async () => {
+  it('缺口变化再提醒：首次提醒后 speak 新增未登记独占段 → 二次 yield 提醒新缺口', async () => {
     const ctx = makeCtx();
     await speak(ctx, `提及 ${PR_URL}`);
-    await yieldTo(ctx); // 首次拒绝（快照 w:[1947]）
+    await yieldTo(ctx);
     await speak(ctx, '新呈递：\nhttps://github.com/chenlaicai/otter-buddy/pull/1990');
-    const second = await yieldTo(ctx); // 缺口新增 m:[1990] ≠ 快照 → 再拒
-    expect(second.isError).toBe(true);
+    const second = await yieldTo(ctx);
+    expect(second.isError).toBeFalsy();
     const text = String((second as { content: Array<{ text: string }> }).content[0].text);
     expect(text).toContain('第三步缺席');
     expect(text).toContain('pull/1990');

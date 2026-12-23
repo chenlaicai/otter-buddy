@@ -12,8 +12,8 @@ import type { Models } from "@earendil-works/pi-ai";
 import { bindRoomSession, readRoomActorBinding } from "./room-session-binding";
 import { isRootWorkflowTask, markColdTask, readColdInventory } from "./room-cold-open";
 import {
-  RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
-  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult, type Workflow,
+  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
+  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult,
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 

@@ -4,10 +4,10 @@
  * 单一真相源纪律的物理落点：所有状态迁移（獭侧 transition_matter 工具、
  * 板上按钮 扫描器兜底重派）必须走本 usecase，非法迁移在此拒绝。
  *
- * 代执行（通道 A）：被唤醒獭非 owner 时同样可代执行迁移——声明
- * `onBehalfOf` 作留痕（resolvedBy 记实际执行獭 + actor 字段记被代理者；
- * 非终态迁移只记 actor）。裁决类迁移由獭代搭档执行是空窗期主路
- * （对话直复 → 獭落账 → 复述确认），不声明 = 獭自己身份。
+ * 代执行（通道 A）：被唤醒獭非 owner 时同样可代执行迁移——声明 `onBehalfOf`
+ * 仅作留痕语义：持久化的是实际执行者 resolvedBy，被代理者身份经 resolution
+ * 「代X执行：<原话>」自由文本留痕（无结构化代理字段）。裁决类迁移由獭代搭档
+ * 执行是空窗期主路（对话直复 → 獭落账 → 复述确认），不声明 = 獭自己身份。
  *
  * 守卫分层：
  * 1. 矩阵守卫：from×to 必须在 合法迁移矩阵内（未列入 = 一律非法）
@@ -34,7 +34,8 @@ export interface TransitionMatterInput {
   to: MatterState;
   /** 实际执行者：'partner' | otterId */
   actor: string;
-  /** 代执行声明：'partner' | otterId——声明后按被代理者身份过守卫（留痕 actor 字段） */
+  /** 代执行声明：'partner' | otterId——仅留痕语义（2026-12-23 拍板后不再按身份过闸）；
+   *  被代理者经 resolution「代X执行：<原话>」文本留痕，无结构化代理字段。 */
   onBehalfOf?: string;
   /** 补标闭环口径（迁移时可标，写入留痕）：'fact' | 'decision'；未传不改动存量值 */
   closureKind?: MatterClosureKind | null;

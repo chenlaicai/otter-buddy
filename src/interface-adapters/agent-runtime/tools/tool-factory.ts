@@ -545,20 +545,18 @@ async function publishYieldPresentation(
   return note ?? "";
 }
 
-/** PR 呈递三件套守卫（yield 复核拆出，控 execute 行数）：拒绝顶回返回 reject；
- *  零进展放行返回 graceNote（调用方附在交棒回执留声，不静默吞掉仍存缺口）。
+/** PR 呈递三件套提醒（yield 复核拆出，控 execute 行数）：检测缺口但不拒绝——
+ *  2026-12-23 拍板拆除「PR 未登记产物拒绝」，提醒附进交棒成功回执留声。
  *  复核失败不阻断交棒（best-effort）。 */
-async function runYieldPrRemindGate(
+async function runYieldPrRemind(
   ctx: ToolContext,
   logger?: Logger,
-): Promise<{ reject?: string; graceNote?: string }> {
+): Promise<string> {
   try {
-    const verdict = await verifyTurnPrsOnYield(ctx);
-    if (!verdict.pass) return { reject: verdict.remind };
-    return { graceNote: verdict.remind };
+    return (await verifyTurnPrsOnYield(ctx)).remind ?? "";
   } catch (err) {
     logger?.warn?.(`[yield] pr-remind 复核失败（不阻断交棒）: ${err instanceof Error ? err.message : String(err)}`);
-    return {};
+    return "";
   }
 }
 
@@ -610,14 +608,14 @@ const ROUTED_YIELD_PARAMETERS = {
   },
 };
 
-async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: { reject?: string; graceNote?: string } }> {
+async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: string }> {
   const msgError = validateMessageHasContent(ctx);
-  if (msgError) return { error: errorResponse(msgError), prRemind: {} };
+  if (msgError) return { error: errorResponse(msgError), prRemind: "" };
   const paramsError = validateYieldParams(params, legacyUserReturn);
-  if (paramsError) return { error: paramsError, prRemind: {} };
-  // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
-  const prRemind = await runYieldPrRemindGate(ctx, logger);
-  return prRemind.reject ? { error: errorResponse(prRemind.reject), prRemind } : { prRemind };
+  if (paramsError) return { error: paramsError, prRemind: "" };
+  // PR 呈递三件套提醒（yield 复核侧）：缺口不拒绝，提醒留声（拆出控行数，best-effort）
+  const prRemind = await runYieldPrRemind(ctx, logger);
+  return { prRemind };
 }
 
 function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
@@ -676,9 +674,9 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       }
       // 房间交棒 = 执行权移交：让出发言权的獭不得继续生成（保持终结语义）；普通交棒不终结回合。
       if (yieldResult.roomHandover) {
-        return { ...textResponse(`[系统控制信号] 交棒成功，房间执行权已移交，本回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
+        return { ...textResponse(`[系统控制信号] 交棒成功，房间执行权已移交，本回合结束。${matterNote}${prRemind ? ` ${prRemind}` : ""}`), terminate: true };
       }
-      return { ...textResponse(`[系统控制信号] 交棒成功，已路由（回合未终结——还有其他事就继续做；全部做完后不再调用任何工具，自然停手即结束本回合）。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`) };
+      return { ...textResponse(`[系统控制信号] 交棒成功，已路由（回合未终结——还有其他事就继续做；全部做完后不再调用任何工具，自然停手即结束本回合）。${matterNote}${prRemind ? ` ${prRemind}` : ""}`) };
     },
   };
 }
@@ -2003,8 +2001,8 @@ function createRecordBeliefTool(ctx: ToolContext): AgentTool {
       properties: {
         kind: { type: "string", enum: ["preference", "state"], description: "preference=搭档喜好（只能锚搭档原话）；state=獭推断的当前认识（必须给 inferredFrom 依据）" },
         content: { type: "string", description: "belief 正文（≤500 字符，超长拒收）" },
-        anchors: { type: "array", items: { type: "string" }, description: "出处锚点：本 belief 依据的原始消息/文档条目 ID（非空；preference 必须搭档原话）" },
-        inferredFrom: { type: "array", items: { type: "string" }, description: "state 类必填：推断依据条目 ID" },
+        anchors: { type: "array", items: { type: "string" }, description: "出处锚点：本 belief 依据的原始消息/文档条目 ID（应非空——缺失或无效仅记日志警告不拒收；preference 应锚搭档原话）" },
+        inferredFrom: { type: "array", items: { type: "string" }, description: "state 类应给：推断依据条目 ID（缺失仅记日志警告不拒收）" },
         supersedes: { type: "string", description: "可选：被本 belief 取代的旧 belief 条目 ID（旧条目迁 superseded 并建边降权）" },
       },
       required: ["kind", "content", "anchors"],

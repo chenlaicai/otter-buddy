@@ -58,13 +58,13 @@ describe("证据判据放宽（2026-12-23 拍板）：号+终态词同现即放�
   it("号不属本 fact 的证据仍拒（日期年份撞号/查别的 PR），不写库", async () => {
     const { db, repo, uc } = buildFixture();
     try {
-      // title 号 = #2026；evidence 查 9999 且只有日期年份 2026（非 #2026 引用）——号不属本 fact
+      // title 号 = 2026；evidence 查 9999 且只有日期年份 2026（非井号引用）——号不属本 fact
       await linkFactArtifactAt(repo, "atk-a", { title: "评测工具集沉淀（#2026 已合入）" });
       await expect(uc.archiveResourceForReconciliation({
         artifactId: "atk-a", operatorOtterId: "otter-operator",
         evidence: "gh pr view 9999 --json state → OPEN\n审计时间 2026-11-26 已 MERGED 归档完成",
       })).rejects.toThrow(/终态/);
-      // title 号 = #1378；evidence 查 9999 + 斜杠日期——同上
+      // title 号 = 1378；evidence 查 9999 + 斜杠日期——同上
       await linkFactArtifactAt(repo, "atk-b");
       await expect(uc.archiveResourceForReconciliation({
         artifactId: "atk-b", operatorOtterId: "otter-operator",
@@ -73,6 +73,29 @@ describe("证据判据放宽（2026-12-23 拍板）：号+终态词同现即放�
       for (const id of ["atk-a", "atk-b"]) {
         expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("active");
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("井号引用数字边界：长号前缀不误配（title 取 42 时 evidence 只有 420 的引用仍拒）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      await linkFactArtifactAt(repo, "atk-prefix", { title: "修复交付（PR #42 已合入）" });
+      await expect(uc.archiveResourceForReconciliation({
+        artifactId: "atk-prefix", operatorOtterId: "otter-operator",
+        evidence: "#420 CLOSED 已核对",
+      })).rejects.toThrow(/终态/);
+      await expect(uc.archiveResourceForReconciliation({
+        artifactId: "atk-prefix", operatorOtterId: "otter-operator",
+        evidence: "gh pr view 420 --json state → CLOSED",
+      })).rejects.toThrow(/终态/);
+      const ok = await uc.archiveResourceForReconciliation({
+        artifactId: "atk-prefix", operatorOtterId: "otter-operator",
+        evidence: "#42 CLOSED 已核对",
+      });
+      expect(ok.status).toBe("archived");
+      expect(db.prepare("SELECT status FROM linked_resources WHERE id = 'atk-prefix'").pluck().get()).toBe("archived");
     } finally {
       db.close();
     }

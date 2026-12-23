@@ -151,7 +151,7 @@ export function canTransitionArtifactStatus(
  * 机械终态可判的资源类型 = 有明确外部机器证据的交付物：
  * pr（PR MERGED/CLOSED）、worktree（路径不存在/PR 已合入）、branch（PR 已合入）。
  * fact 不在此列但可走 merge-fact 判据（checkMergeFactResource——日报对账段真相源口径：
- * title 含「合入」+ PR 号可解析 + evidence 含该 PR 号（#N 或 gh pr view N）与 MERGED/CLOSED 关键词）；
+ * title 含「合入」+ PR 号可解析 + evidence 含该 PR 号（井号+N 或 gh pr view N）与 MERGED/CLOSED 关键词）；
  * file/url/game 一律拒绝。
  */
 export const RECONCILIATION_ARCHIVABLE_RESOURCE_TYPES: ReadonlySet<string> = new Set(["pr", "worktree", "branch"]);
@@ -169,7 +169,8 @@ export type MergeFactCheck =
  * 三类结构缺陷分别对应日报关闭标准的拒绝面：非合入事实 / 无法解析 PR / 非终态证据缺失。
  *
  * evidence 判据（2026-12-23 搭档拍板放宽，原全锚定单行严格模板移除）：
- * 含本 fact 的 PR 号（#N 或 gh pr view N 形态，N 取自 title）+ MERGED/CLOSED 关键词。
+ * 含本 fact 的 PR 号（井号+N 或 gh pr view N 形态，N 取自 title）+ MERGED/CLOSED 关键词。
+ * 井号引用按数字边界匹配——子串误配不得通过（title 取 42 时 evidence 只有 420 的引用 = 号不属本 fact）。
  * 自由文本叙述放行——证据真实性由调用方核实、evidence 全文落审计列事后可查。
  */
 export function checkMergeFactResource(
@@ -184,7 +185,7 @@ export function checkMergeFactResource(
   const prNums = [...title.matchAll(/#(\d+)/g)].map(m => m[1]);
   if (prNums.length === 0) return { ok: false, reason: "no_pr_number" };
   const mentionsPr = prNums.some(
-    (n) => evidence.includes(`#${n}`) || new RegExp(`gh pr view ${n}\\b`).test(evidence),
+    (n) => new RegExp(`#${n}(?!\\d)`).test(evidence) || new RegExp(`gh pr view ${n}\\b`).test(evidence),
   );
   if (!mentionsPr || !/\b(MERGED|CLOSED)\b/i.test(evidence)) {
     return { ok: false, reason: "no_terminal_evidence" };

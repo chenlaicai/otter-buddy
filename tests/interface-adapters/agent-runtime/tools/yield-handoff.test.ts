@@ -56,7 +56,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     const ctx = {
       client, otterId, otterType: otterId, conversationId: 'conv', currentInvokeId: invoke.id,
       currentMessageId: 'trigger', speakBodiesThisTurn: [], externalRestricted,
-      matterRepo: repos.matter, emitEvent: (event: unknown) => events.push(event), reviewClosureChecker: async () => null,
+      matterRepo: repos.matter, emitEvent: (event: unknown) => events.push(event),
     } as ToolContext;
     const tools = createTools(ctx);
     return {

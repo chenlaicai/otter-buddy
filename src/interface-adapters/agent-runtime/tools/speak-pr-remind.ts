@@ -2,15 +2,11 @@ import type { ToolContext } from "@usecases/ports/agent-tools";
 import { scanBareUrls } from "@usecases/conversation/send-entry-unfurl-scan";
 
 /**
- * PR 呈递三件套机械守卫（执行层结构化检测，yield 边界复核）。
+ * PR 呈递三件套检测（执行层结构化检测，yield 边界复核）——提醒制，不拒绝。
  *
- * 失效层分析：呈递回退期间规则双层在场（身份提示词 + 每轮注入的工具描述），
- * 失效不在规则层——speak（第二步）与 create_linked_resource（第三步）是分离
- * 工具调用，漏登记无即时反馈。守卫把检测锚在 **yield 边界**（回合自然完成点）：
- * speak 时记录本回合出现过的 PR URL（任意形态），yield 时复核台账——正确流程
- * （speak→登记→yield）静默放行；缺席拒绝顶回。拒绝/放行按缺口快照比对：
- * 缺口与上次拒绝时完全相同（零进展 = 确认仅提及的刻意出口）才放行，防死循环；
- * 部分修复（缺口减少）继续拒绝直至清零，封堵多 PR 混合缺口的假闭环。
+ * 2026-12-23 搭档拍板拆除过度防御闸：yield 不再因「PR 未登记产物」拒绝顶回
+ * （原拒绝/缺口快照/零进展放行机制全拆）；缺口检测保留，有缺口时提醒文案
+ * 附进交棒成功回执留声——三件套纪律回归 prompt 层与搭档终审。
  *
  * 检测口径两层：强信号 = 独占段 PR URL（复用 unfurl 真扫描器 scanBareUrls，
  * 口径天然一致）；弱信号 = 句中/markdown 链接形态（原事故现场——只覆盖独占段
@@ -97,47 +93,20 @@ export async function registeredPrIdentities(ctx: ToolContext): Promise<Set<stri
   );
 }
 
-/** yield 复核判定：拒绝顶回（附完整缺口回执）；放行时 remind 非空 = 零进展留声
- *  （缺口与上次拒绝完全相同仍放行的刻意出口，防死循环但不静默）。 */
-export type YieldPrVerdict = { pass: true; remind?: string } | { pass: false; remind: string };
-
 /**
- * yield 边界复核：回合寄存器中的 PR URL 按两不变量复核。
- * 拒绝/放行按 **缺口快照比对** 判定（替代「同回合二次无条件放行」——
- * 多 PR 混合缺口按回执部分修复后，剩余缺口会被无条件放行构成假闭环）：
- * - 缺口空 → 放行；
- * - 缺口与上次拒绝时完全相同（零进展：agent 收到完整回执后未做任何修复，
- *   即「确认仅提及」的刻意出口，防死循环）→ 放行但留声（remind 附缺口清单）；
- * - 其余（首次 / 缺口有增减 = agent 在响应回执或制造新违反）→ 拒绝并附
- *   **完整**缺口回执（多 PR × 两不变量全列，不因一类存在而吞掉另一类）。
+ * yield 边界复核：回合寄存器中的 PR URL 按两不变量检测缺口。
+ * 有缺口不阻断交棒（2026-12-23 拍板拆闸），返回提醒文案由调用方附进交棒成功
+ * 回执留声——缺口**完整**列出（多 PR × 两不变量全列，不因一类存在而吞掉另一类）。
  */
-export async function verifyTurnPrsOnYield(ctx: ToolContext): Promise<YieldPrVerdict> {
+export async function verifyTurnPrsOnYield(ctx: ToolContext): Promise<{ remind?: string }> {
   const recorded = ctx.turnPrUrls ?? { strong: [], weak: [], registered: [] };
   if (recorded.strong.length === 0 && recorded.weak.length === 0 && recorded.registered.length === 0) {
-    return { pass: true };
+    return {};
   }
   const registeredDb = await registeredPrIdentities(ctx);
   const gaps = collectInvariantGaps(recorded, registeredDb);
-  if (gaps === null) return { pass: true };
-  const snapshot = serializeInvariantGaps(gaps);
-  if ((ctx.turnYieldPrGapSnapshot ?? null) === snapshot) {
-    return { pass: true, remind: buildRemindText(gaps, { zeroProgressPass: true }) };
-  }
-  ctx.turnYieldPrGapSnapshot = snapshot;
-  ctx.turnYieldPrRemindCount = (ctx.turnYieldPrRemindCount ?? 0) + 1;
-  return { pass: false, remind: buildRemindText(gaps) };
-}
-
-/** 缺口集合序列化（identity 排序后拼接）：回合内快照比对用——比较「缺口集合是否
- *  变化」而非拒绝计数：修复使缺口减少、新 speak/登记使缺口增加都算变化，
- *  部分修复不再被无条件放行吞掉剩余缺口。 */
-function serializeInvariantGaps(gaps: {
-  missingRegistration: string[];
-  presentedWithoutBareUrl: string[];
-  weakUnregistered: string[];
-}): string {
-  const join = (us: string[]) => us.map((u) => prIdentity(u)).sort().join(",");
-  return `m:${join(gaps.missingRegistration)}|p:${join(gaps.presentedWithoutBareUrl)}|w:${join(gaps.weakUnregistered)}`;
+  if (gaps === null) return {};
+  return { remind: buildRemindText(gaps) };
 }
 
 /** 两不变量的缺口收集（纯函数）：违反任一返回缺口三元组，全满足返回 null。 */
@@ -145,7 +114,7 @@ function collectInvariantGaps(
   recorded: { strong: string[]; weak: string[]; registered: string[] },
   registeredDb: Set<string>,
 ): { missingRegistration: string[]; presentedWithoutBareUrl: string[]; weakUnregistered: string[] } | null {
-  // 不变量一：强信号（裸链独占段=呈递意图明确）必须已登记——第三步缺席顶回。
+  // 不变量一：强信号（裸链独占段=呈递意图明确）必须已登记——第三步缺席提醒。
   const missingRegistration = recorded.strong.filter((u) => !registeredDb.has(prIdentity(u)!));
   // 不变量二：确认呈递的 PR（本回合登记过 / 弱信号已在台账）speak 必须有裸链独占段
   // ——句中夹带/仅登记不触发 unfurl，原事故两类现场的假闭环封堵。
@@ -154,7 +123,7 @@ function collectInvariantGaps(
   const presentedWithoutBareUrl = [...recorded.registered, ...weakRegistered]
     .filter((u) => !strongIds.has(prIdentity(u)))
     .filter(dedupByIdentity());
-  // 弱信号未登记：呈递/提及不明——拒绝并给双出路（补齐三件套 or 确认提及再 yield）。
+  // 弱信号未登记：呈递/提及不明——提醒并给双出路（补齐三件套 or 确认仅提及）。
   const weakUnregistered = recorded.weak.filter((u) => !registeredDb.has(prIdentity(u)!));
   if (missingRegistration.length === 0 && presentedWithoutBareUrl.length === 0 && weakUnregistered.length === 0) {
     return null;
@@ -166,17 +135,14 @@ function dedupByIdentity(): (u: string, i: number, arr: string[]) => boolean {
   return (u, i, arr) => arr.findIndex((x) => prIdentity(x) === prIdentity(u)) === i;
 }
 
-/** 回执话术：**完整列出全部缺口**（多 PR × 两不变量逐类成段，不因一类存在而
- * early-return 吞掉另一类——发现：混合缺口只报第一类，agent 按回执修复
- *  后另一类被二次放行静默吞掉）。零进展放行变体开头声明「视为确认放行」并留声。 */
-function buildRemindText(
-  gaps: {
-    missingRegistration: string[];
-    presentedWithoutBareUrl: string[];
-    weakUnregistered: string[];
-  },
-  opts: { zeroProgressPass?: boolean } = {},
-): string {
+/** 提醒话术：**完整列出全部缺口**（多 PR × 两不变量逐类成段，不因一类存在而
+ * early-return 吞掉另一类——发现：混合缺口只报第一类，另一类会被静默吞掉）。
+ * 不阻断交棒——缺口供知悉，构成呈递则补齐。 */
+function buildRemindText(gaps: {
+  missingRegistration: string[];
+  presentedWithoutBareUrl: string[];
+  weakUnregistered: string[];
+}): string {
   const { missingRegistration, presentedWithoutBareUrl, weakUnregistered } = gaps;
   const label = (u: string) => u.replace(/^https?:\/\/github\.com\//, "");
   const sections: string[] = [];
@@ -196,17 +162,10 @@ function buildRemindText(
   if (weakUnregistered.length > 0) {
     sections.push(
       `[呈递/提及不明] PR 链接（${weakUnregistered.map(label).join("、")}，非独占段形态）且台账无 pr 登记——` +
-      `若为呈递请补齐独占段 speak + pr 登记；若只是提及可放行。`,
-    );
-  }
-  if (opts.zeroProgressPass) {
-    return (
-      `[呈递三件套] 与上次 yield 时缺口完全相同，视为确认放行（仅提及/不修复）。仍存缺口供知悉：` +
-      sections.join(" ")
+      `若为呈递请补齐独占段 speak + pr 登记；若只是提及可忽略。`,
     );
   }
   return (
-    `[呈递三件套未齐] ${sections.join(" ")}请补齐后重新 yield；` +
-    `若确认不构成呈递，直接重新 yield 一次即放行。`
+    `[呈递三件套提醒] ${sections.join(" ")}（不阻断交棒——如构成呈递请补齐；仅提及可忽略。）`
   );
 }
