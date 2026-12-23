@@ -248,6 +248,9 @@ export class SchedulerService {
   private readonly evidenceRegistry = new ScheduledEvidenceRegistry();
   /** once 删除拦截 healing 去重（进程内——重启重复拦截再报一次，可接受）。 */
   private readonly onceDeleteBlockedReported = new Set<string>();
+  /** 各任务最近一笔失败执行的 id（triggerTask catch 段写入）——once 重试守卫锚定
+   *  「触发本次重试的那笔」（R3-1：65s 等待窗内的独立运行不得盖过原失败证据）。 */
+  private readonly lastFailedExecutionByTask = new Map<string, string>();
 
   constructor(options: SchedulerServiceOptions) {
     this.taskRepo = options.taskRepo;
@@ -812,10 +815,19 @@ export class SchedulerService {
   /** 重跑守卫（F20261223schof，S2 修订）：任何「重跑」决策点先验——旗标 → 可读性 → 持久 reason。
    *  禁则抛 TargetMachineOfflineError（绕过重试链）；无证据普通失败放行（原重试链不变，对照测试锁定）。
    *  @param rerunOfExecutionId 同笔重跑（quota fallback）时传本笔 id——只验本笔证据；
-   *    缺省=新笔重跑（once 首发进链/递归），验「上一笔」finished 执行（旗标或持久 reason）。 */
-  private async assertAutoRerunAllowed(task: ScheduledTask, rerunOfExecutionId?: string): Promise<void> {
+   *  @param previousExecutionId 新笔重跑（once 递归）锚定的「触发本次重试的那笔」（R3-1：
+   *    等待窗内的独立运行不得盖过原失败证据）；缺省降级为查最新 finished（无链路径）。 */
+  private async assertAutoRerunAllowed(
+    task: ScheduledTask,
+    rerunOfExecutionId?: string,
+    previousExecutionId?: string,
+  ): Promise<void> {
     if (rerunOfExecutionId) {
       await this.assertExecutionEvidenceClean(task, rerunOfExecutionId, '本笔');
+      return;
+    }
+    if (previousExecutionId) {
+      await this.assertExecutionEvidenceClean(task, previousExecutionId, '触发重试的那笔');
       return;
     }
     // 新笔重跑：上一笔 finished 执行的证据决定可否再跑（「同一逻辑任务的再次执行」继承其风险）
@@ -1219,7 +1231,10 @@ export class SchedulerService {
         const { executionId } = await this.triggerTask(task);
         // F20261223schof S3：删除依赖本笔可核成功（completed+settledAt 正向证明，
         // 按本次 executionId 精确判定——旧成功不得充当当前槽的成功）
-        await this.deleteOnceIfProvenSuccess(task, 'trigger-success', executionId);
+        // R3-2：清理失败≠执行失败——删除抛错只 log，绝不进执行重试（已成功不能重跑）
+        await this.deleteOnceIfProvenSuccess(task, 'trigger-success', executionId).catch(err => {
+          this.logger.error(`Once task ${task.id} delete failed after success (no retry)`, err as Error);
+        });
       } catch (error) {
         if (error instanceof WatchdogAbandonedError) {
           this.logger.info(`Once task ${task.id} wait abandoned, starting retry`, { reason: error.message });
@@ -1227,7 +1242,8 @@ export class SchedulerService {
           this.logger.error(`Failed to trigger once task ${task.id}, starting retry`, error as Error);
         }
         // 重试链内部抛错不能从定时器回调逃逸成未处理的 rejection。
-        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES, error).catch(err => {
+        // R3-1：锚定触发本次重试的 executionId（等待窗内独立运行不得盖过原失败证据）
+        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES, error, this.lastFailedExecutionByTask.get(task.id)).catch(err => {
           this.logger.error(`Once task ${task.id} retry chain crashed`, err as Error);
         });
       }
@@ -1322,9 +1338,13 @@ export class SchedulerService {
 
   /** once 重跑守卫裁决（自 triggerOnceWithRetry 拆出控复杂度）：守卫拦截时
    *  finishOnceRetries 保留 error+通知并返回 true；守卫异常非 TargetMachineOfflineError 继续抛。 */
-  private async finishOnceIfGuardBlocks(task: ScheduledTask, current: ScheduledTask): Promise<boolean> {
+  private async finishOnceIfGuardBlocks(
+    task: ScheduledTask,
+    current: ScheduledTask,
+    previousExecutionId?: string,
+  ): Promise<boolean> {
     try {
-      await this.assertAutoRerunAllowed(current);
+      await this.assertAutoRerunAllowed(current, undefined, previousExecutionId);
       return false;
     } catch (guardError) {
       if (!(guardError instanceof TargetMachineOfflineError)) throw guardError;
@@ -1368,15 +1388,17 @@ export class SchedulerService {
   }
 
   /** 删除证明解析（自 deleteOnceIfProvenSuccess 拆出控复杂度）：有 executionId 查本笔；
-   *  缺省（过期装载）查最新一笔（可能不存在=调用方按存量行为删）。 */
+   *  缺省（过期装载）查最新一笔（不存在=调用方按存量行为删）。
+   *  R3-2：查询异常原样上抛（fail-closed 保留）——历史查询失败不得当「从未执行」，
+   *  否则过期装载会把失败记录级联清掉；调用点各自 catch 只 log。 */
   private async resolveOnceDeleteProof(
     task: ScheduledTask,
     executionId?: string,
   ): Promise<ScheduledTaskExecution | null | undefined> {
     if (executionId) {
-      return this.taskRepo.getExecutionById(executionId).catch(() => null);
+      return this.taskRepo.getExecutionById(executionId);
     }
-    return (await this.taskRepo.getExecutions(task.id, { limit: 1 }).catch(() => []))[0];
+    return (await this.taskRepo.getExecutions(task.id, { limit: 1 }))[0];
   }
 
   /** once 任务删除执行点（缓存清理+库删除+日志，单出口）。 */
@@ -1413,7 +1435,12 @@ export class SchedulerService {
   }
 
   /** once 任务重试：次数预算和失败计数分开；耗尽时保留最终执行结果的分类。 */
-  private async triggerOnceWithRetry(task: ScheduledTask, retriesLeft: number, lastError: unknown): Promise<void> {
+  private async triggerOnceWithRetry(
+    task: ScheduledTask,
+    retriesLeft: number,
+    lastError: unknown,
+    previousExecutionId?: string,
+  ): Promise<void> {
     if (retriesLeft > 0) {
       this.metrics?.recordRetry('once');
       await new Promise(r => setTimeout(r, ONCE_RETRY_DELAY_MS));
@@ -1432,14 +1459,17 @@ export class SchedulerService {
 
     // 重跑守卫（once 首发进链 + 递归入口）：上一笔有离线/结果未确认证据 →
     // 不自动重跑，直接 finishOnceRetries 保留 error+通知（拍板③ once 离线不删除）。
-    if (await this.finishOnceIfGuardBlocks(task, current)) return;
+    if (await this.finishOnceIfGuardBlocks(task, current, previousExecutionId)) return;
 
     try {
       // once 任务重试时跳过 handleExecutionFailure 的 consecutiveFailures 追踪，
       // 让 triggerOnceWithRetry 独立控制重试/error 语义。
       const { executionId } = await this.triggerTask(current, { skipConsecutiveFailureTracking: true });
       // F20261223schof S3：重试成功删除同样过正向证明守卫（按本次 executionId 判定）
-      await this.deleteOnceIfProvenSuccess(current, 'retry-success', executionId);
+      // R3-2：清理失败≠执行失败——删除抛错只 log，不递归重试
+      await this.deleteOnceIfProvenSuccess(current, 'retry-success', executionId).catch(err => {
+        this.logger.error(`Once task ${task.id} delete failed after retry success (no retry)`, err as Error);
+      });
     } catch (error) {
       if (error instanceof TargetMachineOfflineError) {
         // 绑定机离线/结果不可证——绕过重试链：保留 error+通知（拍板③），不自动重跑
@@ -1452,7 +1482,8 @@ export class SchedulerService {
       } else {
         this.logger.error(`Once task ${task.id} retry failed (${retriesLeft - 1} left)`, error as Error);
       }
-      await this.triggerOnceWithRetry(task, retriesLeft - 1, error);
+      // R3-1：本笔失败 id 已由 triggerTask catch 写入 map——递归继续锚定它
+      await this.triggerOnceWithRetry(task, retriesLeft - 1, error, this.lastFailedExecutionByTask.get(task.id));
     }
   }
 
@@ -1796,6 +1827,10 @@ export class SchedulerService {
       if (!executionEstablished && status !== 'skipped') {
         status = 'failed';
         await this.recordPreExecutionFailureHealing(task, error);
+      }
+      // R3-1：记录本笔失败 executionId——once 重试守卫锚定它（而非等待窗后的「最新」）
+      if (executionEstablished) {
+        this.lastFailedExecutionByTask.set(task.id, executionId);
       }
       throw error;
     } finally {

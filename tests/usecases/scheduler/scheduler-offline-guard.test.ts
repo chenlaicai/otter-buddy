@@ -218,6 +218,49 @@ describe("连败守卫（拍板②：离线/结果未确认不计连败）", () 
   });
 });
 
+describe("R3 once 重试锚定与清理失败解耦", () => {
+  it("R3-1：等待窗内独立运行不得盖过原失败证据——守卫锚定 previousExecutionId 而非最新", async () => {
+    const repo = makeTaskRepo();
+    // 原失败 A（有离线证据）；等待窗内独立手动运行 B（无证据，时间上更新）
+    repo.executions.set("exec-A", executionFixture({ id: "exec-A", failureReason: "target_machine_offline" }));
+    repo.executions.set("exec-B", executionFixture({ id: "exec-B", status: "completed", failureReason: null }));
+    const { svc } = makeService(repo);
+    // 锚定 A（触发本次重试的那笔）→ 拦；若错用「最新」=B 会放行（回归锁）
+    await expect(
+      (svc as unknown as {
+        assertAutoRerunAllowed(t: ScheduledTask, rerunOf?: string, prev?: string): Promise<void>;
+      }).assertAutoRerunAllowed(makeTask(), undefined, "exec-A"),
+    ).rejects.toThrow(TargetMachineOfflineError);
+  });
+
+  it("R3-1 对照：previousExecutionId 无证据 → 放行（独立运行不背锅）", async () => {
+    const repo = makeTaskRepo();
+    repo.executions.set("exec-A", executionFixture({ id: "exec-A", failureReason: null }));
+    const { svc } = makeService(repo);
+    await expect(
+      (svc as unknown as {
+        assertAutoRerunAllowed(t: ScheduledTask, rerunOf?: string, prev?: string): Promise<void>;
+      }).assertAutoRerunAllowed(makeTask(), undefined, "exec-A"),
+    ).resolves.toBeUndefined();
+  });
+
+  it("R3-2b：过期装载历史查询异常 → fail-closed 保留（不得当「从未执行」级联清历史）", async () => {
+    const repo = makeTaskRepo({
+      getExecutions: vi.fn(async () => { throw new Error("db read failed"); }),
+    });
+    const state = { deleted: false };
+    (repo as Record<string, unknown>).delete = vi.fn(async () => { state.deleted = true; });
+    const { svc } = makeService(repo);
+    // 查询异常上抛（调用点只 log），且不删
+    await expect(
+      (svc as unknown as {
+        deleteOnceIfProvenSuccess(t: ScheduledTask, ctx: string, eid?: string): Promise<void>;
+      }).deleteOnceIfProvenSuccess(makeTask(), "expired-load"),
+    ).rejects.toThrow("db read failed");
+    expect(state.deleted).toBe(false);
+  });
+});
+
 describe("S3 once 删除守卫（按本次 executionId 精确判定）", () => {
   function makeDeletableRepo() {
     const repo = makeTaskRepo();

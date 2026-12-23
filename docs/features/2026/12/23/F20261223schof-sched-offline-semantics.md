@@ -87,3 +87,11 @@ delta 复核（第二轮，S1/S4 关闭，S2/S3 再处置）：
 | S2b 合并方向反转（COALESCE 先到优先，未知结果被先到离线抹掉） | 严重度只升不降（unknown>offline>unconfirmed>stale），SQL CASE 守卫落仓储层 |
 | S3a 删除证明错位（最新执行≠本次执行，旧成功充当当前槽成功） | deleteOnceIfProvenSuccess 按本次 executionId 精确判定（triggerTask 返回值透传） |
 | S3b 存量行为回归（无执行记录的过期 once 不再删除） | 恢复直接删除——守卫只拦有失败/未确认历史的场景 |
+
+delta 复核（第三轮）：
+
+| 严重 | 处置 |
+|---|---|
+| R3-1 once 重试猜错前一笔（65s 等待窗内独立运行盖过原失败证据） | 守卫锚定「触发本次重试的 executionId」：triggerTask catch 写 lastFailedExecutionByTask，重试链传 previousExecutionId 直验该笔（旗标+reason），不再查「最新」 |
+| R3-2a 清理失败变执行失败（once 已成功+删除抛错→共用 catch 进重试） | 删除调用独立 catch 只 log——清理失败绝不进执行重试 |
+| R3-2b 历史查询异常当「从未执行」（过期装载级联清失败记录） | resolveOnceDeleteProof 去 catch 异常上抛（fail-closed 保留）；调用点各自 catch 只 log |
