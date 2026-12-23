@@ -1,6 +1,6 @@
 ---
 id: F20261222mtred
-title: 待办功能重新设计——人界面转对话区，面板降级只读透明窗口，登记幂等闸止废件
+title: 待办功能重新设计——人界面转对话区，面板降级只读透明窗口，待办不做 PR 关联机制
 summary: 按搭档真实使用反馈重排待办系统定位：面板=獭工作台账的透明窗口（只读），搭档主界面=对话区（决策卡+日报段+超期重推）；L2 yield 重复登记加幂等闸。
 doc_type: feature
 change_type: feature
@@ -12,7 +12,7 @@ intent:
   expected_effect: 同一事项重复 L2 yield 仅产生 1 条 matter（幂等提示返回）；搭档每日读日报即见全部 WAITING_PARTNER 事项与等待天数；等待超 3 天事项随日报自动重发决策卡；面板无任何交互按钮（批准/打回/否决/登记表单全部移除）且等待时长随独立时钟顺延。
   verify_by:
     type: behavior_check
-  solution: 定位重排（面板降级只读透明窗口）+ 到达机制转对话区（日报段+超期重推）+ 同 PR 单等待不变量硬闸（登记拒绝+獭显式处置，不猜语义，不用 title 弱键）。
+  solution: 定位重排（面板降级只读透明窗口，搭档主界面=对话区）+ 到达机制转对话区（日报段+超期重推）+ 联合呈递双层（speak 决策卡回执议程 + yield 登记回执议程）+ 待办不做 PR 关联机制（四改：同 PR 等待检测/提醒/去重全拆，mergeTarget 仅登记元数据；历史：硬闸→三修软闸→四改拆除，演进见正文订正段）。
 tags: [matter-loop, conversation-layout, ux, decision, idempotency]
 modules:
   - web/src/pages/conversation/MattersPanel.tsx
