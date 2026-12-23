@@ -1,53 +1,68 @@
 ---
 id: F20261223sdkhf
 title: start 启动前自动补打 SDK 补丁，check-sdk-patch 穿透 node_modules symlink
-summary: start 脚本前置 patch-package 自愈补打；check-sdk-patch 的 git apply 校验前把 symlink node_modules 解析到真实位置，修复 #2307 symlink worktree 提交/启动必挂。
+summary: check-sdk-patch 的 git apply 校验改在仓库外中性环境对真实 node_modules 绝对路径只读核对，修复 symlink worktree 假失败与两类链接布局假通过；start 以 --fix 先校验、失败再补打、补打后复核。
 change_type: fix
 created_at: 2026-12-23
 capability_test: "n/a: 验收安装/启动期脚本行为，不经对话能力"
 created_in_conversation: 216cbacd-8fe5-4c77-bdf4-c22a1f932cd7
 intent:
-  problem: "F20261223sdkpv 改用 git apply --reverse --check 后，node_modules 为主仓 symlink 的 worktree 里 git 拒绝穿越 symlink（beyond a symbolic link），pre-commit 的 npm run check 必挂卡死提交（#2307）；同时 start 只校验不自愈，补丁缺失时启动直接失败（搭档 2026-12-23 现场）。"
-  expected_effect: "symlink worktree 中 check-sdk-patch 与真实安装行为一致（补丁落上则通过、缺失则失败）；start 前自动补打补丁，补丁缺失不再导致启动失败，补丁与 SDK 版本不匹配仍 fail-closed。"
+  problem: "F20261223sdkpv 改用 git apply --reverse --check 后，node_modules 为主仓 symlink 的 worktree 里 git 拒绝穿越 symlink（beyond a symbolic link），pre-commit 的 npm run check 必挂卡死提交；同时 start 只校验不自愈，补丁缺失时启动直接失败（搭档 2026-12-23 现场）。"
+  expected_effect: "任意链接布局（symlink/改名目录/仓库子目录）下校验结果与真实安装一致；start 时补丁缺失自动补打，补丁与 SDK 版本不匹配仍 fail-closed。"
   verify_by:
     type: behavior_check
 ---
 
-## 根因（#2307）
+## 根因
 
-`git apply` 面向 git 管理工作树，硬性拒绝目标路径任一级前缀为符号链接（防补丁穿越 symlink 逃逸仓库）。node_modules 不是 git 追踪内容而是安装产物，symlink 是其合法形态（worktree 共享主仓 node_modules 的既有惯例；pnpm 布局为包级 symlink）。F20261223sdkpv 把「补丁是否落上」的内容校验绑定到 git 的路径安全语义上，symlink 场景下不读内容即拒绝 → 假阴性。触发链：pre-commit → `npm run check` → `npm run build` 首步即 check-sdk-patch，symlink worktree 内任何提交必挂。
+`git apply` 的路径语义有三层都会伤到这个校验：
+1. 拒绝穿越 symlink（`beyond a symbolic link`）——worktree 惯例的 node_modules 正是 symlink，直接校验必失败（原 issue 现象）；
+2. 在 git 仓库内运行时按**仓库根**而非 cwd 解释补丁路径，找不到的条目「跳过」却仍退出 0——假通过；
+3. 若按「symlink 目标的父目录 + node_modules/ 前缀」拼路径，目标目录改名时会错验旁边的同名诱饵目录——假通过（初轮审视实证）。
+
+本质：校验目标是安装产物内容，而 git apply 的路径安全与仓库语义是为受管理的工作树设计的——域不匹配。初版修法（realpath 父目录为 cwd）只解了第 1 层，审视后被 2、3 层击穿，改为当前方案。
 
 ## 修法
 
-1. `scripts/check-sdk-patch.mjs` 新增 `resolveGitApplyCwd(cwd)`：`lstatSync` 判定 node_modules 为 symlink 时，`git apply` 的 cwd 换为 `dirname(realpathSync(node_modules))`——补丁路径均为 `node_modules/**`，与真实位置天然对齐；真实目录/缺失时行为不变（缺失留给后续校验原样报错）。包级 symlink（pnpm 布局）不穿透，仍按预期失败（pnpm 不经 patch-package，补丁本就不会落上）。git 的路径安全保护在真实树内继续生效。
-2. `package.json` 的 `start` 前置 `patch-package --error-on-fail`：启动前自愈补打；补丁能落上则后续 check 通过，补丁与 SDK 版本不匹配（hunk 对不上）时 patch-package 非零退出，start 仍 fail-closed。
+`scripts/check-sdk-patch.mjs`：
+- `nodeModulesRealPath(cwd)`：`realpathSync` 把 node_modules 解析为真实绝对路径（symlink 穿透与目录改名免疫，解析的就是实际加载的那份）。
+- `buildGitApplyCheck(patchPath, nmReal)`：cwd 固定在仓库外的 `tmpdir()`（配 `GIT_CEILING_DIRECTORIES` 封住向上发现、剥离 `GIT_DIR`/`GIT_INDEX_FILE`/`GIT_WORK_TREE` 防 pre-commit 钩子环境串仓）；`-p2` 剥掉补丁内 `node_modules/` 前缀，`--directory=<nmReal>` 直指真实路径；`--unsafe-paths` 放行绝对路径——本调用是 `--check` 只读核对、零写入，逃逸风险不适用。
+- `checkSdkPatch(cwd)` 重构为返回错误数组的纯校验函数（main guard 保护 import 无副作用）。
+- `--fix` 模式：校验失败 → `healWithPatchPackage`（`npx patch-package --error-on-fail`，幂等，已打标时不改写）→ 复核，仍不过才退出 1。
+
+`package.json`：`start` 改为 `node scripts/check-sdk-patch.mjs --fix && npm run build && node dist/src/main.js`（先校验、失败再补打、补打后复核——健康时零写副作用）。
 
 ## 设计取舍
 
-- **机制识别检查点**：新增配置/状态生命周期/后台进程/信号/持久化/被记住的决策分支/跨模块调用——逐项判定全部未命中（patch-package 已是依赖且在 postinstall 运行；realpath 为纯运行时临时分支），走修法决策树① 既有语义内修（narrow-fix）。
-- **自愈 vs 失败可见**：搭档 2026-12-23 拍板自愈（「肯定要加上，不然启动脚本没法用」）。代价：补丁被冲掉这件事不再以启动失败的形式被人感知（转为 patch-package 输出痕迹）；保留的防线是版本不匹配时仍 fail-closed。
-- **最简实现检查**：候选①脚本内 realpath 穿透（采用，约 10 行，保留 git apply 全量核对语义零维护）；候选②纯内容比对替代 git apply（等于自研 patch 解析器，弃）；候选③废弃 symlink 惯例（每 worktree 真 install 数分钟，伤既有工作流，弃）。已过最简检查。
-- **负面向条目（破坏了什么旧契约）**：start 从「纯校验闸」变为「先改写 node_modules 再校验」——启动路径新增对 node_modules 的写副作用（幂等补打，与 postinstall 同源）；symlink worktree 下补打会穿透写主仓 node_modules，这正是 symlink 惯例的共享语义，非新增风险。既有保护（补丁缺失/版本不匹配 → 启动失败）未削弱。
+- **机制识别检查点**：新增配置/状态生命周期/后台进程/信号/持久化/被记住的决策分支/跨模块调用——逐项判定全部未命中（patch-package 已是依赖且在 postinstall 运行；--fix 为命令行开关非配置项），走修法决策树① 既有语义内修（narrow-fix）。
+- **自愈 vs 失败可见**：搭档 2026-12-23 拍板自愈（「肯定要加上，不然启动脚本没法用」）。代价：补丁被冲掉不再以启动失败被人感知（转为 patch-package 输出痕迹）。
+- **写序诚实披露**：--fix 是「先校验、失败才写」，健康启动零写入；但「版本不匹配且补丁缺失」的边角下，补打的写入可能发生在版本拒绝之前（patch-package 先写、版本检查后拒）——此时安装面本已损坏（版本与声明不符），写入不破坏可用系统，重新 `npm install` 可还原。不把「未启动」等同于「未修改」。
+- **pnpm 布局**：包级 symlink 不穿透（realpath 只解 node_modules 整目录），pnpm 安装仍按预期失败。
+- **最简实现检查**：候选①中性环境 + 绝对路径只读核对（采用）；候选②纯内容比对自研（弃，等于重写 patch 解析器）；候选③废弃 symlink 惯例（弃，伤既有工作流）。已过最简检查。
+- **负面向条目（破坏了什么旧契约）**：start 从「纯校验闸」变为「校验→必要时写 node_modules→复核」；写序边角如上披露。补丁缺失的 fail-closed 语义被自愈替代（预期变更，搭档拍板）；版本不匹配/补打失败仍 fail-closed。
 
 ## 验收
 
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
-| symlink worktree + 补丁已落上（#2307 现场） | worktree 内 `node scripts/check-sdk-patch.mjs` | 修复前：`beyond a symbolic link` 退出 1；修复后：verified 退出 0（已取证，见下） |
-| 真实目录 + 补丁未落上 | tests/scripts/check-sdk-patch.test.ts | 仍失败（真阴性不回退） |
-| 真实目录 + 补丁已落上 | 同上 | 通过（行为不变） |
-| symlink 解析函数 | 同上单测 | 真实目录→原 cwd；symlink→真实父目录；缺失→原 cwd |
-| start 自愈 | worktree 内 `npx patch-package --error-on-fail` | 补丁幂等落上退出 0（已取证） |
+| symlink worktree + 补丁已落上（原故障现场） | worktree 内 `node scripts/check-sdk-patch.mjs` | 修复前：`beyond a symbolic link` ×6 退出 1；修复后：verified 退出 0（已取证） |
+| pre-commit 钩污染环境（GIT_DIR/GIT_INDEX_FILE 注入） | 同上手注环境变量 | verified 退出 0（已取证） |
+| 真实目录 + 补丁未落上 | tests/scripts/check-sdk-patch.test.ts | 失败（真阴性不回退） |
+| 链接目标改名目录 + 同名诱饵目录 | 同上 | 核验真实副本，未打标报缺（不错验诱饵） |
+| 链接目标位于 git 仓库子目录 | 同上 | 未打标报缺（不被跳过条目退出 0 骗过） |
+| 版本不符 / onSpawn 抽样缺失 | 同上 | 失败（fail-closed） |
+| start 入口接线 | 同上 | start 以 `--fix` 开头（防自愈被移除/挪序） |
+| 自愈补打 | worktree 内 `npx patch-package --error-on-fail` | 幂等落上退出 0（已取证）；缺补丁补回→复核通过（初轮审视者独立夹具实证） |
 
 ### 失败用例证据（bugfix）
 
-- 修复前（main 上旧脚本，symlink worktree 同 cwd）：`error: affected file 'node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts' is beyond a symbolic link` ×6，退出 1。
+- 修复前（main 旧脚本，symlink worktree 同 cwd）：`error: affected file 'node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts' is beyond a symbolic link` ×6，退出 1。
 - 修复后（本分支脚本，同 cwd）：`[sdk-patch] durable public runtime verified for @earendil-works/pi-durable@1.10.0`，退出 0。
-- 固化回归：tests/scripts/check-sdk-patch.test.ts 含「原 cwd 必失败 + 解析后通过」的对照断言，6/6 通过。
+- 固化回归：tests/scripts/check-sdk-patch.test.ts 10 例全过，含两类假通过布局的对照断言。
 
 ## 影响范围
 
-- `scripts/check-sdk-patch.mjs`（symlink 穿透 + main guard 导出重构，校验逻辑不变）
-- `package.json`（start 前置 patch-package）
-- `tests/scripts/check-sdk-patch.test.ts`（新增）
-- 不改变 build/pre-commit 链路的 fail-closed 语义；主仓直接开发（真实 node_modules）行为不变。
+- `scripts/check-sdk-patch.mjs`（校验环境重构 + --fix 自愈 + main guard 导出）
+- `scripts/check-sdk-patch.d.mts`、`tests/scripts/check-sdk-patch.test.ts`（新增/重写）
+- `package.json`（start 改 --fix 接线）
+- 不改变 build/pre-commit 的 fail-closed 语义；主仓直接开发（真实 node_modules）行为不变。
