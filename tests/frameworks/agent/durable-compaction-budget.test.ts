@@ -36,7 +36,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -55,6 +55,10 @@ function sse(content: { type: string; input?: unknown }[], input: number, useToo
 }
 function isContinuationRetry(scenario: Scenario, kind: Call["kind"], body: string, previousFailures: number): boolean {
   return scenario.retryContinuation === true && kind === "normal" && body.includes("COMPACTED-CHECKPOINT") && previousFailures === 0;
+}
+function shouldUseTools(scenario: Scenario, kind: Call["kind"], body: string): boolean {
+  if (kind !== "normal" || scenario.resultSize === undefined || body.includes("COMPACTED-CHECKPOINT")) return false;
+  return (body.match(/tool_result/g) ?? []).length < (scenario.forceRounds ?? 1) * 5;
 }
 
 function installWire(scenario: Scenario, calls: Call[]) {
@@ -81,7 +85,7 @@ function installWire(scenario: Scenario, calls: Call[]) {
       type: status === 400 ? "invalid_request_error" : "api_error",
       message: status === 400 ? `Your request exceeded model token limit: ${scenario.window ?? ctxLimit}` : "temporary fixture failure",
     } }, { status });
-    const useTools = kind === "normal" && scenario.resultSize !== undefined && !body.includes('"tool_result"');
+    const useTools = shouldUseTools(scenario, kind, body);
     const content = useTools ? Array.from({ length: 5 }, (_, i) => ({ type: "tool_use", id: `toolu_${i}`,
       name: "fixture_lookup", input: { i } })) : [text(kind === "summary" ? "COMPACTED-CHECKPOINT" : "actual answer")];
     return sse(content, input, useTools);
@@ -215,20 +219,32 @@ describe("SDK compaction request budget", () => {
     expect(result.calls.at(-1)?.body).not.toMatch(/OLD-\d+:/);
   });
 
-  it("salvage-compacts a protected span wedged by error-final turns, then answers", async () => {
-    const result = await run({ old: 4, size: 2_000, errorTurns: 40, errorSize: 20_000 });
-    expect(result.reasons).toEqual(["overflow"]);
+  it("a new user input supersedes earlier unanswered turns, so ordinary compaction unwedges error-final stacks", async () => {
+    const result = await run({ old: 4, size: 2_000, errorTurns: 60, errorSize: 20_000 });
+    // Only the latest turn is protected now; the 800KB stuck mass is ordinary compactable history.
+    expect(result.reasons).toEqual(["threshold"]);
     expect(shape(result)).toEqual(["summary:200", "normal:200"]);
     expect(result.settled.status).toBe("done");
     expect(result.summaryCount).toBe(1);
-    const summary = result.calls[0];
-    expect(summary.body).toContain("Earlier settled history omitted");
+    expect(result.calls[0].body).toContain("Earlier settled history omitted");
     const post = result.calls[1];
     expect(post.body).toContain("COMPACTED-CHECKPOINT");
     expect(post.body).toContain("ACTIVE-SYSTEM@@");
     expect(post.body).toContain(CURRENT);
-    // The kept tail is bounded: most wedged turns live only in the summary.
     expect(post.body.match(/STUCK-\d+:/g)!.length).toBeLessThanOrEqual(8);
+  });
+
+  it("salvage-compacts when the latest turn alone grows past the window, then answers", async () => {
+    // One unanswered turn of three tool rounds ≈ 900KB: a new input cannot shrink it, so the cut crosses the turn.
+    const result = await run({ old: 2, size: 1_000, resultSize: 60_000, forceRounds: 3 });
+    expect(result.reasons).toEqual(["overflow"]);
+    expect(shape(result)).toEqual(["normal:200", "normal:200", "normal:200", "summary:200", "normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(1);
+    const post = result.calls[4];
+    // The turn's earlier rounds are summarized (tool results capped there); the final round continues verbatim.
+    expect(post.body).toContain("COMPACTED-CHECKPOINT");
+    expect(post.body.match(/toolu_/g)!.length).toBeGreaterThan(0);
   });
 
   it("does not issue a second request or write a compaction head when the tool turn alone is over budget", async () => {
