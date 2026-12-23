@@ -237,7 +237,12 @@ describe("有界查询短候位", () => {
       expect(results.every(result => result instanceof Float32Array)).toBe(true);
       expect(service.stats.inFlight).toBe(0);
       expect(service.stats.pendingWaiters).toBe(0);
-      await new Promise(resolve => setTimeout(resolve, 0));
+      // #2299：test-peak 与最后一条 result 同拍从 worker 发出，IPC 分 chunk 投递时
+      // 可能晚于 result 到达父进程——固定 setTimeout(0) 让步不可靠（竞态只假失败），
+      // 改为条件等待：轮询至 test-peak 到达，超时兜底后仍走原断言（真回归照常红）。
+      for (let index = 0; index < 200 && workerPeak === 0; index++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
       expect(workerPeak).toBe(1);
     } finally {
       service.dispose();
