@@ -11,7 +11,7 @@ modules:
   - tests/frameworks/embedding/embedding-query-backpressure.test.ts
 intent:
   problem: "#2299：tests/frameworks/embedding/embedding-query-backpressure.test.ts「混合短查与实时写均一次完成」用例全量跑间歇性失败（单文件重跑 9/9 通过）。根因（PR #2236 delta 复核定位）：responsiveWorker 在 sent===5 时同拍连发 result 与 test-peak 两条 IPC 消息，断言侧仅一次 setTimeout(0) 让步；IPC 分 chunk 投递时 test-peak 晚于 result 到达父进程，expect(workerPeak).toBe(1) 在其到达前执行 → 误红。该竞态只可能假失败，不可能假通过。"
-  expected_effect: "断言改为条件等待：轮询至 test-peak 到达（墙钟预算 1000ms 兜底，Date.now() 截止，±一次 5ms timer 粒度）再断言 workerPeak===1。flake 误红消除；test-peak 真不到达（真回归）时仍按原断言失败，不会假通过。"
+  expected_effect: "断言改为条件等待：轮询至 test-peak 到达（Date.now() 越过 1000ms 截止后兜底）再断言 workerPeak===1。flake 误红消除；test-peak 真不到达（真回归）时仍按原断言失败，不会假通过。等待量为未测量项，不做精度承诺。"
   verify_by:
     type: behavior_check
     ref: tests/frameworks/embedding/embedding-query-backpressure.test.ts（混合短查与实时写均一次完成，不新增在飞或遗留 waiter）
@@ -36,7 +36,7 @@ intent:
 `tests/frameworks/embedding/embedding-query-backpressure.test.ts` 「混合短查与实时写」用例：
 
 - 删除固定 `await new Promise(resolve => setTimeout(resolve, 0))` 让步；
-- 改为条件等待：`const peakDeadline = Date.now() + 1000; while (workerPeak === 0 && Date.now() < peakDeadline) await new Promise(resolve => setTimeout(resolve, 5));`——test-peak 到达即退出循环（通常 0-1 拍），墙钟预算 1000ms 兜底（迭代次数上限改为墙钟截止，避免「次数×间隔」名义预算在负载下失真）；
+- 改为条件等待：`const peakDeadline = Date.now() + 1000; while (workerPeak === 0 && Date.now() < peakDeadline) await new Promise(resolve => setTimeout(resolve, 5));`——test-peak 到达即退出循环，Date.now() 墙钟 1000ms 截止兜底（迭代计数上限改为墙钟截止，避免「次数×间隔」名义预算在负载下失真）；
 - 原断言 `expect(workerPeak).toBe(1)` 不变：test-peak 真不到达（真回归）时超时后仍失败，不误放行。
 
 `workerPeak === 0` 作为「未到达」判据安全：worker 侧 `peak = Math.max(peak, active)`，active 处理过消息即 ≥1，test-peak 到达时 peak 恒 ≥1，不存在「到达了但值为 0」的歧义。
@@ -45,7 +45,7 @@ intent:
 
 - **机制判定（issue 驱动，动手前完成）**：机制识别检查点全部未命中——不新增机制/守卫/prompt，不修改权限或接口契约，纯测试断言时序修正（narrow-fix）。一行留痕本条。
 - **轮询 vs 事件驱动**：事件驱动（Promise + once）更精确，但需要在监听器注册处改造现有 `worker.on("message")` 结构；轮询与本文件既有风格一致（`createService` 就绪等待同为 5ms 轮询，400 拍兜底），改动最小、可读性等价。选轮询。
-- **墙钟预算 1000ms**：Date.now() 截止使上限为真实墙钟（±一次 5ms timer 粒度），不是「200 次×5ms」名义预算——后者在负载下 timer 饥饿时实际时长会超出名义值（delta 复核建议①，已实质性吸收）。单文件重跑该用例正常完成在百毫秒级；兜底只影响真回归路径的失败延迟，不影响通过路径耗时。残余边界：极端负载下单次 timer 唤醒延迟可使总等待略超 1000ms，量级为一次 timer 粒度，不改变断言语义。
+- **等待上限：Date.now() 墙钟 1000ms 截止条件**：每轮唤醒重新核对截止时间，单次唤醒延后不叠加累积——优于「200 次×5ms」名义预算（后者在负载下 timer 饥饿时实际时长失真，delta 复核建议①）。如实披露三点边界，不做未测量的精度承诺：①截止依据 Date.now()，非单调时钟，校时跳变理论上可影响实际等待（测试场景接受此残余）；②负载下单次 timer 唤醒可延后，总等待可略超 1000ms，不承诺「±5ms」量级精度；③通过路径等待增量未测量——test-peak 到达即退出，但消息在 await 期间到达时也须等下次唤醒，不做「耗时不变」承诺。兜底只影响失败路径的延迟，不改变断言语义。
 - **最简实现检查**：已过——复用既有 `setTimeout` 轮询模式，零新依赖、零新辅助函数。
 
 ## 验收标准（机械断言）
@@ -60,7 +60,14 @@ intent:
 
 ## Verification
 
-### 失败用例证据（bugfix）
+### 失败用例证据（bugfix）——修复前部分为豁免记录
 
-- **修复前失败输出**：#2299 记录的间歇性失败（全量跑误红、单文件重跑 9/9 通过）；根因定位证据见 PR #2236 delta 复核建议发现①。竞态时序类 flake 无稳定本地复现脚本（单文件重跑不触发），此为既有记录证据。
-- **修复后通过输出**：待 GitHub CI 执行（搭档机器本地禁令：不跑 vitest/npm run check，验证全部走 CI）。开 PR 时如实标记「待 CI」，终审前以 CI 绿补齐。
+**修复前失败输出：豁免（两条取证路径均不可行，论证如下）**
+
+本项无法给出「失败命令 + 输出摘录」形态的对照证据，按豁免路径记录理由：
+
+- **路径一（重跑修复前失败命令取证）不可行**：flake 的观察现场是本地全量跑（#2299：全量跑间歇误红、单文件重跑 9/9 通过），原始控制台输出未归档留存；2026-12-23 起搭档机器本地禁令冻结（不跑 vitest / npm run check / npm ci），无法本地对修复前 head 重跑取证。CI 侧已核查、无本 flake 签名的可回溯记录：main 上 #2236 合入提交 run（51282879777）的失败为 guard-macos 任务 cancelled 而非测试失败；#2236 特性分支 4 个失败 run（51275405064 / 51274622904 / 51274581044 / 51274579225）的 failed-log 中无 workerPeak / test-peak 断言输出。
+- **路径二（最小确定性复现脚本）不可行**：竞态触发依赖 Node IPC 通道将同拍发送的 result/test-peak 分 chunk 跨宏任务投递——该时序由内核与事件循环调度决定，vitest 进程内无法确定性编排（单文件重跑 9/9 稳定通过即为佐证）；且验证任何复现脚本的触发率本身需要本地跑测试，同样被禁令禁止。
+- **既有可下钻材料（如实标注来源等级）**：现象与「只可能假失败」判定见 #2299 正文（搭档记录的观察转述）；根因链（同拍连发→单次让步→分 chunk 误红）的代码定位见 PR #2236 delta 复核建议发现①——该复核中相关证据为作者自报未复验，本文档按「未交叉验证的历史记录」引用，不升级为运行证据。
+
+**修复后通过输出（机器锚点）**：head 6b6d61f0f 的 CI check job（actions/runs/51295631326/job/158457517891）全量测试 647 passed | 3 skipped，含 `embedding-query-backpressure.test.ts (9 tests) 2228ms` ✓——修复后该用例在本轮全量跑通过。如实披露：间歇竞态单轮绿不证明根除，需后续全量跑持续观察；该 job 失败步骤为 review-closure 回执格式闸，与代码和测试无关。
