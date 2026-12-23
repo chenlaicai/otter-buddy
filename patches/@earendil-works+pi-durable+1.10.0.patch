@@ -31,8 +31,29 @@ index 118ab7a..a300bac 100644
                  if (stdinCommand !== undefined) {
                      child.stdin?.on("error", () => { });
                      child.stdin?.end(stdinCommand);
+diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.d.ts b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.d.ts
+index 02d9e3d..2771c7e 100644
+--- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.d.ts
++++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.d.ts
+@@ -4,6 +4,8 @@ import type { CompactionHooks, CompactionPolicy, CompactionReason, CompactionRes
+ export type CompactionInput = {
+     reason: CompactionReason;
+     instructions?: string;
++    /** Cut may cross the pending boundary: salvage a protected span that alone exceeds the window. */
++    salvage?: boolean;
+ };
+ /** The pinned summarization request. */
+ export type SummaryRequest = {
+@@ -50,6 +52,7 @@ export declare function compactionPolicy(settings: Settings, model: ModelRef, co
+  * user entry that a result of the preceding assistant's calls still follows.
+  */
+ export declare function selectCut(view: ContextView, keepRecentTokens: number): number | undefined;
++export declare function salvageCut(view: ContextView, keepRecentTokens: number): number | undefined;
+ /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
+ export declare function summarizedMessages(view: ContextView, cut: number): Message[];
+ /**
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
-index a3b43df..7508481 100644
+index a3b43df..26351a8 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 @@ -1,6 +1,9 @@
@@ -59,21 +80,23 @@ index a3b43df..7508481 100644
  const SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
  const SUMMARY_SUFFIX = "\n</summary>";
  const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
-@@ -68,7 +77,12 @@ export const CompactionTask = defineTask({
+@@ -68,7 +77,14 @@ export const CompactionTask = defineTask({
                  return failNoModel(runtime, ref, context);
              const policy = compactionPolicy(settings, ref, agent.compaction);
              const view = await runtime.context(conversationId, context);
 -            const cut = selectCut(view, policy.keepRecentTokens);
 +            const reserve = ordinaryPlanningReserve(model, settings.stream, policy);
 +            const summaryLimit = Math.min(Math.floor(0.8 * policy.reserveTokens), model.maxTokens > 0 ? model.maxTokens : Infinity);
-+            let cut = selectCut(view, policy.keepRecentTokens, task.input.reason === "overflow");
-+            if (task.input.reason !== "manual" && (cut === undefined ||
++            // A salvage compaction exists to cut into the protected span, so it skips the pending-boundary cuts.
++            let cut = task.input.salvage === true ? salvageCut(view, policy.keepRecentTokens)
++                : selectCut(view, policy.keepRecentTokens, task.input.reason === "overflow");
++            if (task.input.salvage !== true && task.input.reason !== "manual" && (cut === undefined ||
 +                !fitsContinuation(model, view.messages, view.contributions.slice(cut).flat(), reserve + summaryLimit)))
 +                cut = selectCut(view, policy.keepRecentTokens, true);
              if (cut === undefined)
                  return complete(runtime, context);
              const firstKept = view.entries[cut].id;
-@@ -87,7 +101,7 @@ export const CompactionTask = defineTask({
+@@ -87,7 +103,7 @@ export const CompactionTask = defineTask({
              });
              if (decision?.kind === "decline")
                  return complete(runtime, context);
@@ -82,7 +105,7 @@ index a3b43df..7508481 100644
                  return place(runtime, firstKept, decision.summary, context);
              const request = {
                  attempt: 1,
-@@ -112,14 +126,6 @@ export const CompactionTask = defineTask({
+@@ -112,14 +128,6 @@ export const CompactionTask = defineTask({
              const view = await runtime.context(runtime.conversationId, context, { at: tail });
              const cut = view.entries.findIndex((entry) => entry.id === firstKept);
              const now = runtime.now();
@@ -97,7 +120,7 @@ index a3b43df..7508481 100644
              const { deferred: _deferred, ...forwarded } = streamOptions;
              const options = {
                  ...forwarded,
-@@ -130,20 +136,48 @@ export const CompactionTask = defineTask({
+@@ -130,20 +138,48 @@ export const CompactionTask = defineTask({
                  sessionId: await ensureProviderSessionId(runtime, context),
                  ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
              };
@@ -155,7 +178,7 @@ index a3b43df..7508481 100644
                  if (summary !== undefined)
                      return placeSummary(tx, runtime, current, live, firstKept, summary);
                  if (retry) {
-@@ -153,7 +187,7 @@ export const CompactionTask = defineTask({
+@@ -153,7 +189,7 @@ export const CompactionTask = defineTask({
                      const checkpoint = { phase: "retry", ...request, until };
                      return { status: "sleeping", checkpoint, until };
                  }
@@ -164,7 +187,7 @@ index a3b43df..7508481 100644
                  failCompactionStatus(live, runtime.taskId, text);
                  return {
                      status: "terminal",
-@@ -217,68 +251,58 @@ export function compactionPolicy(settings, model, conversation) {
+@@ -217,67 +253,93 @@ export function compactionPolicy(settings, model, conversation) {
      return {
          enabled: conversationModel?.enabled ?? (conversation?.enabled === false ? false : field("enabled")),
          reserveTokens: field("reserveTokens"),
@@ -173,15 +196,18 @@ index a3b43df..7508481 100644
          backgroundTokens: field("backgroundTokens"),
      };
  }
--/**
+ /**
 - * Index in `view.entries` of the first entry a summary keeps, or `undefined` when there is nothing to compact
 - * (spec §8.7). Walks back from the tail until `keepRecentTokens` are kept, then cuts at the first candidate at or after
 - * that entry: an entry whose contribution starts with a user or assistant message, never a tool result, and never a
 - * user entry that a result of the preceding assistant's calls still follows.
-- */
++ * Locate whole user turns. Every user input opens a new turn and supersedes any earlier unanswered one: agents that
++ * end their turns with tool calls (speak/yield-style) or whose answers end in error would otherwise leave the first
++ * unanswered turn pending forever, growing the protected span monotonically until nothing can compact it. Only the
++ * latest turn can be pending; a clean text answer closes it (an error, abort or tool call is not an answer).
+  */
 -export function selectCut(view, keepRecentTokens) {
 -    const { contributions } = view;
-+/** Locate whole user turns; an error, abort or tool call is not an answer. */
 +function userTurns(view) {
 +    const starts = new Set();
 +    let pending;
@@ -192,7 +218,7 @@ index a3b43df..7508481 100644
 -            candidates.push(index);
 +    for (let index = start; index < view.contributions.length; index++) {
 +        for (const [position, message] of view.contributions[index].entries()) {
-+            if (message.role === "user" && pending === undefined) {
++            if (message.role === "user") {
 +                pending = index;
 +                // Avoid cutting a compound entry between its tool result and user input.
 +                if (position === 0) starts.add(index);
@@ -269,13 +295,41 @@ index a3b43df..7508481 100644
 -            if (message.role === "toolResult" && calls.has(message.toolCallId))
 -                return false;
 -        }
--    }
++/**
++ * Cut that may cross the pending boundary: a protected span that alone exceeds the window can never be answered, so
++ * keeping it whole wedges the conversation permanently. Salvage keeps only a bounded tail beginning at a user turn and
++ * summarizes the rest, unanswered inputs included; the summary request itself is trimmed to the request budget.
++ */
++export function salvageCut(view, keepRecentTokens) {
++    const start = view.head === undefined ? 0 : 1;
++    const end = view.contributions.length;
++    // Protocol-clean cut points: a contribution opening with a user or assistant message. Cutting before a toolResult
++    // would orphan it from its call. Inside one turn this is what lets a salvage cut between tool rounds.
++    const cutPoint = (index) => {
++        const role = view.contributions[index][0]?.role;
++        return role === "user" || role === "assistant";
++    };
++    let cut = end;
++    let count = 0;
++    let bytes = 0;
++    for (let index = end - 1; index >= start; index--) {
++        const messages = view.contributions[index].filter(message => message.role !== "system");
++        count += messages.length;
++        bytes += messages.reduce((sum, message) => sum + jsonBytes(requestMessage(message)), 0);
++        if (cutPoint(index)) cut = index;
++        // Tool rounds are indivisible: keep walking past the budget until at least one cut point is secured.
++        if (cut < end && (count > MAX_SETTLED_TAIL_MESSAGES || bytes > Math.min(MAX_SETTLED_TAIL_BYTES, keepRecentTokens * BYTES_PER_TOKEN)))
++            break;
+     }
 -    return true;
--}
++    if (cut >= view.entries.length) return undefined;
++    for (let index = start; index < cut; index++)
++        if (view.contributions[index].some(message => message.role !== "system")) return cut;
++    return undefined;
+ }
  /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
  export function summarizedMessages(view, cut) {
-     return orderToolResults(view.contributions.slice(0, cut).flat());
-@@ -325,9 +349,124 @@ function summaryFailure(message) {
+@@ -325,9 +387,124 @@ function summaryFailure(message) {
      return "Summarization produced no text";
  }
  /** The summarizer's user message: the serialized conversation, the prompt, and any instructions. */
@@ -402,7 +456,7 @@ index a3b43df..7508481 100644
  }
  /**
   * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
-@@ -387,21 +526,24 @@ async function place(runtime, firstKept, summary, context) {
+@@ -387,21 +564,24 @@ async function place(runtime, firstKept, summary, context) {
   * idle, otherwise at the next boundary, or settled `stale`.
   * REMINDER: nothing else may append to a busy conversation, so every non-blocking summary goes through admission.
   */
@@ -437,7 +491,7 @@ index a3b43df..7508481 100644
  }
  /** Remove the status and complete without a summary. */
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
-index e456da6..d4e98c7 100644
+index e456da6..f5875ff 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 @@ -2,10 +2,11 @@ import { copyJson } from "@earendil-works/chord/json";
@@ -449,7 +503,7 @@ index e456da6..d4e98c7 100644
  import { defineTask } from "../tasks.js";
  import { addTools, agentHooks, sectionExtension } from "./agent.js";
 -import { CompactionTask, compactionPolicy, createCompaction, estimateContext, selectCut } from "./compaction.js";
-+import { assertPayloadBudget, commitCompactionCandidate, compactionCandidateMessage, CompactionTask, compactionPolicy, createCompaction, estimateContext, fitsContinuation, isCompactionCandidateCommitted, isRequestBudgetError, ordinaryPlanningReserve, protectedStart, selectCut } from "./compaction.js";
++import { assertPayloadBudget, commitCompactionCandidate, compactionCandidateMessage, CompactionTask, compactionPolicy, createCompaction, estimateContext, fitsContinuation, isCompactionCandidateCommitted, isRequestBudgetError, ordinaryPlanningReserve, protectedStart, salvageCut, selectCut } from "./compaction.js";
 +import { orderToolResults } from "./context.js";
  import { applyBoundary, hasQueuedReset, prepareBoundary, withdrawQueuedInputs } from "./inbox.js";
  import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvageable, } from "./live.js";
@@ -509,15 +563,17 @@ index e456da6..d4e98c7 100644
              let env;
              try {
                  env = await runtime.env(context);
-@@ -85,10 +90,18 @@ export const GenerationTask = defineTask({
+@@ -85,10 +90,36 @@ export const GenerationTask = defineTask({
                  kind: "extension",
                  ...optionalExtension(sectionExtension(agent, section.key)),
              }), context);
 -            const entry = planSystemEntry(view, desired, agent.tools, runtime.now());
 +            const entry = planSystemEntry(planningView, desired, agent.tools, runtime.now());
 +            const policy = compactionPolicy(settings, model, agent.compaction);
-+            const pending = protectedStart(view);
-+            const replay = [...view.messages, ...(entry?.model ?? [])];
++            // The protected span is judged against the planned view: after a blocking compaction its candidate has
++            // already replaced the head here, so a span that was salvaged is measured by what remains of it.
++            const pending = protectedStart(planningView);
++            const replay = [...planningView.messages, ...(entry?.model ?? [])];
 +            const reserve = ordinaryPlanningReserve(resolved, settings.stream, policy);
              const threshold = compacted === undefined
 -                ? thresholdCompaction(view, entry, resolved.contextWindow, compactionPolicy(settings, model, agent.compaction))
@@ -525,12 +581,28 @@ index e456da6..d4e98c7 100644
                  : undefined;
 +            // Planning excludes image transport bytes rather than treating base64 as prompt tokens. A deferred
 +            // candidate still gets its exact complete-payload check before the head is committed.
-+            if (pending !== undefined && !fitsContinuation(resolved, replay, view.contributions.slice(pending).flat(), reserve))
-+                return failModelError(runtime, "[context-budget] protected user and tool turn exceeds the context window", context);
++            if (pending !== undefined && !fitsContinuation(resolved, replay, planningView.contributions.slice(pending).flat(), reserve)) {
++                // A protected span that alone exceeds the window can never be answered: failing here wedges the
++                // conversation permanently, every retry failing the same way. Salvage-compact across the pending
++                // boundary instead (a fresh salvage each new run; one already tried this run fails honestly). A tail
++                // that cannot fit even with the summary output reserved is unsalvageable: fail without burning a
++                // summary request on every retry.
++                const summaryLimit = Math.min(Math.floor(0.8 * policy.reserveTokens), resolved.maxTokens > 0 ? resolved.maxTokens : Infinity);
++                const salvage = salvageCut(view, policy.keepRecentTokens);
++                if (compacted !== undefined || salvage === undefined ||
++                    !fitsContinuation(resolved, view.messages, view.contributions.slice(salvage).flat(), reserve + summaryLimit))
++                    return failModelError(runtime, "[context-budget] protected user and tool turn exceeds the context window", context);
++                await runtime.commit(async (tx) => {
++                    const child = await createCompaction(tx, conversationId, { reason: "overflow", salvage: true }, runtime.taskId);
++                    const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true };
++                    return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++                }, context);
++                return;
++            }
              if (threshold === "blocking") {
                  // Compact first and prepare again; the transcript is unchanged until the compaction appends.
                  await runtime.commit(async (tx) => {
-@@ -101,7 +114,7 @@ export const GenerationTask = defineTask({
+@@ -101,7 +132,7 @@ export const GenerationTask = defineTask({
              await runtime.commit(async (tx) => {
                  // The context ends in a message the model answers, so the conversation has an entry.
                  let cutoff = (await tx.latestEntryId(conversationId));
@@ -539,7 +611,7 @@ index e456da6..d4e98c7 100644
                      cutoff = (await tx.appendEntry(SystemEntry, conversationId, entry)).id;
                  // Checked in this commit, so a compaction admitted during preparation counts.
                  if (threshold === "background" && (await tx.doc(LiveDoc, conversationId)).compactions === undefined) {
-@@ -114,6 +127,7 @@ export const GenerationTask = defineTask({
+@@ -114,6 +145,7 @@ export const GenerationTask = defineTask({
                      thinkingLevel,
                      streamOptions: settings.stream,
                      cutoff,
@@ -547,7 +619,7 @@ index e456da6..d4e98c7 100644
                  };
                  return { status: "running", checkpoint: { phase: "request", ...request } };
              }, context);
-@@ -125,7 +139,7 @@ export const GenerationTask = defineTask({
+@@ -125,7 +157,7 @@ export const GenerationTask = defineTask({
              // The host stopped while this request was in flight: a failed attempt, not a resend (spec §8.3).
              if (task.restarts !== undefined)
                  return interrupted(runtime, task.state.checkpoint, context);
@@ -556,7 +628,7 @@ index e456da6..d4e98c7 100644
              const conversationId = runtime.conversationId;
              // The attempt shown is presentation, stored like progress (`PROGRESS_COMMIT`); converting a partial left by an
              // interrupted attempt appends an entry, which makes the commit immediate.
-@@ -139,7 +153,9 @@ export const GenerationTask = defineTask({
+@@ -139,7 +171,9 @@ export const GenerationTask = defineTask({
              if (model === undefined)
                  return failNoModel(runtime, ref, context);
              const view = await runtime.context(conversationId, context, { at: cutoff });
@@ -567,7 +639,7 @@ index e456da6..d4e98c7 100644
              await runtime.hooks.each("beforeRequest", async (hook) => {
                  const replaced = await hook({ messages }, runtime, context);
                  if (replaced !== undefined)
-@@ -151,10 +167,22 @@ export const GenerationTask = defineTask({
+@@ -151,10 +185,22 @@ export const GenerationTask = defineTask({
                  telemetry: context.telemetry,
                  sessionId: await ensureProviderSessionId(runtime, context),
                  ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
@@ -592,7 +664,7 @@ index e456da6..d4e98c7 100644
              await classify(runtime, request, message, context);
          },
          /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
-@@ -356,7 +384,7 @@ function thresholdCompaction(view, planned, contextWindow, policy) {
+@@ -356,7 +402,7 @@ function thresholdCompaction(view, planned, contextWindow, policy) {
      const blocking = contextWindow - policy.reserveTokens;
      const background = blocking - policy.backgroundTokens;
      const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
@@ -601,7 +673,7 @@ index e456da6..d4e98c7 100644
          return undefined;
      return over;
  }
-@@ -533,6 +561,27 @@ export async function convertPartial(tx, live, conversationId) {
+@@ -533,6 +579,27 @@ export async function convertPartial(tx, live, conversationId) {
      const message = copyJson(partial);
      await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
  }
@@ -629,7 +701,7 @@ index e456da6..d4e98c7 100644
  /** The `beforeProviderRequest` replacement chain over one provider request body. */
  async function providerPayload(runtime, model, payload, context) {
      let current = payload;
-@@ -650,13 +699,13 @@ async function classify(runtime, request, message, context) {
+@@ -650,13 +717,13 @@ async function classify(runtime, request, message, context) {
      }
      // The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
      const settings = runtime.settings;

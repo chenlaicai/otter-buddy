@@ -66,9 +66,19 @@ if (!existsSync(promptPath)) {
 }
 const body = readFileSync(promptPath, 'utf-8');
 
-const existing = db.prepare(`SELECT id FROM scheduled_tasks WHERE name = ?`).get(TASK_NAME);
+const existing = db.prepare(`SELECT id, body FROM scheduled_tasks WHERE name = ?`).get(TASK_NAME);
 if (existing) {
-  console.log(`[skip] ${TASK_NAME} 任务已存在（${existing.id}）`);
+  if (existing.body === body) {
+    console.log(`[skip] ${TASK_NAME} 任务已存在且 body 与模板一致（${existing.id}）`);
+    process.exit(0);
+  }
+  if (dryRun) {
+    console.log(`[dry-run] ${TASK_NAME} 任务已存在但 body 与模板漂移，将同步 body（${existing.id}）`);
+    process.exit(0);
+  }
+  db.prepare(`UPDATE scheduled_tasks SET body = ?, updated_at = ? WHERE id = ?`)
+    .run(body, new Date().toISOString(), existing.id);
+  console.log(`[sync] ${TASK_NAME} 任务 body 已同步为仓库模板（${existing.id}）`);
   process.exit(0);
 }
 if (dryRun) {
