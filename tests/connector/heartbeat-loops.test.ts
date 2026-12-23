@@ -9,7 +9,7 @@ import {
   type HeartbeatLoopState,
 } from "../../src/connector/heartbeat-loops";
 
-/** 接线行为测试（#2193 观测口径的兑现处）：采样配对、ack 门控、drift/timeout 富上下文。
+/** 接线行为测试（断线观测口径的兑现处）：采样配对、ack 门控、drift/timeout 富上下文。
  *  时钟走注入的 now（与 fake timers 解耦），以模拟睡眠/冻结造成的 tick 间隔跳变。 */
 
 const INTERVAL = CONNECTOR_HEARTBEAT_INTERVAL_MS;

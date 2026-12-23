@@ -1,7 +1,7 @@
 /**
  * 心跳双循环接线（发送 + ack 判死）与 ack 落账——从入口 main.ts 抽出以便独立测试：
  * 采样配对、ack 门控、tick 漂移与 ack 超时的末态富上下文是本模块的行为契约
- * （#2193 观测口径：失效形态是断线当天才发现日志是错的）。
+ * （观测口径：失效形态是断线当天才发现日志是错的，必须测试托底）。
  * 发送帧的序列号、协议版本与 socket 生命周期由调用方经 deps 注入——本模块不碰 WebSocket。
  */
 import { CONNECTOR_HEARTBEAT_INTERVAL_MS } from "@entities/execution/connector-protocol";
