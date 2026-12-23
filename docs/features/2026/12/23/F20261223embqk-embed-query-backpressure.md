@@ -1,5 +1,5 @@
 ---
-id: F20261217embqk
+id: F20261223embqk
 title: 查询 embedding 背压：单槽短候位、逐次观测与告警一期同行
 summary: 核实 query 与实时写共用 live worker、回填独立；同一期实现有界查询候位、逐次降级观测与告警聚合；写端回归独立否决，候位可单独关闭。
 change_type: bugfix
