@@ -30,7 +30,7 @@ export interface RoomSessionAttachment {
   readHot(input: Parameters<typeof readHotRoomAssignment>[2], context: Context): Promise<string | undefined>;
   admitHot(input: Parameters<typeof admitHotRoomAssignment>[2], current: PermissionCheck, context: Context): Promise<string>;
   steerUser(text: string, owns: PermissionCheck, context: Context): Promise<SubmissionId | undefined>;
-  claim(key: string, content: unknown, context: Context, freshYieldId?: string): Promise<SubmissionId>;
+  claim(key: string, content: unknown, context: Context, freshYieldId?: string, mode?: "interrupt"): Promise<SubmissionId>;
   settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context, requireReceipt?: boolean, expectedHotInvokeId?: string): Promise<RoomResult | undefined>;
   settleModelFailure(failure: RoomModelFailure, owns: PermissionCheck, context: Context): Promise<void>;
   progress(key: string, text: string, context: Context): Promise<void>;
@@ -107,8 +107,8 @@ export class RoomRuntimeManager {
           if (error === ROOM_STEER_STALE) return undefined;
           throw error;
         }),
-        claim: (key, content, context, freshYieldId) => this.#run(entry,
-          async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, { current, content, freshYieldId }), context)).submissionId),
+        claim: (key, content, context, freshYieldId, mode) => this.#run(entry,
+          async () => (await entry.harness.commit(tx => claimRoomAssignment(tx, conversation, key, { current, content, freshYieldId, mode }), context)).submissionId),
         settle: (key, projection, context, requireReceipt, expectedHotInvokeId) => this.#run(entry, async () => {
           const root = await entry.harness.root(context);
           return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, { current, projection, requireReceipt, expectedHotInvokeId }), context);
@@ -366,7 +366,7 @@ async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: s
 
 async function isRoomActorDrained(reader: OpenHarness, actor: ConversationId): Promise<boolean> {
   return !!(await reader.conversation(actor, BACKGROUND_CONTEXT))
-    && !(await reader.snapshot(RoomFormalSlot, actor, BACKGROUND_CONTEXT))?.key
+    && !(await reader.snapshot(RoomFormalSlot, actor, BACKGROUND_CONTEXT))?.keys.length
     && !(await reader.snapshot(LiveDoc, actor, BACKGROUND_CONTEXT))?.run
     && !(await reader.snapshot(InboxDoc, actor, BACKGROUND_CONTEXT))?.items.length;
 }

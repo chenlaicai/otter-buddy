@@ -18,7 +18,7 @@ async function reacquireRoomSubmission(deps: AdmissionDeps, input: UserInput, co
   const recovery = options?.roomRecovery;
   const invokeId = deps.invokeId;
   if (recovery && !invokeId) throw new Error("Room recovery has no receiving invoke");
-  const submissionId = await deps.roomAttachment!.claim(key, input, context, recovery?.yieldEntryId ?? options?.teamSourceId);
+  const submissionId = await deps.roomAttachment!.claim(key, input, context, recovery?.yieldEntryId ?? options?.teamSourceId, options?.roomYieldMode);
   // This counts only a new claim: the fresh-yield check forbids re-reading an old one.
   if (recovery && invokeId) recovery.onClaimed(key, invokeId);
   const submission = await deps.harness.submission(submissionId, context);
@@ -29,7 +29,9 @@ async function reacquireRoomSubmission(deps: AdmissionDeps, input: UserInput, co
 async function admitSerial(deps: AdmissionDeps, input: UserInput, context: Context, requestId: string) {
   const id = await deps.harness.commit(async tx => {
     if (await tx.submissionByRequest(deps.conversation.id, requestId)) throw new Error("Serial work is already claimed");
-    return deps.conversation.admit(tx, { type: "input", content: input, requestId, whenBusy: "reject" });
+    // 忙闲判定交给 SDK 原子 admit：目标忙碌时 followUp 入队（多点 FIFO），空闲开新回合。
+    // 不再 reject——獭间回棒不存在「忙则报错」语义。
+    return deps.conversation.admit(tx, { type: "input", content: input, requestId, whenBusy: "followUp" });
   }, context);
   const submission = await deps.harness.submission(id, context);
   if (!submission) throw new Error("Serial work admission has no SDK submission");
