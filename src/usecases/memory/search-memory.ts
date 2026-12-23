@@ -21,6 +21,14 @@ import type { MemoryReader } from "./memory-reader";
 import type { MemoryWriter } from "./memory-writer";
 import type { TerminologyRepository } from "./terminology-repository";
 import type { EmbeddingGateway } from "./embedding-gateway";
+import {
+  EmbedBackpressureError,
+  EmbedQueryError,
+  EmbedSlotTimeoutError,
+  EmbedTimeoutError,
+  EmbedTransientError,
+} from "./embedding-gateway";
+import type { EmbeddingQueryFailureReason } from "./embedding-query-observability";
 import type { SearchEngine, RrfHit, ScoredHit } from "./search-engine";
 import { DOCUMENT_CONTENT_TYPES, DEFAULT_VEC_CANDIDATE_LIMIT } from "./search-engine";
 import type { Logger } from "@usecases/ports/logger";
@@ -575,8 +583,11 @@ export class SearchMemory {
     if (!this.reader.hasVecTable() || !this.reader.isVecEnabled()) return { hits: [], state: "disabled" };
     let queryEmbedding: Float32Array;
     try {
-      queryEmbedding = await this.embeddingGateway.embed(query);
+      queryEmbedding = await this.embeddingGateway.embed(query, { requestKind: "query", queryWait: true });
     } catch (err) {
+      this.embeddingGateway.queryObservability?.recordEmbedFailed(this.classifyEmbedFailure(err), {
+        circuitOpen: this.embeddingGateway.stats?.circuitBroken === true,
+      });
       this.logger.warn(`Embedding generation failed, falling back to FTS5 only: ${err}`);
       return { hits: [], state: "embed_failed" };
     }
@@ -586,6 +597,15 @@ export class SearchMemory {
       this.logger.warn(`Vector query failed, falling back to FTS5 only: ${err}`);
       return { hits: [], state: "query_failed" };
     }
+  }
+
+  private classifyEmbedFailure(error: unknown): EmbeddingQueryFailureReason {
+    if (error instanceof EmbedQueryError) return error.reason;
+    if (error instanceof EmbedBackpressureError) return "queue_full";
+    if (error instanceof EmbedSlotTimeoutError) return "wait_timeout";
+    if (error instanceof EmbedTimeoutError) return "send_timeout";
+    if (error instanceof EmbedTransientError) return "model_ipc";
+    return "unknown";
   }
 
   /**

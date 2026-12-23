@@ -1,11 +1,22 @@
 import { describe, it, expect } from "vitest";
-import { resolveEmbeddingDtype, resolveEnvSettings, resolveReadyTimeoutMs } from "../../../src/frameworks/embedding/embedding-env-config";
+import { resolveEmbeddingDtype, resolveEnvSettings, resolveReadyTimeoutMs, resolveEmbedQueryWait } from "../../../src/frameworks/embedding/embedding-env-config";
 
 describe("resolveEmbeddingDtype", () => {
   it("真实语料基准通过后默认 q8，fp32 为显式回滚", () => {
     expect(resolveEmbeddingDtype(undefined)).toBe("q8");
     expect(resolveEmbeddingDtype("q8")).toBe("q8");
     expect(resolveEmbeddingDtype("fp32")).toBe("fp32");
+  });
+});
+
+describe("resolveEmbedQueryWait", () => {
+  it("仅显式 on 启用，缺省、off 与非法值均保持原准入", () => {
+    expect(resolveEmbedQueryWait(undefined)).toBe(false);
+    expect(resolveEmbedQueryWait("")).toBe(false);
+    expect(resolveEmbedQueryWait("off")).toBe(false);
+    expect(resolveEmbedQueryWait("on")).toBe(true);
+    expect(resolveEmbedQueryWait("true")).toBe(false);
+    expect(resolveEmbedQueryWait("ON")).toBe(false);
   });
 });
 

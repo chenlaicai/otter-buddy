@@ -41,6 +41,10 @@ type PendingRequest = {
   resolve: (value: Float32Array) => void;
   reject: (error: Error) => void;
   startedAt: number;
+  monotonicStartedAt: number;
+  holderKey: string;
+  queryObservationId?: string;
+  queryDeadlineAt?: number;
   estimatedTokens: number;
   /**
    * 调用方已超时放弃。条目保留（槽位不释放）直到 worker 响应——
@@ -56,6 +60,8 @@ type PendingBatchRequest = {
   resolve: (value: Float32Array[]) => void;
   reject: (error: Error) => void;
   startedAt: number;
+  monotonicStartedAt: number;
+  holderKey: string;
   estimatedTokens: number[];
   partialEmbeddings: Map<number, Float32Array>;
   /** 同 PendingRequest.abandoned */
