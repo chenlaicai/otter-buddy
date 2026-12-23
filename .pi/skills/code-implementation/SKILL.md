@@ -189,6 +189,8 @@ REASON: 一句话理由
 | 同 head 的独立通过回执 + 必需 CI 通过 | 核对既有保护与审批，呈搭档终审（附决策简报） | 大獭呈递、搭档拍板 |
 | 排查结论（需修复） | worktree-isolation | 当前獭 |
 
+> **验证副本清理**：实现过程中产生的验证副本（proof/scratch checkout、A/B 对照快照）随交付清理——「完成」的定义包含清理（细则见 troubleshooting skill「验证副本生命周期」节）。
+
 ## 参考（索引）
 
 - `references/testing-rules.md` — 步骤 5 使用
