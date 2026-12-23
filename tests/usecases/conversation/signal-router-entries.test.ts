@@ -415,8 +415,11 @@ describe("SignalRouter 绑定信号热池旁路（F20261223schof S1）", () => {
 
     const action = await router.routeDirectSignal("conv-1", "entry-u1", "otter-big");
 
-    // 未绑定：followUp 热池注入成功（现状语义）；无 ChainInput 冷执行
-    expect(action).toBe("followed_up");
+    // 未绑定：followUp 热池注入成功（现状语义；routeDirectSignal 对外统一归一为 invoked）
+    expect(action).toBe("invoked");
+    // 热池通道被使用（followUp 实际注入）——与绑定用例的零触碰互对照
+    expect(followUp.mock.results).toHaveLength(1);
+    // 无 ChainInput 冷执行
     expect(chainCalls).toHaveLength(0);
   });
 });

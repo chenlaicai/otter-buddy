@@ -103,6 +103,10 @@ function createMockTaskRepo(task: ScheduledTask) {
     getReconciliationFailedExecutions: vi.fn(async () => []),
     // 不计连败判定的行回查（拍板②）：null = 行无证据，照原路径计连败
     getExecutionById: vi.fn(async () => null),
+    // 正向结算证明（与真库对齐）：无证据行 completed 写放行返回 true（这些用例全是闲时成功路径）
+    settleExecution: vi.fn(async () => true),
+    // 证据单调合并（只升不降）：无状态桩即可（成功路径不触发）
+    mergeExecutionEvidence: vi.fn(async () => undefined),
     getExecutionCount: vi.fn(async () => 0),
   } as unknown as ScheduledTaskRepository;
 }

@@ -80,6 +80,8 @@ interface MockRepo {
   getRunningExecutions: ReturnType<typeof vi.fn>;
   getReconciliationFailedExecutions: ReturnType<typeof vi.fn>;
   getExecutionById: ReturnType<typeof vi.fn>;
+  settleExecution: ReturnType<typeof vi.fn>;
+  mergeExecutionEvidence: ReturnType<typeof vi.fn>;
   getExecutionCount: ReturnType<typeof vi.fn>;
 }
 
@@ -114,6 +116,19 @@ function createMockRepo(): MockRepo {
     getReconciliationFailedExecutions: vi.fn(async () => []),
     // 不计连败判定的行回查（拍板②）：按 executions map 查，无行/无证据照原路径
     getExecutionById: vi.fn(async (id: string) => executions.get(id) ?? null),
+    // 正向结算证明（与真库对齐）：completed 写条件化（行已有证据返回 false 触发降级）
+    settleExecution: vi.fn(async (id: string, updates: { status: string; settledAt?: string }) => {
+      const e = executions.get(id) as { taskId: string; status: string; failureReason?: string } | undefined;
+      if (!e) return false;
+      if (updates.status === 'completed' && e.failureReason) return false;
+      executions.set(id, { ...e, status: updates.status });
+      return true;
+    }),
+    // 证据单调合并（只升不降）：已写 reason 不覆盖
+    mergeExecutionEvidence: vi.fn(async (id: string, reason: string) => {
+      const e = executions.get(id) as { taskId: string; status: string; failureReason?: string } | undefined;
+      if (e && !e.failureReason) e.failureReason = reason;
+    }),
     getExecutionCount: vi.fn(async () => 0),
   };
 }
