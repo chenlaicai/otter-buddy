@@ -41,7 +41,7 @@ export function buildGitApplyCheck(patchPath, nmReal, sandboxDir) {
 
 /**
  * 执行全部校验，返回结构化错误数组（空 = 通过）；进程零副作用。
- * kind: install=安装面读不出来 / version=版本或接口面不符 / patch=补丁未完整落上。
+ * kind: install=安装面读不出来 / version=版本或上游接口面不符 / patch=补丁未完整落上 / env=校验环境故障（git 不可用）。
  */
 export function checkSdkPatch(cwd, sandboxDir) {
   const errors = [];
@@ -61,10 +61,15 @@ export function checkSdkPatch(cwd, sandboxDir) {
     pkg.version !== expectedVersion
     || !declarations.includes('Harness }')
     || !tools.includes("createCodingTools")
-    || !envDeclarations.includes("onSpawn?: (pid: number) => void")
-    || !nodeEnv.includes("options?.onSpawn?.(child.pid)")
   ) {
     errors.push({ kind: "version", message: `[sdk-patch] pi-durable ${expectedVersion} public Harness/tools installation is missing or inconsistent.` });
+  }
+  // onSpawn 两段是补丁内容（上游本无此接口），缺失 = 补丁未落上（可自愈），不是版本问题。
+  if (
+    !envDeclarations.includes("onSpawn?: (pid: number) => void")
+    || !nodeEnv.includes("options?.onSpawn?.(child.pid)")
+  ) {
+    errors.push({ kind: "patch", message: "[sdk-patch] onSpawn 补丁面缺失（pi-durable dist/env 未打标）。" });
   }
 
   // Patches/*.patch 是补丁面唯一真相源：`git apply --reverse --check` 仅在补丁完整落上时退出 0，
@@ -79,7 +84,10 @@ export function checkSdkPatch(cwd, sandboxDir) {
     for (const name of readdirSync(resolve(cwd, "patches")).filter((n) => n.endsWith(".patch"))) {
       const check = buildGitApplyCheck(resolve(cwd, "patches", name), nmReal, ownSandbox);
       const applied = spawnSync(check.command, check.args, check.options);
-      if (applied.error || applied.status !== 0) {
+      if (applied.error) {
+        // git 无法运行是校验环境故障，补打修不了，不归为可自愈的补丁缺失
+        errors.push({ kind: "env", message: `[sdk-patch] git apply 执行失败（${applied.error.message}），校验环境异常。` });
+      } else if (applied.status !== 0) {
         errors.push({ kind: "patch", message: `[sdk-patch] patches/${name} 未完整应用到 node_modules（pnpm 安装的依赖不会带 patch-package 补丁）。` });
         if (applied.stderr) errors.push({ kind: "patch", message: applied.stderr.trim() });
       }

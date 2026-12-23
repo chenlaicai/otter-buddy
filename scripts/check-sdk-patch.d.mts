@@ -1,6 +1,6 @@
 /** check-sdk-patch 类型声明（.mjs 模块供 TS 测试 import） */
 export interface SdkPatchError {
-  kind: "install" | "version" | "patch";
+  kind: "install" | "version" | "patch" | "env";
   message: string;
 }
 export declare function nodeModulesRealPath(cwd: string): string | null;

@@ -28,7 +28,8 @@ intent:
 - `nodeModulesRealPath(cwd)`：`realpathSync` 把 node_modules 解析为真实绝对路径（symlink 穿透与目录改名免疫，解析的就是实际加载的那份）。
 - `makeApplySandbox()` + `buildGitApplyCheck(patchPath, nmReal, sandboxDir)`：每次校验新建干净沙盒目录（保证无 .git），`GIT_CEILING_DIRECTORIES` 封在其**父目录**（实验证明 ceiling 必须封父目录，封自身仍会向上发现仓库）、剥离 `GIT_DIR`/`GIT_INDEX_FILE`/`GIT_WORK_TREE` 防 pre-commit 钩子环境串仓；`-p2` 剥掉补丁内 `node_modules/` 前缀，`--directory=<nmReal>` 直指真实路径；`--unsafe-paths` 放行绝对路径——本调用是 `--check` 只读核对、零写入，逃逸风险不适用。沙盒用完即清理。
 - `checkSdkPatch(cwd)` 重构为返回结构化错误（install/version/patch 三类）的纯校验函数（main guard 保护 import 无副作用）。
-- `--fix` 模式与 `shouldHeal`：仅当全部错误为 patch 类（补丁未落上）才补打——版本/安装面错误补打修不了，不许为它们写 node_modules（堵住「版本不符仍先写后拒」）。补打走 `node_modules/patch-package/index.js` 本地入口（`patchPackageEntry`，不经 npx，离线/缓存缺失不会解析 npm 注册表），复核仍不过才退出 1。
+- 错误分类口径：版本号与上游接口面（Harness/createCodingTools）缺失 = version 类；onSpawn 两段是补丁内容（上游无此接口），缺失 = patch 类（可自愈）；安装面读不出 = install 类；git 无法运行 = env 类（校验环境故障）。
+- `--fix` 模式与 `shouldHeal`：仅当全部错误为 patch 类才补打——版本/安装面/环境错误补打修不了，不许为它们写 node_modules（堵住「版本不符仍先写后拒」；同版本整份缺补丁必须能自愈，二次 delta 实证分类口径曾误杀该正例）。补打走 `node_modules/patch-package/index.js` 本地入口（`patchPackageEntry`，不经 npx，离线/缓存缺失不会解析 npm 注册表），复核仍不过才退出 1。
 
 `package.json`：`start` 改为 `node scripts/check-sdk-patch.mjs --fix && npm run build && node dist/src/main.js`（先校验、失败再补打、补打后复核——健康时零写副作用）。
 
@@ -53,7 +54,9 @@ intent:
 | 版本不符 / onSpawn 抽样缺失 | 同上 | 失败（fail-closed） |
 | start 入口接线 | 同上 | start 以 `--fix` 开头（防自愈被移除/挪序） |
 | 沙盒落入 git 仓库子目录（TMPDIR 极端布局） | 同上（显式 sandboxDir 注入） | 未打标报缺、已打标通过（不被仓库发现骗过） |
-| 自愈约束 | shouldHeal 单测 | 仅 patch 类可补打；version/install 类（含混合）不写 node_modules |
+| 自愈约束 | shouldHeal 单测 | 仅 patch 类可补打；version/install/env 类（含混合）不写 node_modules |
+| 自愈正例（同版本整份缺补丁） | 真实 1.10.0 SDK 夹具：逆向剥补丁 → check → --fix | 错误全 patch 类、shouldHeal=true、补打后 verified 退出 0（已取证） |
+| 自愈反例（错误版本） | 成对回归单测 | 含 version 类，shouldHeal=false，不补打拒绝启动 |
 | patch-package 入口 | patchPackageEntry 单测 | 本地 node_modules 入口，缺失返回 null（不经 npx/注册表） |
 | 自愈补打 | worktree 内 `npx patch-package --error-on-fail` | 幂等落上退出 0（已取证）；缺补丁补回→复核通过（初轮审视者独立夹具实证） |
 
@@ -61,7 +64,7 @@ intent:
 
 - 修复前（main 旧脚本，symlink worktree 同 cwd）：`error: affected file 'node_modules/@earendil-works/pi-durable/dist/harness/types.d.ts' is beyond a symbolic link` ×6，退出 1。
 - 修复后（本分支脚本，同 cwd）：`[sdk-patch] durable public runtime verified for @earendil-works/pi-durable@1.10.0`，退出 0。
-- 固化回归：tests/scripts/check-sdk-patch.test.ts 13 例全过，含两类假通过布局 + TMPDIR-in-repo + 自愈约束的对照断言。
+- 固化回归：tests/scripts/check-sdk-patch.test.ts 15 例全过，含两类假通过布局 + TMPDIR-in-repo + 自愈约束的对照断言。
 
 ## 影响范围
 

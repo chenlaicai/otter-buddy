@@ -94,10 +94,12 @@ describe("checkSdkPatch 主路径", () => {
     expect(errors.some((e) => e.kind === "version")).toBe(true);
   });
 
-  it("接口抽样缺失（onSpawn 丢失）→ version 类失败", () => {
+  it("接口抽样缺失（onSpawn 丢失，同版本）→ patch 类失败（可自愈，不是版本问题）", () => {
     const cwd = sandbox();
     makeFixture(cwd, { dropOnSpawn: true });
-    expect(checkSdkPatch(cwd).some((e) => e.kind === "version")).toBe(true);
+    const errors = checkSdkPatch(cwd);
+    expect(errors.some((e) => e.kind === "patch")).toBe(true);
+    expect(errors.some((e) => e.kind === "version")).toBe(false);
   });
 });
 
@@ -170,12 +172,31 @@ describe("buildGitApplyCheck 执行环境", () => {
   });
 });
 
+describe("自愈触发的成对回归（同版本缺补丁 vs 错误版本）", () => {
+  it("同版本 + 整份补丁缺失（onSpawn 与 hunk 全缺）→ 全部 patch 类，允许补打", () => {
+    const cwd = sandbox();
+    makeFixture(cwd, { patched: false, dropOnSpawn: true });
+    const errors = checkSdkPatch(cwd);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(shouldHeal(errors)).toBe(true);
+  });
+
+  it("错误版本（含补丁缺失）→ 含 version 类，禁止补打", () => {
+    const cwd = sandbox();
+    makeFixture(cwd, { patched: false, dropOnSpawn: true, version: "9.9.9" });
+    const errors = checkSdkPatch(cwd);
+    expect(errors.some((e) => e.kind === "version")).toBe(true);
+    expect(shouldHeal(errors)).toBe(false);
+  });
+});
+
 describe("自愈约束", () => {
   it("shouldHeal：仅补丁缺失可自愈，版本/安装面错误不写 node_modules", () => {
     expect(shouldHeal([])).toBe(false);
     expect(shouldHeal([{ kind: "patch", message: "x" }])).toBe(true);
     expect(shouldHeal([{ kind: "version", message: "x" }])).toBe(false);
     expect(shouldHeal([{ kind: "install", message: "x" }])).toBe(false);
+    expect(shouldHeal([{ kind: "env", message: "x" }])).toBe(false);
     expect(shouldHeal([
       { kind: "patch", message: "x" },
       { kind: "version", message: "y" },
