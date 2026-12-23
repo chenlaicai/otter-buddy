@@ -26,6 +26,8 @@ const answer = () => ({
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...model.cost, total: 0 } },
 });
 const history = (i: number, size: number) => `OLD-${i}:`.padEnd(size, 'h');
+const errorAnswer = () => ({ ...answer(), stopReason: "error" as const, content: [text("ERROR-FINAL")] });
+const stuck = (i: number, size: number) => `STUCK-${i}:`.padEnd(size, 's');
 const CURRENT = "CURRENT-USER: use every tool result in the answer";
 type WireRequest = {
   max_tokens: number;
@@ -34,7 +36,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -129,6 +131,11 @@ async function run(scenario: Scenario, cancelSummary = false) {
         await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(history(i, scenario.size))] });
         await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [answer()] });
       }
+      // Error-final turns never count as answered, so the pending span grows past the window: the wedge.
+      for (let i = 0; i < (scenario.errorTurns ?? 0); i++) {
+        await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(stuck(i, scenario.errorSize ?? scenario.size))] });
+        await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [errorAnswer()] });
+      }
     }, ctx);
     const sub = await conv.submit({ type: "input", content: CURRENT }, ctx);
     const settledWait = sub.wait(ctx);
@@ -139,11 +146,14 @@ async function run(scenario: Scenario, cancelSummary = false) {
     }
     const settled = await settledWait;
     const active = await conv.context(ctx);
-    const archive = (await conv.entries({ order: "ascending" }, scenario.old * 2 + 30, undefined, ctx)).items;
+    const archive = (await conv.entries({ order: "ascending" }, (scenario.old + (scenario.errorTurns ?? 0)) * 2 + 30, undefined, ctx)).items;
     const archivedUsers = archive.filter(UserEntry.is);
-    assert.equal(archivedUsers.length, scenario.old + 1);
+    const stuckTurns = scenario.errorTurns ?? 0;
+    assert.equal(archivedUsers.length, scenario.old + stuckTurns + 1);
     for (const [i, entry] of archivedUsers.entries()) {
-      const original = i === scenario.old ? CURRENT : history(i, scenario.size);
+      const original = i === scenario.old + stuckTurns ? CURRENT
+        : i >= scenario.old ? stuck(i - scenario.old, scenario.errorSize ?? scenario.size)
+        : history(i, scenario.size);
       assert.ok(entry.model?.some(m => m.role === "user" && JSON.stringify(m.content).includes(original)), `input ${i} preserved`);
     }
     const summaryCount = active.entries.filter(CompactionEntry.is).length;
@@ -151,7 +161,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
 
     const results = archive.filter(ToolResultEntry.is).length;
     if (process.env.OTTER_COMPACTION_TEST_TRACE === "1") {
-      console.info(JSON.stringify({ scenario, cancelSummary, reasons, status: settled.status, summaryCount, results, executed,
+      console.info(JSON.stringify({ scenario, cancelSummary, reasons, status: settled.status, detail: settled.detail, summaryCount, results, executed,
         requests: calls.map(c => ({ kind: c.kind, status: c.status, total: c.total, output: c.request.max_tokens,
           bytes: new TextEncoder().encode(c.body).length, old: c.body.match(/OLD-\d+:/g)?.length ?? 0,
           current: c.body.includes(CURRENT), trimmed: c.body.includes("Earlier settled history omitted") })) }));
@@ -203,6 +213,22 @@ describe("SDK compaction request budget", () => {
     expect(result.settled.status).toBe("done");
     expectIntactToolRound(result);
     expect(result.calls.at(-1)?.body).not.toMatch(/OLD-\d+:/);
+  });
+
+  it("salvage-compacts a protected span wedged by error-final turns, then answers", async () => {
+    const result = await run({ old: 4, size: 2_000, errorTurns: 40, errorSize: 20_000 });
+    expect(result.reasons).toEqual(["overflow"]);
+    expect(shape(result)).toEqual(["summary:200", "normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(1);
+    const summary = result.calls[0];
+    expect(summary.body).toContain("Earlier settled history omitted");
+    const post = result.calls[1];
+    expect(post.body).toContain("COMPACTED-CHECKPOINT");
+    expect(post.body).toContain("ACTIVE-SYSTEM@@");
+    expect(post.body).toContain(CURRENT);
+    // The kept tail is bounded: most wedged turns live only in the summary.
+    expect(post.body.match(/STUCK-\d+:/g)!.length).toBeLessThanOrEqual(8);
   });
 
   it("does not issue a second request or write a compaction head when the tool turn alone is over budget", async () => {
