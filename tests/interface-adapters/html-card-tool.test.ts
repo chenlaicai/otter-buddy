@@ -65,7 +65,7 @@ describe("get_html_card_contract 工具", () => {
   it("speak description 携带最小契约（判断标准 / 体积预算 / 回执识别 / 契约工具指引）", () => {
     const speak = createTools(makeCtx()).find(t => t.name === "speak")!;
     expect(speak.description).toContain("html-card");
-    expect(speak.description).toContain("最多 2 张");
+    expect(speak.description).toContain("最多 4 张");
     expect(speak.description).toContain("get_html_card_contract");
     expect(speak.description).toContain("html-card-reply");
   });

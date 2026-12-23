@@ -9,10 +9,7 @@ const ctx = { otterId: 'fixture-otter', conversationId: 'fixture-conv' } as Tool
 describe('自愈批量入口拒绝不明确的筛选范围', () => {
   let db: ReturnType<typeof createTestDb>;
   let repo: SqliteHealingEventRepository;
-  const issueLookup = vi.fn(async () => ({ ok: true as const }));
-
   beforeEach(async () => {
-    issueLookup.mockClear();
     db = createTestDb();
     repo = new SqliteHealingEventRepository(db);
     for (const errorType of ['tool_failure', 'missing_context'] as const) {
@@ -33,7 +30,7 @@ describe('自愈批量入口拒绝不明确的筛选范围', () => {
     const before = snapshot();
     const resolve = vi.spyOn(repo, 'batchResolveByFilter');
     const bind = vi.spyOn(repo, 'batchBindIssue');
-    const result = await createManageHealingEventsTool(ctx, repo, issueLookup).execute('fixture', {
+    const result = await createManageHealingEventsTool(ctx, repo).execute('fixture', {
       action, ...(action === 'batch_bind' ? { issueNumber: 1 } : {}),
       filterRuleId: 'shared-rule', errorType: 'tool_failure',
     });
@@ -41,7 +38,6 @@ describe('自愈批量入口拒绝不明确的筛选范围', () => {
     expect.soft(result.content[0].text).toContain('filterErrorType');
     expect.soft(resolve).not.toHaveBeenCalled();
     expect.soft(bind).not.toHaveBeenCalled();
-    expect.soft(issueLookup).not.toHaveBeenCalled();
     expect(snapshot()).toEqual(before);
   });
 
@@ -70,22 +66,20 @@ describe('自愈批量入口拒绝不明确的筛选范围', () => {
     const before = snapshot();
     const resolve = vi.spyOn(repo, 'batchResolveByFilter');
     const bind = vi.spyOn(repo, 'batchBindIssue');
-    const result = await createManageHealingEventsTool(ctx, repo, issueLookup).execute('fixture', { action, ...params });
+    const result = await createManageHealingEventsTool(ctx, repo).execute('fixture', { action, ...params });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain(hint);
     expect(resolve).not.toHaveBeenCalled();
     expect(bind).not.toHaveBeenCalled();
-    expect(issueLookup).not.toHaveBeenCalled();
     expect(snapshot()).toEqual(before);
   });
 
   it.each(['batch_resolve', 'batch_bind'] as const)('%s 合法类型只预览/写目标族', async action => {
     const before = snapshot();
-    const tool = createManageHealingEventsTool(ctx, repo, issueLookup);
+    const tool = createManageHealingEventsTool(ctx, repo);
     const params = { action, ...(action === 'batch_bind' ? { issueNumber: 1 } : {}), filterErrorType: 'tool_failure' };
     const preview = await tool.execute('fixture', { ...params, dryRun: true });
     expect(JSON.parse(preview.content[0].text)).toMatchObject({ dryRun: true, matched: 1 });
-    expect(issueLookup).not.toHaveBeenCalled();
     expect(snapshot()).toEqual(before);
 
     const write = await tool.execute('fixture', params);
@@ -120,14 +114,13 @@ describe('自愈批量入口拒绝不明确的筛选范围', () => {
   ])('%s %s 严格比较毫秒，混合表示的等值与无效行排除', async (action, field, id) => {
     seedTimeBoundary();
     const before = snapshot();
-    const tool = createManageHealingEventsTool(ctx, repo, issueLookup);
+    const tool = createManageHealingEventsTool(ctx, repo);
     const params = {
       action, filterErrorType: 'tool_failure', [field]: '2026-12-01T00:00:00Z',
       ...(action === 'batch_bind' ? { issueNumber: 1 } : {}),
     };
     const preview = await tool.execute('fixture', { ...params, dryRun: true });
     expect(JSON.parse(preview.content[0].text)).toMatchObject({ matched: 1 });
-    expect(issueLookup).not.toHaveBeenCalled();
     expect(snapshot()).toEqual(before);
 
     const write = await tool.execute('fixture', params);
@@ -138,17 +131,14 @@ describe('自愈批量入口拒绝不明确的筛选范围', () => {
     expect(untouched(snapshot())).toEqual(untouched(before));
   });
 
-  it.each([
-    ['filterCreatedBefore', '2026-12-01T08:00:00.001+08:00'],
-    ['filterCreatedAfter', '2026-11-30T23:59:59.999Z'],
-  ])('高危预检 %s 命中范围内的 high 时全批拒绝', async (field, cutoff) => {
+  it('高危预检已移除（2026-12-23 拍板拆闸）：范围内含 high 不再全批拒绝，批量正常执行', async () => {
     seedTimeBoundary();
-    const before = snapshot();
-    const result = await createManageHealingEventsTool(ctx, repo, issueLookup).execute('fixture', {
-      action: 'batch_resolve', filterErrorType: 'tool_failure', [field]: cutoff,
+    const result = await createManageHealingEventsTool(ctx, repo).execute('fixture', {
+      action: 'batch_resolve', filterErrorType: 'tool_failure', filterCreatedBefore: '2026-12-01T08:00:00.001+08:00',
     });
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('含 4 条 high severity');
-    expect(snapshot()).toEqual(before);
+    expect(result.isError).not.toBe(true);
+    const body = JSON.parse(result.content[0].text);
+    expect(body.resolved).toBeGreaterThan(0);
   });
+
 });

@@ -149,14 +149,13 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     expect(after!.waitingOn).toBeNull();
   });
 
-  it('两步绕宣告权不可能：同态预写 closureKind=fact 被拒，后续直关仍走原宣告权判定', async () => {
-    // WAITING_PARTNER L2 decision 型（closure_kind=null 视同 decision）
+  it('同态补救白名单不变：closureKind 不允许随同态 patch 写入（真迁移路径才可补标）', async () => {
     const seeded = await new RegisterMatter(repo).execute({
       conversationId: 'conv-1', title: '拍板事项', initialState: 'WAITING_PARTNER',
       ownerOtterId: 'otter-owner', level: 'L2', waitingOn: 'partner',
     });
     const transition = new TransitionMatter(repo);
-    // 第一步：同态 patch 预写 fact（宣告权分流输入）——被白名单拒绝
+    // 同态 patch 预写 closureKind——被白名单拒绝
     await expect(transition.execute({
       conversationId: 'conv-1',
       matterId: seeded.id, to: 'WAITING_PARTNER', actor: 'otter-owner',
@@ -164,12 +163,14 @@ describe('TransitionMatter 载体补救（祖父件补登记载体）', () => {
     })).rejects.toThrow(/同态补救只接受/);
     // 预写未落库
     expect((await repo.findById(seeded.id))!.closureKind).toBeNull();
-    // 第二步：真迁 CLOSED 携机器证据——decision 型 WAITING_PARTNER 直关仍被宣告权拒绝
-    await expect(transition.execute({
+    // 真迁移路径补标 + 直关：宣告权守卫已移除（2026-12-23 拍板），放行且补标持久化
+    const closed = await transition.execute({
       conversationId: 'conv-1',
-      matterId: seeded.id, to: 'CLOSED', actor: 'otter-owner', resolution: '#2164',
-    })).rejects.toThrow(/宣告权拒绝/);
-    expect((await repo.findById(seeded.id))!.state).toBe('WAITING_PARTNER');
+      matterId: seeded.id, to: 'CLOSED', actor: 'otter-owner', resolution: '#2164 已合入',
+      closureKind: 'fact',
+    });
+    expect(closed.state).toBe('CLOSED');
+    expect(closed.closureKind).toBe('fact');
   });
 
   it('显式 carrierKind=null 被拒：清空载体不是补救', async () => {

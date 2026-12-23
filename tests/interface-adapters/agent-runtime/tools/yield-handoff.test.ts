@@ -7,7 +7,6 @@ import { buildOtterToolClient } from '../../../../src/bootstrap/clients';
 import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
 import { DispatchChainEngine } from '@usecases/conversation/dispatch-chain-engine';
-import { checkOrchestrationGuard } from '@usecases/conversation/dispatch-guard';
 import { QueryOtter } from '@usecases/otter/query-otter';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import type { ToolContext } from '@usecases/ports/agent-tools';
@@ -15,13 +14,13 @@ import type { ToolContext } from '@usecases/ports/agent-tools';
 vi.setConfig({ testTimeout: 20_000 });
 
 const handoff = { to: ['user'] };
-const approvalCard = [
+const approvalCardWithResidual = [
   '```html-card title="PR 9001 决策"',
+  '<div>无残留</div>',
   '<button onclick="grant()">授权</button>',
   "<script>function grant() { otterCard.submit({ summary: '9001合入' }); }</script>",
   '```',
 ].join('\n');
-const approvalCardWithResidual = approvalCard.replace('<button', '<div>无残留</div>\n<button');
 
 // eslint-disable-next-line max-lines-per-function -- 一个 describe 覆盖交回/派工/L2/闸/竞态全链路
 describe('yield：只指定收件人，等待态由待办承载', () => {
@@ -147,31 +146,6 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(await status()).toBe('idle');
   });
 
-  it('新呈递：缺卡被拒、缺残留被拒、卡齐但未打 L2 标被拒', async () => {
-    const round = await turn();
-    await round.speak('PR #9001 检视完成。');
-    await round.speak('可以合入了。');
-    expect((await round.end(handoff)).content[0].text).toContain('缺少带授权按钮');
-    await round.speak(approvalCard);
-    expect((await round.end(handoff)).content[0].text).toContain('没有交代');
-    await round.speak(approvalCardWithResidual);
-    expect((await round.end(handoff)).content[0].text).toContain('必须打 L2 标');
-    expect(events).toEqual([]);
-    expect(await status()).toBe('processing');
-    expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '请按卡授权合入。' })).terminate).toBeUndefined();
-    await round.finish();
-    expect(await status()).toBe('awaiting_user');
-  });
-
-  it('交回搭档仍检查当前回合 PR URL 与产物登记', async () => {
-    const round = await turn();
-    await round.speak('提交供核对：\n\nhttps://github.com/example/project/pull/9001');
-    expect((await round.end(handoff)).content[0].text).toContain('产物台账无对应 pr 登记');
-    expect(await status()).toBe('processing');
-    round.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9001' }] as never;
-    expect((await round.end(handoff)).terminate).toBeUndefined();
-  });
-
   it('接纳复用同一 invoke 时，新的发言可收尾，已提交的真实链路仍只派一次', async () => {
     const logger = createTestLogger();
     const engine = new DispatchChainEngine({ conversationRepo: repos.conversation, queryOtter: new QueryOtter(repos.otter), logger, entryRepo: repos.entry, invokeRepo: repos.invoke });
@@ -200,88 +174,12 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(await status()).toBe('idle');
   });
 
-  it('按持久交棒目标 ID 清票，已提交但接收方未开工时不再误报', async () => {
+  it('收件人已离场仍拒绝交棒', async () => {
     const round = await turn();
-    round.ctx.pendingDispatches = new Map([['small', '小獭']]);
-    await round.speak('请小獭处理。');
-    expect((await round.end({ to: ['小獭'] })).isError).not.toBe(true);
-    expect(await sendEntry.getEntries('conv', { entryType: 'yield' })).toEqual([
-      expect.objectContaining({ invokeId: round.invokeId, yieldTargets: ['small'] }),
-    ]);
-    expect((await sendEntry.getEntries('conv', { entryType: 'invoke_start' })).map(e => e.invokeId)).toEqual([round.invokeId]);
-    expect(checkOrchestrationGuard(round.ctx, 'bash')).toBeNull();
-  });
-
-  it('部分交棒只清已提交对象，编排守卫仍点名真正漏派者', async () => {
-    const round = await turn();
-    round.ctx.pendingDispatches = new Map([['small', '小獭'], ['night-reviewer', '夜审獭']]);
-    await round.speak('先派小獭。');
-    expect((await round.end({ to: ['小獭'] })).isError).not.toBe(true);
-    expect(checkOrchestrationGuard(round.ctx, 'bash')).toContain('还有 1 只小獭未获行动权：夜审獭。');
-  });
-
-  it.each(['invoke', 'conversation'] as const)('已提交的迟到回执不清不同 %s 的票（复用同一 Map）', async scope => {
-    const round = await turn();
-    const pending = new Map([['small', '小獭']]);
-    round.ctx.pendingDispatches = pending;
-    await round.speak('原轮先交棒。');
-    const entries = round.ctx.client.conversation.entry;
-    const createYieldEntry = entries.createYieldEntry;
-    let markCommitted!: () => void;
-    let release!: () => void;
-    const committed = new Promise<void>(resolve => { markCommitted = resolve; });
-    const released = new Promise<void>(resolve => { release = resolve; });
-    entries.createYieldEntry = async (...args) => {
-      const result = await createYieldEntry(...args);
-      markCommitted();
-      await released;
-      return result;
-    };
-    const late = round.end({ to: ['小獭'] });
-    await Promise.race([committed, late.then(() => { throw new Error('回执未在提交后挂起'); })]);
-    Object.assign(round.ctx, scope === 'invoke' ? { currentInvokeId: 'new-turn' } : { conversationId: 'other-conv' });
-    pending.clear();
-    pending.set('small', '小獭');
-    release();
-    expect((await late).isError).not.toBe(true);
-    expect(checkOrchestrationGuard(round.ctx, 'bash')).toContain('还有 1 只小獭未获行动权：小獭。');
-  });
-
-  it('提交被明确拒绝时保留待派提醒；既未写交棒也未触发附属动作', async () => {
-    const round = await turn();
-    round.ctx.pendingDispatches = new Map([['small', '小獭']]);
-    await round.speak('尝试交棒。');
-    expect((await round.end({ to: ['小獭'] }, AbortSignal.abort())).content[0].text).toContain('交棒未提交');
-    expect(await sendEntry.getEntries('conv', { entryType: 'yield' })).toEqual([]);
-    expect(dispatched).toEqual([]);
-    expect(events).toEqual([]);
-    expect(checkOrchestrationGuard(round.ctx, 'bash')).toContain('还有 1 只小獭未获行动权：小獭。');
-  });
-
-  it('收件人已离场仍拒绝交棒，并保留原待派票', async () => {
-    const round = await turn();
-    round.ctx.pendingDispatches = new Map([['small', '小獭']]);
     round.ctx.client.conversation.participant.getActive = async () => [];
     await round.speak('尝试交给已离场者。');
     expect((await round.end({ to: ['小獭'] })).content[0].text).toContain('行动权目标不在场：小獭');
     expect(await sendEntry.getEntries('conv', { entryType: 'yield' })).toEqual([]);
-    expect(checkOrchestrationGuard(round.ctx, 'bash')).toContain('还有 1 只小獭未获行动权：小獭。');
-  });
-
-  it('在附属回调前清票，回调抛错仍认可已提交交棒', async () => {
-    const round = await turn();
-    round.ctx.pendingDispatches = new Map([['small', '小獭']]);
-    const warnings: Array<string | null> = [];
-    round.ctx.onYieldCommitted = () => {
-      warnings.push(checkOrchestrationGuard(round.ctx, 'bash'));
-      throw new Error('附属回调故意失败');
-    };
-    await round.speak('交棒已提交才尝试回调。');
-    expect((await round.end({ to: ['小獭'] })).content[0].text).toContain('交棒成功');
-    expect(await sendEntry.getEntries('conv', { entryType: 'yield' })).toEqual([
-      expect.objectContaining({ invokeId: round.invokeId, yieldTargets: ['small'] }),
-    ]);
-    expect(warnings).toEqual([null]);
   });
 
   it('SDK 已取消但 SQLite 尚未落中断时，交回不抢写成功终态', async () => {
@@ -331,15 +229,6 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running', endedAt: null });
     expect(await sendEntry.getEntries('conv', { entryType: 'invoke_end' })).toEqual([]);
     expect(events).toEqual([]);
-  });
-
-  it('受限档呈递 PR：跳过「必须打 L2 标」（档位没有该参数，防死锁），卡与残留仍必须齐', async () => {
-    const external = await turn('big', { externalProfile: 'restricted' }, true);
-    external.ctx.client.resource.list = async () => [{ url: 'https://github.com/example/project/pull/9002' }] as never;
-    await external.speak('PR #9002 检视完成，可以合入了。\n' + approvalCardWithResidual);
-    expect((await external.end(handoff)).terminate).toBeUndefined();
-    // 受限档不暴露 expects_partner_decision，因此也不会登记待办——列表状态由未读层负责
-    expect(await repos.matter.findByConversation('conv')).toHaveLength(0);
   });
 
   it('小獭、已分配检视者仍须回传；受限档不暴露、不接受新协议', async () => {

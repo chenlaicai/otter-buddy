@@ -4,14 +4,16 @@
  *  仅靠注释约定对齐，无编译期保障——漂移会导致后端放行前端降级的卡片数。
  *  本目录两侧均有 @contract 别名（根/web tsconfig、vitest、vite），value 导入可直接解析。 */
 
-/** 单消息卡片预算：第 3 张起前端降级为源码块（不可读），后端 speak 校验同值拒绝 */
-export const CARD_MAX_PER_MESSAGE = 2;
+/** 单消息卡片预算：超预算前端降级为源码块（不可读），后端 speak 校验同值拒绝。
+ *  2→4（搭档 2026-12-23 拍板：移除过度防御安全闸——多卡议题汇报不再被预算顶住）。 */
+export const CARD_MAX_PER_MESSAGE = 4;
 
-/** 单卡体积预算（字节）：弹性化——8KB→64KB→256KB（搭档 2026-11-20 拍板），由海獭按内容自控。
+/** 单卡体积预算（字节）：弹性化——8KB→64KB→256KB（搭档 2026-11-20 拍板）→1MB（搭档 2026-12-23 拍板：
+ *  移除过度防御安全闸），由海獭按内容自控。
  *  只限 MAX，无 MIN（搭档拍板：「系统只约束最大，真正大小由海獭按内容决定」）。
  *  定位是失控保险丝而非内容约束：正常内容卡（含复杂内联 SVG 图）通常 <20KB，
  *  撞限信号 = 该换写法（全文转文类产物 / 别塞 JS 库 / 别内嵌 base64），不是放开上限。 */
-export const CARD_MAX_BYTES = 262144;
+export const CARD_MAX_BYTES = 1048576;
 
 /** 卡片 schema 版本：引入（保留字段，供未来默认状态变化用）。
  *  speak 工具创建含 html-card 的条目时写入 metadata.cardSchemaVersion。
@@ -21,7 +23,7 @@ export const CARD_SCHEMA_VERSION = 2;
 
 /** 活类围栏语言标记。与 html-card 共享渲染沙盒/体积预算/单消息卡数预算，
  *  差异仅三点：默认展开运行、头部「🎮 运行中」徽章、暂停/重启控制。
- *  服务端校验把 play 围栏计入卡数（同一预算，防 2+2 = 4 张卡绕限）。 */
+ *  服务端校验把 play 围栏计入卡数（同一预算，防普通卡与活类卡各自凑满绕限）。 */
 export const CARD_PLAY_FENCE_LANG = "html-card-play";
 
 /** 卡片 iframe 高度区间（像素）。

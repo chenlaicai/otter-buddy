@@ -23,20 +23,22 @@ describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
     expect(validateSpeakBody(undefined, body)).toBeNull();
   });
 
-  it("3 张卡片被拒绝", () => {
-    const body = '```html-card title="A"\n<div>a</div>\n```\n```html-card title="B"\n<div>b</div>\n```\n```html-card title="C"\n<div>c</div>\n```';
-    const result = validateSpeakBody(undefined, body);
-    expect(result).toContain("3 张");
-    expect(result).toContain("最多支持 2 张");
+  it("3-4 张卡片通过（预算 2→4，2026-12-23 拍板）；5 张被拒绝", () => {
+    const card = (t: string) => '```html-card title="' + t + '"\n<div>' + t + '</div>\n```';
+    expect(validateSpeakBody(undefined, [card("A"), card("B"), card("C")].join("\n"))).toBeNull();
+    expect(validateSpeakBody(undefined, [card("A"), card("B"), card("C"), card("D")].join("\n"))).toBeNull();
+    const result = validateSpeakBody(undefined, [card("A"), card("B"), card("C"), card("D"), card("E")].join("\n"));
+    expect(result).toContain("5 张");
+    expect(result).toContain("最多支持 4 张");
   });
 
-  it("F20261009csp2：活类与普通卡共享卡数预算（1 普通 + 1 活类通过；+1 活类被拒）", () => {
-    const two = '```html-card title="A"\n<div>a</div>\n```\n```html-card-play title="游戏"\n<canvas></canvas>\n```';
-    expect(validateSpeakBody(undefined, two)).toBeNull();
-    const three = two + '\n```html-card-play title="又一个"\n<canvas></canvas>\n```';
-    const result = validateSpeakBody(undefined, three);
-    expect(result).toContain("3 张");
-    expect(result).toContain("最多支持 2 张");
+  it("F20261009csp2：活类与普通卡共享卡数预算（2 普通 + 2 活类通过；+1 活类被拒——预算 4）", () => {
+    const four = '```html-card title="A"\n<div>a</div>\n```\n```html-card title="B"\n<div>b</div>\n```\n```html-card-play title="游戏"\n<canvas></canvas>\n```\n```html-card-play title="游戏二"\n<canvas></canvas>\n```';
+    expect(validateSpeakBody(undefined, four)).toBeNull();
+    const five = four + '\n```html-card-play title="又一个"\n<canvas></canvas>\n```';
+    const result = validateSpeakBody(undefined, five);
+    expect(result).toContain("5 张");
+    expect(result).toContain("最多支持 4 张");
   });
 
   it("F20261009csp2：纯活类卡 1 张通过，体积校验与普通卡同口径", () => {
@@ -45,23 +47,23 @@ describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
     expect(hasCardFences(one)).toBe(true);
   });
 
-  it("单卡 256KB 边界通过（恰好 262144 字节——只量围栏内 HTML，围栏语法不计入）", () => {
-    const content = "x".repeat(262144);
+  it("单卡 1MB 边界通过（恰好 1048576 字节——只量围栏内 HTML，围栏语法不计入；预算 256KB→1MB，2026-12-23 拍板）", () => {
+    const content = "x".repeat(1048576);
     const body = `\`\`\`html-card title="大卡"\n${content}\n\`\`\``;
     expect(validateSpeakBody(undefined, body)).toBeNull();
   });
 
-  it("单卡超 256KB 被拒绝（只量围栏内 HTML，不量正文散文）", () => {
-    const content = "x".repeat(262145);
+  it("单卡超 1MB 被拒绝（只量围栏内 HTML，不量正文散文）", () => {
+    const content = "x".repeat(1048577);
     const body = `\`\`\`html-card title="超大卡"\n${content}\n\`\`\``;
     const result = validateSpeakBody(undefined, body);
     expect(result).toContain("超出");
     expect(result).toContain("体积限制");
   });
 
-  it("正文散文不计入体积校验（262000B 卡 + 10KB 正文通过——若散文计入则超限被拒，256KB 下保持判别力）", () => {
-    const cardContent = "x".repeat(262000); // 逼近 256KB 上限的卡片
-    const prose = "y".repeat(10000); // 10KB 正文（计入则 272000 > 262144）
+  it("正文散文不计入体积校验（1048000B 卡 + 10KB 正文通过——若散文计入则超限被拒，1MB 下保持判别力）", () => {
+    const cardContent = "x".repeat(1048000); // 逼近 1MB 上限的卡片
+    const prose = "y".repeat(10000); // 10KB 正文（计入则 1058000 > 1048576）
     const body = `${prose}\n\`\`\`html-card title="合规卡"\n${cardContent}\n\`\`\`\n${prose}`;
     expect(validateSpeakBody(undefined, body)).toBeNull();
   });
@@ -96,7 +98,7 @@ describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
 
   // 嵌套围栏 under-measure 修复回归——改 remark 解析后体积完整测量。
   it("F20261022cfme：嵌套围栏（开4内嵌3）卡片体积完整测量——超上限被拒（修复前正则 under-measure 漏报）", () => {
-    const big = "x".repeat(270000);
+    const big = "x".repeat(1100000);
     const body = '````html-card title="嵌套大卡"\n<p>head</p>\n```\nembedded\n```\n' + big + '\n````';
     const result = validateSpeakBody(undefined, body);
     expect(result).toContain("超出");
@@ -109,7 +111,7 @@ describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
   });
 
   it("F20261022cfme：反引号开 + ~~~ 嵌套卡片体积完整测量——超上限被拒", () => {
-    const big = "x".repeat(270000);
+    const big = "x".repeat(1100000);
     const body = '```html-card title="波浪嵌套"\n<p>head</p>\n~~~\nembedded\n~~~\n' + big + '\n```';
     const result = validateSpeakBody(undefined, body);
     expect(result).toContain("超出");

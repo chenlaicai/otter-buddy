@@ -104,25 +104,22 @@ function fixture(mode: Mode, dir: string) {
   const gateway: AgentGateway = { create: async () => {}, reset, destroy };
   const memoryLayer = { updateLayer: vi.fn(async () => {}) };
   const sessions = new ManageSession(repos.otter, gateway, { getIdsByOtterId: async () => [conversationId] }, memoryLayer, logger);
-  const roomRead = {
-    afterSnapshot: async () => {},
-  };
+  // commit 前同步注入点（快照重读竞争的确定性复现——confirmIdle 证明块已随拆闸移除）
+  const hooks: { beforeCommit?: () => void } = {};
+  const retirementStore = new SqliteRoutineRetirement(db);
   const live = { isRunning: false };
-  const routineRetirement = new RoutineRetirement(new SqliteRoutineRetirement(db), {
+  const routineRetirement = new RoutineRetirement({
+    inspect: (scope) => retirementStore.inspect(scope),
+    commit: (scope, read, at) => { hooks.beforeCommit?.(); retirementStore.commit(scope, read, at); },
+  }, {
     isRunning: () => live.isRunning,
     withGenerationWrite: async (_id, run) => run(),
-    confirmIdle: async (scope, snapshot) => {
-      if (snapshot.roomEpoch === null) return true; // Host cases control the independent runtime-idle proof.
-      const answer = await runtime.confirmRetirementIdle(scope, snapshot);
-      await roomRead.afterSnapshot();
-      return answer;
-    },
   });
   const dissolveOtter = new DissolveOtter(repos.otter, gateway, sessions, { routineRetirement });
   const manageParticipant = new ManageParticipant(repos.conversation, repos.otter, { entryRepo: repos.entry, invokeRepo: repos.invoke });
   const client = buildOtterToolClient({ dissolveOtter, manageParticipant } as UseCases);
   const tool = createTools({ client, otterId: source, conversationId, currentMessageId: "parent" }).find(t => t.name === "dissolve_otter")!;
-  return { db, repos, send, committed, project, makeDispatch, reset, destroy, memoryLayer, manageParticipant, live, roomRead,
+  return { db, repos, send, committed, project, makeDispatch, reset, destroy, memoryLayer, manageParticipant, live, hooks,
     retire: () => tool.execute("retire", { otterId: target }),
     bindTarget: () => bind(target),
     accepted: (fence: RoomYieldFence) => attachments[0]!.harness.snapshot(RoomWorkflows, roomAssignmentKey(fence.key, target), context),
@@ -191,45 +188,6 @@ async function seedDelivery(f: ReturnType<typeof fixture>, mode: Mode) {
 }
 
 describe("临时小獭退场与已接纳派工的顺序", () => {
-  it("就位还没收到首派：不能拿空闲替代已经交付", () => withFixture("legacy", async f => {
-    await f.repos.dispatchRecord.create({ id: "first-assignment", conversationId, otterId: target, otterName: target,
-      task: "临时校对", status: "created", createdAt: "2026-12-21T00:00:00Z", dispatchedAt: null, dissolvedAt: null });
-    expect((await f.retire()).isError).toBe(true);
-    await expectPreserved(f);
-    expect((await f.repos.dispatchRecord.findByFilter({ otterId: target }))[0]?.status).toBe("created");
-  }));
-
-  it.each(["failed", "aborted"] as const)("精确派工的 %s 终态没有交回：仍须保留", status => withFixture("legacy", async f => {
-    const accepted = await (await f.makeDispatch())();
-    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
-      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
-    await f.repos.invoke.updateInvokeStatus(invoke.id, status, "2026-12-21T00:00:01Z");
-    expect((await f.retire()).isError).toBe(true);
-    await expectPreserved(f);
-  }));
-
-  it("上一轮的真实交回不能替代新增工作的交回", () => withFixture("legacy", async f => {
-    await deliverLegacy(f);
-    const accepted = await (await f.makeDispatch())();
-    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
-      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
-    await f.repos.invoke.updateInvokeStatus(invoke.id, "failed", "2026-12-21T00:00:01Z");
-    expect((await f.retire()).isError).toBe(true);
-    await expectPreserved(f);
-  }));
-
-  it("有发言但未交回召唤者，也不能作为该派工的完成凭证", () => withFixture("legacy", async f => {
-    const accepted = await (await f.makeDispatch())();
-    const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
-      triggerEntryId: accepted.yieldEntry.id, metadata: { yieldEntryId: accepted.yieldEntry.id } });
-    const actor = { conversationId, otterId: target, invokeId: invoke.id };
-    const { entry } = await f.send.createSpeakEntry({ ...actor, body: "我在处理" });
-    await f.send.createYieldEntry({ ...actor, speakEntryId: entry.id, yieldTargets: ["user"] });
-    await f.send.completeYieldedInvoke(actor, target);
-    expect((await f.retire()).isError).toBe(true);
-    await expectPreserved(f);
-  }));
-
   it("旧会话先落账交棒、尚未投递：不能吞掉已提交的派工", () => withFixture("legacy", async f => {
     // 调用实际的交棒提交路径，但有意不调用链的 publish；未建任何接收方 invoke。
     const committed = await (await f.makeDispatch())();
@@ -305,37 +263,23 @@ describe("临时小獭退场与已接纳派工的顺序", () => {
     expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toEqual([source]);
   }));
 
-  it("房间已投影但尚未运行的任务挡住退场，直到准确结果结算并释放收件位", () => withFixture("room", async f => {
-    const projected = await projectRoom(f);
+  it("房间任务不再挡退场（confirmIdle 证明块已随拆闸移除）", () => withFixture("room", async f => {
+    await projectRoom(f);
     expect(countYields(f)).toBe(1);
-    expect((await f.retire()).isError).toBe(true);
-    await expectPreserved(f);
-    await deliverRoom(f, projected);
+    // 已投影的房间工作不再是退场否决项——isRunning 与三禁之外的空闲证明已拆
     expect((await f.retire()).isError).not.toBe(true);
     expect(await f.repos.otter.getSessionById(generation)).toMatchObject({ status: "archived", archiveReason: "dissolve" });
     expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toEqual([source]);
   }));
 
-  it("房间有投影、且预填收件人，但只有发言没有回交：保留小獭", () => withFixture("room", async f => {
-    const projected = await projectRoom(f);
-    await deliverRoom(f, projected, false);
-    expect(countYields(f)).toBe(1);
-    expect(await f.accepted(projected.fence)).toMatchObject({ accepted: { recipientId: source }, result: { projected: true } });
+  it("快照后新写入的运行痕迹在最终写事务重读时阻止退场", () => withFixture("legacy", async f => {
+    await seedDelivery(f, "legacy");
+    // 快照读取之后、commit 重读之前落一条新 invoke——重读比对 lastInvoke 不一致 → 保留
+    f.hooks.beforeCommit = () => {
+      f.db.prepare("INSERT INTO invokes(id,conversation_id,otter_id,status,started_at) VALUES (?,?,?,?,?)")
+        .run("race-invoke", conversationId, target, "completed", "2026-12-21T00:00:02Z");
+    };
     expect((await f.retire()).isError).toBe(true);
-    await expectPreserved(f);
-  }));
-
-  it("异步房间回读后新写入的定向任务在最终写事务内阻止退场", () => withFixture("room", async f => {
-    await seedDelivery(f, "room");
-    const read = latch<void>();
-    const allowCommit = latch<void>();
-    f.roomRead.afterSnapshot = async () => { read.release(); await allowCommit.wait; };
-    const retire = f.retire();
-    try {
-      await Promise.race([read.wait, retire.then(() => { throw new Error("没有冻结在房间回读之后"); })]);
-      await f.send.sendUserEntry({ conversationId, senderId: "partner", body: "另有新证据", talkingStonePassedTo: [target] });
-    } finally { allowCommit.release(); }
-    expect((await retire).isError).toBe(true);
     await expectPreserved(f);
   }));
 

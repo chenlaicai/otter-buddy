@@ -39,9 +39,6 @@ export interface InvokeRegister {
   currentConversationId: string;
   /** speak 检测「卡片写在 speak 外」用的本轮 assistant 文本缓冲 */
   turnText: { text: string };
-  pendingDispatches: Map<string, string>;
-  dispatchWarningShown: boolean;
-  orchestrationWarningShown: boolean;
   /** synthesizePast 透传（restart_otter 工具参数→自重启统一交接） */
   pendingRestart?: { conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean };
   /** 当前 invoke ID（invoke 级上下文——池命中不刷新则第二次 invoke 复用旧 ID，
@@ -61,7 +58,7 @@ export interface InvokeRegister {
   /** yield 边界 PR 守卫缺口快照（上次拒绝时的缺口序列化；与当前相同 = 零进展放行；
    *  invoke 入口重置） */
   turnYieldPrGapSnapshot: string | null;
-  /** PR 卡片闸事故 PR 呈递拍板机械闸：本回合 speak body 累计（yield 主闸判定面；invoke 入口重置） */
+  /** 本回合 speak body 累计（yield 自动绑定 matter 的判定面；invoke 入口重置） */
   speakBodies: string[];
 }
 
@@ -70,9 +67,6 @@ export function createInvokeRegister(): InvokeRegister {
     currentMessageId: "",
     currentConversationId: "",
     turnText: { text: "" },
-    pendingDispatches: new Map<string, string>(),
-    dispatchWarningShown: false,
-    orchestrationWarningShown: false,
     pendingRestart: undefined,
     currentInvokeId: undefined,
     emitEvent: undefined,
@@ -92,9 +86,6 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.currentMessageId = messageId ?? "";
   reg.currentConversationId = invokeDeps?.currentConversationId ?? "";
   reg.turnText.text = "";
-  reg.pendingDispatches.clear();
-  reg.dispatchWarningShown = false;
-  reg.orchestrationWarningShown = false;
   reg.pendingRestart = undefined;
   reg.currentInvokeId = invokeDeps?.currentInvokeId;
   reg.emitEvent = invokeDeps?.emitEvent;
@@ -201,11 +192,6 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     workLedgerBinder,
     get currentMessageId() { return register.currentMessageId; },
     getTurnAssistantText: () => register.turnText.text,
-    get pendingDispatches() { return register.pendingDispatches; },
-    get dispatchWarningShown() { return register.dispatchWarningShown; },
-    set dispatchWarningShown(v: boolean) { register.dispatchWarningShown = v; },
-    get orchestrationWarningShown() { return register.orchestrationWarningShown; },
-    set orchestrationWarningShown(v: boolean) { register.orchestrationWarningShown = v; },
     get pendingRestart() { return register.pendingRestart; },
     set pendingRestart(v: { conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined) { register.pendingRestart = v; },
     // invoke 级字段 getter 化（与 模式合流——池命中经 resetInvokeRegister 刷新）
