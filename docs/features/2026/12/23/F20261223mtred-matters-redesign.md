@@ -1,11 +1,11 @@
 ---
-id: F20261222mtred
+id: F20261223mtred
 title: 待办功能重新设计——人界面转对话区，面板降级只读透明窗口，待办不做 PR 关联机制
 summary: 按搭档真实使用反馈重排待办系统定位：面板=獭工作台账的透明窗口（只读），搭档主界面=对话区（决策卡+日报段+超期重推）；L2 yield 重复登记加幂等闸。
 doc_type: feature
 change_type: feature
 capability_test: "tests/usecases/scheduler/daily-health-check-prompt-discipline.test.ts"
-created_at: '2026-12-22'
+created_at: '2026-12-23'
 created_in_conversation: a23f0f4a-612c-46e9-8d83-be648ced720e
 intent:
   problem: 面板作为搭档操作界面事实上失效（实证零按钮使用，20 件待办全部经对话区闭环），交互投入方向错误；L2 yield 重复登记无查重（tool-factory.ts registerMatterOnTaggedYield 每轮新 entry id 必新登记），产生 7 件废件污染台账。
