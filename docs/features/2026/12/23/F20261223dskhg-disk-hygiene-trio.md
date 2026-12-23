@@ -54,7 +54,11 @@ intent:
 ### M1 主机 docker 定时清扫（新增机制：定时任务）
 
 - 新增 `scripts/host/docker-hygiene-sweep.mjs`（node 单文件、零依赖）：
-  - 删除集三重机械条件（引用计数 + 名字形态 + 超龄）：`--min-age-days`（默认 7 天）作用于全部三类对象——0 引用匿名卷（dangling + 64hex 名 + 创建超龄）、exited 的 `echoagent-test-*` 容器（前缀 + status + 退出超龄）、`docker builder prune --filter until=<age*24>h`。超龄窗口给「刚退出仍用于事后调试的容器」与「有意保留稍后再挂载的卷」留缓冲；创建时间不可解析一律保守不删。命名卷（非 64hex 形态）永不触碰。
+  - 删除集机械条件（引用计数 + 名字形态 + **真实闲置超龄**）：`--min-age-days`（默认 7 天）作用于全部三类对象，但「超龄」的起点按对象真实语义取——
+    - **卷**：Docker 不提供「何时变为 dangling」，创建时间 ≠ 闲置时长（创建 30 天但刚被释放的卷，按创建时间判会被立即误删——delta 轮重开发现）。采用 sightings 状态文件（`docker-hygiene-seen.json`）记录**首次观察到 dangling 的时间**，连续观察超龄才删；重新被挂载/消失的卷从状态剔除，再变 dangling 重新计时。
+    - **容器**：`docker inspect` 的 `State.FinishedAt` 是真实退出时间，退出超龄才删（刚退出仍用于事后调试的有窗口）。
+    - **构建缓存**：`docker builder prune --filter until=<age*24>h`。
+    - 时间不可解析一律保守不删。命名卷（非 64hex 形态）永不触碰。
   - 严格参数白名单解析：未知参数（含 `--dry-rnu` 类拼写错误）直接报错退出 1 且零 docker 调用——防「以为在演练实际真删」。
   - `--dry-run` 零副作用：不删对象、也不写日志；仅真实运行追加 JSON 行日志到 `<真实用户home>/.otter/host-logs/docker-hygiene-<date>.log`——日报「上次清扫时间」探针以此区分真实清扫与演练，不会被 dry-run 刷新。
   - 日志目录按真实用户 home 解析（macOS 优先 `/Users/$USER`）：launchd 以真实用户身份运行与獭 connector 沙箱 HOME（hub-connector-home）不同源，日报探针按同一规则换算。
@@ -82,6 +86,7 @@ intent:
 ## 风险与约束
 
 - launchd 静默失败 → 脚本写「上次运行时间」日志（仅真实运行写，dry-run 不污染），M2b 同段在日报报「上次清扫时间」，失败可见（对应四问③）。
+- sightings 语义下首轮全按首次观察不删，首次实际清理最长滞后 minAgeDays + 一个运行周期（周频 + 7 天 = 约 14 天）——可接受：存量已人工清完，机制目标是防再积累而非救急；sightings 文件丢失/损坏 = 全部重置为首次观察（保守不删）。
 - launchd 默认 PATH 极简找不到 docker → plist 显式 EnvironmentVariables.PATH（审视轮实证修复）。
 - 删除集残余误判面（显式 hex 命名卷、超龄保留数据）→ 超龄窗口 + 不可解析不删 + 首跑 dry-run 过目；日志逐条可审计。
 - docker daemon 忙时脚本慢 → 单对象删除设超时、失败跳过继续。
@@ -108,7 +113,7 @@ intent:
 ### 机制预算四问
 
 ① **谁需要它**：搭档（机器可用性不被磁盘挤爆）与全体獭（工作不因磁盘写满中断——12/23 实证磁盘 10GiB 时 docker 命令超时、会话重启频发）。
-② **失败后果**：任务静默失败 = 回到现状（人工清理），无新增损害。误删面如实收窄：删除集 = 引用计数 + 名字形态 + 超龄三重机械条件，但「64hex 形态」不证明无主（用户可显式命名 hex 卷）、「dangling」不证明数据价值已尽——残余风险由超龄窗口（默认 7 天）、时间不可解析保守不删、首跑 dry-run 人工过目清单三重缓解；误删代价为超龄测试残留数据，不涉及有主命名卷（形态永不匹配）。「损害为零」的表述在审视轮被证伪后修订为本条。
+② **失败后果**：任务静默失败 = 回到现状（人工清理），无新增损害。误删面如实收窄：删除集 = 引用计数 + 名字形态 + 真实闲置超龄（卷按 sightings 观察时长、容器按 State.FinishedAt），但「64hex 形态」不证明无主（用户可显式命名 hex 卷）、「dangling」不证明数据价值已尽——残余风险由真实闲置窗口（默认 7 天连续观察）、时间不可解析保守不删、首跑 dry-run 人工过目清单三重缓解；误删代价为超龄测试残留数据，不涉及有主命名卷（形态永不匹配）。「损害为零」的表述在审视轮被证伪后修订为本条。
 ③ **后续机制**：新状态是「定时任务可能静默失败」→ 脚本落「上次运行时间」日志 + 日报同段汇报上次清扫时间（M2b 承载），失败可见可修；误删申诉路径 = 日志逐条记录删除对象可审计。
 ④ **退役条件**：OrbStack/Docker 提供可靠内建回收（自动卷 GC / 镜像自动压实）时，删 launchd 任务与脚本。
 
@@ -122,7 +127,7 @@ intent:
 
 ## 验证
 
-- M1 capability 用例（`tests/capability/docker-hygiene-sweep.capability.test.ts`）：mock docker 命令输出，验证过滤逻辑——命名卷/运行中容器/非匹配前缀容器永不在删除集；--dry-run 产出清单且零副作用；单对象失败不中断整体。
+- M1 capability 用例（`tests/capability/docker-hygiene-sweep.capability.test.ts`，PATH-stub docker 跑真实脚本）：命名卷（含 dangling）永不删；卷首轮全部按首次观察不删、sightings 老化后次轮才删、ghost（重新挂载）剪枝；容器按 State.FinishedAt 判定（刚退出的保留）；单卷失败不中断；--dry-run 零副作用（不写日志/不写 sightings）；严格参数白名单（--dry-rnu 退出 1 零调用）；JSON 行日志字段齐全。
 - M1 装机验证：plist 装入后手动触发一次 dry-run 出清单搭档过目，一周后对照 df 与镜像尺寸趋势。
 - M2b/M3 验证：下一次每日健康检查输出含两段；两周后对照工作区总量与 worktree 增速（对照基线：12/22-12/23 的 19.8GiB/天与 5.9GiB/天）。
 - 整体成功标准：两周内无「磁盘可用 <20GiB」复发；孤儿卷数量 ≈ 当周新增量（不积累）。
@@ -142,5 +147,7 @@ intent:
 
 ## 门控留痕
 
-- 重对抗门结论：**确认治本**（检视獭-dskhg kimi k3 初轮，head d6ef8a2）——M1 作用于 SIGKILL 下 finally 必不执行的中断路径、M2a 把副本回收提前到验证完成时点、M3 复用既有收敛机制无重复造轮子；前置检查通过（四问/三问在场、mechanism-addition 与 diff 一致）。附 7 项严重发现（删除集所有权/launchd PATH/参数解析/探针污染/CI 体积/证据分层/注释编号），本轮修订处置，delta 复核中。
-- 对抗审视决策史：初轮「需要修改」（7 严重 + 1 建议）→ 全部处置：超龄三重条件、严格参数白名单、dry-run 不写日志、plist PATH、四问②与三问①诚实化、预算申报、注释剥编号、review-dimensions 补触发链、PR 补证据分层声明 → delta 复核待进行。
+- 重对抗门结论：**确认治本**（检视獭-dskhg kimi k3 初轮，head d6ef8a2）——M1 作用于 SIGKILL 下 finally 必不执行的中断路径、M2a 把副本回收提前到验证完成时点、M3 复用既有收敛机制无重复造轮子；前置检查通过（四问/三问在场、mechanism-addition 与 diff 一致）。
+- 对抗审视决策史：
+  - 初轮「需要修改」（7 严重 + 1 建议，head d6ef8a2）→ 全部处置：超龄条件、严格参数白名单、dry-run 不写日志、plist PATH、四问②与三问①诚实化、预算申报、注释剥编号、review-dimensions 补触发链、PR 补证据分层声明。
+  - delta 轮（head c4112dd53）：2–8 关闭，🔴1 重开——「超龄」起点用创建时间不等于成为回收候选时长（创建 30 天刚释放的卷会被立即误删）→ 卷改 sightings 连续观察语义、容器改 State.FinishedAt 真实退出时间、capability 改为两轮实跑+ghost 剪枝场景、PR body 同步修正过度承诺表述。

@@ -2,20 +2,24 @@
 /**
  * docker-hygiene-sweep.mjs — 主机 docker 卫生定时清扫
  *
- * 删除集（引用计数 + 名字形态 + 超龄 三重机械条件，非语义猜测）：
- *   1. 0 引用匿名卷：dangling=true 且名字形如 64 位 hex 且创建时间超龄
- *      （命名卷永不删——docker_dclab-data 等有主，全量 prune 会误删）
- *   2. exited 的 echoagent-test-* 容器且退出时间超龄（名称前缀 + status + 超龄）
- *   3. 超龄构建缓存：docker builder prune --filter until=<age>
+ * 删除集（机械条件，非语义猜测）：
+ *   1. 匿名悬空卷：dangling=true + 名字形如 64 位 hex + **已被连续观察到
+ *      dangling 超龄**（sightings 状态文件记录首次观察时间；Docker 不提供
+ *      「何时变为 dangling」，创建时间不等于闲置时长，只看创建时间会把
+ *      「创建很旧但刚被释放的卷」立即误删）。重新被挂载的卷从状态剔除，
+ *      下次再变 dangling 重新计时。
+ *   2. exited 的 echoagent-test-* 容器：名称前缀 + status + **退出时间超龄**
+ *      （docker inspect State.FinishedAt 是真退出时间；创建时间不等于退出时间）。
+ *   3. 超龄构建缓存：docker builder prune --filter until=<age>。
  *
  * 永不做：docker volume prune（含命名卷）、image prune、动 running 容器、
- * 动非匹配前缀容器、动未超龄对象（给事后调试/保留留窗口）。
+ * 动非匹配前缀容器、动未超龄对象。时间不可解析一律保守不删。
  *
  * 用法（严格参数白名单，未知参数直接报错退出 1）：
  *   node docker-hygiene-sweep.mjs [--dry-run] [--quiet] [--log-dir <dir>] [--min-age-days <n>]
- *   --dry-run        只列将删清单，零副作用（不删对象、也不写日志）
+ *   --dry-run        只列将删清单，零副作用（不删对象、不写日志、不写 sightings）
  *   --quiet          只写日志不打印
- *   --log-dir <dir>  日志目录，默认 <真实用户home>/.otter/host-logs（JSON 行，逐条可审计）
+ *   --log-dir <dir>  日志与 sightings 目录，默认 <真实用户home>/.otter/host-logs
  *   --min-age-days n 超龄阈值（默认 7 天），作用于卷/容器/构建缓存
  * 退出码：0 = 跑完（单对象失败记录继续）；1 = docker 不可达/参数错误
  */
@@ -30,6 +34,7 @@ const ANON_VOLUME_RE = /^[0-9a-f]{64}$/;
 const CONTAINER_PREFIX = "echoagent-test-";
 const DOCKER_TIMEOUT_MS = 60_000;
 const DAY_MS = 86_400_000;
+const STATE_FILE = "docker-hygiene-seen.json";
 
 function usage(exitCode, msg) {
   const text =
@@ -112,47 +117,39 @@ function dockerReachable() {
   }
 }
 
-// 时间解析失败一律保守不删（宁可留垃圾不可误删），并计数上报。
-function olderThanMinAge(isoText, nowMs) {
-  const t = Date.parse(isoText ?? "");
-  if (Number.isNaN(t)) return { eligible: false, reason: "unparseable" };
-  return nowMs - t >= minAgeMs
-    ? { eligible: true }
-    : { eligible: false, reason: "too-young" };
-}
-
-function listDanglingAnonymousVolumes(nowMs) {
-  const raw = docker(["volume", "ls", "--filter", "dangling=true", "-q"]);
-  if (!raw) return { eligible: [], tooYoung: 0, unparseable: 0, skippedNamed: [] };
-  const names = raw.split("\n").filter(Boolean);
-  const anonymous = names.filter((n) => ANON_VOLUME_RE.test(n));
-  const skippedNamed = names.filter((n) => !ANON_VOLUME_RE.test(n));
-  if (anonymous.length === 0) return { eligible: [], tooYoung: 0, unparseable: 0, skippedNamed };
-  // 批量取创建时间做超龄过滤
-  const createdAt = new Map();
-  for (let i = 0; i < anonymous.length; i += 50) {
-    const chunk = anonymous.slice(i, i + 50);
-    try {
-      const inspected = JSON.parse(docker(["volume", "inspect", ...chunk], 120_000));
-      for (const v of inspected) createdAt.set(v.Name, v.CreatedAt ?? null);
-    } catch {
-      // inspect 失败的整批保守不删
-      for (const n of chunk) createdAt.set(n, null);
+// sightings：记录每个悬空卷首次被观察到 dangling 的时间。
+// 读失败视为空状态（保守：全部按首次观察，不删）。
+function loadSeen() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(logDir, STATE_FILE), "utf8"));
+    if (raw && typeof raw === "object" && raw.volumes && typeof raw.volumes === "object") {
+      return raw;
     }
+  } catch {
+    /* 无状态文件或损坏 */
   }
-  const eligible = [];
-  let tooYoung = 0;
-  let unparseable = 0;
-  for (const name of anonymous) {
-    const verdict = olderThanMinAge(createdAt.get(name), nowMs);
-    if (verdict.eligible) eligible.push(name);
-    else if (verdict.reason === "unparseable") unparseable += 1;
-    else tooYoung += 1;
-  }
-  return { eligible, tooYoung, unparseable, skippedNamed };
+  return { volumes: {} };
 }
 
-function listExitedTestContainers(nowMs) {
+function saveSeen(seen) {
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logDir, STATE_FILE),
+    `${JSON.stringify({ volumes: seen.volumes }, null, 2)}\n`,
+  );
+}
+
+function listDanglingAnonymousVolumes() {
+  const raw = docker(["volume", "ls", "--filter", "dangling=true", "-q"]);
+  if (!raw) return { anonymous: [], skippedNamed: [] };
+  const names = raw.split("\n").filter(Boolean);
+  return {
+    anonymous: names.filter((n) => ANON_VOLUME_RE.test(n)),
+    skippedNamed: names.filter((n) => !ANON_VOLUME_RE.test(n)),
+  };
+}
+
+function listExitedTestContainers() {
   const raw = docker([
     "ps",
     "-a",
@@ -161,21 +158,34 @@ function listExitedTestContainers(nowMs) {
     "--filter",
     "status=exited",
     "--format",
-    "{{.ID}}|{{.Names}}|{{.CreatedAt}}",
+    "{{.ID}}|{{.Names}}",
   ]);
-  if (!raw) return { eligible: [], tooYoung: 0, unparseable: 0 };
-  const eligible = [];
-  let tooYoung = 0;
-  let unparseable = 0;
-  for (const line of raw.split("\n").filter(Boolean)) {
-    const [id, name, createdAt] = line.split("|");
-    if (!name || !name.startsWith(CONTAINER_PREFIX)) continue;
-    const verdict = olderThanMinAge(createdAt, nowMs);
-    if (verdict.eligible) eligible.push({ id, name });
-    else if (verdict.reason === "unparseable") unparseable += 1;
-    else tooYoung += 1;
+  if (!raw) return [];
+  return raw
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const [id, name] = line.split("|");
+      return { id, name };
+    })
+    .filter((c) => c.id && c.name && c.name.startsWith(CONTAINER_PREFIX));
+}
+
+// docker inspect 取真实退出时间 State.FinishedAt；inspect 失败/时间不可解析
+// 一律保守不删并计数。
+function inspectFinishedAt(ids) {
+  const finishedAt = new Map();
+  if (ids.length === 0) return finishedAt;
+  for (let i = 0; i < ids.length; i += 50) {
+    const chunk = ids.slice(i, i + 50);
+    try {
+      const inspected = JSON.parse(docker(["inspect", ...chunk], 120_000));
+      for (const c of inspected) finishedAt.set(c.Id ?? "", c.State?.FinishedAt ?? null);
+    } catch {
+      for (const id of chunk) finishedAt.set(id, null);
+    }
   }
-  return { eligible, tooYoung, unparseable };
+  return finishedAt;
 }
 
 function orbstackImgGiB() {
@@ -223,8 +233,8 @@ async function main() {
   const result = {
     ts: new Date().toISOString(),
     minAgeDays,
-    volumes: { candidates: 0, removed: 0, tooYoung: 0, unparseable: 0, failed: [] },
-    containers: { candidates: 0, removed: 0, tooYoung: 0, unparseable: 0, failed: [] },
+    volumes: { eligible: 0, removed: 0, firstSighting: 0, tooYoung: 0, failed: [] },
+    containers: { eligible: 0, removed: 0, tooYoung: 0, unparseable: 0, failed: [] },
     skippedNamedVolumes: [],
     builderPrune: { ran: false, ok: false, until: builderCacheUntil, tail: "" },
     imgGiB: null,
@@ -232,42 +242,75 @@ async function main() {
     durationMs: 0,
   };
 
-  // 1. 超龄匿名悬空卷
-  const vols = listDanglingAnonymousVolumes(startedAt);
-  result.volumes.candidates = vols.eligible.length;
-  result.volumes.tooYoung = vols.tooYoung;
-  result.volumes.unparseable = vols.unparseable;
+  // 1. 匿名悬空卷：sightings 观察超龄才删
+  const vols = listDanglingAnonymousVolumes();
   result.skippedNamedVolumes = vols.skippedNamed;
+  const seen = loadSeen();
+  const eligibleVols = [];
+  for (const name of vols.anonymous) {
+    const firstSeenIso = seen.volumes[name];
+    if (!firstSeenIso) {
+      seen.volumes[name] = new Date(startedAt).toISOString();
+      result.volumes.firstSighting += 1;
+      continue;
+    }
+    const t = Date.parse(firstSeenIso);
+    if (Number.isNaN(t)) {
+      // 状态损坏：重置为本次观察，保守不删
+      seen.volumes[name] = new Date(startedAt).toISOString();
+      result.volumes.firstSighting += 1;
+      continue;
+    }
+    if (startedAt - t >= minAgeMs) eligibleVols.push(name);
+    else result.volumes.tooYoung += 1;
+  }
+  // 重新被挂载/已消失的卷从状态剔除（再变 dangling 重新计时）
+  for (const name of Object.keys(seen.volumes)) {
+    if (!vols.anonymous.includes(name)) delete seen.volumes[name];
+  }
+  result.volumes.eligible = eligibleVols.length;
   out(
-    `[sweep] 超龄匿名悬空卷 ${vols.eligible.length} 个` +
-      `（未超龄 ${vols.tooYoung}、时间不可解析保守保留 ${vols.unparseable}、跳过命名卷 ${vols.skippedNamed.length}）`,
+    `[sweep] 匿名悬空卷 ${vols.anonymous.length} 个：` +
+      `观察超龄可删 ${eligibleVols.length}、首次观察 ${result.volumes.firstSighting}、` +
+      `观察未超龄 ${result.volumes.tooYoung}（跳过命名卷 ${vols.skippedNamed.length}）`,
   );
-  for (const name of vols.eligible) {
+  for (const name of eligibleVols) {
     if (dryRun) {
-      out(`  [dry-run] 将删卷 ${name.slice(0, 12)}`);
+      out(`  [dry-run] 将删卷 ${name.slice(0, 12)}（首次观察 ${seen.volumes[name]}）`);
       continue;
     }
     try {
       await dockerAsync(["volume", "rm", name]);
       result.volumes.removed += 1;
+      delete seen.volumes[name];
     } catch (e) {
       result.volumes.failed.push({ name: name.slice(0, 12), error: String(e).slice(0, 200) });
       out(`  [warn] 删卷失败 ${name.slice(0, 12)}（继续）`);
     }
   }
 
-  // 2. 超龄 exited echoagent-test-* 容器
-  const containers = listExitedTestContainers(startedAt);
-  result.containers.candidates = containers.eligible.length;
-  result.containers.tooYoung = containers.tooYoung;
-  result.containers.unparseable = containers.unparseable;
+  // 2. exited 的 echoagent-test-* 容器：按真实退出时间超龄判定
+  const containers = listExitedTestContainers();
+  const finishedAt = inspectFinishedAt(containers.map((c) => c.id));
+  const eligibleContainers = [];
+  for (const c of containers) {
+    const t = Date.parse(finishedAt.get(c.id) ?? "");
+    if (Number.isNaN(t)) {
+      result.containers.unparseable += 1;
+      continue;
+    }
+    if (startedAt - t >= minAgeMs) eligibleContainers.push(c);
+    else result.containers.tooYoung += 1;
+  }
+  result.containers.eligible = eligibleContainers.length;
   out(
-    `[sweep] 超龄 exited ${CONTAINER_PREFIX}* 容器 ${containers.eligible.length} 个` +
-      `（未超龄 ${containers.tooYoung}、时间不可解析保守保留 ${containers.unparseable}）`,
+    `[sweep] exited ${CONTAINER_PREFIX}* 容器 ${containers.length} 个：` +
+      `退出超龄可删 ${eligibleContainers.length}、未超龄 ${result.containers.tooYoung}、` +
+      `时间不可解析保守保留 ${result.containers.unparseable}`,
   );
-  for (const c of containers.eligible) {
+  for (const c of eligibleContainers) {
     if (dryRun) {
-      out(`  [dry-run] 将删容器 ${c.name}`);
+      out(`  [dry-run] 将删容器 ${c.name}（退出 ${finishedAt.get(c.id)}）`);
       continue;
     }
     try {
@@ -303,14 +346,19 @@ async function main() {
   result.durationMs = Date.now() - startedAt;
 
   out(
-    `[sweep] ${dryRun ? "dry-run " : ""}完成：卷 ${result.volumes.removed}/${result.volumes.candidates}、` +
-      `容器 ${result.containers.removed}/${result.containers.candidates}、` +
+    `[sweep] ${dryRun ? "dry-run " : ""}完成：卷 ${result.volumes.removed}/${result.volumes.eligible}、` +
+      `容器 ${result.containers.removed}/${result.containers.eligible}、` +
       `镜像 ${result.imgGiB ?? "?"}GiB、可用 ${result.dfAvailGiB ?? "?"}GiB、耗时 ${result.durationMs}ms`,
   );
 
-  // dry-run 零副作用：不写日志。只有真实运行才追加 JSON 行——
-  // 日报「上次清扫时间」探针以此区分真实清扫与演练。
+  // dry-run 零副作用：不写日志、不写 sightings。
+  // 仅真实运行落盘——日报「上次清扫时间」探针以此区分真实清扫与演练。
   if (!dryRun) {
+    try {
+      saveSeen(seen);
+    } catch (e) {
+      out(`  [warn] sightings 落盘失败（下轮全部按首次观察，保守不删）：${String(e).slice(0, 120)}`);
+    }
     fs.mkdirSync(logDir, { recursive: true });
     const day = new Date().toISOString().slice(0, 10).replaceAll("-", "");
     const logFile = path.join(logDir, `docker-hygiene-${day}.log`);
