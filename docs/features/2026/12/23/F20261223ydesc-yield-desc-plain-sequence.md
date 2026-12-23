@@ -1,9 +1,9 @@
 ---
-id: F20261222ydesc
+id: F20261223ydesc
 title: 小獭档与受限档 yield 描述直白化为收尾动作序列
 summary: 把 routedOnly（小獭）与受限档的 yield 工具描述从「双模式语义解释」改为直白指令序列——「先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束」，消除「自然停手即可结束（无需 yield）」的误读空间；完整档（大獭）不动。
 change_type: fix
-created_at: 2026-12-22
+created_at: 2026-12-23
 created_in_conversation: 22384d0b-d5c6-4601-83c8-2531994f022f
 intent:
   problem: "12/3 F20261203yldcl 双模式改造把「结束回合」从主动动作（yield=回合终结工具）变成带前置条件的不作为（自然停手才结束、但停手前必须 yield 过）。失败终态气泡日均密度从双模式前 ≈1.0 条/天升到双模式后 ≈2.1 条/天（entries 库实测，用量增长部分解释，置信度中）；小模型（jun-glm-flash 4.3%、apig-deepseek-flash 1.8%）在长链收尾时把「自然停手」误读为可不经 yield 的结束方式，孤儿文本/不 yield 直接停高发。"
