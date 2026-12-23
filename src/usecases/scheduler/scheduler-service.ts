@@ -248,9 +248,10 @@ export class SchedulerService {
   private readonly evidenceRegistry = new ScheduledEvidenceRegistry();
   /** once 删除拦截 healing 去重（进程内——重启重复拦截再报一次，可接受）。 */
   private readonly onceDeleteBlockedReported = new Set<string>();
-  /** 各任务最近一笔失败执行的 id（triggerTask catch 段写入）——once 重试守卫锚定
-   *  「触发本次重试的那笔」（R3-1：65s 等待窗内的独立运行不得盖过原失败证据）。 */
-  private readonly lastFailedExecutionByTask = new Map<string, string>();
+  /** 失败 executionId 的传递通道说明（R4-1）：triggerTask catch 段把本笔 id 挂到
+   *  抛出的 error 对象上（FAILED_EXECUTION_ID_KEY），once 重试链从 error 自身读取——
+   *  任务级 Map 方案有陈旧窗（前置失败读到上一次旧值），错误自身携带才精确。 */
+  private static readonly FAILED_EXECUTION_ID_KEY = 'failedExecutionId' as const;
 
   constructor(options: SchedulerServiceOptions) {
     this.taskRepo = options.taskRepo;
@@ -867,7 +868,14 @@ export class SchedulerService {
         'evidence_unreadable',
       );
     });
-    if (execution?.failureReason && execution.failureReason !== 'reconcile_stale') {
+    // R4-1：指定笔查不到行=证据不可核——绑定任务「已开始但证据查不到」不得自动重跑（fail-closed）
+    if (!execution) {
+      throw new TargetMachineOfflineError(
+        `任务「${task.name}」${label}执行行不存在（executionId=${executionId}），证据不可核，fail-closed 禁止自动重跑`,
+        'evidence_unreadable',
+      );
+    }
+    if (execution.failureReason && execution.failureReason !== 'reconcile_stale') {
       throw new TargetMachineOfflineError(
         `任务「${task.name}」${label}执行存在证据 ${execution.failureReason}（executionId=${executionId}），禁止自动重跑——请人工核对后显式重跑`,
         execution.failureReason,
@@ -1242,8 +1250,8 @@ export class SchedulerService {
           this.logger.error(`Failed to trigger once task ${task.id}, starting retry`, error as Error);
         }
         // 重试链内部抛错不能从定时器回调逃逸成未处理的 rejection。
-        // R3-1：锚定触发本次重试的 executionId（等待窗内独立运行不得盖过原失败证据）
-        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES, error, this.lastFailedExecutionByTask.get(task.id)).catch(err => {
+        // R3-1/R4-1：锚定触发本次重试的 executionId（error 自身携带，无陈旧窗）
+        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES, error, SchedulerService.failedExecutionIdOf(error)).catch(err => {
           this.logger.error(`Once task ${task.id} retry chain crashed`, err as Error);
         });
       }
@@ -1361,16 +1369,40 @@ export class SchedulerService {
    *    无失败/未确认历史可保护）；有记录非正向完成则保留+healing。 */
   private async deleteOnceIfProvenSuccess(task: ScheduledTask, context: string, executionId?: string): Promise<void> {
     const latest = await this.resolveOnceDeleteProof(task, executionId);
-    // 存量行为：过期 once 无任何执行记录 → 直接删（从未触发就过期，无历史可保护）
-    if (!executionId && !latest) {
-      await this.deleteOnceTask(task, `expired with no executions (${context})`);
+    // 过期装载判定（无 executionId）：独立出口——存量删除/绑定保留/R4-2 语义自包含
+    if (!executionId) {
+      await this.resolveExpiredOnceDelete(task, context, latest ?? null);
       return;
     }
     if (latest?.status === 'completed' && latest.settledAt) {
       await this.deleteOnceTask(task, `proven success (${context}, executionId=${executionId ?? latest.id})`);
       return;
     }
-    await this.reportOnceDeleteBlocked(task, context, executionId ?? latest?.id ?? null, latest ?? undefined);
+    await this.reportOnceDeleteBlocked(task, context, executionId, latest ?? undefined);
+  }
+
+  /** 过期装载删除判定（自 deleteOnceIfProvenSuccess 拆出控复杂度）：
+   *  无执行记录→删（存量行为）；绑定 once 有历史一律保留（R4-2：手动成功≠预定槽证明——
+   *  共享 source:'scheduler' 锚点形态无法区分，删除会级联清掉失败/未确认历史）；
+   *  未绑定维持现状（最新正向完成才删）。 */
+  private async resolveExpiredOnceDelete(
+    task: ScheduledTask,
+    context: string,
+    latest: ScheduledTaskExecution | null,
+  ): Promise<void> {
+    if (!latest) {
+      await this.deleteOnceTask(task, `expired with no executions (${context})`);
+      return;
+    }
+    if (task.targetMachineId) {
+      await this.reportOnceDeleteBlocked(task, context, latest.id, latest);
+      return;
+    }
+    if (latest.status === 'completed' && latest.settledAt) {
+      await this.deleteOnceTask(task, `proven success (${context}, executionId=${latest.id})`);
+      return;
+    }
+    await this.reportOnceDeleteBlocked(task, context, latest.id, latest);
   }
 
   /** 删除拦截报告（warn+healing；自 deleteOnceIfProvenSuccess 拆出控复杂度）。 */
@@ -1482,9 +1514,16 @@ export class SchedulerService {
       } else {
         this.logger.error(`Once task ${task.id} retry failed (${retriesLeft - 1} left)`, error as Error);
       }
-      // R3-1：本笔失败 id 已由 triggerTask catch 写入 map——递归继续锚定它
-      await this.triggerOnceWithRetry(task, retriesLeft - 1, error, this.lastFailedExecutionByTask.get(task.id));
+      // R3-1/R4-1：本笔失败 id 由 error 自身携带——递归继续锚定它
+      await this.triggerOnceWithRetry(task, retriesLeft - 1, error, SchedulerService.failedExecutionIdOf(error));
     }
+  }
+
+  /** 从 triggerTask 抛出的 error 读取失败 executionId（R4-1：错误自身携带通道）。 */
+  private static failedExecutionIdOf(error: unknown): string | undefined {
+    if (!(error instanceof Error)) return undefined;
+    const value = (error as unknown as Record<string, unknown>)[SchedulerService.FAILED_EXECUTION_ID_KEY];
+    return typeof value === 'string' ? value : undefined;
   }
 
   private async finishOnceRetries(task: ScheduledTask, lastError: unknown): Promise<void> {
@@ -1828,9 +1867,11 @@ export class SchedulerService {
         status = 'failed';
         await this.recordPreExecutionFailureHealing(task, error);
       }
-      // R3-1：记录本笔失败 executionId——once 重试守卫锚定它（而非等待窗后的「最新」）
-      if (executionEstablished) {
-        this.lastFailedExecutionByTask.set(task.id, executionId);
+      // R3-1/R4-1：把本笔失败 executionId 挂到 error 自身——once 重试守卫锚定它
+      // （等待窗后「最新」不可靠；任务级 Map 有前置失败读旧值的陈旧窗）。
+      // 前置失败（executionEstablished=false）不携带——重试守卫走「最新 finished」判定。
+      if (executionEstablished && error instanceof Error) {
+        (error as unknown as Record<string, unknown>)[SchedulerService.FAILED_EXECUTION_ID_KEY] = executionId;
       }
       throw error;
     } finally {

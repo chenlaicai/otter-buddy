@@ -95,3 +95,11 @@ delta 复核（第三轮）：
 | R3-1 once 重试猜错前一笔（65s 等待窗内独立运行盖过原失败证据） | 守卫锚定「触发本次重试的 executionId」：triggerTask catch 写 lastFailedExecutionByTask，重试链传 previousExecutionId 直验该笔（旗标+reason），不再查「最新」 |
 | R3-2a 清理失败变执行失败（once 已成功+删除抛错→共用 catch 进重试） | 删除调用独立 catch 只 log——清理失败绝不进执行重试 |
 | R3-2b 历史查询异常当「从未执行」（过期装载级联清失败记录） | resolveOnceDeleteProof 去 catch 异常上抛（fail-closed 保留）；调用点各自 catch 只 log |
+
+delta 复核（第四轮）：
+
+| 严重 | 处置 |
+|---|---|
+| R4-1a 任务级 Map 有陈旧窗（前置失败读到上一次旧 id） | Map 退役——executionId 由 error 自身携带（triggerTask catch 挂载，重试链从 error 读取）；前置失败不携带走「最新 finished」判定（语义正确：前置失败未产生效果，新笔风险看上一笔） |
+| R4-1b 指定笔查不到行也放行 | fail-closed：executionId 已指定但行不存在=证据不可核，抛 evidence_unreadable 禁跑 |
+| R4-2 手动成功充当预定槽成功（过期装载级联清原失败记录） | 绑定 once 过期装载有执行历史一律保留+healing（手动/预定槽共享 source:'scheduler' 锚点形态无法区分）；未绑定维持现状；无历史维持直接删 |
