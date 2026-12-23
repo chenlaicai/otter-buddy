@@ -78,3 +78,12 @@ intent:
 | S4 根不可重建与临时读错混为 unknown（永久 pending 无终态） | 拆 unrebuildable（查询成功但缺失/环/超深）与 unknown（读抛错保持 pending）；unrebuildable 落 source_unverifiable 终态+原因可查+提示+healing；补真库组合验收 |
 | CI：windows-connector 断线回归×2 | 通用 verdict 合约回退（interrupted 保留）；scheduler 证据语义独立 |
 | CI：23 项 lint | 全清零（import() 内联类型改顶部导入、行数/复杂度拆分、测试断言状态化） |
+
+delta 复核（第二轮，S1/S4 关闭，S2/S3 再处置）：
+
+| 严重 | 处置 |
+|---|---|
+| S2a 旗标串轮（taskId 级只增不清，误伤后续独立运行 quota fallback） | 旗标改 executionId 归属；assert 重排：同笔重跑只验本笔、新笔重跑验上一笔 |
+| S2b 合并方向反转（COALESCE 先到优先，未知结果被先到离线抹掉） | 严重度只升不降（unknown>offline>unconfirmed>stale），SQL CASE 守卫落仓储层 |
+| S3a 删除证明错位（最新执行≠本次执行，旧成功充当当前槽成功） | deleteOnceIfProvenSuccess 按本次 executionId 精确判定（triggerTask 返回值透传） |
+| S3b 存量行为回归（无执行记录的过期 once 不再删除） | 恢复直接删除——守卫只拦有失败/未确认历史的场景 |
