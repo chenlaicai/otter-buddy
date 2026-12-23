@@ -62,14 +62,16 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
     }
   }, [])
 
+  // 同 PR 多决策点相邻分组（软闸并存合法，搭档 2026-12-23）——重复观感在展示层合并。
+  // 全序比较器（四轮检视严重 2：先比「有/无 PR」再比键再比状态，避免「有 PR 对无 PR 退化为
+  // 状态比较」造成的非传递——同 PR 组会被无 PR 项拆散且组徽章重复出现）：
   const sorted = [...matters].sort((a, b) => {
     const rank = (s: string) => (s === 'WAITING_PARTNER' ? 0 : s === 'DONE_PENDING_CONFIRM' ? 1 : 2)
-    // 同 PR 多决策点相邻分组（软闸并存合法，搭档 2026-12-23）——重复观感在展示层合并：
-    // 组内各条仍独立展示（各自裁决各自关），组首由渲染层标注「共 N 个决策点」。
     const prKey = (m: typeof a) => (m.mergeTarget ? `${m.mergeTarget.host}/${m.mergeTarget.repository}#${m.mergeTarget.number}` : '')
-    if (prKey(a) && prKey(b)) {
-      if (prKey(a) !== prKey(b)) return prKey(a) < prKey(b) ? -1 : 1
-    }
+    const aHas = prKey(a) !== ''
+    const bHas = prKey(b) !== ''
+    if (aHas !== bHas) return aHas ? -1 : 1 // 有 PR 分组整体在前
+    if (aHas && bHas && prKey(a) !== prKey(b)) return prKey(a) < prKey(b) ? -1 : 1
     return rank(a.state) - rank(b.state)
   })
 

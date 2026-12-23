@@ -128,30 +128,44 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     const db = ctx.built.db;
     const oldAnchor = await seedPrMatter(db, conv, 4003, 'e40030001-0000-4000-8000-000000000001');
 
-    // 模型脚本：speak 决策卡（收到 speak 回执的聚合议程注记后）追加存量事项卡 → yield。
-    // 第二张卡引用旧件短锚——证明议程注记真实驱动了「一并呈上」行为（不只是数 matter）。
-    const agendaCard = `另有待你一并裁决的存量事项（${oldAnchor}「PR 4003 终审」，等你拍板是否合入）：\n\n请逐条回复裁决，我逐条代执行。`;
+    const requestBase = gw.requests.length;
+    // 模型脚本：第一条 speak 是**真实决策卡**（含 otterCard.submit——speak 议程钩子的
+    // 生产触发条件；非 PR 决策卡，PR 呈递的检视闭环 gate 在测试环境无法提供真回执，
+    // 属 gate 正常职责，登记/提醒/聚合已被 Matter 域单测覆盖）。
+    // 模型「看到」议程后追加存量事项卡（引用旧件短锚），最后交棒。
+    const sdkCard = '有一条 Pi SDK 恢复工程的裁决事项请你裁定\n\n'
+      + '```html-card title="SDK 裁决"\n<div>是否授权 Pi SDK 恢复工程开工</div>\n'
+      + '<button id="sdk-approve">授权开工</button>\n<script>'
+      + 'document.getElementById("sdk-approve").addEventListener("click", () => { otterCard.submit({ summary: "SDK授权开工", data: { scope: "pi-sdk" } }); })'
+      + '</script>\n```\n';
     gw.queue([
-      speakScript('有一条 Pi SDK 恢复工程的裁决事项请你裁定（详见 payload 摘要）'),
-      speakScript(agendaCard),
-      yieldScript({ to: ['user'], expects_partner_decision: true, reason: 'Pi SDK 恢复工程是否授权开工；另有 4003 终审待裁决' }),
+      speakScript(sdkCard),
+      speakScript(`另有待你一并裁决的存量事项（${oldAnchor}「PR 4003 终审」，等你拍板是否合入）：\n\n请逐条回复裁决，我逐条代执行。`),
+      yieldScript({ to: ['user'], reason: 'SDK 裁决卡已呈；另有 4003 终审待裁决' }),
       { text: '（交棒回合已结束）' },
       { text: '（兜底吸收确认回合）' },
     ]);
-    await sendUserMessage(ctx, conv, 'SDK 那件事裁一下');
+    await sendUserMessage(ctx, conv, '4004 的决策点和 4003 的一起看');
 
     const invokes = () => db.prepare('SELECT id,status FROM invokes WHERE conversation_id=?').all(conv) as Array<{ id: string; status: string }>;
     await expect.poll(() => invokes().map(r => r.status), { timeout: 20_000 }).toEqual(['completed']);
 
+    // **wire 级断言（议程真实到达模型）**：第 2 轮请求（第一条 speak 的工具结果回传）中
+    // 必须含聚合议程注记与旧件短锚——上一轮测试的缺陷是无决策卡（议程恒空串）+ 预写锚点自证。
+    // gw.requests 跨测试累积（describe 共享 gateway）——用场景起始快照的相对索引
+    const agendaWireIdx = gw.requests.findIndex((r, i) => i >= requestBase && JSON.stringify(r).includes('[聚合呈递]'));
+    expect(agendaWireIdx).toBeGreaterThanOrEqual(requestBase + 1); // 场景内、第一条 speak 的结果轮
+    expect(JSON.stringify(gw.requests[agendaWireIdx])).toContain(oldAnchor); // 议程含旧件短锚（真实到达模型）
+
+    // 补呈行为落库：第二条 speak（存量事项卡）把旧件短锚带到搭档面前
+    const spokeBodies = () => db.prepare("SELECT body FROM entries WHERE conversation_id=? AND entry_type='speak' ORDER BY sequence_num").all(conv).map(r => (r as { body: string }).body);
+    expect(spokeBodies().some(b => b.includes(oldAnchor))).toBe(true);
     // 交棒成功提交：yield 条目落库
     const entryTypes = () => db.prepare('SELECT entry_type FROM entries WHERE conversation_id=? ORDER BY sequence_num').all(conv).map(r => (r as { entry_type: string }).entry_type);
     expect(entryTypes()).toContain('yield');
-    // 聚合议程驱动了补呈行为：第二轮 speak 把旧件短锚带到搭档面前（可断言议程→行为链路）
-    const spokeBodies = () => db.prepare("SELECT body FROM entries WHERE conversation_id=? AND entry_type='speak' ORDER BY sequence_num").all(conv).map(r => (r as { body: string }).body);
-    expect(spokeBodies().some(b => b.includes(oldAnchor))).toBe(true);
-    // 两条等待并存：预插旧件未被动，新件已入台账
+    // 两条等待并存：预插旧件未被动
     const rows = matterRows(db, conv);
-    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(2);
+    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(1);
     expect(oldAnchor).toBeTruthy();
   }, 90_000);
 });
