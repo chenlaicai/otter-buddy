@@ -128,11 +128,13 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     const db = ctx.built.db;
     const oldAnchor = await seedPrMatter(db, conv, 4003, 'e40030001-0000-4000-8000-000000000001');
 
-    // 模型脚本：呈递一条非 PR 决策项（真实链路里 reviewClosure gate 只拦 PR 呈递，
-    // 同 PR 多决策点的登记/提醒已被单测与 Matter 域覆盖，此处验证聚合链路端到端可达）
+    // 模型脚本：speak 决策卡（收到 speak 回执的聚合议程注记后）追加存量事项卡 → yield。
+    // 第二张卡引用旧件短锚——证明议程注记真实驱动了「一并呈上」行为（不只是数 matter）。
+    const agendaCard = `另有待你一并裁决的存量事项（${oldAnchor}「PR 4003 终审」，等你拍板是否合入）：\n\n请逐条回复裁决，我逐条代执行。`;
     gw.queue([
       speakScript('有一条 Pi SDK 恢复工程的裁决事项请你裁定（详见 payload 摘要）'),
-      yieldScript({ to: ['user'], expects_partner_decision: true, reason: 'Pi SDK 恢复工程是否授权开工' }),
+      speakScript(agendaCard),
+      yieldScript({ to: ['user'], expects_partner_decision: true, reason: 'Pi SDK 恢复工程是否授权开工；另有 4003 终审待裁决' }),
       { text: '（交棒回合已结束）' },
       { text: '（兜底吸收确认回合）' },
     ]);
@@ -144,7 +146,10 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     // 交棒成功提交：yield 条目落库
     const entryTypes = () => db.prepare('SELECT entry_type FROM entries WHERE conversation_id=? ORDER BY sequence_num').all(conv).map(r => (r as { entry_type: string }).entry_type);
     expect(entryTypes()).toContain('yield');
-    // 两条等待并存：预插旧件未被动，新件已入台账（聚合议程把旧件带到本次呈递的回执里）
+    // 聚合议程驱动了补呈行为：第二轮 speak 把旧件短锚带到搭档面前（可断言议程→行为链路）
+    const spokeBodies = () => db.prepare("SELECT body FROM entries WHERE conversation_id=? AND entry_type='speak' ORDER BY sequence_num").all(conv).map(r => (r as { body: string }).body);
+    expect(spokeBodies().some(b => b.includes(oldAnchor))).toBe(true);
+    // 两条等待并存：预插旧件未被动，新件已入台账
     const rows = matterRows(db, conv);
     expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(2);
     expect(oldAnchor).toBeTruthy();

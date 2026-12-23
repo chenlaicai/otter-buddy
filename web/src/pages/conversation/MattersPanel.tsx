@@ -64,7 +64,22 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
 
   const sorted = [...matters].sort((a, b) => {
     const rank = (s: string) => (s === 'WAITING_PARTNER' ? 0 : s === 'DONE_PENDING_CONFIRM' ? 1 : 2)
+    // 同 PR 多决策点相邻分组（软闸并存合法，搭档 2026-12-23）——重复观感在展示层合并：
+    // 组内各条仍独立展示（各自裁决各自关），组首由渲染层标注「共 N 个决策点」。
+    const prKey = (m: typeof a) => (m.mergeTarget ? `${m.mergeTarget.host}/${m.mergeTarget.repository}#${m.mergeTarget.number}` : '')
+    if (prKey(a) && prKey(b)) {
+      if (prKey(a) !== prKey(b)) return prKey(a) < prKey(b) ? -1 : 1
+    }
     return rank(a.state) - rank(b.state)
+  })
+
+  // 组首标注：同 PR 连续出现 ≥2 条时，在第一条上方插「共 N 个决策点」提示
+  const grouped = sorted.map((m, i) => {
+    const prKey = (x: typeof m) => (x.mergeTarget ? `${x.mergeTarget.host}/${x.mergeTarget.repository}#${x.mergeTarget.number}` : '')
+    const key = prKey(m)
+    const sameAsPrev = i > 0 && key !== '' && key === prKey(sorted[i - 1])
+    const groupSize = key === '' ? 1 : sorted.filter(x => prKey(x) === key).length
+    return { matter: m, showGroupBadge: key !== '' && !sameAsPrev && groupSize >= 2, groupSize }
   })
 
   return (
@@ -78,7 +93,16 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
 
       {sorted.length === 0 && <div className="text-[12px] text-stone-400 py-2">板上无未闭环事项</div>}
 
-      {sorted.map(m => <MatterItem key={m.id} matter={m} tickNow={tickNow} />)}
+      {grouped.map(({ matter: m, showGroupBadge, groupSize }) => (
+        <div key={m.id}>
+          {showGroupBadge && (
+            <div className="text-[11px] text-amber-700 bg-amber-50 rounded px-2 py-1 mt-1" data-testid="pr-group-badge">
+              {m.mergeTarget ? `${m.mergeTarget.repository}#${m.mergeTarget.number}` : ''} 共 {groupSize} 个决策点（多角色各自等待，逐条裁决互不影响）
+            </div>
+          )}
+          <MatterItem matter={m} tickNow={tickNow} />
+        </div>
+      ))}
 
       {recentClosed.length > 0 && (
         <div>

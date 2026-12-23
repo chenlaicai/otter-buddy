@@ -70,7 +70,7 @@ describe('聚合呈递议程（yield 登记回执附注）', () => {
     expect(agenda).toContain('旧决策点 4001');
     expect(agenda).toContain('PR #4001');
     expect(agenda).not.toContain(fresh.id); // 刚登记的新件不在议程里（它就是本次呈请本身）
-    expect(agenda).toContain('一次处理完所有决策点');
+    expect(agenda).toContain('一次带到搭档面前处理完');
   });
 
   it('无其他等待事项：议程为空串（不产生噪音注记）', async () => {

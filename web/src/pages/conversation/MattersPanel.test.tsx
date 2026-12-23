@@ -70,7 +70,25 @@ function stubHookZeroRender(matters: MatterDTO[]): void {
   vi.spyOn(useMattersModule, 'useMatters').mockReturnValue({ matters, loading: false, recentClosed: [] })
 }
 
-describe('MattersPanel 只读透明窗口（F20261222mtred M3）', () => {
+describe('MattersPanel 只读透明窗口', () => {
+  it('同 PR 多决策点相邻分组：组首标注「共 N 个决策点」，无分组的不出现徽章', async () => {
+    stubHookZeroRender([
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000aa', title: '架构决策点', mergeTarget: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2279, sourceRef: 's-1' } }),
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000bb', title: '产品决策点', mergeTarget: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2279, sourceRef: 's-2' } }),
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000cc', title: '独立事项', mergeTarget: null }),
+    ])
+    renderPanel()
+    await act(async () => { await Promise.resolve() })
+    const badges = container.querySelectorAll('[data-testid="pr-group-badge"]')
+    expect(badges).toHaveLength(1) // 仅同 PR 组首一条徽章，独立事项无徽章
+    expect(badges[0]!.textContent).toContain('2279')
+    expect(badges[0]!.textContent).toContain('共 2 个决策点')
+    // 两条决策点都在列（各自独立展示）
+    expect(container.textContent).toContain('架构决策点')
+    expect(container.textContent).toContain('产品决策点')
+    expect(container.textContent).toContain('独立事项')
+  })
+
   it('WAITING_PARTNER 条目渲染状态徽章与对话区处理引导（原按钮的替代）', async () => {
     stubHookZeroRender([matter()])
     renderPanel()

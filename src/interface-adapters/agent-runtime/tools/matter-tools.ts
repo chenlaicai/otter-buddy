@@ -335,7 +335,7 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
         waitingOn: null,
       });
       const notice = created.mergeTarget
-        ? sameTargetWaitingNotice(await findSameTargetWaiting(matterRepo, created.mergeTarget))
+        ? sameTargetWaitingNotice((await findSameTargetWaiting(matterRepo, created.mergeTarget)).filter(m => m.id !== created.id))
         : '';
       return textResponse(
         `[matter] 已登记 ${matterShortAnchor(created.id)}「${created.title}」（状态 OPEN，owner=${(created.ownerOtterId ?? '').slice(0, 8) || '未指派'}，载体=${formatCarrier(created.carrierKind!, created.carrierRef)}）${notice.replace('[提醒]', '[提醒·同 PR 已有等待事项]')}`,

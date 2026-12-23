@@ -17,7 +17,7 @@ import type { HealingEventRepository } from "@usecases/healing/healing-event-rep
 import { FACT_CONTENT_MAX_LENGTH, FACT_CONTENT_TOO_LONG_MESSAGE, GROUP_ID_REQUIRED_TYPES, GROUP_ID_REQUIRED_MESSAGE_PREFIX } from "@usecases/conversation/manage-key-info";
 import type { Logger } from "@usecases/ports/logger";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
-import type { MatterMergeTarget } from "@entities/matter/matter";
+import type { Matter, MatterMergeTarget } from "@entities/matter/matter";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
 import { isTimerWait, isWaitDuration, WAIT_SECONDS_MIN, WAIT_SECONDS_MAX, WAIT_SECONDS_MAX_WITH_UNTIL } from "@entities/execution/wait-budget";
 import { probeUntil, type WaitProbeTarget } from "./wait-probe";
@@ -111,6 +111,18 @@ const RESTRICTED_YIELD_PARAMETERS = {
   required: ["to"],
 };
 
+/** speak 决策卡聚合议程注记（提交前提醒）：本轮含决策卡（otterCard.submit）时查存量等待清单，
+ *  附给獭以便在 yield 前合并/追加呈递。best-effort：无卡/非 big/查询失败都返回空串。 */
+async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logger?: Logger): Promise<string> {
+  if (!ctx.matterRepo || !cardFenceValues(cleanBody).some(card => card.includes('otterCard.submit'))) return '';
+  try {
+    return await buildPartnerDecisionAgenda(ctx.matterRepo, '', { forOtterType: ctx.otterType });
+  } catch (err) {
+    logger?.warn?.(`[speak] 聚合议程失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
+    return '';
+  }
+}
+
 function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话标记（invoke 级，来自 session 工厂） */
   const restricted = ctx.externalRestricted === true;
@@ -197,8 +209,12 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
           logger?.warn?.(`[speak] pr-remind 记录失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
         }
 
+        // 聚合呈递提前点（提交前提醒，三修检视严重 1）：本轮含决策卡时在 speak 回执
+        // 附存量等待清单——獭在 yield 之前还有机会并入卡内或追加存量事项卡。
+        const agendaNote = await speakDecisionAgendaNote(ctx, cleanBody, logger);
+
         return {
-          ...textResponse("[系统控制信号] 已记录发言，继续工作。"),
+          ...textResponse(`[系统控制信号] 已记录发言，继续工作。${agendaNote}`),
           terminate: false,
           /** agent-invoker 检测此标记并发射 entry.start/entry.speak SSE（真实 entryId）。
            * 契约收口：sequenceNum/createdAt 必带——已读游标与排序的数据源，
@@ -408,7 +424,14 @@ function hasUnboundMergeCard(ctx: ToolContext): boolean {
 /** 聚合决策议程（拆出控复杂度，导出供行为单测）：登记成功后查跨对话全量等待搭档清单（排除刚登记的这件），
  *  生成附给獭的注记——引导獭把存量决策点与本呈请一并呈上（决策卡可多按钮逐条决策）。
  *  查询失败不阻断登记（best-effort 注记）。上限 10 件防回执爆炸，超出部分指向 list_partner_pending_matters。 */
-export async function buildPartnerDecisionAgenda(repo: MatterRepository, justRegisteredId: string): Promise<string> {
+export async function buildPartnerDecisionAgenda(
+  repo: MatterRepository,
+  justRegisteredId: string,
+  opts: { forOtterType?: string } = {},
+): Promise<string> {
+  // 仅 big 型生成：跨对话 payload/议程属决策证据，small 型不在名单（与 list_partner_pending_matters
+  // 同口径——yield 回执泄跨对话议程给 small 即绕过权限，三修检视严重 3）。
+  if (opts.forOtterType === 'small') return '';
   try {
     const waiting = (await repo.findWaitingOnPartner()).filter(m => m.id !== justRegisteredId);
     if (waiting.length === 0) return '';
@@ -419,12 +442,34 @@ export async function buildPartnerDecisionAgenda(repo: MatterRepository, justReg
       const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
       return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
     });
-    const overflow = waiting.length > shown.length ? `\n…另有 ${waiting.length - shown.length} 件，用 list_partner_pending_matters 查全量。` : '';
+    const overflow = waiting.length > shown.length
+      ? `\n…另有 ${waiting.length - shown.length} 件，溢出部分查 list_partner_pending_matters 全量（big 型）。`
+      : '';
     return `\n[聚合呈递] 除本次呈请外，当前还有 ${waiting.length} 件事项等你（跨对话）：\n${lines.join('\n')}${overflow}\n`
-      + `建议把以上事项与本呈请一并带到你面前（决策卡可多事项多按钮），一次处理完所有决策点，不要分次打扰；`
-      + `每条可先 transition_matter 核对旧件上下文后代执行。`;
+      + `建议在 yield 提交前把以上事项并入本次决策卡（多事项多按钮），或紧接追加一张存量事项卡——一次带到搭档面前处理完，不要分次打扰。`;
   } catch {
     return '';
+  }
+}
+
+/** 登记回执的提醒与聚合议程（与登记写入分离 try——查询失败降级注记，不误报「未入台账」，
+ *  误导重试会制造同一决定的重复件；提醒排除新件自身，议程仅 big 型）。 */
+async function buildRegistrationExtras(
+  ctx: ToolContext,
+  matter: Matter,
+  mergeTarget: MatterMergeTarget | null,
+): Promise<{ notice: string; agenda: string }> {
+  try {
+    const notice = mergeTarget
+      ? sameTargetWaitingNotice((await findSameTargetWaiting(ctx.matterRepo!, mergeTarget)).filter(m => m.id !== matter.id))
+      : '';
+    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo!, matter.id, { forOtterType: ctx.otterType });
+    return { notice, agenda };
+  } catch (queryErr) {
+    return {
+      notice: `\n[提醒] 同 PR 等待事项核对查询失败（不影响登记）：${queryErr instanceof Error ? queryErr.message : String(queryErr)}。可用 list_matters 自查。`,
+      agenda: '',
+    };
   }
 }
 
@@ -463,10 +508,8 @@ async function registerMatterOnTaggedYield(
         ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
     // 同 PR 等待软闸：附知情提醒（不拦截）——多角色多决策点是合法场景，是否重复呈报由獭在完整信息下判断
-    const notice = mergeTarget ? sameTargetWaitingNotice(await findSameTargetWaiting(ctx.matterRepo, mergeTarget)) : '';
-    // 聚合呈递（搭档 2026-12-23 诉求）：獭呈决策时把当前挂在待办上的全部事项一并带到搭档面前，
-    // 一次处理完所有决策点——不在回执里自动附清单，各只獭挤牙膏式分次打扰的旧态就还会发生。
-    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id);
+    // 提醒/议程查询与登记分离（三修检视严重 4）：查询失败只降级注记，不误报「未入台账」。
+    const { notice, agenda } = await buildRegistrationExtras(ctx, matter, mergeTarget);
     return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${notice}${agenda}`;
   } catch (err) {
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
