@@ -120,6 +120,36 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     expect(waitingText).toContain('等待 otter:otter-1');
   });
 
+  it('呈报面禁线：输出首行带獭侧维护视图横幅与呈报通路指引（#2300）', async () => {
+    const tool = createMatterSweepTool(makeCtx(repo), repo);
+    const res = await tool.execute('call-banner', { now: NOW });
+    const text = (res as { content: Array<{ text: string }> }).content[0].text;
+    // 横幅常驻输出首行——消费獭每次读结果先看到边界
+    expect(text.startsWith('⚠️ 獭侧维护视图')).toBe(true);
+    expect(text).toContain('禁止呈报搭档（含改写转述）');
+    expect(text).toContain('list_matters（本对话板）');
+    expect(text).toContain('list_partner_pending_matters');
+  });
+
+  it('僵尸件归口引导：仅当存在超 14 天停滞件时输出归口提示（#2300 方向 2）', async () => {
+    const twoDaysAgo = new Date(Date.parse(NOW) - 2 * 24 * 3_600_000).toISOString();
+    const twentyDaysAgo = new Date(Date.parse(NOW) - 20 * 24 * 3_600_000).toISOString();
+    const tool = createMatterSweepTool(makeCtx(repo), repo);
+    // 仅 48h 停滞：无归口提示
+    seedMatter(repo, { id: 'dddddddd-0000-0000-0000-000000000004', title: '近期停滞 D', state: 'WAITING_PARTNER', updatedAt: twoDaysAgo });
+    const recent = await tool.execute('call-z1', { now: NOW });
+    const recentText = (recent as { content: Array<{ text: string }> }).content[0].text;
+    expect(recentText).toContain('停滞 matter（1 件）');
+    expect(recentText).not.toContain('僵尸件归口');
+    // 补一件 20 天僵尸：出现归口提示
+    seedMatter(repo, { id: 'eeeeeeee-0000-0000-0000-000000000005', title: '僵尸事项 E', state: 'WAITING_PARTNER', updatedAt: twentyDaysAgo });
+    const zombie = await tool.execute('call-z2', { now: NOW });
+    const zombieText = (zombie as { content: Array<{ text: string }> }).content[0].text;
+    expect(zombieText).toContain('停滞 matter（2 件）');
+    expect(zombieText).toContain('僵尸件归口');
+    expect(zombieText).toContain('不在任何对话呈报面呈给搭档（含改写转述）');
+  });
+
   it('执行面：返回候选漏登记 yield 列表（近 7 天）', async () => {
     const twoDaysAgo = new Date(Date.parse(NOW) - 2 * 24 * 3_600_000).toISOString();
     db.prepare(`
