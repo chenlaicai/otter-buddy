@@ -25,6 +25,18 @@ export function isScheduledFailureReason(value: string): value is ScheduledFailu
   return (SCHEDULED_FAILURE_REASONS as readonly string[]).includes(value);
 }
 
+/** 证据严重度序（单调合并的「升」向）：结果不可证（可能已产生效果）最重，
+ *  已知离线拒绝次之，结算未确认再次，对账收敛最轻。
+ *  合并规则=严重度只升不降：未知结果只能升级覆盖较轻原因，绝不能被抹掉。 */
+export function scheduledFailureSeverity(reason: ScheduledFailureReason): number {
+  switch (reason) {
+    case 'action_result_unknown': return 3;
+    case 'target_machine_offline': return 2;
+    case 'settlement_unconfirmed': return 1;
+    case 'reconcile_stale': return 0;
+  }
+}
+
 /**
  * 执行证据句柄（invoke 级上下文注入）。
  * record 语义：仓储层单调合并——failure_reason 只升不降

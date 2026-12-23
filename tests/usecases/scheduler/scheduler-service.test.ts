@@ -163,11 +163,13 @@ function createMockTaskRepo() {
       }
     }),
     getExecutionById: vi.fn(async (id: string) => executions.get(id) ?? null),
-    // 单调合并（只升不降）语义与真库对齐
+    // 单调合并（严重度只升不降，S2 修订）语义与真库对齐
     mergeExecutionEvidence: vi.fn(async (executionId: string, reason: string, attemptMachineId: string | null) => {
       const existing = executions.get(executionId);
       if (!existing) return;
-      if (!existing.failureReason) existing.failureReason = reason;
+      const sev = (r: string | null) =>
+        r === 'action_result_unknown' ? 3 : r === 'target_machine_offline' ? 2 : r === 'settlement_unconfirmed' ? 1 : 0;
+      if (sev(reason) > sev(existing.failureReason as string | null)) existing.failureReason = reason;
       if (!existing.attemptMachineId) existing.attemptMachineId = attemptMachineId;
     }),
     // 成功写条件化（failure_reason IS NULL）语义与真库对齐

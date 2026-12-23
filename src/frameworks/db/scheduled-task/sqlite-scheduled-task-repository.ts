@@ -164,7 +164,8 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     return row ? rowToExecution(row) : null;
   }
 
-  /** 单调合并证据（只升不降）：failure_reason 已写非空的行不被覆盖；
+  /** 单调合并证据（严重度只升不降，S2 修订）：结果不可证只能升级、不能被抹掉——
+   *  先离线后未知必须升为 unknown；先未知后较轻原因不得覆盖。
    *  attempt_machine_id 仅在行内为空时补写。SQL 守卫落仓储层，不靠调用方自觉。 */
   async mergeExecutionEvidence(
     executionId: string,
@@ -173,10 +174,23 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
   ): Promise<void> {
     this.db.prepare(`
       UPDATE scheduled_task_executions
-      SET failure_reason = COALESCE(failure_reason, ?),
+      SET failure_reason = CASE
+        WHEN failure_reason IS NULL THEN ?
+        WHEN (CASE failure_reason
+                WHEN 'action_result_unknown' THEN 3
+                WHEN 'target_machine_offline' THEN 2
+                WHEN 'settlement_unconfirmed' THEN 1
+                ELSE 0 END)
+           < (CASE ? WHEN 'action_result_unknown' THEN 3
+                     WHEN 'target_machine_offline' THEN 2
+                     WHEN 'settlement_unconfirmed' THEN 1
+                     ELSE 0 END)
+          THEN ?
+        ELSE failure_reason
+      END,
           attempt_machine_id = COALESCE(attempt_machine_id, ?)
       WHERE id = ?
-    `).run(reason, attemptMachineId, executionId);
+    `).run(reason, reason, reason, attemptMachineId, executionId);
   }
 
   async getRunningExecutions(taskId?: string): Promise<ScheduledTaskExecution[]> {

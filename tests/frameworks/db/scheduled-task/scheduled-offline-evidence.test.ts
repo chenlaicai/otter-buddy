@@ -107,14 +107,26 @@ describe("F20261223schof 定时任务离线语义（数据层）", () => {
     });
   });
 
-  describe("单调合并（只升不降，SQL 守卫落仓储层）", () => {
-    it("failure_reason 已写非空的行不被覆盖；attempt_machine_id 仅空时补写", async () => {
+  describe("单调合并（严重度只升不降，SQL 守卫落仓储层）", () => {
+    it("未知结果只能升级不能被抹掉：先离线后未知 → 升 unknown（S2 修订核心）", async () => {
       await repo.createExecution(executionFixture());
       await repo.mergeExecutionEvidence("exec-1", "target_machine_offline", "connector-abcd1234");
-      // 后到证据（未知）不得覆盖先到证据（离线）——一次运行的证据只升不降
+      // 后到更严重证据（结果未知=可能已产生效果）必须升级覆盖较轻的离线拒绝
       await repo.mergeExecutionEvidence("exec-1", "action_result_unknown", "connector-other99");
       const exec = await repo.getExecutionById("exec-1");
-      expect(exec?.failureReason).toBe("target_machine_offline");
+      expect(exec?.failureReason).toBe("action_result_unknown");
+      // attempt 不随升级覆盖（首记优先——本次执行首次触及的机器）
+      expect(exec?.attemptMachineId).toBe("connector-abcd1234");
+    });
+
+    it("降级禁止：先未知后较轻原因（离线/未确认/对账）不得覆盖", async () => {
+      await repo.createExecution(executionFixture());
+      await repo.mergeExecutionEvidence("exec-1", "action_result_unknown", "connector-abcd1234");
+      await repo.mergeExecutionEvidence("exec-1", "target_machine_offline", "connector-other99");
+      await repo.mergeExecutionEvidence("exec-1", "settlement_unconfirmed", null);
+      await repo.mergeExecutionEvidence("exec-1", "reconcile_stale", null);
+      const exec = await repo.getExecutionById("exec-1");
+      expect(exec?.failureReason).toBe("action_result_unknown");
       expect(exec?.attemptMachineId).toBe("connector-abcd1234");
     });
 

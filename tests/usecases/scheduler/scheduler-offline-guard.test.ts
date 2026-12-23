@@ -76,7 +76,10 @@ function makeTaskRepo(overrides: Record<string, unknown> = {}) {
     mergeExecutionEvidence: vi.fn(async (id: string, reason: string, machineId: string | null) => {
       const e = executions.get(id);
       if (!e) return;
-      if (!e.failureReason) e.failureReason = reason as ScheduledTaskExecution["failureReason"];
+      // 严重度只升不降（与真库对齐）：unknown(3)>offline(2)>unconfirmed(1)>stale(0)
+      const sev = (r: string | null) =>
+        r === 'action_result_unknown' ? 3 : r === 'target_machine_offline' ? 2 : r === 'settlement_unconfirmed' ? 1 : 0;
+      if (sev(reason) > sev(e.failureReason)) e.failureReason = reason as ScheduledTaskExecution["failureReason"];
       if (!e.attemptMachineId) e.attemptMachineId = machineId;
     }),
     settleExecution: vi.fn(async (id: string, updates: Partial<ScheduledTaskExecution>) => {
@@ -127,15 +130,28 @@ function makeService(taskRepo: unknown, extras: Record<string, unknown> = {}) {
 }
 
 describe("assertAutoRerunAllowed（重跑守卫三入口先验）", () => {
-  it("句柄旗标命中 → 抛 TargetMachineOfflineError（O(1) 快通道）", async () => {
+  it("句柄旗标命中（executionId 归属）→ 抛 TargetMachineOfflineError（O(1) 快通道）", async () => {
     const repo = makeTaskRepo();
+    repo.executions.set("exec-prev", executionFixture({ id: "exec-prev", failureReason: null }));
     const { svc } = makeService(repo);
     const task = makeTask();
-    // 模拟证据句柄 record 置位旗标（经 createEvidenceHandle 同语义）
-    (svc as unknown as { unprovableEvidenceTasks: Set<string> }).unprovableEvidenceTasks.add(task.id);
+    // 模拟证据句柄 record 置位旗标（写失败被吞时 DB 无 reason，旗标是唯一线索）
+    (svc as unknown as { unprovableExecutions: Set<string> }).unprovableExecutions.add("exec-prev");
     await expect(
       (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask): Promise<void> }).assertAutoRerunAllowed(task),
     ).rejects.toThrow(TargetMachineOfflineError);
+  });
+
+  it("S2 回归：上一笔旗标不误伤同笔 quota fallback（旗标按 executionId 归属，不串轮）", async () => {
+    const repo = makeTaskRepo();
+    const { svc } = makeService(repo);
+    const task = makeTask();
+    // 旧执行 A 有旗标；本笔 B（executionId 不同）的同笔重跑只验本笔——A 的旗标不得串到 B
+    (svc as unknown as { unprovableExecutions: Set<string> }).unprovableExecutions.add("exec-A");
+    await expect(
+      (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask, rerunOf?: string): Promise<void> })
+        .assertAutoRerunAllowed(task, "exec-B"),
+    ).resolves.toBeUndefined();
   });
 
   it("证据读失败 → fail-closed 抛 + healing 落账（可读性先验）", async () => {
@@ -199,6 +215,57 @@ describe("连败守卫（拍板②：离线/结果未确认不计连败）", () 
       handleExecutionFailure(eid: string, tid: string, err: unknown): Promise<void>;
     }).handleExecutionFailure("exec-1", "task-1", new Error("普通失败"));
     expect(repo.state.consecutiveFailures).toBe(1);
+  });
+});
+
+describe("S3 once 删除守卫（按本次 executionId 精确判定）", () => {
+  function makeDeletableRepo() {
+    const repo = makeTaskRepo();
+    const state = { deleted: false };
+    (repo as Record<string, unknown>).delete = vi.fn(async () => { state.deleted = true; });
+    return { repo, state };
+  }
+
+  it("本次 executionId 正向完成（completed+settledAt）→ 删除", async () => {
+    const { repo, state } = makeDeletableRepo();
+    repo.executions.set("exec-new", executionFixture({ id: "exec-new", status: "completed", failureReason: null }));
+    const { svc } = makeService(repo);
+    await (svc as unknown as {
+      deleteOnceIfProvenSuccess(t: ScheduledTask, ctx: string, eid?: string): Promise<void>;
+    }).deleteOnceIfProvenSuccess(makeTask(), "trigger-success", "exec-new");
+    expect(state.deleted).toBe(true);
+  });
+
+  it("S3 核心：本次 executionId 未正向完成 → 保留（任务另有旧成功行也不删——旧成功不当当前槽成功）", async () => {
+    const { repo, state } = makeDeletableRepo();
+    // 旧手动成功行（正向完成）
+    repo.executions.set("exec-old", executionFixture({ id: "exec-old", status: "completed", failureReason: null }));
+    // 本次执行失败（离线证据）
+    repo.executions.set("exec-new", executionFixture({ id: "exec-new", status: "failed", failureReason: "target_machine_offline" }));
+    const { svc } = makeService(repo);
+    await (svc as unknown as {
+      deleteOnceIfProvenSuccess(t: ScheduledTask, ctx: string, eid?: string): Promise<void>;
+    }).deleteOnceIfProvenSuccess(makeTask(), "trigger-success", "exec-new");
+    expect(state.deleted).toBe(false);
+  });
+
+  it("过期装载：无执行记录 → 直接删（存量行为不变——未绑定 once 从未触发就过期）", async () => {
+    const { repo, state } = makeDeletableRepo();
+    const { svc } = makeService(repo);
+    await (svc as unknown as {
+      deleteOnceIfProvenSuccess(t: ScheduledTask, ctx: string, eid?: string): Promise<void>;
+    }).deleteOnceIfProvenSuccess(makeTask(), "expired-load");
+    expect(state.deleted).toBe(true);
+  });
+
+  it("过期装载：有执行记录且非正向完成 → 保留（失败/未确认历史不随级联消失）", async () => {
+    const { repo, state } = makeDeletableRepo();
+    repo.executions.set("exec-failed", executionFixture({ id: "exec-failed", status: "failed", failureReason: "reconcile_stale" }));
+    const { svc } = makeService(repo);
+    await (svc as unknown as {
+      deleteOnceIfProvenSuccess(t: ScheduledTask, ctx: string, eid?: string): Promise<void>;
+    }).deleteOnceIfProvenSuccess(makeTask(), "expired-load");
+    expect(state.deleted).toBe(false);
   });
 });
 
