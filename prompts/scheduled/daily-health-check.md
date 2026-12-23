@@ -45,7 +45,7 @@ budget_bytes: 12800
 
 ## 磁盘卫生观测段（只提醒不处置）
 1. **工作区尺寸**：`du -d1 -g <主仓>/data/workspaces`（限 120s，超时记未扫完不阻塞）；>2GiB 逐条列对话短 ID+总量+大头目录（du -d2 top3），无超标写无。清理归归属会话/搭档。
-2. **清扫存活探针**：读 `<真实用户home>/.otter/host-logs/docker-hygiene-*.log` 最新 JSON 行（脚本日志目录规则：macOS 优先 /Users/$USER，獭 connector HOME 指向 hub-connector-home 需换算），报上次清扫时间+删除量+镜像 GiB；无日志或距今 >10 天→标「疑似未运行」，未安装写「未安装」。
+2. **清扫存活探针**：读 `<主仓>/data/evidence/docker-hygiene/docker-hygiene-*.log` 最新 JSON 行（日志与 sightings 状态文件同落此目录），报上次清扫时间+删除量+镜像 GiB；无日志或距今 >10 天→标「疑似未运行」。
 3. **报告行**：`磁盘卫生: 工作区 >2GiB N ｜ 上次清扫 <时间> ｜ 镜像 <n>GiB`
 
 ## 观测器信噪比自监控
