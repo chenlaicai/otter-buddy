@@ -17,7 +17,7 @@ import type { MatterRepository } from "@usecases/matter/matter-repository";
 import { ListMatters } from "@usecases/matter/list-matters";
 import { TransitionMatter, type TransitionMatterInput } from "@usecases/matter/transition-matter";
 import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
-import { MatterSweep, type MatterSweepStall, type MatterSweepStalledRow, type MatterTerminalEvidenceReader, type MatterTerminalReconciliationOptions, type MatterTerminalReconciliationResult, type MatterTerminalReconciliationItem } from "@usecases/matter/matter-sweep";
+import { MatterSweep, ZOMBIE_STALL_THRESHOLD_HOURS, type MatterSweepStall, type MatterSweepStalledRow, type MatterTerminalEvidenceReader, type MatterTerminalReconciliationOptions, type MatterTerminalReconciliationResult, type MatterTerminalReconciliationItem } from "@usecases/matter/matter-sweep";
 import type { MatterCarrierKind, MatterMergeTarget, MatterState } from "@entities/matter/matter";
 import { GhPullRequestEvidenceReader } from "@frameworks/github/gh-pull-request-evidence";
 
@@ -442,17 +442,17 @@ function buildMatterSweepReport(
   result: Awaited<ReturnType<MatterSweep['execute']>>,
   yieldLookbackDays: number,
 ): string {
-  // 呈报面禁线横幅（#2300：维护视图被直呈搭档）——常驻输出首行，消费獭每次读结果都先看到边界
-  const lines: string[] = ['⚠️ 獭侧维护视图（跨对话全量，含他对话与超龄僵尸件）——禁止原样呈报搭档。', '搭档问「把待办列清楚/我有什么待办」的呈报通路：list_matters（本对话板）+ list_partner_pending_matters（跨对话等搭档动作的活件）——本输出不在呈报面。', '', ...formatCarrierlessSection(result.carrierlessOpen)];
+  // 呈报面禁线横幅（维护视图被直呈搭档事故实证）——常驻输出首行，消费獭每次读结果都先看到边界
+  const lines: string[] = ['⚠️ 獭侧维护视图（跨对话全量，含他对话与超龄僵尸件）——禁止呈报搭档（含改写转述）。', '搭档问「把待办列清楚/我有什么待办」的呈报通路：list_matters（本对话板）+ list_partner_pending_matters（跨对话等搭档动作的活件）——本输出不在呈报面。', '', ...formatCarrierlessSection(result.carrierlessOpen)];
   if (result.truncated.carrierlessOpen) lines.push('（已达 200 件上限——清单截断，尚有未显示的无载体件；请优先处置最早登记者）');
   lines.push('');
   if (result.stalled.length > 0) {
     lines.push(`停滞 matter（${result.stalled.length} 件）：`);
     for (const matter of result.stalled) lines.push(formatStallLine(matter));
     if (result.truncated.stalled) lines.push('（已达 200 件上限——清单截断，尚有未显示的停滞件）');
-    if (result.stalled.some(m => m.stalledHours > 14 * 24)) {
-      // 僵尸债归口引导（#2300 方向 2）：超 14 天件不进对话呈报面，走维护通道处置
-      lines.push('僵尸件归口：存在超 14 天停滞件——处置走维护通道（owner 转 issue / 日报段跟进 / 明确 ABANDONED），不在任何对话呈报面向搭档倾倒全量。');
+    if (result.stalled.some(m => m.stalledHours > ZOMBIE_STALL_THRESHOLD_HOURS)) {
+      // 僵尸债归口引导：超 14 天件不进对话呈报面，走维护通道处置
+      lines.push('僵尸件归口：存在超 14 天停滞件——处置走维护通道（owner 转 issue / 日报段跟进 / 明确 ABANDONED），不在任何对话呈报面呈给搭档（含改写转述）。');
     }
   } else {
     lines.push('停滞 matter：无');

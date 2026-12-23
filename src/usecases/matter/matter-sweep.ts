@@ -111,6 +111,9 @@ export interface MatterSweepResult {
 /** 24h 基准（跨日未收尾；阈值常量集中在此，便于后续调整） */
 const STALL_THRESHOLD_HOURS = 24;
 
+/** 僵尸债判定（超 14 天停滞件引导归口维护通道；阈值常量集中在此，便于后续调整） */
+export const ZOMBIE_STALL_THRESHOLD_HOURS = 14 * 24;
+
 /** 单节清单上限（与 repo limit 默认值对齐——repo 多取一条做溢出探测） */
 const SWEEP_LIMIT = 200;
 

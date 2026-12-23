@@ -126,7 +126,7 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     const text = (res as { content: Array<{ text: string }> }).content[0].text;
     // 横幅常驻输出首行——消费獭每次读结果先看到边界
     expect(text.startsWith('⚠️ 獭侧维护视图')).toBe(true);
-    expect(text).toContain('禁止原样呈报搭档');
+    expect(text).toContain('禁止呈报搭档（含改写转述）');
     expect(text).toContain('list_matters（本对话板）');
     expect(text).toContain('list_partner_pending_matters');
   });
@@ -147,7 +147,7 @@ describe('matter_sweep 工具（F20261008mlp3 P3——未闭环扫描升格）',
     const zombieText = (zombie as { content: Array<{ text: string }> }).content[0].text;
     expect(zombieText).toContain('停滞 matter（2 件）');
     expect(zombieText).toContain('僵尸件归口');
-    expect(zombieText).toContain('不在任何对话呈报面向搭档倾倒全量');
+    expect(zombieText).toContain('不在任何对话呈报面呈给搭档（含改写转述）');
   });
 
   it('执行面：返回候选漏登记 yield 列表（近 7 天）', async () => {
