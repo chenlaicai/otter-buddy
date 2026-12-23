@@ -26,7 +26,8 @@ const answer = () => ({
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { ...model.cost, total: 0 } },
 });
 const history = (i: number, size: number) => `OLD-${i}:`.padEnd(size, 'h');
-const CURRENT = "CURRENT-USER: use every tool result in the answer";
+const CURRENT_BASE = "CURRENT-USER: use every tool result in the answer";
+const CURRENT_FOR = (scenario: Scenario) => scenario.currentSize === undefined ? CURRENT_BASE : CURRENT_BASE.padEnd(scenario.currentSize, "u");
 type WireRequest = {
   max_tokens: number;
   messages: { role: string; content: { type: string; text?: string; id?: string; tool_use_id?: string }[] }[];
@@ -34,7 +35,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void };
+type Scenario = { old: number; size: number; resultSize?: number; currentSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -130,7 +131,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
         await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [answer()] });
       }
     }, ctx);
-    const sub = await conv.submit({ type: "input", content: CURRENT }, ctx);
+    const sub = await conv.submit({ type: "input", content: CURRENT_FOR(scenario) }, ctx);
     const settledWait = sub.wait(ctx);
     if (cancelSummary) {
       const started = await Promise.race([summaryStarted.then(() => true), settledWait.then(() => false)]);
@@ -143,7 +144,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
     const archivedUsers = archive.filter(UserEntry.is);
     assert.equal(archivedUsers.length, scenario.old + 1);
     for (const [i, entry] of archivedUsers.entries()) {
-      const original = i === scenario.old ? CURRENT : history(i, scenario.size);
+      const original = i === scenario.old ? CURRENT_FOR(scenario) : history(i, scenario.size);
       assert.ok(entry.model?.some(m => m.role === "user" && JSON.stringify(m.content).includes(original)), `input ${i} preserved`);
     }
     const summaryCount = active.entries.filter(CompactionEntry.is).length;
@@ -154,7 +155,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
       console.info(JSON.stringify({ scenario, cancelSummary, reasons, status: settled.status, summaryCount, results, executed,
         requests: calls.map(c => ({ kind: c.kind, status: c.status, total: c.total, output: c.request.max_tokens,
           bytes: new TextEncoder().encode(c.body).length, old: c.body.match(/OLD-\d+:/g)?.length ?? 0,
-          current: c.body.includes(CURRENT), trimmed: c.body.includes("Earlier settled history omitted") })) }));
+          current: c.body.includes(CURRENT_BASE), trimmed: c.body.includes("Earlier settled history omitted") })) }));
     }
     return { settled, reasons, executed, calls, summaryCount, results };
   } finally {
@@ -168,7 +169,7 @@ function expectIntactToolRound(result: Awaited<ReturnType<typeof run>>) {
   expect(result.results).toBe(5);
   const follow = result.calls.at(-1)!;
   expect(follow.kind).toBe("normal");
-  expect(follow.body).toContain(CURRENT);
+  expect(follow.body).toContain(CURRENT_BASE);
   const blocks = follow.request.messages.flatMap(m => m.content);
   const ids = blocks.filter(block => block.type === "tool_use").map(block => block.id);
   expect(ids).toEqual(Array.from({ length: 5 }, (_, i) => `toolu_${i}`));
@@ -188,7 +189,7 @@ describe("SDK compaction request budget", () => {
     const summary = result.calls[1];
     expect(summary.total).toBeLessThanOrEqual(ctxLimit);
     expect(summary.body).toContain("Earlier settled history omitted");
-    expect(summary.body).not.toContain(CURRENT);
+    expect(summary.body).not.toContain(CURRENT_BASE);
     expect(summary.body).not.toContain("RESULT-0:");
     const post = result.calls[2];
     expect(post.body).toContain("COMPACTED-CHECKPOINT");
@@ -205,13 +206,33 @@ describe("SDK compaction request budget", () => {
     expect(result.calls.at(-1)?.body).not.toMatch(/OLD-\d+:/);
   });
 
-  it("does not issue a second request or write a compaction head when the tool turn alone is over budget", async () => {
+  it("shrinks oversized protected tool results instead of failing the over-budget tool turn", async () => {
     const result = await run({ old: 1, size: 1_000, resultSize: 160_000 });
-    expect(shape(result)).toEqual(["normal:200"]);
-    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
+    // Degradation, not death: the follow-up request goes out with truncated tool results.
+    expect(shape(result)).toEqual(["normal:200", "normal:200"]);
+    expect(result.settled.status).toBe("done");
     expect(result.summaryCount).toBe(0);
+    // The durable transcript keeps every original tool result in full.
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
+    const follow = result.calls.at(-1)!;
+    expect(follow.kind).toBe("normal");
+    // Pairing survives truncation: every tool_use still has its tool_result.
+    const blocks = follow.request.messages.flatMap(m => m.content);
+    const ids = blocks.filter(block => block.type === "tool_use").map(block => block.id);
+    expect(ids).toEqual(Array.from({ length: 5 }, (_, i) => `toolu_${i}`));
+    expect(blocks.filter(block => block.type === "tool_result").map(block => block.tool_use_id)).toEqual(ids);
+    // Each giant result keeps head and tail around an explicit marker; none travels whole.
+    for (let i = 0; i < 5; i++) expect(follow.body).toContain(`RESULT-${i}:`);
+    expect(follow.body.match(/工具结果截断/g)).toHaveLength(5);
+    expect(follow.body).not.toContain("z".repeat(160_000));
+  });
+
+  it("still refuses the turn when the protected user text alone exceeds the window", async () => {
+    const result = await run({ old: 1, size: 1_000, currentSize: 900_000 });
+    expect(shape(result)).toEqual([]);
+    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
+    expect(result.summaryCount).toBe(0);
   });
 
   it("does not split or retry a supplier summary budget rejection and leaves the tool turn intact", async () => {
