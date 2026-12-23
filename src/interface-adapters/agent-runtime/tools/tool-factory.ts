@@ -17,7 +17,8 @@ import type { HealingEventRepository } from "@usecases/healing/healing-event-rep
 import { FACT_CONTENT_MAX_LENGTH, FACT_CONTENT_TOO_LONG_MESSAGE, GROUP_ID_REQUIRED_TYPES, GROUP_ID_REQUIRED_MESSAGE_PREFIX } from "@usecases/conversation/manage-key-info";
 import type { Logger } from "@usecases/ports/logger";
 import type { ActionRunner } from "@usecases/ports/execution-machine";
-import type { Matter, MatterMergeTarget } from "@entities/matter/matter";
+import type { MatterMergeTarget } from "@entities/matter/matter";
+import type { MatterRepository } from "@usecases/matter/matter-repository";
 import { isTimerWait, isWaitDuration, WAIT_SECONDS_MIN, WAIT_SECONDS_MAX, WAIT_SECONDS_MAX_WITH_UNTIL } from "@entities/execution/wait-budget";
 import { probeUntil, type WaitProbeTarget } from "./wait-probe";
 import { parseHealingParam, persistHealingIssues, SPEAK_HEALING_PARAM_SCHEMA, createManageHealingEventsTool } from "./healing-tools";
@@ -25,7 +26,7 @@ import { createHaltOtterTool, createQuerySignalsTool, createResolveSignalTool, c
 import { createListMattersTool, createTransitionMatterTool, createRegisterMatterTool, createMatterSweepTool } from "./matter-tools";
 import { createListPartnerPendingMattersTool } from "./matter-partner-pending-tool";
 import { createTrackWorkTool } from "./work-ledger-tools";
-import { RegisterMatter, matterShortAnchor, findSingleWaitingConflict } from "@usecases/matter/register-matter";
+import { RegisterMatter, matterShortAnchor, findSameTargetWaiting, sameTargetWaitingNotice } from "@usecases/matter/register-matter";
 import { parseMergePresentationTarget } from "@usecases/matter/merge-target";
 import { HANDOFF_SYNTHESIZE_PAST_DEFAULT } from "../agent-invoker";
 import { createTriageSignalTool, createListRhiSignalsTool } from "./rhi-signal-tools";
@@ -404,6 +405,29 @@ function hasUnboundMergeCard(ctx: ToolContext): boolean {
   return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
 }
 
+/** 聚合决策议程（拆出控复杂度，导出供行为单测）：登记成功后查跨对话全量等待搭档清单（排除刚登记的这件），
+ *  生成附给獭的注记——引导獭把存量决策点与本呈请一并呈上（决策卡可多按钮逐条决策）。
+ *  查询失败不阻断登记（best-effort 注记）。上限 10 件防回执爆炸，超出部分指向 list_partner_pending_matters。 */
+export async function buildPartnerDecisionAgenda(repo: MatterRepository, justRegisteredId: string): Promise<string> {
+  try {
+    const waiting = (await repo.findWaitingOnPartner()).filter(m => m.id !== justRegisteredId);
+    if (waiting.length === 0) return '';
+    const now = Date.now();
+    const shown = waiting.slice(0, 10);
+    const lines = shown.map(m => {
+      const since = m.waitingSince ?? m.createdAt;
+      const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
+      return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
+    });
+    const overflow = waiting.length > shown.length ? `\n…另有 ${waiting.length - shown.length} 件，用 list_partner_pending_matters 查全量。` : '';
+    return `\n[聚合呈递] 除本次呈请外，当前还有 ${waiting.length} 件事项等你（跨对话）：\n${lines.join('\n')}${overflow}\n`
+      + `建议把以上事项与本呈请一并带到你面前（决策卡可多事项多按钮），一次处理完所有决策点，不要分次打扰；`
+      + `每条可先 transition_matter 核对旧件上下文后代执行。`;
+  } catch {
+    return '';
+  }
+}
+
 async function registerMatterOnTaggedYield(
   ctx: ToolContext,
   params: Record<string, unknown>,
@@ -438,44 +462,20 @@ async function registerMatterOnTaggedYield(
       : hasUnboundMergeCard(ctx)
         ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
-    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}`;
+    // 同 PR 等待软闸：附知情提醒（不拦截）——多角色多决策点是合法场景，是否重复呈报由獭在完整信息下判断
+    const notice = mergeTarget ? sameTargetWaitingNotice(await findSameTargetWaiting(ctx.matterRepo, mergeTarget)) : '';
+    // 聚合呈递（搭档 2026-12-23 诉求）：獭呈决策时把当前挂在待办上的全部事项一并带到搭档面前，
+    // 一次处理完所有决策点——不在回执里自动附清单，各只獭挤牙膏式分次打扰的旧态就还会发生。
+    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id);
+    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${notice}${agenda}`;
   } catch (err) {
-    // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）；
-    // 真实拦截在提交前预检（见 validateSingleWaitingPreflight），此处只是后置兑底。
+    // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
     // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。
     const detail = err instanceof Error ? err.message : String(err);
-    return `\n[待办] 登记失败（不阻断交棒，但本次拍板未入台账——重复决定不会出现在等待清单）：${detail}`;
+    return `\n[待办] 登记失败（不阻断交棒，但本次拍板未入台账——该决定不会出现在等待清单）：${detail}`;
   }
 }
 
-/** 单等待预检（yield 提交前拦截）：L2 打标且本轮 speak 能解析出 PR 目标时，
- *  已有该 PR 的非终态事项（全局口径）则拒绝交棒——硬闸必须在交棒发生前生效，
- *  否则重复决定已经早退搭档而台账上只有旧件，「先处置旧件再重登」流程无从发生。
- *  放行与拒绝的边界：非 PR 呈递（解析不出 PR 目标）是合法放行路径；
- *  证据/冲突查询异常则 fail-closed 拒绝交棒（安全闸查询失败时不知道有无冲突，
- *  吞异常放行会退回「先交棒、后置未入台账」的老路）。 */
-export async function validateSingleWaitingPreflight(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
-  if (params.expects_partner_decision !== true || !ctx.matterRepo) return null;
-  const sourceRef = ctx.lastSpeakMessageId;
-  if (!sourceRef) return null;
-  let mergeTarget: Awaited<ReturnType<typeof resolveYieldMergeTarget>>;
-  let conflict: Matter | null;
-  try {
-    mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef);
-    if (!mergeTarget) return null; // 非 PR 呈递：合法放行
-    conflict = await findSingleWaitingConflict(ctx.matterRepo, mergeTarget);
-  } catch (err) {
-    // fail-closed：预检查询失败时不放行交棒，让獭稍后重试或先用 list_matters 核对
-    return `登记前置拦截（预检查询失败，fail-closed）：核对同 PR 等待事项时出错（${err instanceof Error ? err.message : String(err)}），`
-      + `交棒被拒绝——安全闸不确定时不开闸。请稍后重试；若持续失败，先用 list_matters 核对该 PR 是否已有等待中的事项再人工判断。`;
-  }
-  if (!conflict) return null;
-  return `登记前置拦截（同 PR 单等待不变量）：本轮拍板对应的 PR #${mergeTarget.number} 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
-    + `（对话 ${conflict.conversationId.slice(0, 8)}，state=${conflict.state}，登记于 ${conflict.createdAt}），交棒被拒绝——重复决定不登记、不交棒。`
-    + `先显式处置旧件再重交：①同一决定的更新呈报：transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）后重新 yield；`
-    + `②旧件已有结论：按实际结论终态化后重新 yield。`
-    + `旧件 originMessageId=${conflict.originMessageId ?? '无'}、payload 摘要前 120 字=${(conflict.payload ?? '').slice(0, 120) || '无'} 供核对。`;
-}
 
 /** SSE entry.yield 发射（前端时间线 yield 条目依赖此事件；拆出控 createYieldTool 行数） */
 async function emitYieldEvent(
@@ -709,10 +709,6 @@ async function validateYieldExecution(ctx: ToolContext, params: Record<string, u
   if (prCardGateError) return { error: errorResponse(prCardGateError), prRemind: {} };
   const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
   if (reviewClosureError) return { error: errorResponse(reviewClosureError), prRemind: {} };
-  // 同等待预检：重复 L2 拍板在提交前拦截（交棒后再挡就晚了——决定已经早退搭档）。
-  // 预检内部自带 fail-closed（查询异常返回拒绝文案），此处不再吞异常。
-  const singleWaitingError = await validateSingleWaitingPreflight(ctx, params);
-  if (singleWaitingError) return { error: errorResponse(singleWaitingError), prRemind: {} };
   // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
   const prRemind = await runYieldPrRemindGate(ctx, logger);
   return prRemind.reject ? { error: errorResponse(prRemind.reject), prRemind } : { prRemind };

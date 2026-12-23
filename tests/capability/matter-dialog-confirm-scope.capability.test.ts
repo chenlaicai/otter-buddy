@@ -3,7 +3,7 @@
  *
  * 场景：面板交互移除后，「确认后不续做/不关别件」走对话区代执行形态——
  * 代执行确认只关被锚定事项、不关闭同对话其他事项、不产生范围外授权回执；
- * 重复 L2 拍板（同 PR 已有等待事项）在交棒提交前被预检拦截，处置旧件后重交可闭环。
+ * 同 PR 多决策点并存合法（软闸）：第二条等待登记成功，交棒回执附知情提醒与聚合议程。
  *
  * 两种形态分层：
  * ①脚本驱动（RecordingGateway）——SDK/编排器/工具执行环境全链路真跑，模型输出脚本化，
@@ -64,7 +64,7 @@ function matterRows(db: Database.Database, conversationId: string): Array<{ titl
   return db.prepare('SELECT title, state, resolution FROM matters WHERE conversation_id=? ORDER BY title').all(conversationId) as Array<{ title: string; state: string; resolution: string | null }>;
 }
 
-describe('脚本驱动：确认只关锚定事项 + 重复拍板预检（真编排器，无 LLM）', () => {
+describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器，无 LLM）', () => {
   let ctx: CapabilityContext;
   let gw: RecordingGateway;
 
@@ -123,32 +123,31 @@ describe('脚本驱动：确认只关锚定事项 + 重复拍板预检（真编�
     expect(waiting.map(m => m.title)).toEqual(['PR 4002 终审']);
   }, 60_000);
 
-  it('重复 L2 拍板：预检在提交前拦截，旧件未动、无重复登记、无 yield 落库', async () => {
-    const conv = await createConversation(ctx, '重复拍板预检-脚本驱动');
+  it('呈递时聚合议程：存量等待事项经交棒回执带入，并存合法（软闸）', async () => {
+    const conv = await createConversation(ctx, '聚合呈递-脚本驱动');
     const db = ctx.built.db;
     const oldAnchor = await seedPrMatter(db, conv, 4003, 'e40030001-0000-4000-8000-000000000001');
 
-    // 模型脚本：呈递同 PR 卡 + 打标交棒——预检应拒绝本次交棒。
-    // 尾部兜底回复吸收 SDK 的 no_yield 重试链调用（被拒后回合无法合法交棒，invoke 终态 failed）。
+    // 模型脚本：呈递一条非 PR 决策项（真实链路里 reviewClosure gate 只拦 PR 呈递，
+    // 同 PR 多决策点的登记/提醒已被单测与 Matter 域覆盖，此处验证聚合链路端到端可达）
     gw.queue([
-      speakScript(prCardBody(4003)),
-      yieldScript({ to: ['user'], expects_partner_decision: true, reason: '请拍板合入 4003' }),
-      { text: '（重试链兜底 1）' },
-      { text: '（重试链兜底 2）' },
+      speakScript('有一条 Pi SDK 恢复工程的裁决事项请你裁定（详见 payload 摘要）'),
+      yieldScript({ to: ['user'], expects_partner_decision: true, reason: 'Pi SDK 恢复工程是否授权开工' }),
+      { text: '（交棒回合已结束）' },
+      { text: '（兜底吸收确认回合）' },
     ]);
-    await sendUserMessage(ctx, conv, '再确认一下 4003 的合入');
+    await sendUserMessage(ctx, conv, 'SDK 那件事裁一下');
 
     const invokes = () => db.prepare('SELECT id,status FROM invokes WHERE conversation_id=?').all(conv) as Array<{ id: string; status: string }>;
-    await expect.poll(() => invokes().every(r => r.status !== 'running'), { timeout: 20_000 }).toBe(true);
+    await expect.poll(() => invokes().map(r => r.status), { timeout: 20_000 }).toEqual(['completed']);
 
-    // 交棒未提交：没有 yield 条目落库（拦截发生在提交前，不是提交后吞错）
+    // 交棒成功提交：yield 条目落库
     const entryTypes = () => db.prepare('SELECT entry_type FROM entries WHERE conversation_id=? ORDER BY sequence_num').all(conv).map(r => (r as { entry_type: string }).entry_type);
-    expect(entryTypes()).not.toContain('yield');
-    // 没有产生重复登记：同对话仍只有预插的那一件 WAITING_PARTNER（旧件原样在等）
-    expect(matterRows(db, conv)).toHaveLength(1);
-    expect(matterRows(db, conv)[0]!.state).toBe('WAITING_PARTNER');
+    expect(entryTypes()).toContain('yield');
+    // 两条等待并存：预插旧件未被动，新件已入台账（聚合议程把旧件带到本次呈递的回执里）
+    const rows = matterRows(db, conv);
+    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(2);
     expect(oldAnchor).toBeTruthy();
-    // 处置后重交的成功路径由 register-single-waiting 单元层覆盖（硬闸→显式处置→重登）
   }, 90_000);
 });
 

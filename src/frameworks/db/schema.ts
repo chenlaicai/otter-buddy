@@ -1076,30 +1076,11 @@ function createMattersTable(db: Database.Database): void {
     // 列已存在，忽略
   }
 
-  // 同 PR 单等待不变量的库级兜底：非终态 + 有合入目标的行按 (host, repository, number) 唯一。
-  // 应用层查重只是友好报错面；并发双登记的最终防线在这条部分唯一索引上。
-  // merge_target 落库前已归一化（host/repository 全小写），表达式索引可精确比较。
-  // 存量脏数据（历史重复行）会让创建失败——跳过并保留应用层闸，不挡启动。
-  try {
-    db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_matters_single_waiting_per_target
-      ON matters(
-        json_extract(merge_target, '$.host'),
-        json_extract(merge_target, '$.repository'),
-        json_extract(merge_target, '$.number')
-      )
-      WHERE merge_target IS NOT NULL
-        AND state IN ('OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
-    `);
-  } catch (err) {
-    // 存量库存在同 PR 多条非终态行：索引建不起来。退化不静默——显式告警提醒清理重复行；
-    // 应用层闸不失效：createWithSingleWaitingGuard 的事务化查重+插入不依赖索引（原子性在事务不在索引）。
-    console.warn(
-      `[schema] idx_matters_single_waiting_per_target 创建失败（存量同 PR 重复行），`
-        + `库级最终防线缺位但应用层事务化守卫仍生效；建议清理 matters 表同 PR 非终态重复行后重启：`,
-      err instanceof Error ? err.message : err,
-    );
-  }
+  // 同 PR 等待软闸化（多角色多决策点合法并存，搭档 2026-12-23 设计裁定）：
+  // 拆除唯一硬拦——旧版曾建 idx_matters_single_waiting_per_target 部分唯一索引，
+  // 会误拦同 PR 的不同决策点（架构/UX/产品各自等待），幂等 DROP 清掉存量库已建的。
+  // 「同一决定不重复呈报」改由登记回执的知情提醒承载（语义判断归獭）+ 展示层按 PR 分组。
+  db.exec('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target');
 }
 
 

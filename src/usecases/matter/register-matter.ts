@@ -136,38 +136,29 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   }
 }
 
-/** 同 PR 单等待不变量硬闸：登记 fail-closed，语义判断归獭显式处置。
- *  首版自动取代被四轮审视否决：SUPERSEDED 无出边不可恢复，同 PR ≠ 同一决定。
- *  查重走 merge_target 精确索引（全量无截断）——列表查询默认 LIMIT 50，
- *  旧冲突事项落在截断区外时会被漏放，绕开不变量。
- *  语义为全局唯一（与库级部分唯一索引同口径）：PR 是全局资源，
- *  两个对话各自为同一 PR 挂等待 = 搭档被重复打扰，日报也重复渲染。 */
-export async function findSingleWaitingConflict(
+/** 同 PR 等待上下文（软闸）：登记同 PR 第二条等待时不再硬拦（多角色多决策点是合法场景），
+ *  改由调用方附知情提醒——「是否同一决定」语义判断归獭（同 PR ≠ 同一决定，
+ *  自动取代/硬拦均被审视否决）。查重走 merge_target 精确索引（全量无截断）。
+ *  返回非终态旧件（可能多条）；无则返回空数组。 */
+export async function findSameTargetWaiting(
   repo: MatterRepository,
   mergeTarget: MatterMergeTarget,
-): Promise<Matter | null> {
+): Promise<Matter[]> {
   const candidates = await repo.findByMergeTarget(mergeTarget);
-  return candidates.find(m =>
+  return candidates.filter(m =>
     m.mergeTarget?.repository === mergeTarget.repository
     && m.mergeTarget?.number === mergeTarget.number
-    && m.state !== 'CLOSED' && m.state !== 'SUPERSEDED' && m.state !== 'ABANDONED',
-  ) ?? null;
+    && m.state !== 'CLOSED' && m.state !== 'SUPERSEDED' && m.state !== 'ABANDONED');
 }
 
-async function assertSingleWaitingPerTarget(
-  repo: MatterRepository,
-  mergeTarget: MatterMergeTarget,
-): Promise<void> {
-  const conflict = await findSingleWaitingConflict(repo, mergeTarget);
-  if (!conflict) return;
-  throw new DomainError(
-    `登记拒绝（同 PR 单等待不变量）：该 PR 已有等待中的事项 ${matterShortAnchor(conflict.id)}`
-    + `（对话 ${conflict.conversationId.slice(0, 8)}，state=${conflict.state}，登记于 ${conflict.createdAt}）。同一 PR 全局同时只能有一条未终态事项——`
-    + `①同一决定的更新呈报：先 transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）再重新登记；`
-    + `②不同决定/旧件已有结论：按实际结论显式终态化旧件后登记新件。`
-    + `旧件 originMessageId=${conflict.originMessageId ?? '无'}、payload 摘要前 120 字=${(conflict.payload ?? '').slice(0, 120) || '无'} 供核对。`,
-    'validation',
-  );
+/** 旧件提醒文案（拆出复用）：附旧件锄点与处置指引，獭在完整信息下自行判断是否重复 */
+export function sameTargetWaitingNotice(existing: Matter[]): string {
+  if (existing.length === 0) return '';
+  const lines = existing.map(m =>
+    `- ${matterShortAnchor(m.id)}「${m.title}」（对话 ${m.conversationId.slice(0, 8)}，state=${m.state}，登记于 ${m.createdAt}）`).join('\n');
+  return `\n[提醒] 该 PR 已有等待中的事项：\n${lines}\n`
+    + `如属同一决定的重复呈报：先 transition 旧件 → SUPERSEDED（reason 写明「被新呈报取代」）；`
+    + `如属不同决策点（架构/UX/产品等多角色各自决策）：忽略本提醒，多条等待合法并存。`;
 }
 
 /** 登记记录构造（拆出控 execute 复杂度）：字段投影 + 等待起点 stamp */
@@ -196,12 +187,6 @@ function buildMatterRecord(input: RegisterMatterInput, mergeTarget: Matter['merg
   };
 }
 
-/** 原子守卫写入（拆出控 execute 复杂度）：并发窗口由事务化守卫插入捉住（不依赖索引），
- *  部分唯一索引在时再叠加库级最终防线；冲突统一 DomainError 拒绝语义（fail-closed，不漏放） */
-async function createWithInvariantFallback(repo: MatterRepository, matter: Matter): Promise<void> {
-  await repo.createWithSingleWaitingGuard(matter);
-}
-
 export class RegisterMatter {
   constructor(private readonly repo: MatterRepository) {}
 
@@ -211,13 +196,9 @@ export class RegisterMatter {
       ? null
       : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
 
-    // 同 PR 单等待不变量硬闸（全局口径）
-    if (mergeTarget) {
-      await assertSingleWaitingPerTarget(this.repo, mergeTarget);
-    }
-
+    // 同 PR 等待软闸：不拦截，登记照常；旧件提醒由调用方经 findSameTargetWaiting/sameTargetWaitingNotice 附在回执
     const matter = buildMatterRecord(input, mergeTarget, new Date().toISOString());
-    await createWithInvariantFallback(this.repo, matter);
+    await this.repo.create(matter);
     return matter;
   }
 }

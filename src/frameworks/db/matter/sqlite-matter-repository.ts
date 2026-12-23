@@ -1,6 +1,4 @@
 import type Database from 'better-sqlite3';
-import { DomainError } from '@entities/errors';
-import { matterShortAnchor } from '@usecases/matter/register-matter';
 import type { Matter, MatterMergeTarget, MatterQueryFilter } from '@entities/matter/matter';
 import type { MatterEvidenceEntry, MatterMergeTargetIdentity, MatterPage, MatterPageCursor, MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterSweepStall, MatterSweepStalledRow } from '@usecases/matter/matter-sweep';
@@ -124,80 +122,6 @@ export class SqliteMatterRepository implements MatterRepository {
     );
   }
 
-  /** 带「同 PR 单等待守卫」的原子插入：查重与写入在同一同步事务内完成
-   *  （better-sqlite3 同步事务内无 async 微任务交错点），不依赖唯一索引存在——
-   *  存量库有同 PR 重复行导致索引创建失败时，本方法仍是并发原子闸（fail-closed），
-   *  「退化但不失效」因此成立；索引在时则同时充当跨进程最终防线（撞索引发同款错）。 */
-  async createWithSingleWaitingGuard(matter: Matter): Promise<void> {
-    const guarded = this.db.transaction(() => {
-      if (matter.mergeTarget) {
-        const conflict = this.findOpenByMergeTargetInTx(matter.mergeTarget);
-        if (conflict) {
-          throw new DomainError(
-            `登记拒绝（同 PR 单等待不变量）：并发窗口内另一请求已登记同一 PR 的等待事项（${matterShortAnchor(conflict.id)}，对话 ${conflict.conversationId.slice(0, 8)}）。`
-            + `请先 list_matters 核对该 PR 现有事项，按显式处置路径处理后再登记。`,
-            'validation',
-          );
-        }
-      }
-      this.db.prepare(`
-        INSERT INTO matters (
-          id, conversation_id, title, origin_message_id, owner_otter_id,
-          level, closure_kind, carrier_kind, carrier_ref, merge_target, state, waiting_on, waiting_for, payload, resolution, resolved_by,
-          waiting_since, created_at, updated_at, closed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        matter.id,
-        matter.conversationId,
-        matter.title,
-        matter.originMessageId,
-        matter.ownerOtterId,
-        matter.level,
-        matter.closureKind,
-        matter.carrierKind,
-        matter.carrierRef,
-        matter.mergeTarget ? JSON.stringify(matter.mergeTarget) : null,
-        matter.state,
-        matter.waitingOn,
-        matter.waitingFor,
-        matter.payload,
-        matter.resolution,
-        matter.resolvedBy,
-        matter.waitingSince ?? null,
-        matter.createdAt,
-        matter.updatedAt,
-        matter.closedAt,
-      );
-    });
-    try {
-      guarded();
-    } catch (err) {
-      // 部分唯一索引在时，直插路径撞索引也转成同款拒绝语义（fail-closed，不漏放裸 SQLITE_CONSTRAINT）
-      if (err instanceof Error && err.message.includes('idx_matters_single_waiting_per_target')) {
-        throw new DomainError(
-          `登记拒绝（同 PR 单等待不变量）：库级唯一索引拦截——并发窗口内另一请求已登记同一 PR 的等待事项。`
-          + `请先 list_matters 核对该 PR 现有事项，按显式处置路径处理后再登记。`,
-          'validation',
-        );
-      }
-      throw err;
-    }
-  }
-
-  /** 事务内守卫查重（同步）：merge_target 精确匹配非终态行，返回冲突事项摘要 */
-  private findOpenByMergeTargetInTx(target: Matter['mergeTarget']): { id: string; conversationId: string } | null {
-    if (!target) return null;
-    const row = this.db.prepare(`
-      SELECT id, conversation_id FROM matters
-      WHERE merge_target IS NOT NULL
-        AND state IN ('OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
-        AND json_extract(merge_target, '$.host') = ?
-        AND json_extract(merge_target, '$.repository') = ?
-        AND json_extract(merge_target, '$.number') = ?
-      LIMIT 1
-    `).get(target.host, target.repository, target.number) as { id: string; conversation_id: string } | undefined;
-    return row ? { id: row.id, conversationId: row.conversation_id } : null;
-  }
 
   async findById(id: string): Promise<Matter | null> {
     const row = this.db.prepare('SELECT * FROM matters WHERE id = ?').get(id) as MatterRow | undefined;

@@ -1,24 +1,21 @@
 /**
- * 同 PR 单等待不变量硬闸单测——先红后绿。
+ * 同 PR 等待软闸行为测试（多角色多决策点合法并存）。
  *
- * 不变量：同一 mergeTarget（repository+number 复合键）同时最多一条非终态 matter。
- * 语义判断（同一决定的更新呈报 vs 不同决定）归獭显式处置——机械闸只保证不变量，不猜语义。
- *
- * 真实仓储（SQLite :memory:）而非 mock：拒绝路径依赖查重的非终态语义
- * 与 merge_target 证据校验，mock 复刻会自我证明（判别力归零）。
- * merge_target 证据沿 merge-target.test.ts 模式：真实 entries speak + canonical PR URL + 唯一 submit 同号。
+ * 设计裁定（搭档 2026-12-23）：「是否同一决定的重复呈报」语义判断归獭——
+ * 登记不再硬拦（硬拦会误伤同一 PR 的架构/UX/产品各自决策点），改为登记成功后
+ * 附知情提醒（旧件锚点 + 处置指引）。历史重复打扰问题在展示层按 PR 分组解决。
  */
 import Database from 'better-sqlite3';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import { initSchema } from '@frameworks/db/schema';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
-import { RegisterMatter } from '@usecases/matter/register-matter';
+import { RegisterMatter, findSameTargetWaiting, sameTargetWaitingNotice } from '@usecases/matter/register-matter';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
 import type { MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterMergeTarget } from '@entities/matter/matter';
 
-function mergeEvidenceBody(number: number, repository = 'chenlaicai/otter-buddy'): string {
-  const url = `https://github.com/${repository}/pull/${number}`;
+function mergeEvidenceBody(number: number): string {
+  const url = `https://github.com/chenlaicai/otter-buddy/pull/${number}`;
   return `请拍板合入\n\n${url}\n\n`
     + '```html-card title="合入"\n<div>是否合入</div>\n'
     + '<button id="merge-action">合入</button>\n<script>'
@@ -26,15 +23,14 @@ function mergeEvidenceBody(number: number, repository = 'chenlaicai/otter-buddy'
     + '</script>\n```\n';
 }
 
-describe('同 PR 单等待不变量硬闸（登记拒绝 + 獭显式处置）', () => {
+describe('同 PR 等待软闸：并存合法 + 知情提醒', () => {
   let db: InstanceType<typeof Database>;
   let repo: MatterRepository;
   let register: RegisterMatter;
   let transition: TransitionMatter;
   let seq = 0;
 
-  /** 种真实同会话 speak 证据（merge_target 校验入口） */
-  function seedEvidence(id: string, conversationId = 'conv-1', prNumber = 3000, repository = 'chenlaicai/otter-buddy'): void {
+  function seedEvidence(id: string, conversationId = 'conv-1', prNumber = 3000): void {
     seq += 1;
     db.prepare(`
       INSERT INTO entries (
@@ -43,11 +39,11 @@ describe('同 PR 单等待不变量硬闸（登记拒绝 + 獭显式处置）', 
         context_tokens, context_tokens_max, created_at, completed_at
       ) VALUES (?, ?, ?, 'speak', 'otter', 'otter-owner', ?, NULL, NULL,
         'completed', NULL, NULL, '大獭', NULL, NULL, '2026-12-16T00:00:00.000Z', NULL)
-    `).run(id, conversationId, seq, mergeEvidenceBody(prNumber, repository));
+    `).run(id, conversationId, seq, mergeEvidenceBody(prNumber));
   }
 
-  function target(number: number, evidenceId: string, repository = 'chenlaicai/otter-buddy'): MatterMergeTarget {
-    return { host: 'github.com', repository, number, sourceRef: evidenceId };
+  function target(number: number, evidenceId: string): MatterMergeTarget {
+    return { host: 'github.com', repository: 'chenlaicai/otter-buddy', number, sourceRef: evidenceId };
   }
 
   beforeEach(() => {
@@ -69,111 +65,113 @@ describe('同 PR 单等待不变量硬闸（登记拒绝 + 獭显式处置）', 
   };
 
   it('分支 C：无旧件正常登记，WAITING_PARTNER 建行写 waiting_since', async () => {
-    seedEvidence('e0003000-0000-4000-8000-000000000001', 'conv-1', 3000);
+    seedEvidence('e0003005-0000-4000-8000-000000000001', 'conv-1', 3005);
     const matter = await register.execute({
-      ...baseInput, mergeTarget: target(3000, 'e0003000-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
+      ...baseInput, mergeTarget: target(3005, 'e0003005-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
     });
     expect(matter.state).toBe('WAITING_PARTNER');
     expect(matter.waitingSince).toBeTruthy();
-    expect(matter.waitingOn).toBe('partner');
+    expect(await findSameTargetWaiting(repo, matter.mergeTarget!)).toHaveLength(1);
+    expect(sameTargetWaitingNotice([])).toBe(''); // 无旧件则无提醒（调用方排除新件后组装）
   });
 
   it('OPEN 登记（路径 2/3）waiting_since 为 NULL（等待起点只属等待搭档态）', async () => {
-    const matter = await register.execute({
-      conversationId: 'conv-1', title: '回头再说', initialState: 'OPEN',
-      carrierKind: 'scheduled_task', carrierRef: '1234abcd-2222-3333-4444-555555555555',
-    });
-    expect(matter.waitingSince).toBeNull();
-  });
-
-  it('同 PR 第二条登记被拒（旧件 WAITING_PARTNER），回执含旧件锚点与两条处置路径', async () => {
-    seedEvidence('e0003001-0000-4000-8000-000000000001', 'conv-1', 3001);
-    seedEvidence('e0003001-0000-4000-8000-000000000002', 'conv-1', 3001);
-    const first = await register.execute({
-      ...baseInput, mergeTarget: target(3001, 'e0003001-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
-    });
-    await expect(register.execute({
-      ...baseInput, title: '同 PR 另一个 payload 的请求', mergeTarget: target(3001, 'e0003001-0000-4000-8000-000000000002'),
-      originMessageId: 'yield-2',
-    })).rejects.toThrow(/同 PR 单等待不变量/);
-    await expect(register.execute({
-      ...baseInput, mergeTarget: target(3001, 'e0003001-0000-4000-8000-000000000002'), originMessageId: 'yield-3',
-    })).rejects.toThrow(new RegExp(`M-${first.id.slice(0, 8)}`));
-    await expect(register.execute({
-      ...baseInput, mergeTarget: target(3001, 'e0003001-0000-4000-8000-000000000002'), originMessageId: 'yield-4',
-    })).rejects.toThrow(/SUPERSEDED（reason 写明「被新呈报取代」）/);
-    // 等待清单视图仍只有 1 条（不变量成立）
-    expect(await repo.findWaitingOnPartner()).toHaveLength(1);
-  });
-
-  it('打回重呈报端到端：旧件终态化（SUPERSEDED）后同 PR 可重新登记，等待清单恒 1 条', async () => {
-    seedEvidence('e0003002-0000-4000-8000-000000000001', 'conv-1', 3002);
-    seedEvidence('e0003002-0000-4000-8000-000000000002', 'conv-1', 3002);
-    const first = await register.execute({
-      ...baseInput, mergeTarget: target(3002, 'e0003002-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
-    });
-    // 搭档打回 → 獭处置中（WAITING_OTTER）
-    await transition.execute({
-      conversationId: 'conv-1', matterId: first.id, to: 'WAITING_OTTER', actor: 'partner',
-      waitingFor: '按打回意见修订',
-    });
-    // 修订完成，新一轮呈报（同 PR）——直接登记会被硬闸拒（旧件仍非终态）
-    await expect(register.execute({
-      ...baseInput, mergeTarget: target(3002, 'e0003002-0000-4000-8000-000000000002'), originMessageId: 'yield-2',
-    })).rejects.toThrow(/同 PR 单等待不变量/);
-    // 獭显式处置：旧件 SUPERSEDED（被新呈报取代）
-    await transition.execute({
-      conversationId: 'conv-1', matterId: first.id, to: 'SUPERSEDED', actor: `otter:${first.ownerOtterId}`,
-      resolution: '代搭档流程：旧呈报被新呈报取代',
-    });
-    // 新件登记成功；等待清单恒 1 条（新件），旧件留痕可追溯
-    const second = await register.execute({
-      ...baseInput, mergeTarget: target(3002, 'e0003002-0000-4000-8000-000000000002'), originMessageId: 'yield-2',
-    });
-    const waiting = await repo.findWaitingOnPartner();
-    expect(waiting).toHaveLength(1);
-    expect(waiting[0]!.id).toBe(second.id);
-    expect(second.waitingSince).toBeTruthy();
-    expect((await repo.findById(first.id))?.state).toBe('SUPERSEDED');
-  });
-
-  it('不同 PR 互不影响（repository+number 复合键）', async () => {
-    seedEvidence('e0003003-0000-4000-8000-000000000001', 'conv-1', 3003);
-    seedEvidence('e0003004-0000-4000-8000-000000000001', 'conv-1', 3004);
-    seedEvidence('e0003003-0000-4000-8000-000000000002', 'conv-1', 3003, 'chenlaicai/other-repo');
-    await register.execute({
-      ...baseInput, mergeTarget: target(3003, 'e0003003-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
-    });
-    const other = await register.execute({
-      ...baseInput, title: '另一个 PR 的终审', mergeTarget: target(3004, 'e0003004-0000-4000-8000-000000000001'),
-      originMessageId: 'yield-2',
-    });
-    const otherRepo = await register.execute({
-      ...baseInput, title: '他仓同号 PR 的终审',
-      mergeTarget: target(3003, 'e0003003-0000-4000-8000-000000000002', 'chenlaicai/other-repo'), originMessageId: 'yield-3',
-    });
-    expect(other.state).toBe('WAITING_PARTNER');
-    expect(otherRepo.state).toBe('WAITING_PARTNER');
-    expect(await repo.findWaitingOnPartner()).toHaveLength(3);
-  });
-
-  it('transition 进 WAITING_PARTNER 写 waiting_since、离开置 NULL（M2a 执行层）', async () => {
     const matter = await register.execute({
       conversationId: 'conv-1', title: '回头再说的事', initialState: 'OPEN',
       carrierKind: 'scheduled_task', carrierRef: '1234abcd-2222-3333-4444-555555555555',
     });
     expect(matter.waitingSince).toBeNull();
-    // OPEN → WAITING_PARTNER（呈拍板）：写入等待起点
+  });
+
+  it('同 PR 第二条登记成功并存（多决策点合法），findSameTargetWaiting 返回双条，提醒含旧件锚点', async () => {
+    seedEvidence('e0003005-0000-4000-8000-000000000001', 'conv-1', 3005);
+    seedEvidence('e0003005-0000-4000-8000-000000000002', 'conv-1', 3005);
+    const first = await register.execute({
+      ...baseInput, title: '架构决策点', mergeTarget: target(3005, 'e0003005-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
+    });
+    const second = await register.execute({
+      ...baseInput, title: '产品决策点', mergeTarget: target(3005, 'e0003005-0000-4000-8000-000000000002'), originMessageId: 'yield-2',
+    });
+    // 并存合法：两条都在等待
+    const waiting = await findSameTargetWaiting(repo, second.mergeTarget!);
+    expect(waiting).toHaveLength(2);
+    // 提醒含旧件锚点与处置指引，不含「登记拒绝」
+    const notice = sameTargetWaitingNotice(waiting.filter(m => m.id !== second.id));
+    expect(notice).toContain(`M-${first.id.slice(0, 8)}`);
+    expect(notice).toContain('SUPERSEDED');
+    expect(notice).toContain('不同决策点');
+    expect(notice).not.toContain('登记拒绝');
+  });
+
+  it('提醒不遗漏列表截断区外的旧件（查重走 merge_target 精确索引，无 LIMIT）', async () => {
+    seedEvidence('e0003006-0000-4000-8000-000000000001', 'conv-1', 3006);
+    seedEvidence('e0003006-0000-4000-8000-000000000002', 'conv-1', 3006);
+    const old = await register.execute({
+      ...baseInput, title: '旧决策点', mergeTarget: target(3006, 'e0003006-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
+    });
+    // 塞 60 条更新事项（created_at 比旧件晚）——列表查询默认只取最新 50 条
+    const insertFiller = db.prepare(`
+      INSERT INTO matters (
+        id, conversation_id, title, origin_message_id, owner_otter_id, level, closure_kind,
+        carrier_kind, carrier_ref, merge_target, state, waiting_on, waiting_for, payload,
+        resolution, resolved_by, waiting_since, created_at, updated_at, closed_at
+      ) VALUES (?, 'conv-1', '填充事项', NULL, NULL, 'L2', NULL, 'partner_board', NULL, NULL,
+        'WAITING_PARTNER', 'partner', '待拍板', NULL, NULL, NULL, ?, ?, ?, NULL)
+    `);
+    for (let i = 0; i < 60; i++) {
+      const t = `2027-01-01T00:00:${String(i).padStart(2, '0')}.000Z`;
+      insertFiller.run(`ff${String(i).padStart(8, '0')}-0000-4000-8000-000000000001`, t, t, t);
+    }
+    // 旧件在 created_at 倒序第 61 位——提醒仍能找到它（不漏放知情信息）
+    const second = await register.execute({
+      ...baseInput, title: '新决策点', mergeTarget: target(3006, 'e0003006-0000-4000-8000-000000000002'), originMessageId: 'yield-2',
+    });
+    const waiting = await findSameTargetWaiting(repo, second.mergeTarget!);
+    expect(waiting.map(m => m.id)).toContain(old.id);
+    expect(sameTargetWaitingNotice([old])).toContain(`M-${old.id.slice(0, 8)}`);
+  });
+
+  it('打回重呈报端到端：旧件终态化（SUPERSEDED）后不再出现在等待上下文里', async () => {
+    seedEvidence('e0003007-0000-4000-8000-000000000001', 'conv-1', 3007);
+    seedEvidence('e0003007-0000-4000-8000-000000000002', 'conv-1', 3007);
+    const old = await register.execute({
+      ...baseInput, mergeTarget: target(3007, 'e0003007-0000-4000-8000-000000000001'), originMessageId: 'yield-1',
+    });
+    await transition.execute({
+      conversationId: 'conv-1', matterId: old.id, to: 'SUPERSEDED', actor: `otter:${old.ownerOtterId}`,
+      resolution: '被新呈报取代',
+    });
+    const fresh = await register.execute({
+      ...baseInput, title: '更新呈报', mergeTarget: target(3007, 'e0003007-0000-4000-8000-000000000002'), originMessageId: 'yield-2',
+    });
+    const waiting = await findSameTargetWaiting(repo, fresh.mergeTarget!);
+    expect(waiting.map(m => m.id)).not.toContain(old.id);
+    expect(sameTargetWaitingNotice(waiting.filter(m => m.id !== fresh.id))).toBe('');
+  });
+
+  it('不同 PR 互不影响（repository+number 复合键）', async () => {
+    seedEvidence('e0003008-0000-4000-8000-000000000001', 'conv-1', 3008);
+    seedEvidence('e0003009-0000-4000-8000-000000000001', 'conv-1', 3009);
+    const a = await register.execute({ ...baseInput, mergeTarget: target(3008, 'e0003008-0000-4000-8000-000000000001'), originMessageId: 'yield-a' });
+    const b = await register.execute({ ...baseInput, mergeTarget: target(3009, 'e0003009-0000-4000-8000-000000000001'), originMessageId: 'yield-b' });
+    expect(await findSameTargetWaiting(repo, a.mergeTarget!)).toHaveLength(1);
+    expect(await findSameTargetWaiting(repo, b.mergeTarget!)).toHaveLength(1);
+  });
+
+  it('transition 进 WAITING_PARTNER 写 waiting_since、离开置 NULL（执行层）', async () => {
+    const matter = await register.execute({
+      conversationId: 'conv-1', title: '回头再说的事', initialState: 'OPEN',
+      carrierKind: 'scheduled_task', carrierRef: '1234abcd-2222-3333-4444-555555555555',
+    });
+    expect(matter.waitingSince).toBeNull();
     const promoted = await transition.execute({
       conversationId: 'conv-1', matterId: matter.id, to: 'WAITING_PARTNER', actor: 'otter:x',
       waitingFor: '请裁决',
     });
     expect(promoted.waitingSince).toBeTruthy();
-    // WAITING_PARTNER → WAITING_OTTER（打回认领）：清空
     const claimed = await transition.execute({
       conversationId: 'conv-1', matterId: matter.id, to: 'WAITING_OTTER', actor: 'partner',
     });
     expect(claimed.waitingSince).toBeNull();
   });
-
 });

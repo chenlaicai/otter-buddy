@@ -45,7 +45,6 @@ const CLOSED: Matter = {
 function makeRepo(all: Matter[]): MatterRepository {
   return {
     create: async () => {},
-    createWithSingleWaitingGuard: async () => {},
     findById: async () => null,
     findEntryEvidence: async () => null,
     findByMergeTarget: async () => [],

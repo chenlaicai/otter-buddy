@@ -134,6 +134,8 @@ supersedes: []
 
 ## 实现要点（单 PR 全量交付，搭档 2026-12-22 指令「一个PR做完，不要分」）
 
+> **三修：M1 语义再修正——硬闸改软闸（搭档 2026-12-23 设计裁定）**：搭档指出全局唯一硬拦误伤多角色场景（架构/UX/产品獭对同一 PR 各有决策点，合法并存），且「是否同一决定」机械不可判定（同 PR ≠ 同一决定，语义判断归獭的原则应贯彻到拦截层）。修正：①登记不再拒绝——`findSameTargetWaiting` + `sameTargetWaitingNotice` 知情提醒（旧件锚点 + 处置指引，獭自行判断是否重复呈报）；②库级唯一索引 `idx_matters_single_waiting_per_target` 拆除（迁移幂等 DROP 清存量）；③yield 提交前预检拦截删除；④`createWithSingleWaitingGuard` 事务守卫删除（无唯一性需求后事务无意义，回退普通 create）；⑤重复打扰的原始诉求在展示层解决——日报等待清单同 PR 分组标注「N 个决策点」，yield 登记回执自动附聚合议程（`buildPartnerDecisionAgenda`：跨对话全量等待事项，引导獭一并呈上，一次处理完所有决策点）；⑥BIG/SMALL_OTTER 增聚合呈递纪律行（SMALL 等量出清：锚定句精简 + 删导航句）。回归锚：register-single-waiting 7/7（并存合法+提醒完整+无截断遗漏）、register-invariant-regression 4/4（并发双成功+索引拆除+DPC 口径）、yield-agenda 4/4（议程内容/空态/截断/异常安全）、capability 软闸 2/2。
+
 > **首轮审视修复订正（2026-12-22，审思獭 COMMENTED review 6459791974，10 严重全部处置）**：
 > 1. **M1 语义升级为全局唯一**：原实现 per-conversation 查重与库级约束不一致——同 PR 两条跨对话等待 = 搭档被重复打扰，统一为全局唯一（与部分唯一索引同口径）。原「查重+INSERT 同事务」的实现改为「查重走 merge_target 精确索引（无截断）+ 库级部分唯一索引兑底并发」——列表查询默认 LIMIT 50 会漏放截断区外的旧冲突（独立复现实证）；并发窗口由 `idx_matters_single_waiting_per_target`（非终态 + merge_target 表达式唯一）拦截，撞索引发同款 DomainError。
 > 2. **M1 真实入口拦截**：registerMatterOnTaggedYield 原在 yield 提交后登记、异常吞成回执注记——重复 L2 交棒已发生而台账无新件。新增 `validateSingleWaitingPreflight` 在 yield 参数校验链提交前拦截（解析本轮 speak 的 PR 目标命中非终态旧件即拒），后置登记仅作兑底。
