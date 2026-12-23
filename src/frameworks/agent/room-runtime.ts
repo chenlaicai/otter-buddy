@@ -80,7 +80,7 @@ export class RoomRuntimeManager {
       const conversation = await bindRoomSession(entry.harness, {
         otterId: input.otterId, generation: input.generation,
       }, input.agent, input.context);
-      // 换世在驻留期即产生新 stale 绑定，#open 墓碑化每段驻留只跑一次——对「本驻留期首见的 獭:世代」补扫。
+      // 换世在驻留期即产生新 stale 绑定，冷开墓碑化每段驻留只跑一次——对「本驻留期首见的 獭:世代」补扫。
       await this.#sweepStaleOnNewAttachment(entry, input);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
       const sameRoute = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch;
@@ -128,14 +128,22 @@ export class RoomRuntimeManager {
     }
   }
 
+  /** 本驻留期首见的「獭:世代」补扫一次墓碑化；失败不记账，下次 attach 重试（成败均留日志）。 */
   async #sweepStaleOnNewAttachment(entry: RuntimeEntry, input: { otterId: string; generation: string; context: Context }): Promise<void> {
     if (!entry.cleanOpen) return;
     const seen = (entry.sweptAttachments ??= new Set<string>());
     const attachmentKey = `${input.otterId}:${input.generation}`;
     if (seen.has(attachmentKey)) return;
-    seen.add(attachmentKey);
-    const root = await entry.harness.root(input.context);
-    await this.#tombstoneStaleBindings(entry.harness, root.id, input.context).catch(() => []);
+    try {
+      const root = await entry.harness.root(input.context);
+      const tombstoned = await this.#tombstoneStaleBindings(entry.harness, root.id, input.context);
+      seen.add(attachmentKey);
+      if (tombstoned.length > 0) {
+        this.logger.info("Room attachment sweep tombstoned stale-generation assignments", { otterId: input.otterId, keys: tombstoned });
+      }
+    } catch (error) {
+      this.logger.warn("Room attachment sweep failed; will retry on next attach", { otterId: input.otterId, error: String(error) });
+    }
   }
 
   async #settleModelFailure(entry: RuntimeEntry, actor: Conversation, failure: RoomModelFailure, current: PermissionCheck, context: Context) {
@@ -374,11 +382,11 @@ async function confirmRetiredActorWork(reader: OpenHarness, scope: RoutineRetire
 async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: string, recipient?: string) {
   const state = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
   if (!state?.accepted || state.accepted.assigneeOtterId !== otterId || state.accepted.key !== key) return undefined;
+  if (recipient !== undefined && (state.accepted.recipientId ?? state.accepted.fromOtterId) !== recipient) return undefined;
   // 世代失配墓碑 = 派工终态（永不认领）——视同闭环并继续核验其会话已排空；
   // needs_review 与未交付的 result 仍然是阻断项。
   if (state.hold === "stale_generation") return state.accepted.assignee;
   if (isUndelivered(state, key)) return undefined;
-  if (recipient !== undefined && (state.accepted.recipientId ?? state.accepted.fromOtterId) !== recipient) return undefined;
   return state.accepted.assignee;
 }
 

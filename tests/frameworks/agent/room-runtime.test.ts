@@ -437,7 +437,7 @@ it("tombstones a claimed-but-orphaned assignment once its binding goes stale", a
 });
 
 it("re-sweeps stale bindings when a new generation attaches while the room stays resident", async () => {
-  // 生产事故形态：房间驻留期间 restart_otter 换世——#open 的墓碑化不会重跑，
+  // 生产事故形态：房间驻留期间 restart_otter 换世——冷开的墓碑化不会重跑，
   // 僵尸要等下次 hub 重启才被冷开扫描发现；期间恢复链反复重放「not bound」报错。
   const dir = await mkdtemp(join(tmpdir(), "otter-room-stale-resident-"));
   dirs.add(dir);
