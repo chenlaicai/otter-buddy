@@ -71,7 +71,7 @@ export function createListPartnerPendingMattersTool(ctx: ToolContext, matterRepo
   };
   return {
     name: "list_partner_pending_matters",
-    description: "跨对话查询全部「等待搭档」事项（WAITING_PARTNER / DONE_PENDING_CONFIRM，只读；big 型专属——跨对话决策证据不对 small 开放）。When: 日报渲染「等你决定」段、>3 天事项重发决策卡、或需要全局欠账视角时. Not for: 本对话清单（用 list_matters）/ 迁移状态（用 transition_matter）. Output: 按等待起点升序的全量清单——含 payload 原文、originMessageId、mergeTarget.sourceRef（PR 事项经 sourceRef 下钻重放原决策卡；非 PR 事项 payload 为摘要，复述决策内容请拍板）、已等天数与超 3 天标记；存量行 waiting_since=NULL 时回退 createdAt 并标注 fallback.",
+    description: "跨对话查询全部「等待搭档」事项（WAITING_PARTNER / DONE_PENDING_CONFIRM，只读；big 型专属——跨对话决策证据不对 small 开放）。When: 日报渲染「等你决定」段、>3 天事项重发决策卡、需要全局欠账视角时；搭档问「把所有待办列清楚」时的跨对话呈报面（只含等搭档动作的活件——与 list_matters 本对话板搭配覆盖搭档视野，勿用 matter_sweep 充数）. Not for: 本对话清单（用 list_matters）/ 迁移状态（用 transition_matter）. Output: 按等待起点升序的全量清单——含 payload 原文、originMessageId、mergeTarget.sourceRef（PR 事项经 sourceRef 下钻重放原决策卡；非 PR 事项 payload 为摘要，复述决策内容请拍板）、已等天数与超 3 天标记；存量行 waiting_since=NULL 时回退 createdAt 并标注 fallback.",
     parameters: { type: "object", properties: {} },
     execute: exec,
   };

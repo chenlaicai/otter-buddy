@@ -17,7 +17,7 @@ import type { MatterRepository } from "@usecases/matter/matter-repository";
 import { ListMatters } from "@usecases/matter/list-matters";
 import { TransitionMatter, type TransitionMatterInput } from "@usecases/matter/transition-matter";
 import { RegisterMatter, matterShortAnchor } from "@usecases/matter/register-matter";
-import { MatterSweep, type MatterSweepStall, type MatterSweepStalledRow, type MatterTerminalEvidenceReader, type MatterTerminalReconciliationOptions, type MatterTerminalReconciliationResult, type MatterTerminalReconciliationItem } from "@usecases/matter/matter-sweep";
+import { MatterSweep, ZOMBIE_STALL_THRESHOLD_HOURS, type MatterSweepStall, type MatterSweepStalledRow, type MatterTerminalEvidenceReader, type MatterTerminalReconciliationOptions, type MatterTerminalReconciliationResult, type MatterTerminalReconciliationItem } from "@usecases/matter/matter-sweep";
 import type { MatterCarrierKind, MatterMergeTarget, MatterState } from "@entities/matter/matter";
 import { GhPullRequestEvidenceReader } from "@frameworks/github/gh-pull-request-evidence";
 
@@ -80,7 +80,7 @@ export function createListMattersTool(ctx: ToolContext, matterRepo: MatterReposi
   };
   return {
     name: "list_matters",
-    description: "查询本对话的待办清单（matters 表——未闭环事情台账）. When: 獭查板/接班时了解本对话未闭环事项；通道 A 对话直复裁决前确认搭档回复对应哪件 matter. Not for: 迁移状态（用 transition_matter）/ 跨对话查询（matters 按对话隔离）. Output: open 事项列表（短锚 M-xxx/标题/状态/等待方）；达到 limit 会显式标清单截断，截断时禁止据此判定无关联，须提高 limit 复扫.",
+    description: "查询本对话的待办清单（matters 表——未闭环事情台账）. When: 獭查板/接班时了解本对话未闭环事项；通道 A 对话直复裁决前确认搭档回复对应哪件 matter；搭档问「我有什么待办/把待办列清楚」时的本对话呈报面（跨对话等搭档动作件搭配 list_partner_pending_matters，勿用 matter_sweep 充数）. Not for: 迁移状态（用 transition_matter）/ 跨对话查询（matters 按对话隔离）. Output: open 事项列表（短锚 M-xxx/标题/状态/等待方）；达到 limit 会显式标清单截断，截断时禁止据此判定无关联，须提高 limit 复扫.",
     parameters: {
       type: "object",
       properties: {
@@ -442,13 +442,18 @@ function buildMatterSweepReport(
   result: Awaited<ReturnType<MatterSweep['execute']>>,
   yieldLookbackDays: number,
 ): string {
-  const lines: string[] = [...formatCarrierlessSection(result.carrierlessOpen)];
+  // 呈报面禁线横幅（维护视图被直呈搭档事故实证）——常驻输出首行，消费獭每次读结果都先看到边界
+  const lines: string[] = ['⚠️ 獭侧维护视图（跨对话全量，含他对话与超龄僵尸件）——禁止呈报搭档（含改写转述）。', '搭档问「把待办列清楚/我有什么待办」的呈报通路：list_matters（本对话板）+ list_partner_pending_matters（跨对话等搭档动作的活件）——本输出不在呈报面。', '', ...formatCarrierlessSection(result.carrierlessOpen)];
   if (result.truncated.carrierlessOpen) lines.push('（已达 200 件上限——清单截断，尚有未显示的无载体件；请优先处置最早登记者）');
   lines.push('');
   if (result.stalled.length > 0) {
     lines.push(`停滞 matter（${result.stalled.length} 件）：`);
     for (const matter of result.stalled) lines.push(formatStallLine(matter));
     if (result.truncated.stalled) lines.push('（已达 200 件上限——清单截断，尚有未显示的停滞件）');
+    if (result.stalled.some(m => m.stalledHours > ZOMBIE_STALL_THRESHOLD_HOURS)) {
+      // 僵尸债归口引导：超 14 天件不进对话呈报面，走维护通道处置
+      lines.push('僵尸件归口：存在超 14 天停滞件——处置走维护通道（owner 转 issue / 日报段跟进 / 明确 ABANDONED），不在任何对话呈报面呈给搭档（含改写转述）。');
+    }
   } else {
     lines.push('停滞 matter：无');
   }
@@ -504,7 +509,7 @@ export function createMatterSweepTool(
   };
   return {
     name: "matter_sweep",
-    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」（跨对话 transition 物理不可达）. Output: 无载体 OPEN 待处置清单（登记时没写载体的祖父债——要求当场三选一处置）+ 停滞 matter 列表 + 候选漏登记 yield 列表 + 终态对账（本次覆盖/页数/fullCoverage/五态与游标；只有从零游标读到表尾才是全集，续扫尾段不得清零）. GOTCHA: ①无载体节语义强于停滞节——那是登记闸的漏网债，点名要求 owner/搭档当场补载体/转 issue/放弃，不是「有空看看」；②停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；③提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；④跨对话查询权仅大獭型持有（small 型白名单不含本工具）；⑤yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId。",
+    description: "跨对话停滞扫描（未闭环扫描升格——确定性数据源）. When: 三省吾身每日 7:30 扫描，或獭主动排查跨对话未闭环事项. Not for: 本对话 matters 清单（用 list_matters）/ 迁移状态（用 transition_matter）/ 搭档呈报面（本输出禁止呈给搭档——呈报面/认知面错位事故实证）/ 扫描结果是提醒素材不是处置指令——边界条款「只提醒不处置」（跨对话 transition 物理不可达）. Output: 无载体 OPEN 待处置清单（登记时没写载体的祖父债——要求当场三选一处置）+ 停滞 matter 列表 + 候选漏登记 yield 列表 + 终态对账（本次覆盖/页数/fullCoverage/五态与游标；只有从零游标读到表尾才是全集，续扫尾段不得清零）. GOTCHA: ①无载体节语义强于停滞节——那是登记闸的漏网债，点名要求 owner/搭档当场补载体/转 issue/放弃，不是「有空看看」；②停滞定义 = OPEN 无人认领 / WAITING_PARTNER 积压 / WAITING_OTTER 接单未落位，均须超过 24h；③提醒语义 = 让等待有声（含短锚+等待时长+等谁的什么动作），不是催办不是自动处置；④跨对话查询权仅大獭型持有（small 型白名单不含本工具）；⑤yield 兜底半径 = 近 7 天超阈未登记 matter 的 yield 条目，去重键 = originMessageId；⑥呈报面禁线——输出首行自带「獭侧维护视图」横幅，禁止原样呈报搭档；搭档问「把待办列清楚」的呈报通路 = list_matters（本对话板）+ list_partner_pending_matters（跨对话等搭档动作的活件），本工具不在其中。",
     parameters: {
       type: "object",
       properties: {
