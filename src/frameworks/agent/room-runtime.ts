@@ -270,7 +270,7 @@ export class RoomRuntimeManager {
         return { recoverable: [], stale: [] };
       });
       for (const skipped of scan.stale) {
-        // #2294: accepted under a pre-restart generation can never be claimed by the
+        // Accepted under a pre-restart generation can never be claimed by the
         // current one (claim binds to the generation's room conversation) — re-dispatch
         // only replays the "Assignment is not bound to this conversation" failure.
         this.logger.info("Room recovery skipped stale-generation assignment", {
@@ -415,7 +415,7 @@ async function recoverableFromEntry(
   const state = await reader.snapshot(RoomWorkflows, candidate.key, BACKGROUND_CONTEXT);
   if (!recoverableState(state)) return;
   const accepted = state!.accepted!;
-  // #2294: an assignment accepted for a pre-restart generation binding can never be
+  // An assignment accepted for a pre-restart generation binding can never be
   // claimed (the current generation owns a different room conversation). Report it
   // as stale instead of offering it for another doomed re-dispatch.
   if (accepted.assigneeOtterId) {

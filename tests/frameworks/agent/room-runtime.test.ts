@@ -117,7 +117,7 @@ it("runs independent actor conversations in one room store and discovers only un
   const recoveryDb = createTestDb();
   recoveryDb.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES (?,'room','active','now','now')").run(conversationId);
   recoveryDb.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES (?,'room',1)").run(conversationId);
-  // Stale-binding filter (#2294) resolves the assignee's active generation from the host db.
+  // Stale-binding filter resolves the assignee's active generation from the host db.
   recoveryDb.prepare("INSERT INTO otters(id,name,type,created_at) VALUES ('target','target','small','now')").run();
   recoveryDb.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES ('generation-target','target','active','now')").run();
   const recoveryManager = new RoomRuntimeManager(recoveryDb, roomFile, models, logger);
