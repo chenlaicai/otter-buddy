@@ -54,12 +54,12 @@ intent:
 ### M1 主机 docker 定时清扫（新增机制：定时任务）
 
 - 新增 `scripts/host/docker-hygiene-sweep.mjs`（node 单文件、零依赖）：
-  - 删 0 引用匿名卷：`docker volume ls --filter dangling=true -q` 过滤 `^[0-9a-f]{64}$` 后逐个 `docker volume rm`（命名卷永不在删除集——白名单依据是 docker 引用计数 + 名字形态双条件，非语义猜测）。
-  - 删 exited 的 `echoagent-test-*` 容器（名称前缀 + status 双条件）。
-  - `docker builder prune --filter until=168h -f`（超 7 天构建缓存）。
-  - `--dry-run` 模式只产出将删清单不执行；每次运行写 JSON 行日志到 `~/.otter/host-logs/docker-hygiene-<date>.log`（删除对象、数量、释放量、耗时、上次运行时间）。
-  - 容错：docker daemon 忙/单对象删除失败 → 记日志跳过继续，整体退出码非零时日志可见。
-- 新增 `scripts/host/com.otterbuddy.docker-hygiene.plist`（launchd 模板，Weekly，周日凌晨低峰 StartCalendarInterval，标准输出/错误指向上述日志目录）。
+  - 删除集三重机械条件（引用计数 + 名字形态 + 超龄）：`--min-age-days`（默认 7 天）作用于全部三类对象——0 引用匿名卷（dangling + 64hex 名 + 创建超龄）、exited 的 `echoagent-test-*` 容器（前缀 + status + 退出超龄）、`docker builder prune --filter until=<age*24>h`。超龄窗口给「刚退出仍用于事后调试的容器」与「有意保留稍后再挂载的卷」留缓冲；创建时间不可解析一律保守不删。命名卷（非 64hex 形态）永不触碰。
+  - 严格参数白名单解析：未知参数（含 `--dry-rnu` 类拼写错误）直接报错退出 1 且零 docker 调用——防「以为在演练实际真删」。
+  - `--dry-run` 零副作用：不删对象、也不写日志；仅真实运行追加 JSON 行日志到 `<真实用户home>/.otter/host-logs/docker-hygiene-<date>.log`——日报「上次清扫时间」探针以此区分真实清扫与演练，不会被 dry-run 刷新。
+  - 日志目录按真实用户 home 解析（macOS 优先 `/Users/$USER`）：launchd 以真实用户身份运行与獭 connector 沙箱 HOME（hub-connector-home）不同源，日报探针按同一规则换算。
+  - 容错：docker daemon 忙/单对象删除失败 → 记日志跳过继续。
+- 新增 `scripts/host/com.otterbuddy.docker-hygiene.plist`（launchd 模板，Weekly，周日凌晨低峰 StartCalendarInterval，标准输出/错误指向上述日志目录）。plist 显式 `EnvironmentVariables.PATH`（含 /usr/local/bin 与 /opt/homebrew/bin）——launchd 默认 PATH 极简，本机 docker 在 /usr/local/bin，缺这条任务必然找不到 docker 静默失败（审视轮独立复现实证）。
 - 落点选 launchd 而非 otter 定时任务：磁盘写满时 otter 系统可能自身无法存活，主机层任务独立；这也回答「为什么不是每日」——每周足以覆盖积累速率（20GB/周级），频率越高误伤窗口越多。
 - OrbStack 镜像回收依赖其 TRIM（12/23 已实证有效），脚本只负责删镜像内对象，日志记录镜像尺寸供趋势对照。
 
@@ -81,10 +81,12 @@ intent:
 
 ## 风险与约束
 
-- launchd 静默失败 → 脚本写「上次运行时间」日志，M2b 同段在日报报「上次清扫时间」，失败可见（对应四问③）。
-- docker daemon 忙时脚本慢 → 单对象删除设超时、失败跳过继续；12/23 实证 346 卷删除约 10 分钟，每周量级远小于此。
+- launchd 静默失败 → 脚本写「上次运行时间」日志（仅真实运行写，dry-run 不污染），M2b 同段在日报报「上次清扫时间」，失败可见（对应四问③）。
+- launchd 默认 PATH 极简找不到 docker → plist 显式 EnvironmentVariables.PATH（审视轮实证修复）。
+- 删除集残余误判面（显式 hex 命名卷、超龄保留数据）→ 超龄窗口 + 不可解析不删 + 首跑 dry-run 过目；日志逐条可审计。
+- docker daemon 忙时脚本慢 → 单对象删除设超时、失败跳过继续。
 - du 扫描大目录慢 → 日报段限深度限超时，超时记「未扫完」不阻塞日报。
-- 不误伤：删除集双条件机械判定（引用计数 + 名字形态），--dry-run 先出清单供过目。
+- **prompt 体积预算申报**：daily-health-check.md budget_bytes 由 11000 提至 12500（净增约 1.1KB）——理由：新增磁盘卫生观测段与待裁决升提醒两条在役日报义务，原文已压缩至最小可用表述；等量出清未做，因为既有段均为在役义务，删减评估属另一特性范围。
 
 ## 设计取舍
 
@@ -96,6 +98,8 @@ intent:
 | e2e 脚本 | 不改 | 加清理逻辑 | `docker rm -f -v` 11/24 已存在，漏的是强杀中断，清扫才是正解 |
 | worktree 单棵成本 | 记方向不实施 | pnpm store 切换 | 影响面大需独立验证，避免方案膨胀 |
 | 清扫频率 | 每周 | 每日 | 积累速率周级可覆盖，频率越高误伤窗口越多 |
+| 删除集年龄门槛 | 超龄 7 天（--min-age-days） | 无门槛即删 | 无门槛会把刚退出仍在调试的容器/有意保留的卷推入删除集（审视轮严重发现），超龄窗口是误删与积累的最小折中 |
+| dry-run 日志 | 不写日志 | 写 dryRun:true 行 | dry-run 写日志会刷新「上次清扫」探针使其失去判别力，且违背零副作用承诺（审视轮严重发现） |
 
 ### 机制识别检查点
 
@@ -104,13 +108,13 @@ intent:
 ### 机制预算四问
 
 ① **谁需要它**：搭档（机器可用性不被磁盘挤爆）与全体獭（工作不因磁盘写满中断——12/23 实证磁盘 10GiB 时 docker 命令超时、会话重启频发）。
-② **失败后果**：任务静默失败 = 回到现状（人工清理），无新增损害；误删面 = 仅 docker 引用计数判定无主的卷/容器（机械事实，非语义猜测），用户可感知损害为零。
+② **失败后果**：任务静默失败 = 回到现状（人工清理），无新增损害。误删面如实收窄：删除集 = 引用计数 + 名字形态 + 超龄三重机械条件，但「64hex 形态」不证明无主（用户可显式命名 hex 卷）、「dangling」不证明数据价值已尽——残余风险由超龄窗口（默认 7 天）、时间不可解析保守不删、首跑 dry-run 人工过目清单三重缓解；误删代价为超龄测试残留数据，不涉及有主命名卷（形态永不匹配）。「损害为零」的表述在审视轮被证伪后修订为本条。
 ③ **后续机制**：新状态是「定时任务可能静默失败」→ 脚本落「上次运行时间」日志 + 日报同段汇报上次清扫时间（M2b 承载），失败可见可修；误删申诉路径 = 日志逐条记录删除对象可审计。
 ④ **退役条件**：OrbStack/Docker 提供可靠内建回收（自动卷 GC / 镜像自动压实）时，删 launchd 任务与脚本。
 
 ### 机制提案准入三问
 
-① **决策者变了么**：无。M1 删的是引用计数证明无主的垃圾（等同清 /tmp，不含「还要不要」的语义判断）；M2b/M3 只报不删，「要不要」永远留给归属会话/搭档。
+① **决策者变了么**：无（修订后如实表述）。M1 的删除判定是机械条件（引用计数+形态+超龄），不是对「还要不要」的语义判断——但形态条件存在理论误判面（见四问②），故加超龄缓冲与 dry-run 过目；M2b/M3 只报不删，「要不要」永远留给归属会话/搭档。
 ② **靠自觉还是靠守卫**：M1/M2b/M3 纯机械（docker/git/gh 可判）；M2a 删除时机是纪律，标「半机械+异体审」（PR 审视核对）。
 ③ **深潜成本降了吗**：降。从「磁盘怎么又满了」到每日汇报直接看见哪个对话的工作区、哪棵 worktree、多少孤儿卷在吃盘；M1 日志可逐条审计删除对象。
 
@@ -134,8 +138,9 @@ intent:
 | prompts/scheduled/daily-health-check.md | 修改 | M2b 磁盘卫生观测段 + M3 收敛段老化升提醒 + 检查清单第 14 项 |
 | .pi/skills/troubleshooting/SKILL.md | 修改 | M2a 验证副本生命周期段 |
 | .pi/skills/code-implementation/SKILL.md | 修改 | M2a 产出节同步一句（完成定义含验证副本清理） |
+| .pi/skills/adversarial-review/references/review-dimensions.md | 修改 | M2a 异体审触发链：检视维度增「验证副本遗留核对」（审视轮发现原承诺无执行面） |
 
 ## 门控留痕
 
-- 重对抗门结论：（待检视獭审查后填写）
-- 对抗审视决策史：（逐轮留痕）
+- 重对抗门结论：**确认治本**（检视獭-dskhg kimi k3 初轮，head d6ef8a2）——M1 作用于 SIGKILL 下 finally 必不执行的中断路径、M2a 把副本回收提前到验证完成时点、M3 复用既有收敛机制无重复造轮子；前置检查通过（四问/三问在场、mechanism-addition 与 diff 一致）。附 7 项严重发现（删除集所有权/launchd PATH/参数解析/探针污染/CI 体积/证据分层/注释编号），本轮修订处置，delta 复核中。
+- 对抗审视决策史：初轮「需要修改」（7 严重 + 1 建议）→ 全部处置：超龄三重条件、严格参数白名单、dry-run 不写日志、plist PATH、四问②与三问①诚实化、预算申报、注释剥编号、review-dimensions 补触发链、PR 补证据分层声明 → delta 复核待进行。
