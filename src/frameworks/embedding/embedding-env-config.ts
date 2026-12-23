@@ -32,6 +32,15 @@ export interface ResolvedEnvSettings {
 const DEFAULT_MODEL_ID = "Xenova/bge-m3";
 export const DEFAULT_EMBEDDING_DTYPE = "q8" as const;
 
+/** 查询短候位是独立发布开关；缺省、off 和非法值都保持忙即降级。 */
+export function resolveEmbedQueryWait(raw?: string): boolean {
+  if (raw === "on") return true;
+  if (raw === undefined || raw === "" || raw === "off") return false;
+  // eslint-disable-next-line no-console -- 启动配置早于业务装配，非法值必须可见且不意外开启
+  console.warn(`[embedding] OTTER_EMBED_QUERY_WAIT="${raw}" 非法，保持查询忙即降级`);
+  return false;
+}
+
 /** Q8 已通过 真实语料 recall 门；fp32 保留为显式回滚路径。 */
 export function resolveEmbeddingDtype(raw?: string): "fp32" | "q8" {
   if (raw === undefined || raw === "") return DEFAULT_EMBEDDING_DTYPE;
