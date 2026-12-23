@@ -128,14 +128,17 @@ async function loadCustomProvider(
 
   // 转为数组并注入自定义模型（连接属性继承模板；contextWindow 从 config 带入，缺省不带）
   // OpenAI 每个 alias 是独立 provider：模型 api 必须与所选协议一致，否则 SDK 会按模板继续走 Responses。
+  // provider 必须改写为 alias：provider 以 alias 为 id 注册，字典条目自带的 "openai"/"anthropic"
+  // 会让 durable Harness 按 modelRef(model).provider 重取时查无此 provider → no_model
+  //（XIAO-GPT/gpt-6.2-sol 首哑实证；注入分支本就写 provider: alias，字典命中分支此前漏改）
   const modelsArray: Record<string, unknown>[] = Object.values(modelsDict).map(m => {
     const model = m as Record<string, unknown>;
-    if (!modelApi) return { ...model };
+    if (!modelApi) return { ...model, provider: alias };
     // Chat 第三方网关普遍只接受 system；GLM-5.3-flash 已实测拒绝 developer（1214）。
     const compat = modelApi === "openai-completions"
       ? { ...(model.compat as Record<string, unknown> | undefined), supportsDeveloperRole: false }
       : model.compat;
-    return { ...model, api: modelApi, compat };
+    return { ...model, api: modelApi, compat, provider: alias };
   });
   const hasModel = modelsArray.some(m => m.id === modelId);
   if (!hasModel) {
