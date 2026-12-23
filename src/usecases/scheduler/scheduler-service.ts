@@ -117,6 +117,19 @@ export class TargetMachineOfflineError extends Error {
   }
 }
 
+/** 触发层结构化失败上下文（F20261223schof，R5/S2 终稿）：once 计时器把盒子交给
+ *  triggerTask，外层 catch 重抛前把本次触发事实写进盒子——不再向来路不明的抛出值
+ *  挂属性（R4-1 的 error 携带方案失守现场：非 Error 拒绝值挂不上；严格模式下向
+ *  冻结 Error 赋值抛 TypeError 掩盖原错——两者都让计时器丢前驱转去「最新 finished」
+ *  历史猜测，拿无关执行授权重跑）。
+ *  三分流：executionEstablished=false = 确知未发起（execution 行未建立，守卫查最新
+ *  finished 合法——本笔从未开始）；=true 且 executionId 在场 = 已开始，守卫只锚定
+ *  本笔；=true 但 executionId 缺失 = 已开始但身份不可证（内部不变量破坏）→ fail-closed。 */
+interface TriggerFailureContext {
+  executionEstablished: boolean;
+  executionId?: string;
+}
+
 /** 429/rate_limit 类错误的最大重试次数。超过此次数仍 429 → 判死（配额耗尽不会自愈，续期无意义） */
 const MAX_429_RETRIES = 3;
 
@@ -248,10 +261,6 @@ export class SchedulerService {
   private readonly evidenceRegistry = new ScheduledEvidenceRegistry();
   /** once 删除拦截 healing 去重（进程内——重启重复拦截再报一次，可接受）。 */
   private readonly onceDeleteBlockedReported = new Set<string>();
-  /** 失败 executionId 的传递通道说明（R4-1）：triggerTask catch 段把本笔 id 挂到
-   *  抛出的 error 对象上（FAILED_EXECUTION_ID_KEY），once 重试链从 error 自身读取——
-   *  任务级 Map 方案有陈旧窗（前置失败读到上一次旧值），错误自身携带才精确。 */
-  private static readonly FAILED_EXECUTION_ID_KEY = 'failedExecutionId' as const;
 
   constructor(options: SchedulerServiceOptions) {
     this.taskRepo = options.taskRepo;
@@ -1235,8 +1244,10 @@ export class SchedulerService {
     }
 
     const timer = setTimeout(async () => {
+      // R5/S2：失败上下文盒子随本次触发走——前驱身份不再依赖 error 形态
+      const failure: TriggerFailureContext = { executionEstablished: false };
       try {
-        const { executionId } = await this.triggerTask(task);
+        const { executionId } = await this.triggerTask(task, { failureContext: failure });
         // F20261223schof S3：删除依赖本笔可核成功（completed+settledAt 正向证明，
         // 按本次 executionId 精确判定——旧成功不得充当当前槽的成功）
         // R3-2：清理失败≠执行失败——删除抛错只 log，绝不进执行重试（已成功不能重跑）
@@ -1250,8 +1261,8 @@ export class SchedulerService {
           this.logger.error(`Failed to trigger once task ${task.id}, starting retry`, error as Error);
         }
         // 重试链内部抛错不能从定时器回调逃逸成未处理的 rejection。
-        // R3-1/R4-1：锚定触发本次重试的 executionId（error 自身携带，无陈旧窗）
-        await this.triggerOnceWithRetry(task, ONCE_MAX_RETRIES, error, SchedulerService.failedExecutionIdOf(error)).catch(err => {
+        // R5/S2：锚定触发本次重试的 executionId（触发层结构化盒子，无陈旧窗）
+        await this.continueOnceRetryChain(task, ONCE_MAX_RETRIES, error, failure).catch(err => {
           this.logger.error(`Once task ${task.id} retry chain crashed`, err as Error);
         });
       }
@@ -1493,10 +1504,12 @@ export class SchedulerService {
     // 不自动重跑，直接 finishOnceRetries 保留 error+通知（拍板③ once 离线不删除）。
     if (await this.finishOnceIfGuardBlocks(task, current, previousExecutionId)) return;
 
+    // R5/S2：失败上下文盒子随本笔重试走——catch 段前驱身份不依赖 error 形态
+    const failure: TriggerFailureContext = { executionEstablished: false };
     try {
       // once 任务重试时跳过 handleExecutionFailure 的 consecutiveFailures 追踪，
       // 让 triggerOnceWithRetry 独立控制重试/error 语义。
-      const { executionId } = await this.triggerTask(current, { skipConsecutiveFailureTracking: true });
+      const { executionId } = await this.triggerTask(current, { skipConsecutiveFailureTracking: true, failureContext: failure });
       // F20261223schof S3：重试成功删除同样过正向证明守卫（按本次 executionId 判定）
       // R3-2：清理失败≠执行失败——删除抛错只 log，不递归重试
       await this.deleteOnceIfProvenSuccess(current, 'retry-success', executionId).catch(err => {
@@ -1514,16 +1527,39 @@ export class SchedulerService {
       } else {
         this.logger.error(`Once task ${task.id} retry failed (${retriesLeft - 1} left)`, error as Error);
       }
-      // R3-1/R4-1：本笔失败 id 由 error 自身携带——递归继续锚定它
-      await this.triggerOnceWithRetry(task, retriesLeft - 1, error, SchedulerService.failedExecutionIdOf(error));
+      // R5/S2：本笔失败身份由触发层结构化盒子给出——递归继续锚定它
+      await this.continueOnceRetryChain(task, retriesLeft - 1, error, failure);
     }
   }
 
-  /** 从 triggerTask 抛出的 error 读取失败 executionId（R4-1：错误自身携带通道）。 */
-  private static failedExecutionIdOf(error: unknown): string | undefined {
-    if (!(error instanceof Error)) return undefined;
-    const value = (error as unknown as Record<string, unknown>)[SchedulerService.FAILED_EXECUTION_ID_KEY];
-    return typeof value === 'string' ? value : undefined;
+  /** 前驱身份解析（R5/S2 三分流）：确知未发起 → undefined（守卫查最新 finished 合法——
+   *  本笔从未建立，最新 finished 才是真正的上一笔）；已开始且身份在场 → 本笔 id；
+   *  已开始但身份缺失 → 'unverifiable'（内部不变量破坏，调用方 fail-closed）。 */
+  private static predecessorOf(failure: TriggerFailureContext): string | undefined | 'unverifiable' {
+    if (!failure.executionEstablished) return undefined;
+    return failure.executionId ?? 'unverifiable';
+  }
+
+  /** once 失败进重试链的公共入口（R5/S2）：前驱身份三分流——「已开始但身份不可证」
+   *  fail-closed（保留 error+通知，拍板③形态，不拿无关历史授权）；其余照常进守卫
+   *  裁决的递归。 */
+  private async continueOnceRetryChain(
+    task: ScheduledTask,
+    retriesLeft: number,
+    error: unknown,
+    failure: TriggerFailureContext,
+  ): Promise<void> {
+    const previousExecutionId = SchedulerService.predecessorOf(failure);
+    if (previousExecutionId === 'unverifiable') {
+      // 已开始但身份不可证 ≠ 未发起——fail-closed：禁止自动重跑
+      this.logger.error(`Once task ${task.id} started but failure identity unverifiable, fail-closed (no auto rerun)`);
+      await this.finishOnceRetries(task, new TargetMachineOfflineError(
+        `任务「${task.name}」已开始执行但失败身份不可证，fail-closed 禁止自动重跑`,
+        'evidence_unreadable',
+      ));
+      return;
+    }
+    await this.triggerOnceWithRetry(task, retriesLeft, error, previousExecutionId);
   }
 
   private async finishOnceRetries(task: ScheduledTask, lastError: unknown): Promise<void> {
@@ -1558,7 +1594,7 @@ export class SchedulerService {
    * @param options.skipConsecutiveFailureTracking - once 任务重试时跳过 consecutiveFailures 追踪，
    *    由 triggerOnceWithRetry 独立控制重试/error 语义，避免两层机制冲突。 */
   // eslint-disable-next-line max-statements, complexity, max-lines-per-function -- restartBeforeInvoke + skipConsecutiveFailureTracking + PR4 function executor
-  private async triggerTask(task: ScheduledTask, options?: { skipConsecutiveFailureTracking?: boolean }): Promise<{ executionId: string }> {
+  private async triggerTask(task: ScheduledTask, options?: { skipConsecutiveFailureTracking?: boolean; failureContext?: TriggerFailureContext }): Promise<{ executionId: string }> {
     const now = new Date().toISOString();
     // Why 默认 'failed'：任何路径抛错（resolveEffectiveBody/createExecution DB 错等）
     //   未显式置 status 时，记 'failed' 比 'completed' 误导更小。
@@ -1848,6 +1884,18 @@ export class SchedulerService {
         throw error;
       }
     } catch (error) {
+      // R5/S2：进 catch 第一件事——本次触发事实同步写进调用方的结构化盒子
+      // （TriggerFailureContext），不再向抛出的 error 挂属性（非 Error 拒绝值挂不上；
+      // 冻结 Error 赋值在严格模式下抛 TypeError 掩盖原错）。Why 在 catch 入口同步写：
+      // 下方落账 handler 自身再炸（DB 级联故障）时盒子已反映 catch 入口真相——
+      // 「已开始」不会因 handler 二炸被谎报成「未发起」转去历史猜测。
+      // 确知未发起（executionEstablished=false）盒子只记 false——守卫走「最新 finished」
+      // 判定合法（本笔从未建立）。claim 被拒补落 skipped 行属账面落款非「已开始执行」，
+      // 不再像 R4-1 那样事后回填 id（两路守卫结论一致：skipped 行无证据均放行）。
+      if (options?.failureContext) {
+        options.failureContext.executionEstablished = executionEstablished;
+        if (executionEstablished) options.failureContext.executionId = executionId;
+      }
       // claim 成功后、execution 行建立前的前置炸点（见 executionEstablished 声明处注释）。
       // claim 被拒（status='skipped'）也要落 skipped execution 行（触发事实可见）。
       // resolveEffectiveBody 返 null 已在上方提前 return 并落账，此处只补 claim 被拒路径。
@@ -1866,12 +1914,6 @@ export class SchedulerService {
       if (!executionEstablished && status !== 'skipped') {
         status = 'failed';
         await this.recordPreExecutionFailureHealing(task, error);
-      }
-      // R3-1/R4-1：把本笔失败 executionId 挂到 error 自身——once 重试守卫锚定它
-      // （等待窗后「最新」不可靠；任务级 Map 有前置失败读旧值的陈旧窗）。
-      // 前置失败（executionEstablished=false）不携带——重试守卫走「最新 finished」判定。
-      if (executionEstablished && error instanceof Error) {
-        (error as unknown as Record<string, unknown>)[SchedulerService.FAILED_EXECUTION_ID_KEY] = executionId;
       }
       throw error;
     } finally {

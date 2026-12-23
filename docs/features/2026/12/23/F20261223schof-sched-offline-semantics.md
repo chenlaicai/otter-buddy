@@ -103,3 +103,10 @@ delta 复核（第四轮）：
 | R4-1a 任务级 Map 有陈旧窗（前置失败读到上一次旧 id） | Map 退役——executionId 由 error 自身携带（triggerTask catch 挂载，重试链从 error 读取）；前置失败不携带走「最新 finished」判定（语义正确：前置失败未产生效果，新笔风险看上一笔） |
 | R4-1b 指定笔查不到行也放行 | fail-closed：executionId 已指定但行不存在=证据不可核，抛 evidence_unreadable 禁跑 |
 | R4-2 手动成功充当预定槽成功（过期装载级联清原失败记录） | 绑定 once 过期装载有执行历史一律保留+healing（手动/预定槽共享 source:'scheduler' 锚点形态无法区分）；未绑定维持现状；无历史维持直接删 |
+
+delta 复核（第五轮）：
+
+| 严重 | 处置 |
+|---|---|
+| R5-1 error 携带前驱失守（非 Error 拒绝值挂不上属性；冻结 Error 严格模式赋值抛 TypeError 掩盖原错——两者丢前驱转「最新 finished」历史猜测，等待窗内独立成功 B 可被拿去授权 A 的重跑） | 触发层结构化失败上下文（TriggerFailureContext 盒子随 options 传入 triggerTask，外层 catch 入口同步填写，handler 二炸也已反映真相）；三分流：确知未发起（established=false）→守卫查最新 finished 合法；已开始+id 在场→只锚定本笔；已开始+id 缺失（内部不变量破坏）→fail-closed 禁跑（不等同未发起）。不再向来路不明的抛出值写属性 |
+| R5-1 验证缺口（exec-ghost 只证查空，不证 ID 传递） | 真实 timer/catch 路径回归×3（scheduleNext→setTimeout→triggerTask→catch→重试链）：已开始后非 Error 拒绝+独立 B 后结算（守卫拦下无第三笔）、已开始后冻结 Error（原错不掩盖、errorMessage 保留原信息）、确知未发起对照（重试照常放行+正向证明删除） |

@@ -7,7 +7,7 @@
  * - 离线/结果未确认不计连败（failure_reason 非空 → 不 increment consecutiveFailures）
  * - 结算降级：成功写被条件化拒绝 → failed + settlement_unconfirmed
  */
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { SchedulerService, TargetMachineOfflineError, type CronParser } from "@usecases/scheduler/scheduler-service";
 import type { ScheduledTask, ScheduledTaskExecution } from "@entities/scheduled-task/scheduled-task";
 import type { Logger } from "@usecases/ports/logger";
@@ -434,5 +434,119 @@ describe("结算降级（正向完成证明缺失）", () => {
     const exec = repo.executions.get("exec-1")!;
     expect(exec.status).toBe("completed");
     expect(exec.settledAt).not.toBeNull();
+  });
+});
+
+describe("R5 前驱身份传递（真实 timer/catch 路径，S2 终稿）", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** 真实计时器路径 harness：scheduleNext → setTimeout → triggerTask → catch → 重试链。
+   *  首次 invoke 给在途 running 行落 unknown 证据后以指定形态拒绝；后续 invoke 成功（独立 B）。
+   *  盒子通道（TriggerFailureContext）生效与否只能靠这条真路径验证——helper 手传 id 不算数。 */
+  function makeOnceTimerHarness(firstRejection: () => unknown) {
+    const triggerAt = new Date(Date.now() + 1_000).toISOString();
+    const task = makeTask({
+      scheduleType: "once",
+      cron: "",
+      triggerAt,
+      targetMachineId: "connector-8058362b",
+      talkingStonePassedTo: ["otter-1"], // 最小装配无 otterRepo → legacy 解析出口读此字段
+    });
+    const taskState = { status: "active" as string, deleted: false };
+    const repo = makeTaskRepo();
+    repo.getById = vi.fn(async () => ({ ...task, status: taskState.status })) as never;
+    repo.createExecution = vi.fn(async (row: ScheduledTaskExecution) => {
+      repo.executions.set(row.id, { ...row });
+    }) as never;
+    repo.updateExecutionStatus = vi.fn(async (id: string, updates: Partial<ScheduledTaskExecution>) => {
+      const e = repo.executions.get(id);
+      if (e) Object.assign(e, updates);
+    }) as never;
+    (repo as Record<string, unknown>).updateStatusForActiveOnceSlot = vi.fn(async (id: string, slot: string, next: string) => {
+      if (id === task.id && slot === triggerAt && taskState.status === "active") {
+        taskState.status = next;
+        return true;
+      }
+      return false;
+    }) as never;
+    (repo as Record<string, unknown>).delete = vi.fn(async () => { taskState.deleted = true; });
+    let invokeCalls = 0;
+    const agentInvokePort = {
+      invokeConversation: vi.fn(async () => {
+        invokeCalls += 1;
+        if (invokeCalls > 1) return { status: "completed" };
+        // 首发：闸/waiter 语义下证据已先于终态落账（action_result_unknown），随后以指定形态拒绝
+        const running = [...repo.executions.values()].find(e => e.status === "running");
+        if (running) await repo.mergeExecutionEvidence(running.id, "action_result_unknown", "connector-8058362b");
+        return Promise.reject(firstRejection());
+      }),
+    };
+    const { svc } = makeService(repo, { agentInvokePort });
+    (svc as unknown as { scheduleNext(t: ScheduledTask): void }).scheduleNext(task);
+    return { svc, repo, taskState };
+  }
+
+  it("S2 终：已开始后以非 Error 原始值拒绝 + 等待窗内独立 B 成功 → 重试锚定本笔被拦（不拿 B 授权）", async () => {
+    const { svc, repo, taskState } = makeOnceTimerHarness(() => "non-error-rejection");
+    await vi.advanceTimersByTimeAsync(1_000); // A 已开始后以非 Error 拒绝，进 65s 重试等待窗
+    expect(repo.executions.size).toBe(1);
+    // 等待窗内独立手动运行 B 成功（较新的正向完成行——历史猜测会选中它）
+    await (svc as unknown as { trigger(id: string): Promise<unknown> }).trigger("task-1");
+    expect(repo.executions.size).toBe(2);
+    // 重试点：守卫锚定触发本次重试的 A（有 unknown 证据）→ 拦下；
+    // 旧实现（error 挂属性）在非 Error 拒绝下丢前驱 → 拿 B 放行跑出第三笔（回归锁）
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(repo.executions.size).toBe(2);
+    expect(taskState.status).toBe("error");
+    // A 行终态：failed + unknown 证据保留（守卫拦截的依据）；B 行正向完成不受影响
+    const [execA, execB] = [...repo.executions.values()];
+    expect(execA.status).toBe("failed");
+    expect(execA.failureReason).toBe("action_result_unknown");
+    expect(execB.status).toBe("completed");
+    (svc as unknown as { stop(): void }).stop();
+  });
+
+  it("S2 终：已开始后抛冻结 Error → 原错不被掩盖、前驱不丢（守卫仍锚定本笔拦下）", async () => {
+    const frozen = Object.freeze(new Error("冻结错误"));
+    const { svc, repo, taskState } = makeOnceTimerHarness(() => frozen);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // 原错原样落到 A 行 errorMessage——旧实现向冻结 Error 挂属性在严格模式抛 TypeError
+    // 掩盖原错（errorMessage 会变成 TypeError 信息而非「冻结错误」）
+    const [execA] = [...repo.executions.values()];
+    expect(execA.errorMessage).toBe("冻结错误");
+    await (svc as unknown as { trigger(id: string): Promise<unknown> }).trigger("task-1");
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(repo.executions.size).toBe(2);
+    expect(taskState.status).toBe("error");
+    (svc as unknown as { stop(): void }).stop();
+  });
+
+  it("S2 终对照：确知未发起（execution 行未建立）→ 守卫查最新 finished 合法，重试照常放行", async () => {
+    const triggerAt = new Date(Date.now() + 1_000).toISOString();
+    const task = makeTask({
+      scheduleType: "once",
+      cron: "",
+      triggerAt,
+      targetMachineId: "connector-8058362b",
+      talkingStonePassedTo: ["otter-1"],
+    });
+    const taskState = { status: "active" as string, deleted: false };
+    const repo = makeTaskRepo();
+    repo.getById = vi.fn(async () => ({ ...task, status: taskState.status })) as never;
+    repo.createExecution = vi.fn()
+      .mockRejectedValueOnce(new Error("db down")) // 首发：行未建立 = 确知未发起
+      .mockImplementation(async (row: ScheduledTaskExecution) => {
+        repo.executions.set(row.id, { ...row });
+      }) as never;
+    (repo as Record<string, unknown>).updateStatusForActiveOnceSlot = vi.fn(async () => true) as never;
+    (repo as Record<string, unknown>).delete = vi.fn(async () => { taskState.deleted = true; });
+    const agentInvokePort = { invokeConversation: vi.fn(async () => ({ status: "completed" })) };
+    const { svc } = makeService(repo, { agentInvokePort });
+    (svc as unknown as { scheduleNext(t: ScheduledTask): void }).scheduleNext(task);
+    await vi.advanceTimersByTimeAsync(1_000 + 65_000); // 首发未发起 → 65s 后重试成功
+    expect(repo.executions.size).toBe(1);
+    expect(taskState.deleted).toBe(true); // 重试成功 + 正向证明 → 删除（存量语义不变）
+    (svc as unknown as { stop(): void }).stop();
   });
 });
