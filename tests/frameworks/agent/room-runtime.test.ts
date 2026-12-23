@@ -117,6 +117,9 @@ it("runs independent actor conversations in one room store and discovers only un
   const recoveryDb = createTestDb();
   recoveryDb.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES (?,'room','active','now','now')").run(conversationId);
   recoveryDb.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES (?,'room',1)").run(conversationId);
+  // Stale-binding filter (#2294) resolves the assignee's active generation from the host db.
+  recoveryDb.prepare("INSERT INTO otters(id,name,type,created_at) VALUES ('target','target','small','now')").run();
+  recoveryDb.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES ('generation-target','target','active','now')").run();
   const recoveryManager = new RoomRuntimeManager(recoveryDb, roomFile, models, logger);
   try {
     const pending = await recoveryManager.recoverableAssignments();
@@ -128,6 +131,71 @@ it("runs independent actor conversations in one room store and discovers only un
   } finally {
     await recoveryManager.close();
     recoveryDb.close();
+  }
+});
+
+it("filters and tombstones assignments bound to a stale generation (#2294)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "otter-room-stale-binding-"));
+  dirs.add(dir);
+  const db = createTestDb();
+  const conversationId = "room-stale";
+  db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES (?,'room','active','now','now')").run(conversationId);
+  db.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES (?,'room',1)").run(conversationId);
+  for (const [id, type] of [["source", "big"], ["target", "small"]] as const) {
+    db.prepare("INSERT INTO otters(id,name,type,created_at) VALUES (?,?,?,'now')").run(id, id, type);
+    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id) VALUES (?,?,?)").run(`p-${id}`, conversationId, id);
+    db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,?,'now')").run(`generation-${id}`, id, "active");
+  }
+  const models = createModels();
+  const provider = fauxProvider({ provider: "room-stale" });
+  models.setProvider(provider.provider);
+  const roomFile = (id: string) => join(dir, id, "room.sqlite");
+  const logger = createTestLogger();
+  const manager = new RoomRuntimeManager(db, roomFile, models, logger);
+  const openActor = (otterId: "source" | "target", generation: string) => DurableSession.open({
+    otterId, file: roomFile(conversationId), models, model: provider.getModel(), cwd: dir,
+    executionMachines: createTestExecutionMachineRegistry(), logger,
+    register: createInvokeRegister(), invokeId: `invoke-${otterId}`, context: ctx,
+    tools: { codingTools: [], customTools: [] },
+    room: { attach: input => manager.attach({ conversationId, otterId, generation, ...input }) },
+  });
+  const source = await openActor("source", "generation-source");
+  const target = await openActor("target", "generation-target");
+  try {
+    await source.acceptRoomAssignment({
+      key: "yield-stale:target", assignee: target.roomConversationId!, instruction: "accepted before a generation reset",
+      fromOtterId: "source", assigneeOtterId: "target", yieldEntryId: "yield-stale",
+    });
+  } finally {
+    await source.close(ctx);
+    await target.close(ctx);
+  }
+
+  // The target otter restarts into a new generation (restart_otter semantics):
+  // the room store still holds the assignment accepted for the OLD generation binding.
+  db.prepare("UPDATE otter_sessions SET id = 'generation-target-2' WHERE id = 'generation-target'").run();
+
+  // Cold-open discovery must not offer the stale-binding assignment for re-dispatch.
+  expect(await manager.recoverableAssignments()).toEqual([]);
+
+  // The next writable open of the room tombstones the zombie so it leaves the
+  // recovery set permanently, with an audit entry on the room root.
+  const attached = await manager.attach({
+    conversationId, otterId: "target", generation: "generation-target-2",
+    harness: { registry: createRegistry() }, agent: { extensions: [] }, context: ctx,
+  });
+  try {
+    const workflow = await attached.harness.snapshot(RoomWorkflows, "yield-stale:target", ctx);
+    expect(workflow?.hold).toBe("stale_generation");
+    const root = await attached.harness.root(ctx);
+    const entries = (await root.entries({}, 30, undefined, ctx)).items;
+    expect(entries.some(entry => entry.kind === "otter.assignment-retired"
+      && JSON.stringify(entry.data).includes("yield-stale:target"))).toBe(true);
+    expect(await manager.recoverableAssignments()).toEqual([]);
+  } finally {
+    await attached.release();
+    await manager.close();
+    db.close();
   }
 });
 

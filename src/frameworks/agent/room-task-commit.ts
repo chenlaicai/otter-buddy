@@ -21,7 +21,9 @@ type Workflow = {
   accepted: Accepted | null;
   attempt: FormalAttempt | null;
   result?: RoomResult;
-  hold?: "needs_review";
+  // needs_review = settlement safety hold; stale_generation = tombstone for an
+  // assignment whose acceptor-side generation was reset before any claim (#2294).
+  hold?: "needs_review" | "stale_generation";
 };
 export type RoomResult = { key: string; answer: EntryId; entryId: EntryId; text: string; projected: boolean };
 export type PermissionCheck = () => boolean;

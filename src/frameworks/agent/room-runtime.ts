@@ -200,6 +200,10 @@ export class RoomRuntimeManager {
       }, input.context);
       const root = await harness.root(input.context, { agent: input.agent });
       for (const finding of unknown) await markColdTask(harness, finding, input.context);
+      const tombstoned = await this.#tombstoneStaleBindings(harness, root.id, input.context);
+      if (tombstoned.length) {
+        this.logger.info("Room cold-open tombstoned stale-generation assignments", { file: canonical, keys: tombstoned });
+      }
       const inventory = await harness.inspect(input.context);
       if (inventory.scheduling !== "paused") {
         throw new Error("Room scheduler started before cold-open verification finished");
@@ -259,16 +263,83 @@ export class RoomRuntimeManager {
     const out: Array<RecoverableRoomAssignment & { conversationId: string }> = [];
     for (const route of routes) {
       const file = this.roomFile(route.conversation_id);
-      const assignments = await readRecoverableAssignments(file, this.models).catch(error => {
+      const scan = await readRecoverableAssignments(file, this.models, otterId => this.#activeGeneration(otterId)).catch(error => {
         this.logger.warn("Room recovery scan failed; retaining it for a later restart", {
           conversationId: route.conversation_id, error: error instanceof Error ? error.message : String(error),
         });
-        return [];
+        return { recoverable: [], stale: [] };
       });
-      out.push(...assignments.map(assignment => ({ ...assignment, conversationId: route.conversation_id })));
+      for (const skipped of scan.stale) {
+        // #2294: accepted under a pre-restart generation can never be claimed by the
+        // current one (claim binds to the generation's room conversation) — re-dispatch
+        // only replays the "Assignment is not bound to this conversation" failure.
+        this.logger.info("Room recovery skipped stale-generation assignment", {
+          conversationId: route.conversation_id, key: skipped.key, assigneeOtterId: skipped.assigneeOtterId,
+        });
+      }
+      out.push(...scan.recoverable.map(assignment => ({ ...assignment, conversationId: route.conversation_id })));
     }
     return out;
   }
+
+  #activeGeneration(otterId: string): string | undefined {
+    const row = this.db.prepare("SELECT id FROM otter_sessions WHERE otter_id = ? AND status = 'active'").get(otterId) as { id?: string } | undefined;
+    return row?.id;
+  }
+
+  /**
+   * Tombstone assignments whose accepted binding belongs to a pre-restart generation.
+   * The boot-time scan already filters them out of recovery; marking hold here removes
+   * them from the recoverable set permanently and leaves an audit entry on the room root.
+   */
+  async #tombstoneStaleBindings(harness: OpenHarness, rootId: ConversationId, context: Context): Promise<string[]> {
+    const keys = await assignmentKeys(harness, context);
+    const tombstoned: string[] = [];
+    for (const key of keys) {
+      if (await this.#tombstoneIfStale(harness, rootId, key, context)) tombstoned.push(key);
+    }
+    return tombstoned;
+  }
+
+  async #tombstoneIfStale(harness: OpenHarness, rootId: ConversationId, key: string, context: Context): Promise<boolean> {
+    const state = await harness.snapshot(RoomWorkflows, key, context);
+    if (!state?.accepted || state.attempt || state.result || state.hold) return false;
+    const assigneeOtterId = state.accepted.assigneeOtterId;
+    if (!assigneeOtterId) return false;
+    const generation = this.#activeGeneration(assigneeOtterId);
+    const binding = generation
+      ? await readRoomActorBinding(harness, { otterId: assigneeOtterId, generation }, context)
+      : undefined;
+    if (binding === state.accepted.assignee) return false;
+    const staleAssignee = state.accepted.assignee;
+    await harness.commit(async tx => {
+      const current = await tx.doc(RoomWorkflows, key, null);
+      if (!current.accepted || current.attempt || current.result || current.hold) return;
+      if (current.accepted.assignee !== staleAssignee) return;
+      current.hold = "stale_generation";
+      await tx.appendEntry(rootId, {
+        kind: "otter.assignment-retired",
+        data: { key, reason: "stale_generation", assigneeOtterId, assignee: staleAssignee, currentBinding: binding ?? null },
+      });
+    }, context);
+    return true;
+  }
+}
+
+async function assignmentKeys(harness: OpenHarness, context: Context): Promise<string[]> {
+  const root = await harness.root(context);
+  const keys: string[] = [];
+  let cursor: Parameters<typeof root.entries>[2];
+  do {
+    const page = await root.entries({}, 64, cursor, context);
+    for (const entry of page.items) {
+      if (entry.kind !== "otter.assignment" || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) continue;
+      const key = (entry.data as { key?: unknown }).key;
+      if (typeof key === "string") keys.push(key);
+    }
+    cursor = page.next;
+  } while (cursor);
+  return keys;
 }
 
 async function confirmRetiredActorWork(reader: OpenHarness, scope: RoutineRetirementScope, snapshot: RetirementSnapshot): Promise<boolean> {
@@ -300,22 +371,30 @@ async function isRoomActorDrained(reader: OpenHarness, actor: ConversationId): P
     && !(await reader.snapshot(InboxDoc, actor, BACKGROUND_CONTEXT))?.items.length;
 }
 
-async function readRecoverableAssignments(file: string, models: Models): Promise<RecoverableRoomAssignment[]> {
+type StaleBindingAssignment = { key: string; assigneeOtterId: string; assignee: ConversationId };
+type RecoveryScan = { recoverable: RecoverableRoomAssignment[]; stale: StaleBindingAssignment[] };
+
+async function readRecoverableAssignments(
+  file: string, models: Models, generationOf: (otterId: string) => string | undefined,
+): Promise<RecoveryScan> {
+  const empty: RecoveryScan = { recoverable: [], stale: [] };
   const storage = await openExistingDurableStorageReadOnly(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;
     throw error;
   });
-  if (!storage) return [];
+  if (!storage) return empty;
   const reader = await Harness.open(storage, { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
   try {
     const root = await reader.root(BACKGROUND_CONTEXT);
-    const found: RecoverableRoomAssignment[] = [];
+    const found: RecoveryScan = { recoverable: [], stale: [] };
     let cursor: Parameters<typeof root.entries>[2];
     do {
       const page = await root.entries({}, 64, cursor, BACKGROUND_CONTEXT);
       for (const entry of page.items) {
-        const assignment = await recoverableFromEntry(reader, entry);
-        if (assignment) found.push(assignment);
+        const assignment = await recoverableFromEntry(reader, entry, generationOf);
+        if (!assignment) continue;
+        if ("stale" in assignment) found.stale.push(assignment.stale);
+        else found.recoverable.push(assignment.recoverable);
       }
       cursor = page.next;
     } while (cursor);
@@ -328,13 +407,27 @@ async function readRecoverableAssignments(file: string, models: Models): Promise
 async function recoverableFromEntry(
   reader: OpenHarness,
   entry: { kind: string; data?: unknown },
-): Promise<RecoverableRoomAssignment | undefined> {
+  generationOf: (otterId: string) => string | undefined,
+): Promise<{ recoverable: RecoverableRoomAssignment } | { stale: StaleBindingAssignment } | undefined> {
   if (entry.kind !== "otter.assignment" || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) return;
   const candidate = entry.data as unknown as RecoverableRoomAssignment;
   if (typeof candidate.key !== "string") return;
   const state = await reader.snapshot(RoomWorkflows, candidate.key, BACKGROUND_CONTEXT);
   if (!recoverableState(state)) return;
-  return { ...state!.accepted!, key: candidate.key };
+  const accepted = state!.accepted!;
+  // #2294: an assignment accepted for a pre-restart generation binding can never be
+  // claimed (the current generation owns a different room conversation). Report it
+  // as stale instead of offering it for another doomed re-dispatch.
+  if (accepted.assigneeOtterId) {
+    const generation = generationOf(accepted.assigneeOtterId);
+    const binding = generation
+      ? await readRoomActorBinding(reader, { otterId: accepted.assigneeOtterId, generation }, BACKGROUND_CONTEXT)
+      : undefined;
+    if (binding !== accepted.assignee) {
+      return { stale: { key: candidate.key, assigneeOtterId: accepted.assigneeOtterId, assignee: accepted.assignee } };
+    }
+  }
+  return { recoverable: { ...accepted, key: candidate.key } };
 }
 
 function recoverableState(state: {
