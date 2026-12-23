@@ -66,4 +66,15 @@ intent:
 - 闸与执行机：execution-machine-gate（拒绝落证据）/ remote-execution-machine（waiter 捕获+统一 unknown+按会话结算）
 - 恢复：resume-scheduler-binding（新）/ resume-interrupted-service（守卫+挂起）/ sqlite-resume-pending-repository（suspend+settle 收紧）
 - 透出：DTO/controller（targetMachineId+reason/settledAt+在线提示）、create_scheduled_task 工具参数
-- 行为变更声明：①session-down verdict 统一 unknown（interrupted 退役）；②启动对账 running→completed 只认 settled_at（重启丢结算的执行改落 failed+reconcile_stale）；③settleResumeHeld 无 token 兼容路径退役
+- 行为变更声明：①启动对账 running→completed 只认 settled_at（重启丢结算的执行改落 failed+reconcile_stale）；②settleResumeHeld 无 token 兼容路径退役；③session-down 按 waiter 会话归属结算（同设备新会话在途不陪葬）——通用 verdict 合约不变（device-offline 仍 interrupted，scheduler 证据独立恒落 action_result_unknown）
+
+## 对抗审视 delta（审视獭-1868a，首轮 4 严重已处置）
+
+| 严重 | 处置 |
+|---|---|
+| S1 热池直投绕过绑定（routeSignalForTarget 运行中 steer/followUp 无约束无句柄） | 绑定信号跳过热池注入走 invokeTarget，单写者 admission 延后冷执行；测试锁冷执行+约束随 ChainInput+未绑定对照不变 |
+| S2 证据写失败被吞（成功才置旗标、闸/waiter 吞写错、成功 SQL 只看空 reason） | record 先置旗标再写库（写失败=结果不可证保守生效）；completeExecution 加句柄参数 settle 前查旗标直接降级；补写失败+正常结束/写失败+quota 两反例真实序列测试 |
+| S3 once 过期装载/非成功 resolve 无条件删除带走失败历史 | 三处删除点统一 deleteOnceIfProvenSuccess（最新执行 completed+settledAt 正向证明才删，否则保留+healing 去重落账） |
+| S4 根不可重建与临时读错混为 unknown（永久 pending 无终态） | 拆 unrebuildable（查询成功但缺失/环/超深）与 unknown（读抛错保持 pending）；unrebuildable 落 source_unverifiable 终态+原因可查+提示+healing；补真库组合验收 |
+| CI：windows-connector 断线回归×2 | 通用 verdict 合约回退（interrupted 保留）；scheduler 证据语义独立 |
+| CI：23 项 lint | 全清零（import() 内联类型改顶部导入、行数/复杂度拆分、测试断言状态化） |
