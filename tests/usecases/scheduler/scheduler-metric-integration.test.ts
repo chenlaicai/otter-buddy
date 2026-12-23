@@ -53,6 +53,8 @@ function makeTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
     restartBeforeInvoke: false,
     timeoutMinutes: null,
     executorType: 'agent',
+
+    targetMachineId: null,
     createdAt: '2025-06-15T08:00:00.000Z',
     updatedAt: '2025-06-15T08:00:00.000Z',
     ...overrides,

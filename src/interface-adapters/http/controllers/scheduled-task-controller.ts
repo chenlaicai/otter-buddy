@@ -49,9 +49,14 @@ export class ScheduledTaskController {
         executorRole: body.executorRole,
         talkingStonePassedTo: body.talkingStonePassedTo,
         senderId: body.senderId,
+        targetMachineId: body.targetMachineId,
       });
 
-      return c.json(toScheduledTaskDTO(task, this.getNextTriggerAt(task)), 201);
+      // 离线机显式提示（拍板：创建不拒绝，提示随行）
+      const machineStatus = await this.manageScheduledTask.getTargetMachineStatus(task.targetMachineId);
+      const dto = toScheduledTaskDTO(task, this.getNextTriggerAt(task));
+      dto.targetMachineOnline = machineStatus?.online ?? null;
+      return c.json(dto, 201);
     } catch (err) {
       return handleError(c, err, this.logger);
     }
@@ -106,9 +111,13 @@ export class ScheduledTaskController {
         status: body.status,
         restartBeforeInvoke: body.restartBeforeInvoke,
         timeoutMinutes: body.timeoutMinutes,
+        targetMachineId: body.targetMachineId,
       });
 
-      return c.json(toScheduledTaskDTO(task, this.getNextTriggerAt(task)));
+      const machineStatus = await this.manageScheduledTask.getTargetMachineStatus(task.targetMachineId);
+      const dto = toScheduledTaskDTO(task, this.getNextTriggerAt(task));
+      dto.targetMachineOnline = machineStatus?.online ?? null;
+      return c.json(dto);
     } catch (err) {
       return handleError(c, err, this.logger);
     }

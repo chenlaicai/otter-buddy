@@ -63,6 +63,8 @@ function makeTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
     restartBeforeInvoke: false,
     timeoutMinutes: null,
     executorType: 'agent',
+
+    targetMachineId: null,
     createdAt: '2025-01-01T00:00:00.000Z',
     updatedAt: '2025-01-01T00:00:00.000Z',
     ...overrides,
@@ -159,6 +161,22 @@ function createMockTaskRepo() {
       if (existing) {
         Object.assign(existing, updates);
       }
+    }),
+    getExecutionById: vi.fn(async (id: string) => executions.get(id) ?? null),
+    // 单调合并（只升不降）语义与真库对齐
+    mergeExecutionEvidence: vi.fn(async (executionId: string, reason: string, attemptMachineId: string | null) => {
+      const existing = executions.get(executionId);
+      if (!existing) return;
+      if (!existing.failureReason) existing.failureReason = reason;
+      if (!existing.attemptMachineId) existing.attemptMachineId = attemptMachineId;
+    }),
+    // 成功写条件化（failure_reason IS NULL）语义与真库对齐
+    settleExecution: vi.fn(async (id: string, updates: Record<string, unknown>) => {
+      const existing = executions.get(id);
+      if (!existing) return false;
+      if (updates.status === 'completed' && existing.failureReason) return false;
+      Object.assign(existing, updates);
+      return true;
     }),
     getExecutions: vi.fn(async (taskId: string, options?: { limit?: number }) =>
       // 与真实仓储语义对齐——triggeredAt DESC + limit 裁剪

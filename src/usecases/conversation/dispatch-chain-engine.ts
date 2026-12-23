@@ -53,6 +53,8 @@ export interface InvokeFnParams {
   roomRecovery?: RoomRecoveryAdmission;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄（F20261223schof）。 */
+  scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle;
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
   /** 发出獭决定的忙碌时投递方式（yield 的 mode 参数）：interrupt=steer 打断，缺省=followUp 排队。 */
@@ -98,6 +100,9 @@ interface ChainInput {
   /** Recovery must report a rejected hop instead of mistaking it for a dispatched assignment. */
   failOnInvokeError?: boolean;
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄（F20261223schof，scheduler 触发链注入；逐 hop 同句柄——
+   *  证据归属 executionId，链内任何 hop 的闸拒绝都记本轮执行）。 */
+  scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle;
 }
 
 interface ChainHop {
@@ -642,6 +647,7 @@ export class DispatchChainEngine {
         otterId, conversationId, senderId, userMessageContent: hop.committedText, externalProfile,
         triggerMessageId, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
         yieldMode,
+        scheduledEvidence: input.scheduledEvidence,
       });
     }
     const roster = await this.buildRoster(conversationId, senderId);
@@ -661,6 +667,7 @@ export class DispatchChainEngine {
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
       batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure, roomRecovery: hop.roomRecovery,
       yieldMode,
+      scheduledEvidence: input.scheduledEvidence,
     });
   }
 

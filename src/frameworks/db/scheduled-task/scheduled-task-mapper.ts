@@ -5,6 +5,10 @@ import type {
   ExecutionStatus,
   ScheduleType,
 } from '@entities/scheduled-task/scheduled-task';
+import {
+  isScheduledFailureReason,
+  type ScheduledFailureReason,
+} from '@entities/execution/scheduled-evidence';
 
 /** SQLite 行类型 */
 export interface ScheduledTaskRow {
@@ -27,6 +31,7 @@ export interface ScheduledTaskRow {
   timeout_minutes: number | null;
   executor_type: string;
   function_name: string | null;
+  target_machine_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -39,6 +44,9 @@ export interface ScheduledTaskExecutionRow {
   status: string;
   error_message: string | null;
   message_id: string | null;
+  attempt_machine_id: string | null;
+  failure_reason: string | null;
+  settled_at: string | null;
 }
 
 /** DB Row -> Entity */
@@ -73,6 +81,7 @@ export function rowToScheduledTask(row: ScheduledTaskRow): ScheduledTask {
     timeoutMinutes: row.timeout_minutes ?? null,
     executorType: (row.executor_type ?? 'agent') as 'agent' | 'function',
     functionName: row.function_name ?? undefined,
+    targetMachineId: row.target_machine_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -87,6 +96,12 @@ export function rowToExecution(row: ScheduledTaskExecutionRow): ScheduledTaskExe
     status: row.status as ExecutionStatus,
     errorMessage: row.error_message,
     messageId: row.message_id,
+    attemptMachineId: row.attempt_machine_id ?? null,
+    failureReason:
+      row.failure_reason && isScheduledFailureReason(row.failure_reason)
+        ? (row.failure_reason as ScheduledFailureReason)
+        : null,
+    settledAt: row.settled_at ?? null,
   };
 }
 
@@ -112,6 +127,7 @@ export function taskToRow(task: ScheduledTask): ScheduledTaskRow {
     timeout_minutes: task.timeoutMinutes,
     executor_type: task.executorType ?? 'agent',
     function_name: task.functionName ?? null,
+    target_machine_id: task.targetMachineId ?? null,
     created_at: task.createdAt,
     updated_at: task.updatedAt,
   };

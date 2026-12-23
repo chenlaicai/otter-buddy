@@ -21,6 +21,8 @@ export interface CreateScheduledTaskRequestDTO {
   restartBeforeInvoke?: boolean;
   /** 任务级链超时配置（分钟）。null/缺省 = 调度器默认（15 分钟） */
   timeoutMinutes?: number | null;
+  /** 目标执行机绑定（F20261223schof）。缺省/null=不绑定；仅 agent 任务可绑定。 */
+  targetMachineId?: string | null;
 }
 
 /** 更新定时任务请求 */
@@ -42,6 +44,8 @@ export interface UpdateScheduledTaskRequestDTO {
   restartBeforeInvoke?: boolean;
   /** 任务级链超时配置（分钟）。null = 回退调度器默认 */
   timeoutMinutes?: number | null;
+  /** 目标执行机绑定。传 null 清除绑定。 */
+  targetMachineId?: string | null;
 }
 
 /** 定时任务响应 */
@@ -66,6 +70,10 @@ export interface ScheduledTaskDTO {
   restartBeforeInvoke: boolean;
   /** 任务级链超时（分钟）。null = 调度器默认 */
   timeoutMinutes: number | null;
+  /** 目标执行机绑定（null=不绑定） */
+  targetMachineId: string | null;
+  /** 绑定机在线状态（未绑定/目录不可用为 null）——离线机显式提示数据源 */
+  targetMachineOnline?: boolean | null;
   nextTriggerAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -80,6 +88,12 @@ export interface ScheduledTaskExecutionDTO {
   status: string;
   errorMessage: string | null;
   messageId: string | null;
+  /** 触发快照冻结的绑定机（佐证） */
+  attemptMachineId: string | null;
+  /** 结构化失败归因（target_machine_offline/action_result_unknown/settlement_unconfirmed/reconcile_stale） */
+  failureReason: string | null;
+  /** 正向结算证明时间戳 */
+  settledAt: string | null;
 }
 
 /** 执行历史列表响应 */
@@ -110,6 +124,7 @@ export function toScheduledTaskDTO(task: ScheduledTask, nextTriggerAt?: string |
     lastTriggeredAt: task.lastTriggeredAt,
     restartBeforeInvoke: task.restartBeforeInvoke,
     timeoutMinutes: task.timeoutMinutes,
+    targetMachineId: task.targetMachineId ?? null,
     nextTriggerAt: nextTriggerAt ?? null,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -125,5 +140,8 @@ export function toExecutionDTO(execution: ScheduledTaskExecution): ScheduledTask
     status: execution.status,
     errorMessage: execution.errorMessage,
     messageId: execution.messageId,
+    attemptMachineId: execution.attemptMachineId ?? null,
+    failureReason: execution.failureReason ?? null,
+    settledAt: execution.settledAt ?? null,
   };
 }

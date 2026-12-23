@@ -165,6 +165,8 @@ describe('#1208 buildRegressionVerifyBody 心跳', () => {
       restartBeforeInvoke: true,
       timeoutMinutes: null,
       executorType: 'agent',
+
+      targetMachineId: null,
       createdAt: '2026-09-18T00:00:00.000Z',
       updatedAt: '2026-09-18T00:00:00.000Z',
     };

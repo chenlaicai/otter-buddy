@@ -42,6 +42,7 @@ export function createCreateScheduledTaskTool(
         description: { type: "string", description: "任务的人类可读描述（≤500 字符），面板优先显示。一句话说明这个任务干什么，给搭档看的。推荐填写——不填则界面只能看到 body 开头，function 型任务会一片空白。" },
         restartBeforeInvoke: { type: "boolean", description: "每次触发前是否重启执行獭的 session（默认 false）。适合需要干净上下文的定期任务（如健康检查）。" },
         timeoutMinutes: { type: "integer", description: "任务级链超时配置（分钟，1-1440）。默认 15 分钟。长编排任务（如每日 issue 处理，需数小时）建议设 240。链活跃时不会误杀——超时窗口内链有新消息即续期等待，直到硬上限。" },
+        targetMachineId: { type: "string", description: "目标执行机绑定（机器 id，connector-xxxxxxxx）。绑定后触发快照冻结约束，机器类工具只允许在绑定机执行；离线时闸 fail-closed 拒绝并记证据（离线/结果未确认不计连败，once 任务离线保留 error+通知）。缺省=不绑定（现状）。机器池可用 list_execution_machines 查询。" },
       },
       required: ["name", "body"],
     },
@@ -65,13 +66,20 @@ export function createCreateScheduledTaskTool(
           executorRole: '大獭',
           talkingStonePassedTo: [],
           senderId: 'system',
+          targetMachineId: (params.targetMachineId as string | undefined) ?? undefined,
         });
 
         const scheduleDesc = scheduleType === "once"
           ? `一次性，触发时间: ${task.triggerAt}`
           : `周期性，cron: ${task.cron}`;
         const timeoutDesc = task.timeoutMinutes ? `，链超时: ${task.timeoutMinutes} 分钟` : '';
-        return textResponse(`定时任务已创建：${task.id}（${task.name}，${scheduleDesc}，时区: ${task.timezone}${timeoutDesc}）`);
+        const machineDesc = task.targetMachineId ? `，绑定机: ${task.targetMachineId}` : '';
+        // 离线机显式提示（创建不拒绝——触发期闸 fail-closed 裁决）
+        const machineStatus = await manageScheduledTask.getTargetMachineStatus(task.targetMachineId);
+        const offlineWarn = machineStatus && !machineStatus.online
+          ? ` ⚠ 绑定机「${machineStatus.name}」当前离线——触发将记 target_machine_offline 证据并失败（不计连败），机器上线后下一轮正常。`
+          : '';
+        return textResponse(`定时任务已创建：${task.id}（${task.name}，${scheduleDesc}，时区: ${task.timezone}${timeoutDesc}${machineDesc}）${offlineWarn}`);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         return errorResponse(`[错误] 创建定时任务失败：${msg}`);

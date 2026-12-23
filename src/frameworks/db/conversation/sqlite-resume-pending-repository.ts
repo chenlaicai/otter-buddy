@@ -22,6 +22,7 @@ interface PendingResumeRow {
   boot_epoch: number | null;
   claim_pid: number | null;
   recovery_invoke_id: string | null;
+  settle_reason: string | null;
 }
 
 function rowToPendingResume(row: PendingResumeRow): PendingResume {
@@ -38,6 +39,7 @@ function rowToPendingResume(row: PendingResumeRow): PendingResume {
     bootEpoch: row.boot_epoch,
     claimPid: row.claim_pid,
     recoveryInvokeId: row.recovery_invoke_id,
+    settleReason: row.settle_reason ?? null,
   };
 }
 
@@ -234,14 +236,26 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     token: string,
     status: ResumePendingStatus,
     settledAt: string,
+    settleReason: string | null = null,
   ): Promise<boolean> {
-    // claim_token 真消费——持有者收口终态。仅当行无主（token IS NULL，
-    // 存量库迁移行）或持有者即本 token 时写入；行已被他人接管则 changes=0（本持有者
-    // 不覆盖他人终态，交由接管者负责闭环）。
+    // F20261223schof 收紧（恢复终态合同）：①未持有认领 token 不得结算——
+    //   claim_token IS NULL 兼容路径退役（无主行按现行流程先认领再结算）；
+    //   ②status='pending' 原子前置——已终态行不可再流转（赢得方才发提示的机械基础）。
     const result = this.db.prepare(
-      "UPDATE restart_pending_resumes SET status = ?, settled_at = ? "
-      + "WHERE invoke_id = ? AND (claim_token = ? OR claim_token IS NULL)",
-    ).run(status, settledAt, invokeId, token);
+      "UPDATE restart_pending_resumes SET status = ?, settled_at = ?, settle_reason = COALESCE(?, settle_reason) "
+      + "WHERE invoke_id = ? AND status = 'pending' AND claim_token = ?",
+    ).run(status, settledAt, settleReason, invokeId, token);
+    return result.changes > 0;
+  }
+
+  /** 挂起（F20261223schof 拍板④：绑定 scheduler 运行不自动续跑）——既有 failed 终态
+   *  + settle_reason 原子同写 + 原子认领（status='pending' 且未被认领）：仅赢得方返回 true
+   *  （由赢得方发提示——幂等防重，提示尽力、原因可查、终态可靠）。 */
+  async suspendResumeItem(invokeId: string, reason: string, settledAt: string): Promise<boolean> {
+    const result = this.db.prepare(
+      "UPDATE restart_pending_resumes SET status = 'failed', settled_at = ?, settle_reason = ? "
+      + "WHERE invoke_id = ? AND status = 'pending' AND claim_token IS NULL",
+    ).run(settledAt, reason, invokeId);
     return result.changes > 0;
   }
 }

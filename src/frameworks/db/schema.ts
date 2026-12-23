@@ -737,6 +737,9 @@ function createScheduledTaskTables(db: Database.Database): void {
       timeout_minutes INTEGER,
       executor_type TEXT NOT NULL DEFAULT 'agent' CHECK (executor_type IN ('agent', 'function')),
       function_name TEXT,
+      /* 目标执行机透传列（F20261223schof）：NULL=不绑定（现状）。纯透传+触发快照源，
+       * 调度器零机器决策；约束经锚点 entry metadata 冻结后端到端流转。 */
+      target_machine_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -753,7 +756,14 @@ function createScheduledTaskTables(db: Database.Database): void {
       completed_at TEXT,
       status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed', 'skipped')),
       error_message TEXT,
-      message_id TEXT
+      message_id TEXT,
+      /* 正向结算三列（F20261223schof）：attempt_machine_id=触发快照冻结的绑定机（佐证），
+       * failure_reason=结构化失败归因（target_machine_offline/action_result_unknown/
+       * settlement_unconfirmed/reconcile_stale，单调合并只升不降），
+       * settled_at=已记录结算决定（completed 必须带 settled_at 才算正向证明）。 */
+      attempt_machine_id TEXT,
+      failure_reason TEXT,
+      settled_at TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_executions_task ON scheduled_task_executions(task_id, triggered_at);
@@ -1279,7 +1289,11 @@ function createRestartPendingResumesTable(db: Database.Database): void {
       claim_token TEXT,
       boot_epoch INTEGER,
       claim_pid INTEGER,
-      recovery_invoke_id TEXT
+      recovery_invoke_id TEXT,
+      /* 挂起原因持久留痕（F20261223schof）：绑定 scheduler 运行不自动续跑的
+       * 收敛终态（failed）必须原因可查——与终态同一条 UPDATE 原子写入，
+       * 崩溃在终态之后、提示之前时原因仍可从本行直查（不依赖尽力提示）。 */
+      settle_reason TEXT
     );
 
     CREATE TABLE IF NOT EXISTS restart_pending_source_reviews (

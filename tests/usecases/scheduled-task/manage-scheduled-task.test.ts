@@ -62,6 +62,11 @@ function mockRepo() {
       existing.push(execution);
       storedExecutions.set(execution.taskId, existing);
     }),
+    getExecutionById: vi.fn(async (id: string) => {
+      return [...storedExecutions.values()].flat().find(e => e.id === id) ?? null;
+    }),
+    mergeExecutionEvidence: vi.fn(async () => {}),
+    settleExecution: vi.fn(async () => true),
     updateExecutionStatus: vi.fn(async () => {}),
     getExecutions: vi.fn(async (taskId: string, options?: ListExecutionsOptions) => {
       const all = storedExecutions.get(taskId) ?? [];
@@ -333,6 +338,9 @@ describe("ManageScheduledTask", () => {
           status: "completed",
           errorMessage: null,
           messageId: "msg-1",
+          attemptMachineId: null,
+          failureReason: null,
+          settledAt: null,
         },
         {
           id: "exec-2",
@@ -342,6 +350,9 @@ describe("ManageScheduledTask", () => {
           status: "running",
           errorMessage: null,
           messageId: null,
+          attemptMachineId: null,
+          failureReason: null,
+          settledAt: null,
         },
       ]);
 

@@ -30,4 +30,8 @@ export interface PendingResume {
   /** 本恢复轮点火的 invoke id（审计链：原 invoke 为 PK 不变，
    *  此列追加式记录每一轮的恢复 invoke，多次恢复全历史不丢） */
   recoveryInvokeId: string | null;
+  /** 挂起/终态原因持久留痕（F20261223schof）：绑定 scheduler 运行不自动续跑的
+   *  收敛终态（failed）与原因同一条 UPDATE 原子写入——崩溃在终态后、提示前时
+   *  原因仍可从本行直查（不依赖尽力提示）。 */
+  settleReason?: string | null;
 }

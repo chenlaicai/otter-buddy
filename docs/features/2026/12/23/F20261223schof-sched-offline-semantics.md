@@ -1,0 +1,69 @@
+---
+id: F20261223schof
+title: 定时任务离线语义——绑定透传、正向结算证明、重跑守卫与绑定运行不自动续跑
+summary: 定时任务可声明目标执行机（target_machine_id 透传列，NULL=现状）；约束在触发时冻结进锚点 entry metadata 端到端流转到既有机器闸 fail-closed；执行结算改为正向证明（status+settled_at，单调合并证据只升不降）；重跑守卫三入口先验（旗标→可读性→持久 reason）禁止对「可能已产生效果」的执行自动重跑；绑定 scheduler 运行中断不自动续跑（有声挂起+原因可查）。issue #1868 阶段 7 首项。
+change_type: feat
+created_at: 2026-12-23
+created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
+intent:
+  problem: "定时任务对「执行机离线」没有语义：机器类工具调用 fail-closed 报错后，调度器按普通失败记账（连败熔断停跑/once 任务重试删除），且重启自动恢复会把绑定机已不可达的中断运行续跑到错误的机器上。根因是三层缺失：任务无法声明目标机、执行结算没有正向证明（模型正常结束+invoke_end 被当成完成）、恢复准入不看运行绑定。"
+  expected_effect: "绑定任务离线触发时：闸 pre-RPC 拒绝并落结构化证据（target_machine_offline/action_result_unknown，单调合并只升不降），失败不计连败（拍板②）、once 保留 error+通知不删除（拍板③）、任何重跑路径（once 首发/递归、配额 fallback）被守卫先验拦下；进程中断的绑定运行不自动续跑，挂起为 failed+settle_reason（原因崩溃后仍可查）+ 系统提示 + healing（拍板④）。未绑定任务全链路行为逐字节不变。"
+  verify_by:
+    type: behavior_check
+---
+
+## 问题与边界
+
+方案真相源：对话工作区《定时任务离线语义》v9（八轮对抗审视收敛，四项 L2 拍板 M-f0b62979）。本文档是实现落点记录，设计论证与八轮处置记录见方案文档附录 A。
+
+**范围（T1-T7）**：透传列+校验 / 约束声明与端到端流转 / 正向结算证明 / 闸与执行机证据 / 重跑守卫三入口 / 恢复准入根分类与挂起 / 装配与透出。
+
+**非目标（首版明确不做）**：绑定定时运行自动续跑、环境失败自动重试、提示必达（提示尽力、原因可查兜底）、快照回放、多机绑定。
+
+**两条总纲不变量**（实现红线）：
+1. 一次运行的证据只归本轮 execution（executionId 归属，waiter 闭包捕获 executionId+sessionId），不串账到另一轮
+2. 原执行可能已产生效果就不自动重跑
+
+## 设计取舍
+
+**透传列而非关系表**：`scheduled_tasks.target_machine_id` 可空透传（拍板①）——调度器零机器决策，触发时把声明值冻结进锚点 entry metadata（`source:'scheduler'` 服务端可信根标记 + `requiredExecutionMachineIds`）；execution 行 `attempt_machine_id` 同源同值仅佐证，删行不降级。创建/更新校验机器存在性（devices 台账 fail-closed）、function+绑定组合拒绝（function 中枢本地执行）、离线机放行显式提示。
+
+**约束流转复用既有通道**：entry metadata → SignalView 投影（仅 source==='scheduler' 采信，防 LLM/外部伪造）→ ChainInput.requiredExecutionMachineIds → AgentInvoker → ALS store → 统一机器闸（`gateExecutionMachine`）。带约束信号走强制冷 invoke（热池旁路为既有保障 :2201）。直连/降级装配路径同等保约束（不降级丢约束）。
+
+**正向结算证明**：`settleExecution` 原子写 status+settled_at；completed 写条件化 `WHERE failure_reason IS NULL`——已有证据的行被写成成功的路径在 SQL 层封死，调用方降级 failed+settlement_unconfirmed。对账三路同守卫：running→completed 只认 settled_at（invoke_end 判据退役）；failed→completed 修复限遗留行（failure_reason IS NULL）；stale fail 补 reconcile_stale+settled_at。
+
+**证据单调合并（SQL 守卫落仓储层）**：`mergeExecutionEvidence` 用 `COALESCE(failure_reason, ?)` 实现只升不降，不靠调用方自觉。闸 pre-RPC 拒绝（绑定运行中换机尝试/约束机离线）落 target_machine_offline；执行机 waiter 终态不可证（session-down/超时/发送不可证，统一 unknown——interrupted 分支退役）落 action_result_unknown，证据持久化先于终态呈现。waiter 闭包捕获 sessionId——session-down 只结算同会话 waiter（修全量误伤）。
+
+**重跑守卫（assertAutoRerunAllowed）**：先验顺序=内存旗标（O(1)）→证据可读性（读失败 fail-closed+healing）→持久 reason；命中抛 TargetMachineOfflineError 绕过重试链。三入口：once 首发进链与递归（triggerOnceWithRetry）、配额 fallback（retryInvokeAfterQuotaFallback 前）。无证据普通失败走原重试链（对照测试锁定）；reconcile_stale 不挡重跑（对账语义≠不可证）。
+
+**恢复准入按三种队列地址类型找可信根**（不是 invoke 祖先遍历一把抓）：普通 invoke 沿 triggerEntryId 上溯（有界 32 层+环防御）；exact signal key 内嵌触发 entry id 直查；watermark 按队列行 trigger_entry_id 直查。三态判定：bound（挂起）/unbound（放行，legacy 不变）/unknown（临时读失败保持 pending，事件驱动再评估，不误挂）。挂起=既有 failed 终态+settle_reason 原子同写+原子认领（status='pending' AND claim_token IS NULL，赢得方才发提示，幂等）+系统提示+healing。settleResumeHeld 同步收紧：未持有 token 不得结算（claim_token IS NULL 兼容路径退役）+status='pending' 前置。
+
+**机制预算四问**（新机制准入）：①决策者变了么=空——绑定/重跑/续跑决策归属不变（人声明、守卫执行、人工重跑），机制只降信息成本；②靠守卫——单调合并/成功写条件化/挂起原子认领/闸拒绝全落 SQL 与既有闸，无一处靠自觉；③深潜成本——execution 行（reason/settled_at/attempt）与恢复行 settle_reason 均可直查，提示可漏原因不丢。
+
+## Acceptance Test
+
+| 场景 | 操作 | 预期结果 |
+|---|---|---|
+| 透传列+校验 | tests/frameworks/db/scheduled-task/scheduled-offline-evidence.test.ts | 绑定落库读回；function+绑定拒绝（manage 层）；未配对机器拒绝 |
+| 单调合并 | 同上 | reason/attempt 只升不降；混合态（先 attempt 后 reason）正确 |
+| 正向结算 | 同上 | completed 带 settled_at；有证据行 completed 写被拒→降级 failed |
+| 对账三路 | 同上 | stale fail 补 reconcile_stale+settled_at；修复只回捞遗留行（reason IS NULL） |
+| 迁移幂等 | 同上 | 5 列 PRAGMA 存在；migrateDatabase 重跑不抛 |
+| 重跑守卫 | tests/usecases/scheduler/scheduler-offline-guard.test.ts | 旗标/读失败（+healing）/持久 reason 三路径抛 TargetMachineOfflineError；无证据放行（对照） |
+| 连败守卫 | 同上 | reason 非空不 increment；无证据普通失败照常（对照） |
+| 结算降级 | 同上 | settle 拒→failed+settlement_unconfirmed+抛错 |
+| 根分类三地址 | tests/usecases/conversation/resume-scheduler-binding.test.ts | 普通 invoke 上溯/exact key 直查/watermark 直查；伪造 metadata 不采信；读失败 unknown；环防御 |
+| 挂起原子认领 | tests/frameworks/db/conversation/sqlite-resume-pending-suspend.test.ts | 赢家唯一、幂等、原因可查；settle 收紧（无 token/错 token/已终态均拒） |
+| waiter 证据 | tests/frameworks/execution/remote-execution-machine.test.ts | 统一 unknown；session-down 只伤同会话 waiter |
+
+能力测试声明：本变更不改变 LLM 行为面（无 prompt/工具描述语义变化），targetMachineId 为新增可选工具参数，不触发能力测试义务。
+
+## 影响范围
+
+- 数据层：scheduled_tasks +1 列、scheduled_task_executions +3 列、restart_pending_resumes +1 列（迁移幂等）
+- 调度器：scheduler-service（触发快照/证据句柄/结算/守卫/对账）、manage-scheduled-task（校验+机器目录端口）
+- 流转链：send-entry metadata / signal-router 投影 / dispatch-chain-engine ChainInput / agent-turn-port / agent-invoker / pi-session-factory / otter-invoke-context
+- 闸与执行机：execution-machine-gate（拒绝落证据）/ remote-execution-machine（waiter 捕获+统一 unknown+按会话结算）
+- 恢复：resume-scheduler-binding（新）/ resume-interrupted-service（守卫+挂起）/ sqlite-resume-pending-repository（suspend+settle 收紧）
+- 透出：DTO/controller（targetMachineId+reason/settledAt+在线提示）、create_scheduled_task 工具参数
+- 行为变更声明：①session-down verdict 统一 unknown（interrupted 退役）；②启动对账 running→completed 只认 settled_at（重启丢结算的执行改落 failed+reconcile_stale）；③settleResumeHeld 无 token 兼容路径退役

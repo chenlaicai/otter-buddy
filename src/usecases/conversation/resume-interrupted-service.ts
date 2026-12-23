@@ -1,5 +1,6 @@
 import { resumeExactSignal, SerializeExactSignal, type ExactSignalDispatcher } from "./resume-handoff-signal";
 import { resumeWatermark, type ExactWatermarkDispatcher } from "./resume-watermark";
+import { classifySchedulerBinding, type SchedulerBindingVerdict } from "./resume-scheduler-binding";
 import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
 import type { EntryRepository } from "./entry-repository";
@@ -205,6 +206,8 @@ export class ResumeInterruptedService {
    */
   private async resumeExactItem(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (trigger?.deviceOnline) return "skipped";
+    // F20261223schof 拍板④：exact 地址同样过绑定守卫（signal key/watermark 触发 entry 直查）
+    if (await this.guardSchedulerBoundResume(item)) return "skipped";
     if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
     if (!this.deps.exactWatermark) return "skipped";
     return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
@@ -212,6 +215,8 @@ export class ResumeInterruptedService {
 
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (isExactResumeKey(item.invokeId)) return this.resumeExactItem(item, trigger);
+    // F20261223schof 拍板④：绑定 scheduler 运行中断不自动续跑——根分类后挂起（有声，幂等）
+    if (await this.guardSchedulerBoundResume(item)) return "skipped";
     // Close/hold unproven old room rows before any routing or execution-device wait.
     if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
     const claimToken = randomUUID();
@@ -253,6 +258,64 @@ export class ResumeInterruptedService {
     // If release beat the failed claimant, re-enter the same consumer now, after returning ownership.
     if (this.deps.exactSignal?.ready(item.invokeId)) void this.resume({ handoffReady: true });
     return "skipped";
+  }
+
+  /** 绑定 scheduler 运行的恢复守卫（F20261223schof 拍板④）。
+   *  返回 true = 本轮跳过（bound 已挂起 / unknown 保持 pending 待事件驱动再评估——
+   *  临时读失败不误挂）；false = unbound 放行（legacy 语义不变）。 */
+  private async guardSchedulerBoundResume(item: ResumeQueueItem): Promise<boolean> {
+    const verdict: SchedulerBindingVerdict = await classifySchedulerBinding(
+      { entryRepo: this.deps.entryRepo, invokeRepo: this.deps.invokeRepo },
+      item.invokeId,
+      item.triggerEntryId,
+    ).catch((): SchedulerBindingVerdict => ({ kind: 'unknown' }));
+    if (verdict.kind === 'unbound') return false;
+    if (verdict.kind === 'bound') {
+      await this.suspendSchedulerBoundRun(item, verdict);
+    }
+    return true;
+  }
+
+  /** 挂起绑定 scheduler 运行：failed 终态 + settle_reason 原子同写（原因可查——
+   *  崩溃在终态后、提示前时原因仍可从队列行直查）+ 赢得方发提示（原子认领幂等）
+   *  + healing 落账。提示尽力，终态可靠。 */
+  private async suspendSchedulerBoundRun(
+    item: ResumeQueueItem,
+    verdict: Extract<SchedulerBindingVerdict, { kind: 'bound' }>,
+  ): Promise<void> {
+    const reason = `scheduler-bound:${verdict.machineIds.join(',')}`;
+    const won = await this.deps.resumePendingRepo.suspendResumeItem?.(
+      item.invokeId, reason, new Date().toISOString(),
+    ).catch(() => false);
+    if (!won) return; // 他人已认领/已终态——提示归赢家（幂等）
+    const senderName = verdict.rootEntry.senderName ?? '';
+    const taskName = senderName.startsWith('scheduler:') ? senderName.slice('scheduler:'.length) : null;
+    const body = `[定时任务恢复挂起] ${taskName ? `定时任务「${taskName}」` : '一个绑定定时任务'}的中断运行未自动续跑：`
+      + `目标机 ${verdict.machineIds.join(', ')} 离线或结果未确认。请人工核对执行效果后显式重跑`
+      + `（挂起原因已持久留痕：${reason}）。`;
+    try {
+      await this.deps.sendSystemEntry(item.conversationId, body);
+    } catch (err) {
+      this.deps.logger.warn('scheduler-bound suspend notice failed (non-fatal, reason persisted)', {
+        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!this.deps.healingRepo) return;
+    try {
+      await this.deps.healingRepo.create({
+        id: randomUUID(), messageId: '', conversationId: item.conversationId, otterId: item.otterId,
+        errorType: 'other', severity: 'medium',
+        description: `绑定定时任务中断运行已挂起（不自动续跑）：invoke ${item.invokeId}，目标机 ${verdict.machineIds.join(', ')}`,
+        suggestion: '人工核对原执行效果后显式重跑；禁止改派其他机器',
+        context: { invokeId: item.invokeId, reason, reasonCode: 'scheduler-bound-suspend' },
+        status: 'open', resolution: null,
+        createdAt: new Date().toISOString(), resolvedAt: null,
+      });
+    } catch (err) {
+      this.deps.logger.warn('scheduler-bound suspend healing write failed', {
+        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /** 持有校验 settle：行被他人接管时 changes=0 不覆盖（交接管者

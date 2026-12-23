@@ -12,6 +12,11 @@ import type { ScheduledTaskPendingItemRepository } from './pending-item-reposito
 import { resolveExecutorOtter } from './resolve-executor-otter';
 import type { ManageSession } from '@usecases/otter/manage-session';
 import type { ScheduledTask, ScheduledTaskExecution } from '@entities/scheduled-task/scheduled-task';
+import type {
+  ScheduledExecutionEvidenceHandle,
+  ScheduledFailureReason,
+} from '@entities/execution/scheduled-evidence';
+import { ScheduledEvidenceRegistry } from '@entities/execution/scheduled-evidence';
 import type { Entry } from '@entities/conversation/entry';
 import type { Logger } from '@usecases/ports/logger';
 import type { HealingEventRepository } from '@usecases/healing/healing-event-repository';
@@ -96,6 +101,19 @@ export class WatchdogAbandonedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'WatchdogAbandonedError';
+  }
+}
+
+/** 绑定机离线 / 结果不可证（F20261223schof）。重跑守卫 assertAutoRerunAllowed 抛出，
+ *  绕过重试链（once 递归/配额 fallback 均不得自动重跑）——总纲：原执行可能已产生效果
+ *  就不自动重跑。once 任务遇此错保留 error+通知不删除（拍板③）；离线/未确认不计连败（拍板②）。 */
+export class TargetMachineOfflineError extends Error {
+  constructor(
+    message: string,
+    readonly reason: ScheduledFailureReason | 'evidence_unreadable',
+  ) {
+    super(message);
+    this.name = 'TargetMachineOfflineError';
   }
 }
 
@@ -201,6 +219,7 @@ export class SchedulerService {
   /** 装配顺序注入点（路由器晚于 scheduler 诞生，构造期互指会循环依赖） */
   attachSignalRouter(router: SignalRouter): void {
     this.signalRouter = router;
+    router.attachScheduledEvidenceRegistry?.(this.evidenceRegistry);
   }
   private readonly metrics?: SchedulerMetricsPort;
   private readonly dispatchChainEngine?: DispatchChainEngine;
@@ -219,6 +238,11 @@ export class SchedulerService {
   /** 挤占 skip 落 healing 的节流时间戳（taskId → 上次落账 epoch ms）。
    *  内存态即可：进程重启后挤占现场已由孤儿扫描清理，重复落账风险随现场消失。 */
   private readonly preemptionSkipHealingAt = new Map<string, number>();
+  /** 结果不可证旗标（内存快通道，按 taskId）：证据句柄 record 落「不可证」类证据时置位。
+   *  重跑守卫 O(1) 先验；进程重启后旗标消失，由持久 failure_reason 兜底（裁决以 DB 为准）。 */
+  private readonly unprovableEvidenceTasks = new Set<string>();
+  /** 证据句柄登记表——换轨路径（signalRouter fire-and-forget）的路由器投影取数口。 */
+  private readonly evidenceRegistry = new ScheduledEvidenceRegistry();
 
   constructor(options: SchedulerServiceOptions) {
     this.taskRepo = options.taskRepo;
@@ -489,20 +513,16 @@ export class SchedulerService {
     return repaired;
   }
 
-  /** 找出「invoke 已收尾但账面仍 running」的执行——进程在 invoke_end 与 completeExecution
-   *  之间重启时，执行侧证据（invoke_end entry）已落账而 DB 行未翻篇；启动对账按 completed 翻篇
-   *  而非误标「执行被中断」。锚点优先用 execution.messageId；旧代码触发未写锚点（空 messageId）时
-   *  按触发时间回找同任务的 scheduler 系统锚点。 */
+  /** 找出「已结算但账面仍 running」的执行（F20261223schof 收紧）：只认 settled_at——
+   *  settleExecution 原子写 status+settled_at，running+settled_at 非空理论上不存在，
+   *  本分支是防御性残留（旧版本混合写历史）；invoke_end 不再构成完成依据
+   *  （重启丢结算的执行一律走 stale fail+reconcile_stale，正向证明缺失不得翻 completed）。 */
   private async findCompletedRunningExecutions(): Promise<Array<{ id: string; messageId: string | null }>> {
     const running = await this.taskRepo.getRunningExecutions();
     const completed: Array<{ id: string; messageId: string | null }> = [];
     for (const execution of running) {
-      const task = await this.taskRepo.getById(execution.taskId);
-      if (!task) continue;
-      const anchorId = await this.resolveExecutionAnchor(execution, task);
-      if (!anchorId) continue;
-      const hasEnd = await this.hasInvokeEndAfter(anchorId);
-      if (hasEnd) completed.push({ id: execution.id, messageId: anchorId });
+      if (!execution.settledAt) continue;
+      completed.push({ id: execution.id, messageId: execution.messageId });
     }
     return completed;
   }
@@ -568,9 +588,11 @@ export class SchedulerService {
       // 账面翻篇 + high healing 落账，不 halt——halt 是 invoke 作用域的人用停手令
       //（halt-registry 头注释：无活跃 invoke 打标=孤儿指令，跨 invoke 残留污染下一次触发）。
       // 「执行方真活着但 isRunning 漏报」的低概率场景由 healing 落账承担可见性，不需要 halt 兜底。
-      await this.taskRepo.updateExecutionStatus(exec.id, {
+      await this.taskRepo.mergeExecutionEvidence(exec.id, 'reconcile_stale', exec.attemptMachineId);
+      await this.taskRepo.settleExecution(exec.id, {
         status: 'failed',
         completedAt: new Date().toISOString(),
+        settledAt: new Date().toISOString(),
         errorMessage: `孤儿执行清理：running 滞留超 ${RUNNING_STUCK_THRESHOLD_MS / 3_600_000}h 且无存活执行方，轮询扫描机械释放`,
       });
       const targetOtter = await this.resolveExecutorOtterId(task);
@@ -744,7 +766,8 @@ export class SchedulerService {
     }
   }
 
-  /** 入列的 execution 直接以 completed 插入，绕开 completeExecution 的空 messageId FK 雷。 */
+  /** 入列的 execution 直接以 completed 插入，绕开 completeExecution 的空 messageId FK 雷。
+   *  忙判入列是「本轮已记账」的正常覆盖，正向证明由入列行为本身构成——settledAt 同写。 */
   private async createCompletedExecution(executionId: string, taskId: string, triggeredAt: string): Promise<void> {
     await this.taskRepo.createExecution({
       id: executionId,
@@ -754,7 +777,84 @@ export class SchedulerService {
       status: 'completed',
       errorMessage: null,
       messageId: null,
+      attemptMachineId: null,
+      failureReason: null,
+      settledAt: new Date().toISOString(),
     });
+  }
+
+  /** 创建本轮执行的证据句柄（F20261223schof）。record 落仓储单调合并（只升不降）；
+   *  「不可证」类证据同时置内存旗标（重跑守卫快通道）。 */
+  private createEvidenceHandle(task: ScheduledTask, executionId: string): ScheduledExecutionEvidenceHandle {
+    let unprovable = false;
+    return {
+      executionId,
+      get hasUnprovableEvidence() { return unprovable; },
+      record: async (reason, attemptMachineId) => {
+        await this.taskRepo.mergeExecutionEvidence(executionId, reason, attemptMachineId);
+        if (reason !== 'reconcile_stale') {
+          unprovable = true;
+          this.unprovableEvidenceTasks.add(task.id);
+        }
+        this.logger.warn('定时任务执行证据落账', { taskId: task.id, executionId, reason, attemptMachineId });
+      },
+    };
+  }
+
+  /** 重跑守卫（F20261223schof）：任何「重跑」决策点先验——句柄旗标 → 证据可读性 → 持久 reason。
+   *  禁则抛 TargetMachineOfflineError（绕过重试链）；无证据普通失败放行（原重试链不变，对照测试锁定）。
+   *  @param excludeExecutionId 本笔执行 id——查「上一笔」时排除自身。 */
+  private async assertAutoRerunAllowed(task: ScheduledTask, excludeExecutionId?: string): Promise<void> {
+    // ① 句柄旗标（内存快通道）
+    if (this.unprovableEvidenceTasks.has(task.id)) {
+      throw new TargetMachineOfflineError(
+        `任务「${task.name}」上一笔执行存在离线/结果未确认证据（内存旗标），禁止自动重跑——请人工核对后显式重跑`,
+        'action_result_unknown',
+      );
+    }
+    // ② 证据可读性先验：读失败 fail-closed（宁可禁跑不可盲跑）
+    let latest: ScheduledTaskExecution | undefined;
+    try {
+      const recent = await this.taskRepo.getExecutions(task.id, { limit: 5 });
+      latest = recent.find(e => e.id !== excludeExecutionId && e.status !== 'running');
+    } catch (err) {
+      this.logger.error('重跑守卫证据读失败（fail-closed 禁跑）', err as Error, { taskId: task.id });
+      await this.recordGuardUnreadableHealing(task, err);
+      throw new TargetMachineOfflineError(
+        `任务「${task.name}」执行证据读取失败，fail-closed 禁止自动重跑`,
+        'evidence_unreadable',
+      );
+    }
+    // ③ 持久 reason 裁决
+    if (latest?.failureReason && latest.failureReason !== 'reconcile_stale') {
+      throw new TargetMachineOfflineError(
+        `任务「${task.name}」上一笔执行存在证据 ${latest.failureReason}（executionId=${latest.id}），禁止自动重跑——请人工核对后显式重跑`,
+        latest.failureReason,
+      );
+    }
+  }
+
+  /** 守卫先验读失败的 healing 落账（best-effort）。 */
+  private async recordGuardUnreadableHealing(task: ScheduledTask, err: unknown): Promise<void> {
+    if (!this.healingRepo) return;
+    try {
+      const now = new Date().toISOString();
+      await this.healingRepo.create({
+        id: crypto.randomUUID(),
+        messageId: '',
+        conversationId: task.conversationId,
+        otterId: task.talkingStonePassedTo[0] ?? '',
+        errorType: 'other',
+        severity: 'high',
+        description: `定时任务「${task.name}」重跑守卫证据读失败，fail-closed 禁跑`,
+        suggestion: '检查 scheduled_task_executions 表可读性（DB 故障或锁）；恢复后人工显式重跑',
+        context: { taskId: task.id, reason: 'evidence_unreadable', error: err instanceof Error ? err.message : String(err) },
+        status: 'open',
+        resolution: null,
+        createdAt: now,
+        resolvedAt: null,
+      });
+    } catch { /* 落账失败不阻断禁跑 */ }
   }
 
   /** once 触发未执行的有声通知（触发后任务行即删，通知是唯一留痕）。
@@ -1213,6 +1313,19 @@ export class SchedulerService {
       return;
     }
 
+    // 重跑守卫（once 首发进链 + 递归入口）：上一笔有离线/结果未确认证据 →
+    // 不自动重跑，直接 finishOnceRetries 保留 error+通知（拍板③ once 离线不删除）。
+    try {
+      await this.assertAutoRerunAllowed(current);
+    } catch (guardError) {
+      if (guardError instanceof TargetMachineOfflineError) {
+        this.logger.warn(`Once task ${task.id} rerun blocked by guard`, { reason: guardError.reason });
+        await this.finishOnceRetries(current, guardError);
+        return;
+      }
+      throw guardError;
+    }
+
     try {
       // once 任务重试时跳过 handleExecutionFailure 的 consecutiveFailures 追踪，
       // 让 triggerOnceWithRetry 独立控制重试/error 语义。
@@ -1220,6 +1333,12 @@ export class SchedulerService {
       // Why: 一次性任务重试成功后直接删除，不保留历史
       await this.taskRepo.delete(task.id);
     } catch (error) {
+      if (error instanceof TargetMachineOfflineError) {
+        // 绑定机离线/结果不可证——绕过重试链：保留 error+通知（拍板③），不自动重跑
+        this.logger.warn(`Once task ${task.id} halted by offline guard`, { reason: error.reason });
+        await this.finishOnceRetries(task, error);
+        return;
+      }
       if (error instanceof WatchdogAbandonedError) {
         this.logger.info(`Once task ${task.id} wait abandoned (${retriesLeft - 1} retries left)`, { reason: error.message });
       } else {
@@ -1364,9 +1483,10 @@ export class SchedulerService {
           // completeExecution 会写入 messageId=''（空串非 NULL，SQLite FK 不豁免——messages 表
           // 无 id=''，FOREIGN KEY constraint failed）并关联 getActiveTurn 的无关 turn。
           // 直接落 completed，messageId 留 NULL（FK 豁免，语义正确：无消息可关联）。
-          await this.taskRepo.updateExecutionStatus(executionId, {
+          await this.taskRepo.settleExecution(executionId, {
             status: 'completed',
             completedAt: new Date().toISOString(),
+            settledAt: new Date().toISOString(),
           });
           try {
             await this.taskRepo.resetConsecutiveFailures(task.id, now);
@@ -1440,7 +1560,7 @@ export class SchedulerService {
         return { executionId };
       }
 
-      await this.createExecution(executionId, task.id, now);
+      await this.createExecution(executionId, task.id, now, task.targetMachineId);
       executionEstablished = true;
 
       // 仅确认执行獭空闲后才允许触发前重启，避免焚毁在途上下文。
@@ -1460,11 +1580,18 @@ export class SchedulerService {
       }
 
       executionStartMs = this.now();
+      const evidenceHandle = this.createEvidenceHandle(task, executionId);
       try {
         const anchor = await this.createSystemSignalEntry(task, effectiveBody, executorOtterId);
         await this.attachExecutionAnchor(executionId, anchor.id);
-        // Why 传入锚点 entry id：链看门狗用它探测链活性，记账校验用它圈定执行窗口
-        await this.invokeAgentWithTimeout(task, effectiveBody, anchor.id, executorOtterId);
+        // 换轨路径（signalRouter fire-and-forget）：句柄按锚点登记，路由器投影时取回
+        if (this.signalRouter) this.evidenceRegistry.set(anchor.id, evidenceHandle);
+        try {
+          // Why 传入锚点 entry id：链看门狗用它探测链活性，记账校验用它圈定执行窗口
+          await this.invokeAgentWithTimeout(task, effectiveBody, anchor.id, executorOtterId, evidenceHandle);
+        } finally {
+          this.evidenceRegistry.delete(anchor.id);
+        }
         // invoke 正常 resolve 不代表 agent 成功——orchestrator 的 failTerminal/abortTerminal
         // 将 invoke 置 failed 后正常返回 TurnResult，链引擎 allSettled 消化 rejection，
         // 锁超时/agent 异常无法经由 reject 传递到 scheduler 层。
@@ -1497,6 +1624,9 @@ export class SchedulerService {
             fallbackModel: quotaFallback.fallbackModel,
           });
           try {
+            // 重跑守卫（配额 fallback 入口）：同笔 execution 重跑前先验——
+            // 闸已拒/结果未知的执行可能已产生效果，禁止自动重跑（F20261223schof）
+            await this.assertAutoRerunAllowed(task, executionId);
             await this.retryInvokeAfterQuotaFallback(task, effectiveBody, executionId, now);
             status = 'completed';
             this.logger.info('Quota-exhausted fallback succeeded', { taskId: task.id, fallbackModel: quotaFallback.fallbackModel });
@@ -1694,9 +1824,11 @@ export class SchedulerService {
       if (!halted && await this.isExecutionAlive(task, exec)) continue;
       // 账面翻篇 + healing，不 halt（同 reapStaleRunningExecutionsForTask 头注释——
       // halt 无活跃 invoke 消费=孤儿指令，会 block 本 reap 放行的新触发，治的病以新形态复发）。
-      await this.taskRepo.updateExecutionStatus(exec.id, {
+      await this.taskRepo.mergeExecutionEvidence(exec.id, 'reconcile_stale', exec.attemptMachineId);
+      await this.taskRepo.settleExecution(exec.id, {
         status: 'failed',
         completedAt: new Date().toISOString(),
+        settledAt: new Date().toISOString(),
         errorMessage: `孤儿执行清理（挤占触发点）：running 滞留超 ${RUNNING_STUCK_THRESHOLD_MS / 3_600_000}h 且无存活执行方，即时释放`,
       });
       this.logger.warn('挤占触发点：孤儿 running 执行已即时释放', {
@@ -1714,7 +1846,12 @@ export class SchedulerService {
     await this.taskRepo.updateExecutionStatus(executionId, { status: 'running', messageId });
   }
 
-  private async createExecution(executionId: string, taskId: string, now: string): Promise<void> {
+  private async createExecution(
+    executionId: string,
+    taskId: string,
+    now: string,
+    attemptMachineId: string | null = null,
+  ): Promise<void> {
     await this.taskRepo.createExecution({
       id: executionId,
       taskId,
@@ -1723,6 +1860,9 @@ export class SchedulerService {
       status: 'running',
       errorMessage: null,
       messageId: null,
+      attemptMachineId,
+      failureReason: null,
+      settledAt: null,
     });
   }
 
@@ -1737,6 +1877,13 @@ export class SchedulerService {
       body: effectiveBody,
       yieldTargets: [executorOtterId],
       senderName: `scheduler:${task.name}`,
+      // F20261223schof：服务端写入的可信根标记 + 触发快照冻结的绑定约束。
+      // 调度器零机器决策——只把声明值冻进锚点 metadata；执行机决策全在闸（fail-closed）。
+      // execution 行 attempt_machine_id 同源同值作佐证；删行不降级（可信根在 entry metadata）。
+      metadata: {
+        source: 'scheduler',
+        ...(task.targetMachineId ? { requiredExecutionMachineIds: [task.targetMachineId] } : {}),
+      },
     });
     // 广播（best-effort，不阻塞触发链）
     try {
@@ -1752,7 +1899,13 @@ export class SchedulerService {
     return { id: entry.id, body: entry.body };
   }
 
-  private async invokeAgentWithTimeout(task: ScheduledTask, body: string | undefined, anchorMessageId: string | undefined, executorOtterId: string): Promise<void> {
+  private async invokeAgentWithTimeout(
+    task: ScheduledTask,
+    body: string | undefined,
+    anchorMessageId: string | undefined,
+    executorOtterId: string,
+    evidenceHandle?: ScheduledExecutionEvidenceHandle,
+  ): Promise<void> {
     // 换轨（最优先分支）：注入路由器时投信号 → 路由器点火。
     // - 闸门生效：用户停机/限流熔断期间信号保留（skipped_halted/skipped_rate_limited），
     //   等用户显式恢复/窗口过后补扫点燃——不再绕过闸门（09-03 ihlt 同形态盲区封死）。
@@ -1793,6 +1946,9 @@ export class SchedulerService {
         userMessageContent: body ?? task.body,
         senderId: task.senderId,
         initialTargets: [executorOtterId],
+        // F20261223schof：触发快照冻结的绑定约束（强制冷 invoke/热池旁路由闸保障）+ 证据句柄
+        requiredExecutionMachineIds: task.targetMachineId ? [task.targetMachineId] : undefined,
+        scheduledEvidence: evidenceHandle,
         // 定时任务 prompt 是 scheduler 合成文本（senderType='system'）——
         // 不进安全词扫描（案发源头：雷达 prompt 自带「停下，」被误扫）。此路径永不触发 L2 急停提醒。
         triggerSenderType: "system",
@@ -1824,6 +1980,9 @@ export class SchedulerService {
           userMessageContent: body ?? task.body,
           senderId: task.senderId,
           batchMaxSeq,
+          // F20261223schof：直连/降级路径同等保约束（方案：不得降级丢约束）
+          requiredExecutionMachineIds: task.targetMachineId ? [task.targetMachineId] : undefined,
+          scheduledEvidence: evidenceHandle,
         }),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('Agent invocation timeout')), SINGLE_INVOKE_TIMEOUT_MS);
@@ -2129,11 +2288,29 @@ export class SchedulerService {
   /** messageId 为 null：function executor 无消息（PR4）；LLM executor 传 anchor 消息 id。
    * 防御空串——未来新增 executor 类型若传 ''，归 null 不炸 FK */
   private async completeExecution(executionId: string, conversationId: string, messageId: string | null): Promise<void> {
-    await this.taskRepo.updateExecutionStatus(executionId, {
+    const now = new Date().toISOString();
+    // 正向结算证明（F20261223schof）：status+settled_at 原子同写；成功写条件化——
+    // 行内已有证据（闸拒绝/结果未知）时 completed 写被拒，降级 failed+settlement_unconfirmed。
+    // 模型正常结束+invoke_end 不构成完成依据（总纲：原执行可能已产生效果就不认成功）。
+    const settled = await this.taskRepo.settleExecution(executionId, {
       status: 'completed',
-      completedAt: new Date().toISOString(),
+      completedAt: now,
+      settledAt: now,
       messageId: messageId || null,
     });
+    if (settled) return;
+    await this.taskRepo.mergeExecutionEvidence(executionId, 'settlement_unconfirmed', null);
+    await this.taskRepo.settleExecution(executionId, {
+      status: 'failed',
+      completedAt: now,
+      settledAt: now,
+      errorMessage: '结算窗内存在离线/结果未确认证据，正向完成证明缺失（settlement_unconfirmed）',
+      messageId: messageId || null,
+    });
+    throw new TargetMachineOfflineError(
+      '正向完成证明缺失：执行期间已落离线/结果未确认证据，按 settlement_unconfirmed 记失败',
+      'settlement_unconfirmed',
+    );
   }
 
   /** 锁冲突跳过记账——execution 记 skipped（非 failed），不 increment consecutiveFailures、
@@ -2186,6 +2363,16 @@ export class SchedulerService {
     // 单次失败也值得分析视野；定时任务按天/周低频触发，等 3 次可能要 3 天。
     // best-effort：落账失败不阻断失败处理主路径。
     await this.recordSingleFailureHealing(taskId, executionId, errorMessage, now);
+
+    // 拍板②：离线/结果未确认不计连败——failure_reason 非空的失败归因在环境（目标机离线、
+    // 结果不可证、对账收敛），不在任务本身，不得推进 3 连败熔断。
+    const execution = await this.taskRepo.getExecutionById(executionId).catch(() => null);
+    if (execution?.failureReason) {
+      this.logger.info('失败归因环境（离线/未确认/对账），不计连败（拍板②）', {
+        taskId, executionId, failureReason: execution.failureReason,
+      });
+      return;
+    }
 
     const failures = await this.taskRepo.incrementConsecutiveFailures(taskId, now);
     if (failures >= 3) {
@@ -2354,9 +2541,15 @@ export class SchedulerService {
   ): Promise<void> {
     const executorOtterId = await this.resolveExecutorOtterId(task);
     if (!executorOtterId) throw new DomainError('no-such-role-in-roster', 'validation');
+    const retryHandle = this.createEvidenceHandle(task, executionId);
     const retryAnchor = await this.createSystemSignalEntry(task, effectiveBody, executorOtterId);
     await this.attachExecutionAnchor(executionId, retryAnchor.id);
-    await this.invokeAgentWithTimeout(task, effectiveBody, retryAnchor.id, executorOtterId);
+    if (this.signalRouter) this.evidenceRegistry.set(retryAnchor.id, retryHandle);
+    try {
+      await this.invokeAgentWithTimeout(task, effectiveBody, retryAnchor.id, executorOtterId, retryHandle);
+    } finally {
+      this.evidenceRegistry.delete(retryAnchor.id);
+    }
     await this.assertNoFailedInvokes(task.conversationId, retryAnchor.id);
     await this.completeExecution(executionId, task.conversationId, retryAnchor.id);
     try {
