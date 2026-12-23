@@ -13,6 +13,9 @@ export type ResumeClaim = { token: string; bootEpoch: number; pid: number };
 
 export interface ResumePendingRepository {
   settleRoomPendingReview?(invokeId: string): Promise<boolean>;
+  /** room 围栏行探测（与 claim 拒绝同一谓词）：scheduler 绑定守卫跳过用——
+   *  room 行不可能是 scheduler 绑定运行，守卫的 invoke 读会越过 stale-read 闸门。 */
+  isRoomFencedPending?(invokeId: string): Promise<boolean>;
   /** 取全部 pending 队列项（恢复服务消费入口） */
   getPendingResumes(): Promise<PendingResume[]>;
   /** 原子认领（绑定 claim token + boot epoch；补 pid）：

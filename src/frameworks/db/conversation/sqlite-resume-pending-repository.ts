@@ -163,6 +163,24 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     return binding ?? this.settleRoomSourceReview(invokeId);
   }
 
+  /** room 围栏行判定（与 claimPendingResumeResult 内联谓词同一真相，勿两份漂移）：
+   *  房间模式且不可普通恢复 / 已提交路由的行。scheduler 绑定守卫用它跳过——
+   *  room 行不可能是 scheduler 绑定运行，且守卫的 invoke 读会越过 stale-read 闸门。 */
+  private roomFenceBlocksLocked(invokeId: string): boolean {
+    if (isExactResumeKey(invokeId)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM invokes i
+        JOIN restart_pending_resumes p ON p.invoke_id=i.id
+        WHERE i.id=? AND (json_extract(i.metadata,'$.roomUserYieldCommitted')=1 OR
+          (json_extract(i.metadata,'$.executionMode')=? AND NOT (
+            i.status='failed' AND COALESCE(json_extract(i.metadata,'$.roomOrdinaryRestartEligible'),0)=1
+            AND i.conversation_id=p.conversation_id AND i.otter_id=p.otter_id)))`).get(invokeId,ROOM_EXECUTION_MODE);
+  }
+
+  /** 守卫探测：room 围栏行（claim 必拒）——守卫放行走既有 claim 拒绝路径。 */
+  async isRoomFencedPending(invokeId: string): Promise<boolean> {
+    return this.roomFenceBlocksLocked(invokeId);
+  }
+
   async claimPendingResume(invokeId: string, claim: ResumeClaim): Promise<boolean> {
     return (await this.claimPendingResumeResult(invokeId,claim)) === 'claimed';
   }
@@ -172,12 +190,7 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
       if (this.settleRoomPendingReviewLocked(invokeId)) return 'source-not-eligible';
       // Under the same write lock as the CAS. An ordinary room source yields only while running;
       // restart reconciliation consumes running and alone stamps eligibility on the failed row.
-      if (!isExactResumeKey(invokeId) && this.db.prepare(`SELECT 1 FROM invokes i
-        JOIN restart_pending_resumes p ON p.invoke_id=i.id
-        WHERE i.id=? AND (json_extract(i.metadata,'$.roomUserYieldCommitted')=1 OR
-          (json_extract(i.metadata,'$.executionMode')=? AND NOT (
-            i.status='failed' AND COALESCE(json_extract(i.metadata,'$.roomOrdinaryRestartEligible'),0)=1
-            AND i.conversation_id=p.conversation_id AND i.otter_id=p.otter_id)))`).get(invokeId,ROOM_EXECUTION_MODE)) {
+      if (this.roomFenceBlocksLocked(invokeId)) {
         return 'source-not-eligible';
       }
     // 认领绑定 token+epoch（补 pid）——同 boot 内已认领

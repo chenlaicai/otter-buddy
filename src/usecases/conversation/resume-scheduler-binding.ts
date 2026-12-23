@@ -213,6 +213,9 @@ export type GuardItem = ResumeQueueItem;
    *  返回 true = 本轮跳过（bound 已挂起 / unknown 保持 pending 待事件驱动再评估——
    *  临时读失败不误挂）；false = unbound 放行（legacy 语义不变）。 */
 export async function guardSchedulerBoundResume(deps: GuardDeps, item: GuardItem): Promise<boolean> {
+  // room 围栏行（claim 必拒）不可能是 scheduler 绑定运行——放行走既有 claim 拒绝路径，
+  // 不让守卫的 invoke 读越过 room 的 stale-read 闸门（房间语义有独立溯源审查）。
+  if (await deps.resumePendingRepo.isRoomFencedPending?.(item.invokeId).catch(() => false)) return false;
   const verdict: SchedulerBindingVerdict = await classifySchedulerBinding(
     { entryRepo: deps.entryRepo, invokeRepo: deps.invokeRepo },
     item.invokeId,
