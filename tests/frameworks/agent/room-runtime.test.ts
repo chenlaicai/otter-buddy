@@ -257,7 +257,7 @@ it.each(["cold-task", "cold-queued", "cold-placed", "live-task", "live-inbox", "
       returned.release();
       await interruption;
       expect(await pending).toMatch(scenario === "abort" || scenario === "shutdown" ? /aborted|closed/ : /unanswered: model_error/);
-      expect(await from.harness.snapshot(RoomFormalSlot, actor, ctx)).toEqual({ key: "failed-formal" });
+      expect(await from.harness.snapshot(RoomFormalSlot, actor, ctx)).toEqual({ keys: ["failed-formal"] });
       expect((await from.harness.snapshot(RoomWorkflows, "failed-formal", ctx))?.hold).toBeUndefined();
       const root = await from.harness.root(ctx);
       const entries = (await root.entries({}, 30, undefined, ctx)).items;
@@ -272,10 +272,14 @@ it.each(["cold-task", "cold-queued", "cold-placed", "live-task", "live-inbox", "
       target = await openTarget("next-formal");
       await from.accept({ key: "next-formal", assignee: actor, instruction: "new independent input", yieldEntryId: "next-yield" }, ctx);
       const calls = targetModel.state.callCount;
-      await expect(target.prompt("new independent input", { teamSourceId: "next-yield" }, new DurableEventStream(), ctx))
-        .rejects.toThrow(/Conversation .* is busy/);
-      expect(targetModel.state.callCount).toBe(calls);
-      expect((await from.harness.snapshot(RoomWorkflows, "next-formal", ctx))?.attempt).toBeNull();
+      // 12/23 语义变更：旧 slot 占用不再拒收新派工——新 claim 经 SDK 原子 admit 开新 run，
+      // 旧占用仅作为在途观测保留在 keys 中（失败结算保守语义不变），attempt 按 submissionId 各自归属。
+      targetModel.setResponses([fauxAssistantMessage("done")]);
+      await target.prompt("new independent input", { teamSourceId: "next-yield" }, new DurableEventStream(), ctx);
+      expect(targetModel.state.callCount).toBeGreaterThan(calls);
+      expect((await from.harness.snapshot(RoomWorkflows, "next-formal", ctx))?.attempt)
+        .toMatchObject({ key: "next-formal", submissionId: expect.any(Number) });
+      expect((await from.harness.snapshot(RoomFormalSlot, actor, ctx))?.keys).toContain("failed-formal");
       await assertRetainedSubmissions(from, scenario);
     } finally {
       returned.release();
