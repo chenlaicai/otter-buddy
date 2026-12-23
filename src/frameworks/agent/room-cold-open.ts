@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { Harness, LiveDoc, defineDocFamily, type HarnessOptions, type TaskId } from "@earendil-works/pi-durable";
+import { Harness, LiveDoc, defineDocFamily, type HarnessOptions, type LiveState, type TaskId } from "@earendil-works/pi-durable";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 import { RoomFormalSlot, RoomRetirement, RoomWorkflows, RoomWorkflowTask } from "./room-task-commit";
 
@@ -14,16 +14,25 @@ const Marks = defineDocFamily<{ classification: Finding["classification"] | null
   initial: () => ({ classification: null, key: null, sdkMark: null }), checkpointWhen: () => true,
 });
 
-async function boundWorkflow(reader: OpenHarness, record: Record, inventory: Inventory, chain: ReadonlyMap<TaskId, Record>, context: Context) {
-  const key = (await reader.snapshot(RoomFormalSlot, record.conversationId, context))?.key;
-  if (!key) return null;
+type LiveRun = NonNullable<LiveState["run"]>;
+
+async function keyBindsRun(reader: OpenHarness, key: string, scope: { record: Record; inventory: Inventory; run: LiveRun }, context: Context): Promise<boolean> {
+  const { record, inventory, run } = scope;
   const workflow = await reader.snapshot(RoomWorkflows, key, context);
-  if (workflow?.accepted?.assignee !== record.conversationId || !workflow.attempt) return null;
+  if (workflow?.accepted?.assignee !== record.conversationId || !workflow.attempt) return false;
   const id = workflow.attempt.submissionId;
-  if (!inventory.submissions.some(row => row.id === id && row.conversationId === record.conversationId && row.status === "placed")) return null;
+  if (!inventory.submissions.some(row => row.id === id && row.conversationId === record.conversationId && row.status === "placed")) return false;
+  return run.inputs.includes(id);
+}
+
+async function boundWorkflow(reader: OpenHarness, record: Record, inventory: Inventory, chain: ReadonlyMap<TaskId, Record>, context: Context) {
+  const keys = (await reader.snapshot(RoomFormalSlot, record.conversationId, context))?.keys;
   const run = (await reader.snapshot(LiveDoc, record.conversationId, context))?.run;
-  if (!run?.inputs.includes(id)) return null;
-  return ownsRun(record, run.taskId, chain) ? key : null;
+  if (!keys?.length || !run) return null;
+  for (const key of keys) {
+    if (await keyBindsRun(reader, key, { record, inventory, run }, context) && ownsRun(record, run.taskId, chain)) return key;
+  }
+  return null;
 }
 
 function ownsRun(record: Record, generation: TaskId, chain: ReadonlyMap<TaskId, Record>) {

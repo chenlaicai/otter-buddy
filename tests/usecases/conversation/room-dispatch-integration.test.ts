@@ -281,23 +281,24 @@ async function verifyColdRecovery(cold: ColdScenario, fixture: ColdFixture) {
   const { db, factory, repos, sendEntry, runHop, recoveredEngine, roomFile, models, smallProvider, pending, infoCalls, errorCalls } = fixture;
   const recover = (invokeFn = runHop) => factory.recoverRoomAssignments(input => recoveredEngine.executeChain({ ...input, invokeFn }));
   if (cold === "busy") {
-    const callsBeforeRecovery = smallProvider.state.callCount;
+    // 12/23 语义变更：slot 占用不再拒收恢复 claim——占用仅观测不阻塞。
+    // 恢复 claim 真实成立（attempt+submission 原子建立），dispatched 计 1；死占用保留在 keys 中。
     const outcome = await recover();
-    const failed = db.prepare(`SELECT i.id, i.status, e.body FROM invokes i JOIN entries e ON e.invoke_id = i.id
-      WHERE json_extract(i.metadata, '$.roomAssignmentKey') = ? AND e.entry_type = 'invoke_end'`).get(pending.key);
-    // 失败说明已迁系统消息通道（2026-12-22）：invoke_end body 回退「行动失败」兼底文案，busy 文案落 system 条目
-    expect(failed).toMatchObject({ status: "failed", body: expect.stringContaining("行动失败") });
-    const busyNotice = db.prepare(`SELECT body FROM entries WHERE entry_type = 'system' AND body LIKE '%is busy%'`).get() as { body: string } | undefined;
-    expect(busyNotice?.body).toMatch(/Conversation .* is busy/);
-    expect(smallProvider.state.callCount).toBe(callsBeforeRecovery);
+    expect(outcome).toEqual({ found: 1, dispatched: 1, failed: 0, deferred: 0 });
+    expect(db.prepare(`SELECT body FROM entries WHERE entry_type = 'system' AND body LIKE '%is busy%'`).all()).toEqual([]);
+    expect(db.prepare(`SELECT status FROM invokes WHERE json_extract(metadata, '$.roomAssignmentKey') = ?`).all(pending.key))
+      .toEqual([{ status: "completed" }]);
     const reader = await Harness.open(await openExistingDurableStorageReadOnly(roomFile), { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
     try {
-      expect((await reader.snapshot(RoomWorkflows, pending.key, BACKGROUND_CONTEXT))?.attempt).toBeNull();
-      expect(await reader.snapshot(RoomFormalSlot, pending.assignee, BACKGROUND_CONTEXT)).toEqual({ key: "unverified-existing-slot" });
+      const claim = (await reader.snapshot(RoomWorkflows, pending.key, BACKGROUND_CONTEXT))?.attempt;
+      expect(claim).toMatchObject({ key: pending.key, submissionId: expect.any(Number) });
+      const submission = await reader.submission(claim!.submissionId, BACKGROUND_CONTEXT);
+      expect(await submission?.status(BACKGROUND_CONTEXT)).toMatchObject({ requestId: `otter.formal:${pending.key}` });
+      // 死占用不被新工作冒领：claim 已结算移除自身 key，死 key 仍留在观测集合。
+      expect(await reader.snapshot(RoomFormalSlot, pending.assignee, BACKGROUND_CONTEXT)).toEqual({ keys: ["unverified-existing-slot"] });
     } finally {
       await reader.close(BACKGROUND_CONTEXT);
     }
-    expect(outcome).toMatchObject({ found: 1, dispatched: 0, failed: 1 });
     return;
   }
   const neverInvoke = vi.fn(runHop);
@@ -470,7 +471,7 @@ async function seedUnverifiedRoomSlot(roomFile: string, models: ReturnType<typeo
   // An occupied formal slot need not have a live in-process actor or SDK run after startup.
   const harness = await Harness.open(await openNodeSqliteStorage(roomFile), { models, registry: createRegistry() }, BACKGROUND_CONTEXT);
   try {
-    await harness.commit(async tx => { (await tx.doc(RoomFormalSlot, actor)).key = "unverified-existing-slot"; }, BACKGROUND_CONTEXT);
+    await harness.commit(async tx => { (await tx.doc(RoomFormalSlot, actor)).keys = ["unverified-existing-slot"]; }, BACKGROUND_CONTEXT);
   } finally {
     await harness.close(BACKGROUND_CONTEXT);
   }

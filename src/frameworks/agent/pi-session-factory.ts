@@ -304,6 +304,9 @@ export interface InvokeOptions {
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
+  /** 发出獭决定的忙碌时投递方式（yield 的 mode 参数逐层透传）：interrupt=目标忙碌时 steer 打断，
+   *  缺省=followUp 排队。仅作用于 room 正式认领的原子 admit。 */
+  yieldMode?: "interrupt";
   /** 外部 conversation/connector 已审公开配置；绝不回退普通 otter systemPrompt。 */
   externalTaskConfig?: ExternalTaskConfig;
   /** SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
@@ -1887,6 +1890,7 @@ export class PiSessionFactory implements AgentGateway {
       ...buildPromptOptions(options), teamSourceId: options?.teamSourceId, roomRecovery: options?.roomRecovery,
       ordinaryRoomDispatch: this.ordinaryRoomDispatch(options, toolContext),
       observeRoomUserAttempt: this.observeRoomUserAttempt(options),
+      roomYieldMode: options?.yieldMode,
       ownsRoomFailureSettlement: options?.roomAssignmentKey && invokeId && epoch?.invokeId === invokeId ? () => {
         const owner = this.poolMeta.get(poolKey);
         const lock = `session:${poolKey}`;

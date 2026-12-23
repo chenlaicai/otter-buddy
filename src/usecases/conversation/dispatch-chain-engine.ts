@@ -55,6 +55,8 @@ export interface InvokeFnParams {
   requiredExecutionMachineIds?: string[];
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
+  /** 发出獭决定的忙碌时投递方式（yield 的 mode 参数）：interrupt=steer 打断，缺省=followUp 排队。 */
+  yieldMode?: "interrupt";
 }
 
 export interface InvokeFnResult {
@@ -639,6 +641,7 @@ export class DispatchChainEngine {
       return input.invokeFn({
         otterId, conversationId, senderId, userMessageContent: hop.committedText, externalProfile,
         triggerMessageId, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
+        yieldMode,
       });
     }
     const roster = await this.buildRoster(conversationId, senderId);
@@ -657,6 +660,7 @@ export class DispatchChainEngine {
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
       batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, roomAssignmentKey, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure, roomRecovery: hop.roomRecovery,
+      yieldMode,
     });
   }
 

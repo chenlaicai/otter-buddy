@@ -56,6 +56,8 @@ export interface InvokeConversationParams {
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
+  /** 发出獭决定的忙碌时投递方式（yield 参数透传）：interrupt=steer 打断，缺省=followUp 排队。 */
+  yieldMode?: "interrupt";
 }
 
 export interface AgentTurnPort {
