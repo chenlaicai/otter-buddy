@@ -3,6 +3,7 @@ id: F20261223schof
 title: 定时任务离线语义——绑定透传、正向结算证明、重跑守卫与绑定运行不自动续跑
 summary: 定时任务可声明目标执行机（target_machine_id 透传列，NULL=现状）；约束在触发时冻结进锚点 entry metadata 端到端流转到既有机器闸 fail-closed；执行结算改为正向证明（status+settled_at，单调合并证据只升不降）；重跑守卫三入口先验（旗标→可读性→持久 reason）禁止对「可能已产生效果」的执行自动重跑；绑定 scheduler 运行中断不自动续跑（有声挂起+原因可查）。issue #1868 阶段 7 首项。
 change_type: feature
+capability_test: "n/a: 确定性调度/结算/恢复守卫逻辑，无 LLM 参与；由 scheduler-offline-guard、scheduler-service、resume-scheduler-binding、sqlite-resume-pending-suspend 等行为单测与真实 SQLite 回环覆盖（verify_by: behavior_check）"
 created_at: 2026-12-23
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 intent:
