@@ -33,6 +33,7 @@ import {
   isExternalSenderId,
 } from "./external-identity";
 import type { HealingErrorType, HealingEventStatus, HealingEvent, HealingSeverity } from "@entities/healing/healing-event";
+import type { ScheduledEvidenceRegistry } from '@entities/execution/scheduled-evidence';
 
 /**
  * 发送者显示名回退链（导出纯函数供直测）——快照名 → 配置显示名 → senderId。
@@ -302,8 +303,17 @@ export class SignalRouter {
 
     // 2. 目标是否在热池且运行中
     if (!externalProfile && this.deps.factory.isRunning(targetId)) {
-      const hotAction = await this.tryHotPoolInjection(signal, { conversationId, targetId, externalLabel, injection, steerOptions });
-      if (hotAction) return hotAction;
+      // F20261223schof S1：绑定信号强制冷 invoke——运行中 invoke 的 ALS 上下文无约束、
+      // 无证据句柄，steer/followUp 注入 = 热池直投绕过绑定与证据（方案「带约束信号强制冷」）。
+      // 跳过热池分支走 invokeTarget，由单写者 admission 延后到空闲后冷执行。
+      if (!signal.schedulerBoundMachineIds?.length) {
+        const hotAction = await this.tryHotPoolInjection(signal, { conversationId, targetId, externalLabel, injection, steerOptions });
+        if (hotAction) return hotAction;
+      } else {
+        this.deps.logger.info("[signal-router] 绑定信号强制冷 invoke（热池旁路，等空闲 admission）", {
+          conversationId, messageId: signal.id, targetId, boundMachines: signal.schedulerBoundMachineIds,
+        });
+      }
     }
 
     if (this.handoffOwnsSignalTarget(conversationId, targetId, signal)) return "deferred_handoff";
@@ -578,10 +588,10 @@ export class SignalRouter {
   }
 
   /** scheduler 证据句柄登记表（attachSignalRouter 时由 SchedulerService 同步挂载）。 */
-  private scheduledEvidenceRegistry?: import('@entities/execution/scheduled-evidence').ScheduledEvidenceRegistry;
+  private scheduledEvidenceRegistry?: ScheduledEvidenceRegistry;
 
   attachScheduledEvidenceRegistry(
-    registry: import('@entities/execution/scheduled-evidence').ScheduledEvidenceRegistry,
+    registry: ScheduledEvidenceRegistry,
   ): void {
     this.scheduledEvidenceRegistry = registry;
   }

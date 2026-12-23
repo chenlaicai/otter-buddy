@@ -218,43 +218,25 @@ describe("RemoteExecutionMachine（C2 执行通道核心）", () => {
     await expect(p2).rejects.toThrow("device session down before result (unknown)");
     const unknowns = await h.remoteActions.listByStatuses(["unknown"]);
     expect(unknowns).toHaveLength(2);
-    expect(unknowns.every(r => r.error === "device offline before result (heartbeat-timeout)")).toBe(true);
+    expect(unknowns.every(r => r.error === "device offline before result")).toBe(true);
   });
 
-  it("C3（F20261223schof 修订）：主动优雅下线（offline 帧）在途统一落 unknown（结果不可证）", async () => {
-    // 行为变更（方案 v9）：session-down/超时/发送不可证统一 unknown——device-offline
-    // 同样无法证明动作未生效，「可能已产生效果」必须按未知处理（interrupted 分支退役）。
+  it("C3（方案 §6 第4步）：主动优雅下线（offline 帧）在途落 interrupted（确定性裁决）", async () => {
+    // F20261223schof 处置：通用 verdict 合约保留——scheduler 证据（waiter 句柄路径）
+    // 独立恒落 action_result_unknown，不改普通连接器消费者的 interrupted 语义。
     await seedOnlineSession(h.connectorRepo, "sess-G");
     const p1 = h.machine.run({ type: "workspace.write", input: { conversationId: "c1", relativePath: "c.txt", content: "x" } });
     await new Promise(r => setTimeout(r, 0));
 
-    h.channel.emitSessionDown("sess-G", "device-offline");
-    await expect(p1).rejects.toThrow("device session down before result (unknown)");
-    const unknowns = await h.remoteActions.listByStatuses(["unknown"]);
-    expect(unknowns).toHaveLength(1);
-    expect(unknowns[0]!.error).toBe("device offline before result (device-offline)");
-    // 分流互斥：无 interrupted 落行（旧分支退役）
-    expect(await h.remoteActions.listByStatuses(["interrupted"])).toHaveLength(0);
+    h.channel.emitSessionDown("sess-G", "device-offline"); // 优雅下线（确定性：可安全重做）
+    await expect(p1).rejects.toThrow("device session down before result (interrupted)");
+    const interrupted = await h.remoteActions.listByStatuses(["interrupted"]);
+    expect(interrupted).toHaveLength(1);
+    expect(interrupted[0]!.error).toContain("graceful: interrupted");
+    // 分流互斥：无 unknown 落行
+    expect(await h.remoteActions.listByStatuses(["unknown"])).toHaveLength(0);
   });
 
-  it("F20261223schof：session-down 只结算属于该会话的 waiter（同设备新会话在途不陪葬）", async () => {
-    // 旧行为：onSessionDown 全量 reject 本设备 pending——同设备会话轮换时在途动作误伤。
-    // 新语义：waiter 闭包捕获 sessionId，仅 down 会话的 waiter 被结算。
-    await seedOnlineSession(h.connectorRepo, "sess-old");
-    const orphan = h.machine.run({ type: "workspace.exists", input: { conversationId: "c1" } }, undefined, { actionId: "orphan-1" });
-    await new Promise(r => setTimeout(r, 0));
-    // 会话轮换：旧会话下线、新会话上线（DB 层真会话事实源），新在途动作属 sess-new
-    await h.connectorRepo.closeOnlineSession("sess-old", "heartbeat-timeout", new Date(T0).toISOString());
-    await seedOnlineSession(h.connectorRepo, "sess-new");
-    const survivor = h.machine.run({ type: "workspace.exists", input: { conversationId: "c2" } }, undefined, { actionId: "survivor-1" });
-    await new Promise(r => setTimeout(r, 0));
-
-    h.channel.emitSessionDown("sess-old", "heartbeat-timeout");
-    await expect(orphan).rejects.toThrow("device session down before result (unknown)");
-    // survivor 不被误伤：正常收到结果帧完成
-    h.channel.emitResult("survivor-1", "succeeded", { exists: true });
-    await expect(survivor).resolves.toEqual({ exists: true });
-  });
   it("m6（检视）：hub-restart 分流——dispose 路径在途落 unknown（与心跳超时同分支）", async () => {
     await seedOnlineSession(h.connectorRepo, "sess-H");
     const pending = h.machine.run({ type: "workspace.exists", input: { conversationId: "cH" } }, undefined, { actionId: "hub-restart-1" });
@@ -370,6 +352,30 @@ describe("RemoteExecutionMachine（C2 执行通道核心）", () => {
     h.channel.emitResult(shellRequest.data.actionId, "succeeded", { exitCode: 0 });
     const result = await pending;
     expect(result).toEqual({ ok: true, value: { exitCode: 0 } });
+  });
+});
+
+describe("RemoteExecutionMachine（F20261223schof waiter 会话归属）", () => {
+  let h: ReturnType<typeof setup>;
+  beforeEach(() => { h = setup(); });
+
+  it("session-down 只结算属于该会话的 waiter（同设备新会话在途不陪葬）", async () => {
+    // 旧行为：onSessionDown 全量 reject 本设备 pending——同设备会话轮换时在途动作误伤。
+    // 新语义：waiter 闭包捕获 sessionId，仅 down 会话的 waiter 被结算。
+    await seedOnlineSession(h.connectorRepo, "sess-old");
+    const orphan = h.machine.run({ type: "workspace.exists", input: { conversationId: "c1" } }, undefined, { actionId: "orphan-1" });
+    await new Promise(r => setTimeout(r, 0));
+    // 会话轮换：旧会话下线、新会话上线（DB 层真会话事实源），新在途动作属 sess-new
+    await h.connectorRepo.closeOnlineSession("sess-old", "heartbeat-timeout", new Date(T0).toISOString());
+    await seedOnlineSession(h.connectorRepo, "sess-new");
+    const survivor = h.machine.run({ type: "workspace.exists", input: { conversationId: "c2" } }, undefined, { actionId: "survivor-1" });
+    await new Promise(r => setTimeout(r, 0));
+
+    h.channel.emitSessionDown("sess-old", "heartbeat-timeout");
+    await expect(orphan).rejects.toThrow("device session down before result (unknown)");
+    // survivor 不被误伤：正常收到结果帧完成
+    h.channel.emitResult("survivor-1", "succeeded", { exists: true });
+    await expect(survivor).resolves.toEqual({ exists: true });
   });
 });
 

@@ -243,6 +243,8 @@ export class SchedulerService {
   private readonly unprovableEvidenceTasks = new Set<string>();
   /** 证据句柄登记表——换轨路径（signalRouter fire-and-forget）的路由器投影取数口。 */
   private readonly evidenceRegistry = new ScheduledEvidenceRegistry();
+  /** once 删除拦截 healing 去重（进程内——重启重复拦截再报一次，可接受）。 */
+  private readonly onceDeleteBlockedReported = new Set<string>();
 
   constructor(options: SchedulerServiceOptions) {
     this.taskRepo = options.taskRepo;
@@ -791,11 +793,14 @@ export class SchedulerService {
       executionId,
       get hasUnprovableEvidence() { return unprovable; },
       record: async (reason, attemptMachineId) => {
-        await this.taskRepo.mergeExecutionEvidence(executionId, reason, attemptMachineId);
+        // S2 修复：先置旗标再写库——写失败时「结果不可证」必须已生效（保守方向）：
+        // 否则闸/waiter 吞写错后模型正常收尾，成功结算与重跑均可穿透。
+        // 代价是写成功前的短暂窗口旗标先行（单向 conservative，无害）。
         if (reason !== 'reconcile_stale') {
           unprovable = true;
           this.unprovableEvidenceTasks.add(task.id);
         }
+        await this.taskRepo.mergeExecutionEvidence(executionId, reason, attemptMachineId);
         this.logger.warn('定时任务执行证据落账', { taskId: task.id, executionId, reason, attemptMachineId });
       },
     };
@@ -1175,14 +1180,10 @@ export class SchedulerService {
     const delay = triggerTime - Date.now();
 
     if (delay <= 0) {
-      // Why: 已过期的一次性任务直接删除，不保留历史
-      // 使用 .catch() 避免 unhandled rejection（由 onChange 回调链调用）
+      // F20261223schof S3：过期装载删除同样过正向证明守卫——绑定 once 到期遇进程中断，
+      // 启动对账把 running 翻 failed 后，过期删除会把失败/未确认历史级联带走（S3 现场）。
       this.metrics?.recordExpired();
-      this.nextExpectedTrigger.delete(task.id); // 清理缓存条目，防长期泄漏
-      this.taskRepo.delete(task.id)
-        .then(() => {
-          this.logger.info(`Once task ${task.id} expired, deleted`);
-        })
+      this.deleteOnceIfProvenSuccess(task, 'expired-load')
         .catch(err => {
           this.logger.error(`Failed to delete expired once task ${task.id}`, err as Error);
         });
@@ -1192,9 +1193,9 @@ export class SchedulerService {
     const timer = setTimeout(async () => {
       try {
         await this.triggerTask(task);
-        // Why: 一次性任务触发成功后直接删除，不保留历史
-        this.nextExpectedTrigger.delete(task.id); // 清理缓存条目，防长期泄漏
-        await this.taskRepo.delete(task.id);
+        // F20261223schof S3：删除依赖本笔可核成功（completed+settledAt 正向证明），
+        // 「不抛」之外的任何异常账面都不得带走历史
+        await this.deleteOnceIfProvenSuccess(task, 'trigger-success');
       } catch (error) {
         if (error instanceof WatchdogAbandonedError) {
           this.logger.info(`Once task ${task.id} wait abandoned, starting retry`, { reason: error.message });
@@ -1295,6 +1296,63 @@ export class SchedulerService {
     }
   }
 
+  /** once 重跑守卫裁决（自 triggerOnceWithRetry 拆出控复杂度）：守卫拦截时
+   *  finishOnceRetries 保留 error+通知并返回 true；守卫异常非 TargetMachineOfflineError 继续抛。 */
+  private async finishOnceIfGuardBlocks(task: ScheduledTask, current: ScheduledTask): Promise<boolean> {
+    try {
+      await this.assertAutoRerunAllowed(current);
+      return false;
+    } catch (guardError) {
+      if (!(guardError instanceof TargetMachineOfflineError)) throw guardError;
+      this.logger.warn(`Once task ${task.id} rerun blocked by guard`, { reason: guardError.reason });
+      await this.finishOnceRetries(current, guardError);
+      return true;
+    }
+  }
+
+  /** once 删除守卫（F20261223schof 拍板③ + S3）：仅最新一笔执行为正向完成
+   *  （completed+settledAt）才允许删除任务及其执行历史；否则保留待人工核对
+   *  （失败/未确认历史不随级联消失）+ healing 落账（进程内去重）。 */
+  private async deleteOnceIfProvenSuccess(task: ScheduledTask, context: string): Promise<void> {
+    const latest = (await this.taskRepo.getExecutions(task.id, { limit: 1 }).catch(() => []))[0];
+    if (latest?.status === 'completed' && latest.settledAt) {
+      this.nextExpectedTrigger.delete(task.id); // 清理缓存条目，防长期泄漏
+      await this.taskRepo.delete(task.id);
+      this.logger.info(`Once task ${task.id} deleted after proven success (${context})`);
+      return;
+    }
+    this.logger.warn(`Once task ${task.id} delete blocked by guard (${context}): latest execution not positively settled`, {
+      taskId: task.id, latestStatus: latest?.status ?? 'none', settledAt: latest?.settledAt ?? null,
+    });
+    await this.recordOnceDeleteBlockedHealing(task, context, latest);
+  }
+
+  /** once 删除拦截 healing（进程内去重；自 deleteOnceIfProvenSuccess 拆出控复杂度）。 */
+  private async recordOnceDeleteBlockedHealing(
+    task: ScheduledTask,
+    context: string,
+    latest: ScheduledTaskExecution | undefined,
+  ): Promise<void> {
+    if (!this.healingRepo || this.onceDeleteBlockedReported.has(task.id)) return;
+    this.onceDeleteBlockedReported.add(task.id);
+    const now = new Date().toISOString();
+    await this.healingRepo.create({
+      id: crypto.randomUUID(),
+      messageId: '',
+      conversationId: task.conversationId,
+      otterId: task.talkingStonePassedTo[0] ?? '',
+      errorType: 'other',
+      severity: 'medium',
+      description: `once 任务「${task.name}」删除被守卫拦下（${context}）：最新执行非正向完成（status=${latest?.status ?? 'none'}），任务与执行历史保留待人工核对`,
+      suggestion: '核对执行历史后手动删除任务，或修复后显式重跑',
+      context: { taskId: task.id, reasonCode: 'once-delete-blocked', latestExecutionId: latest?.id ?? null },
+      status: 'open',
+      resolution: null,
+      createdAt: now,
+      resolvedAt: null,
+    }).catch(() => { /* 落账失败不阻断保留语义 */ });
+  }
+
   /** once 任务重试：次数预算和失败计数分开；耗尽时保留最终执行结果的分类。 */
   private async triggerOnceWithRetry(task: ScheduledTask, retriesLeft: number, lastError: unknown): Promise<void> {
     if (retriesLeft > 0) {
@@ -1315,23 +1373,14 @@ export class SchedulerService {
 
     // 重跑守卫（once 首发进链 + 递归入口）：上一笔有离线/结果未确认证据 →
     // 不自动重跑，直接 finishOnceRetries 保留 error+通知（拍板③ once 离线不删除）。
-    try {
-      await this.assertAutoRerunAllowed(current);
-    } catch (guardError) {
-      if (guardError instanceof TargetMachineOfflineError) {
-        this.logger.warn(`Once task ${task.id} rerun blocked by guard`, { reason: guardError.reason });
-        await this.finishOnceRetries(current, guardError);
-        return;
-      }
-      throw guardError;
-    }
+    if (await this.finishOnceIfGuardBlocks(task, current)) return;
 
     try {
       // once 任务重试时跳过 handleExecutionFailure 的 consecutiveFailures 追踪，
       // 让 triggerOnceWithRetry 独立控制重试/error 语义。
       await this.triggerTask(current, { skipConsecutiveFailureTracking: true });
-      // Why: 一次性任务重试成功后直接删除，不保留历史
-      await this.taskRepo.delete(task.id);
+      // F20261223schof S3：重试成功删除同样过正向证明守卫
+      await this.deleteOnceIfProvenSuccess(current, 'retry-success');
     } catch (error) {
       if (error instanceof TargetMachineOfflineError) {
         // 绑定机离线/结果不可证——绕过重试链：保留 error+通知（拍板③），不自动重跑
@@ -1598,7 +1647,7 @@ export class SchedulerService {
         // 以最终 invoke 状态为唯一事实源：锚点后出现 failed 的 otter 产出 → 抛错走 failure 记账，
         // 不再盲目记 completed。
         await this.assertNoFailedInvokes(task.conversationId, anchor.id);
-        await this.completeExecution(executionId, task.conversationId, anchor.id);
+        await this.completeExecution(executionId, task.conversationId, anchor.id, evidenceHandle);
         // resetConsecutiveFailures 在 completeExecution 之后执行，
         // 如果抛 DB 错不应覆写已 completed 的 execution record。
         // 吞掉错误，记录 warning 而不 throw。
@@ -2287,11 +2336,32 @@ export class SchedulerService {
 
   /** messageId 为 null：function executor 无消息（PR4）；LLM executor 传 anchor 消息 id。
    * 防御空串——未来新增 executor 类型若传 ''，归 null 不炸 FK */
-  private async completeExecution(executionId: string, conversationId: string, messageId: string | null): Promise<void> {
+  private async completeExecution(
+    executionId: string,
+    conversationId: string,
+    messageId: string | null,
+    evidenceHandle?: ScheduledExecutionEvidenceHandle,
+  ): Promise<void> {
     const now = new Date().toISOString();
     // 正向结算证明（F20261223schof）：status+settled_at 原子同写；成功写条件化——
     // 行内已有证据（闸拒绝/结果未知）时 completed 写被拒，降级 failed+settlement_unconfirmed。
     // 模型正常结束+invoke_end 不构成完成依据（总纲：原执行可能已产生效果就不认成功）。
+    // S2 修复：先查句柄旗标——证据写失败被闸/waiter 吞掉时 DB 行无 reason（SQL 条件化放行），
+    // 但旗标先置（record 先置后写）保证「写失败=结果不可证」在此同样拦下成功结算。
+    if (evidenceHandle?.hasUnprovableEvidence) {
+      await this.taskRepo.mergeExecutionEvidence(executionId, 'settlement_unconfirmed', null);
+      await this.taskRepo.settleExecution(executionId, {
+        status: 'failed',
+        completedAt: now,
+        settledAt: now,
+        errorMessage: '结算窗内存在离线/结果未确认证据（含写失败保守判定），正向完成证明缺失（settlement_unconfirmed）',
+        messageId: messageId || null,
+      });
+      throw new TargetMachineOfflineError(
+        '正向完成证明缺失：执行期间已落离线/结果未确认证据（含证据写失败保守判定），按 settlement_unconfirmed 记失败',
+        'settlement_unconfirmed',
+      );
+    }
     const settled = await this.taskRepo.settleExecution(executionId, {
       status: 'completed',
       completedAt: now,
@@ -2551,7 +2621,7 @@ export class SchedulerService {
       this.evidenceRegistry.delete(retryAnchor.id);
     }
     await this.assertNoFailedInvokes(task.conversationId, retryAnchor.id);
-    await this.completeExecution(executionId, task.conversationId, retryAnchor.id);
+    await this.completeExecution(executionId, task.conversationId, retryAnchor.id, retryHandle);
     try {
       await this.taskRepo.resetConsecutiveFailures(task.id, now);
     } catch (resetErr) {

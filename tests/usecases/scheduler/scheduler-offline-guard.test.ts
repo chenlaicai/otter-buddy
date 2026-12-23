@@ -63,26 +63,42 @@ function executionFixture(overrides: Partial<ScheduledTaskExecution> = {}): Sche
   };
 }
 
-/** 最小 taskRepo mock（守卫测试面）；方法缺口用 vi.fn 补 */
+/** 最小 taskRepo mock（守卫测试面）——状态化 store（lint：断言终态行为而非调用参数）。 */
 function makeTaskRepo(overrides: Record<string, unknown> = {}) {
+  const executions = new Map<string, ScheduledTaskExecution>();
+  const state = { consecutiveFailures: 0 };
   return {
+    executions,
+    state,
     getById: vi.fn(async () => makeTask()),
-    getExecutions: vi.fn(async () => [] as ScheduledTaskExecution[]),
-    getExecutionById: vi.fn(async () => null),
-    mergeExecutionEvidence: vi.fn(async () => {}),
-    settleExecution: vi.fn(async () => true),
+    getExecutions: vi.fn(async () => [...executions.values()].reverse()),
+    getExecutionById: vi.fn(async (id: string) => executions.get(id) ?? null),
+    mergeExecutionEvidence: vi.fn(async (id: string, reason: string, machineId: string | null) => {
+      const e = executions.get(id);
+      if (!e) return;
+      if (!e.failureReason) e.failureReason = reason as ScheduledTaskExecution["failureReason"];
+      if (!e.attemptMachineId) e.attemptMachineId = machineId;
+    }),
+    settleExecution: vi.fn(async (id: string, updates: Partial<ScheduledTaskExecution>) => {
+      const e = executions.get(id);
+      if (!e) return false;
+      if (updates.status === 'completed' && e.failureReason) return false;
+      Object.assign(e, updates);
+      return true;
+    }),
     updateExecutionStatus: vi.fn(async () => {}),
     createExecution: vi.fn(async () => {}),
-    incrementConsecutiveFailures: vi.fn(async () => 1),
-    resetConsecutiveFailures: vi.fn(async () => {}),
+    incrementConsecutiveFailures: vi.fn(async () => ++state.consecutiveFailures),
+    resetConsecutiveFailures: vi.fn(async () => { state.consecutiveFailures = 0; }),
     claimTask: vi.fn(async () => true),
     updateStatus: vi.fn(async () => {}),
     getRunningExecutions: vi.fn(async () => []),
     getAllActive: vi.fn(async () => []),
     getAll: vi.fn(async () => []),
     ...overrides,
-  } as never;
+  };
 }
+
 
 function makeService(taskRepo: unknown, extras: Record<string, unknown> = {}) {
   const healingEvents: Array<Record<string, unknown>> = [];
@@ -136,9 +152,8 @@ describe("assertAutoRerunAllowed（重跑守卫三入口先验）", () => {
   });
 
   it("持久 reason 命中（上一笔有 target_machine_offline）→ 抛，绕过重试链", async () => {
-    const repo = makeTaskRepo({
-      getExecutions: vi.fn(async () => [executionFixture({ failureReason: "target_machine_offline" })]),
-    });
+    const repo = makeTaskRepo();
+    repo.executions.set("exec-1", executionFixture({ failureReason: "target_machine_offline" }));
     const { svc } = makeService(repo);
     const err = await (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask, ex?: string): Promise<void> })
       .assertAutoRerunAllowed(makeTask(), "exec-current").catch((e: unknown) => e);
@@ -147,9 +162,8 @@ describe("assertAutoRerunAllowed（重跑守卫三入口先验）", () => {
   });
 
   it("对照锁定：无证据普通失败 → 放行（原重试链不变）", async () => {
-    const repo = makeTaskRepo({
-      getExecutions: vi.fn(async () => [executionFixture({ failureReason: null })]),
-    });
+    const repo = makeTaskRepo();
+    repo.executions.set("exec-1", executionFixture({ failureReason: null }));
     const { svc } = makeService(repo);
     await expect(
       (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask): Promise<void> }).assertAutoRerunAllowed(makeTask()),
@@ -157,9 +171,8 @@ describe("assertAutoRerunAllowed（重跑守卫三入口先验）", () => {
   });
 
   it("reconcile_stale 不挡重跑（对账语义≠不可证；本笔 id 排除自身）", async () => {
-    const repo = makeTaskRepo({
-      getExecutions: vi.fn(async () => [executionFixture({ id: "exec-stale", failureReason: "reconcile_stale" })]),
-    });
+    const repo = makeTaskRepo();
+    repo.executions.set("exec-stale", executionFixture({ id: "exec-stale", failureReason: "reconcile_stale" }));
     const { svc } = makeService(repo);
     await expect(
       (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask): Promise<void> }).assertAutoRerunAllowed(makeTask()),
@@ -169,54 +182,109 @@ describe("assertAutoRerunAllowed（重跑守卫三入口先验）", () => {
 
 describe("连败守卫（拍板②：离线/结果未确认不计连败）", () => {
   it("failure_reason 非空的失败 → 不 increment consecutiveFailures", async () => {
-    const repo = makeTaskRepo({
-      getExecutionById: vi.fn(async () => executionFixture({ failureReason: "action_result_unknown" })),
-    });
+    const repo = makeTaskRepo();
+    repo.executions.set("exec-1", executionFixture({ failureReason: "action_result_unknown" }));
     const { svc } = makeService(repo);
     await (svc as unknown as {
       handleExecutionFailure(eid: string, tid: string, err: unknown): Promise<void>;
     }).handleExecutionFailure("exec-1", "task-1", new Error("结果未知"));
-    expect((repo as { incrementConsecutiveFailures: ReturnType<typeof vi.fn> }).incrementConsecutiveFailures).not.toHaveBeenCalled();
+    expect(repo.state.consecutiveFailures).toBe(0);
   });
 
   it("对照：无证据普通失败 → 照常 increment（原语义不变）", async () => {
-    const repo = makeTaskRepo({
-      getExecutionById: vi.fn(async () => executionFixture({ failureReason: null })),
-    });
+    const repo = makeTaskRepo();
+    repo.executions.set("exec-1", executionFixture({ failureReason: null }));
     const { svc } = makeService(repo);
     await (svc as unknown as {
       handleExecutionFailure(eid: string, tid: string, err: unknown): Promise<void>;
     }).handleExecutionFailure("exec-1", "task-1", new Error("普通失败"));
-    expect((repo as { incrementConsecutiveFailures: ReturnType<typeof vi.fn> }).incrementConsecutiveFailures).toHaveBeenCalledTimes(1);
+    expect(repo.state.consecutiveFailures).toBe(1);
+  });
+});
+
+describe("S2 反例（真实调用序列：证据写失败不得穿透成功与重跑）", () => {
+  /** 真实序列：createEvidenceHandle → record（merge 写失败被闸/waiter 吞）→ 旗标必须已置 */
+  it("证据写失败被吞 → 句柄旗标仍置位（先置后写）→ completeExecution 不报成功", async () => {
+    const repo = makeTaskRepo({
+      mergeExecutionEvidence: vi.fn(async () => { throw new Error("db write failed"); }),
+    });
+    (repo as ReturnType<typeof makeTaskRepo>).executions.set("exec-1", executionFixture({ failureReason: null }));
+    const { svc } = makeService(repo);
+    const task = makeTask();
+    const handle = (svc as unknown as {
+      createEvidenceHandle(t: ScheduledTask, eid: string): { record(r: string, m: string | null): Promise<void>; hasUnprovableEvidence: boolean };
+    }).createEvidenceHandle(task, "exec-1");
+    // 闸/waiter 同款吞错：写失败被 catch，但旗标先置必须已生效
+    await handle.record("action_result_unknown", "connector-abcd1234").catch(() => {});
+    expect(handle.hasUnprovableEvidence).toBe(true);
+
+    // 模型正常结束走到结算——句柄旗标拦下成功写（不等 SQL 条件化——行内无 reason）
+    const err = await (svc as unknown as {
+      completeExecution(eid: string, cid: string, mid: string | null, h?: unknown): Promise<void>;
+    }).completeExecution("exec-1", "conv-1", "anchor-1", handle).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TargetMachineOfflineError);
+    expect((err as TargetMachineOfflineError).reason).toBe("settlement_unconfirmed");
+  });
+
+  it("证据写失败后 quota fallback 重跑 → 守卫旗标拦下（不重跑）", async () => {
+    const repo = makeTaskRepo({
+      mergeExecutionEvidence: vi.fn(async () => { throw new Error("db write failed"); }),
+    });
+    const { svc } = makeService(repo);
+    const task = makeTask();
+    const handle = (svc as unknown as {
+      createEvidenceHandle(t: ScheduledTask, eid: string): { record(r: string, m: string | null): Promise<void> };
+    }).createEvidenceHandle(task, "exec-1");
+    await handle.record("action_result_unknown", "connector-abcd1234").catch(() => {});
+    // 同笔 execution 的 quota fallback 重跑先验——旗标（taskId 级）拦下
+    await expect(
+      (svc as unknown as { assertAutoRerunAllowed(t: ScheduledTask, ex?: string): Promise<void> })
+        .assertAutoRerunAllowed(task, "exec-1"),
+    ).rejects.toThrow(TargetMachineOfflineError);
+  });
+
+  it("对照：证据写成功 → 句柄旗标置位且 DB 行有 reason（写成功≠不可证豁免）", async () => {
+    const repo = makeTaskRepo();
+    (repo as ReturnType<typeof makeTaskRepo>).executions.set("exec-1", executionFixture({ failureReason: null }));
+    const { svc } = makeService(repo);
+    const task = makeTask();
+    const handle = (svc as unknown as {
+      createEvidenceHandle(t: ScheduledTask, eid: string): { record(r: string, m: string | null): Promise<void>; hasUnprovableEvidence: boolean };
+    }).createEvidenceHandle(task, "exec-1");
+    await handle.record("action_result_unknown", "connector-abcd1234");
+    expect(handle.hasUnprovableEvidence).toBe(true);
+    expect((repo as ReturnType<typeof makeTaskRepo>).executions.get("exec-1")!.failureReason).toBe("action_result_unknown");
   });
 });
 
 describe("结算降级（正向完成证明缺失）", () => {
   it("成功写被条件化拒绝（行已有证据）→ 降级 failed + settlement_unconfirmed + 抛 TargetMachineOfflineError", async () => {
-    const repo = makeTaskRepo({
-      settleExecution: vi.fn(async (_id: string, updates: { status: string }) => updates.status !== "completed"),
-    });
+    const repo = makeTaskRepo();
+    // 行内已有证据（闸曾拒绝）——成功写条件化将拒绝；降级后 reason 只升不降
+    repo.executions.set("exec-1", executionFixture({ failureReason: "target_machine_offline" }));
     const { svc } = makeService(repo);
     const err = await (svc as unknown as {
       completeExecution(eid: string, cid: string, mid: string | null): Promise<void>;
     }).completeExecution("exec-1", "conv-1", "anchor-1").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(TargetMachineOfflineError);
     expect((err as TargetMachineOfflineError).reason).toBe("settlement_unconfirmed");
-    // settlement_unconfirmed 证据落账 + failed 结算
-    expect((repo as { mergeExecutionEvidence: ReturnType<typeof vi.fn> }).mergeExecutionEvidence)
-      .toHaveBeenCalledWith("exec-1", "settlement_unconfirmed", null);
-    expect((repo as { settleExecution: ReturnType<typeof vi.fn> }).settleExecution)
-      .toHaveBeenCalledWith("exec-1", expect.objectContaining({ status: "failed" }));
+    // 终态行为断言：failed 结算 + 先到 reason 不被 settlement_unconfirmed 覆盖 + settled_at 落账
+    const exec = repo.executions.get("exec-1")!;
+    expect(exec.status).toBe("failed");
+    expect(exec.failureReason).toBe("target_machine_offline");
+    expect(exec.settledAt).not.toBeNull();
   });
 
   it("成功写通过（无证据）→ 正常 completed，不抛", async () => {
     const repo = makeTaskRepo();
+    repo.executions.set("exec-1", executionFixture({ failureReason: null }));
     const { svc } = makeService(repo);
     await expect(
       (svc as unknown as { completeExecution(eid: string, cid: string, mid: string | null): Promise<void> })
         .completeExecution("exec-1", "conv-1", "anchor-1"),
     ).resolves.toBeUndefined();
-    expect((repo as { settleExecution: ReturnType<typeof vi.fn> }).settleExecution)
-      .toHaveBeenCalledWith("exec-1", expect.objectContaining({ status: "completed", settledAt: expect.any(String) }));
+    const exec = repo.executions.get("exec-1")!;
+    expect(exec.status).toBe("completed");
+    expect(exec.settledAt).not.toBeNull();
   });
 });

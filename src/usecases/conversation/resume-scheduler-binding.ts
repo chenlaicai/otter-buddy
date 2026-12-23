@@ -14,11 +14,19 @@ import type { Entry } from '@entities/conversation/entry';
 import type { EntryRepository } from './entry-repository';
 import type { InvokeRepository } from './invoke-repository';
 import { isExactResumeKey } from '@entities/conversation/exact-resume-key';
+import { randomUUID } from 'node:crypto';
+import type { ResumePendingRepository } from './resume-pending-repository';
+import type { HealingEventRepository } from '@usecases/healing/healing-event-repository';
+import type { Logger } from '@usecases/ports/logger';
 
 export type SchedulerBindingVerdict =
   | { kind: 'bound'; machineIds: string[]; rootEntry: Entry }
   | { kind: 'unbound' }
-  | { kind: 'unknown' };
+  /** 临时读失败（查询抛错）——保持 pending，事件驱动再评估，不误挂。 */
+  | { kind: 'unknown' }
+  /** 确认根不可重建（查询成功但行不存在/地址缺失/环/超深）——
+   *  v9 §5：永久 pending 不可接受，落 source_unverifiable 终态（原因可查）。 */
+  | { kind: 'unrebuildable' };
 
 /** 上溯深度上限（防环/病态链）：真实獭链 hop 数远低于此。 */
 const MAX_ANCESTOR_DEPTH = 32;
@@ -52,9 +60,11 @@ async function classifyByTriggerEntry(
   deps: ClassifyDeps,
   triggerEntryId: string | null,
 ): Promise<SchedulerBindingVerdict> {
-  if (!triggerEntryId) return { kind: 'unknown' };
-  const entry = await deps.entryRepo.getEntryById(triggerEntryId).catch(() => null);
-  if (!entry) return { kind: 'unknown' };
+  if (!triggerEntryId) return { kind: 'unrebuildable' }; // 地址缺失=确认不可重建
+  const entry = await deps.entryRepo.getEntryById(triggerEntryId)
+    .catch(() => 'read-error' as const);
+  if (entry === 'read-error') return { kind: 'unknown' }; // 临时读失败——保持 pending
+  if (!entry) return { kind: 'unrebuildable' }; // 查询成功但行不存在=确认缺失
   // 触发 entry 自身是 scheduler 锚点 → 直接判定（scheduler 直发触发形态）
   const direct = schedulerConstraintOf(entry);
   if (direct) return { kind: 'bound', machineIds: direct, rootEntry: entry };
@@ -72,15 +82,19 @@ async function classifyByEntryAncestry(deps: ClassifyDeps, start: Entry): Promis
     if (direct) return { kind: 'bound', machineIds: direct, rootEntry: current };
     if (current.metadata?.source === 'scheduler') return { kind: 'unbound' };
     if (!current.invokeId) return { kind: 'unbound' }; // 到根（user entry 等无 invoke 属主）
-    const parent = await deps.invokeRepo.getInvokeById(current.invokeId).catch(() => null);
-    if (!parent?.triggerEntryId) return { kind: 'unknown' }; // 根不可重建——保持 pending
-    if (seen.has(parent.triggerEntryId)) return { kind: 'unknown' }; // 环防御
+    const parent = await deps.invokeRepo.getInvokeById(current.invokeId)
+      .catch(() => 'read-error' as const);
+    if (parent === 'read-error') return { kind: 'unknown' }; // 临时读失败
+    if (!parent?.triggerEntryId) return { kind: 'unrebuildable' }; // 父 invoke 缺失=确认不可重建
+    if (seen.has(parent.triggerEntryId)) return { kind: 'unrebuildable' }; // 环=结构性病态
     seen.add(parent.triggerEntryId);
-    const parentEntry = await deps.entryRepo.getEntryById(parent.triggerEntryId).catch(() => null);
-    if (!parentEntry) return { kind: 'unknown' };
+    const parentEntry = await deps.entryRepo.getEntryById(parent.triggerEntryId)
+      .catch(() => 'read-error' as const);
+    if (parentEntry === 'read-error') return { kind: 'unknown' };
+    if (!parentEntry) return { kind: 'unrebuildable' };
     current = parentEntry;
   }
-  return { kind: 'unknown' }; // 超深——保持 pending，不误挂
+  return { kind: 'unrebuildable' }; // 超深=结构性病态（真实獭链远低于上限）
 }
 
 /**
@@ -102,10 +116,146 @@ export async function classifySchedulerBinding(
     return classifyByTriggerEntry(deps, triggerEntryId);
   }
   // 普通 invoke：invoke.triggerEntryId 起上溯
-  const invoke = await deps.invokeRepo.getInvokeById(invokeId).catch(() => null);
-  if (!invoke) return { kind: 'unknown' };
+  const invoke = await deps.invokeRepo.getInvokeById(invokeId)
+    .catch(() => 'read-error' as const);
+  if (invoke === 'read-error') return { kind: 'unknown' }; // 临时读失败
+  if (!invoke) return { kind: 'unrebuildable' }; // invoke 行不存在=确认缺失
   if (!invoke.triggerEntryId) return { kind: 'unbound' }; // scheduler 直调无锚点（旧形态）=遗留
-  const entry = await deps.entryRepo.getEntryById(invoke.triggerEntryId).catch(() => null);
-  if (!entry) return { kind: 'unknown' };
+  const entry = await deps.entryRepo.getEntryById(invoke.triggerEntryId)
+    .catch(() => 'read-error' as const);
+  if (entry === 'read-error') return { kind: 'unknown' };
+  if (!entry) return { kind: 'unrebuildable' };
   return classifyByEntryAncestry(deps, entry);
 }
+
+/** 守卫依赖面（resume-interrupted-service 注入）。 */
+export interface GuardDeps {
+  entryRepo: EntryRepository;
+  invokeRepo: InvokeRepository;
+  resumePendingRepo: ResumePendingRepository;
+  sendSystemEntry: (conversationId: string, body: string) => Promise<unknown>;
+  healingRepo?: HealingEventRepository | null;
+  logger: Logger;
+}
+
+export interface ResumeQueueItem {
+  invokeId: string;
+  conversationId: string;
+  otterId: string;
+  triggerEntryId: string | null;
+}
+
+export interface ResumeTrigger {
+  /** connector 完成上线后的定向重查；缺省为进程重启恢复。 */
+  deviceOnline?: string;
+  handoffReady?: true;
+}
+
+/** 守卫队列项面（与 ResumeQueueItem 结构兼容）。 */
+export type GuardItem = ResumeQueueItem;
+
+  /** 绑定 scheduler 运行的恢复守卫（F20261223schof 拍板④）。
+   *  返回 true = 本轮跳过（bound 已挂起 / unknown 保持 pending 待事件驱动再评估——
+   *  临时读失败不误挂）；false = unbound 放行（legacy 语义不变）。 */
+export async function guardSchedulerBoundResume(deps: GuardDeps, item: GuardItem): Promise<boolean> {
+  const verdict: SchedulerBindingVerdict = await classifySchedulerBinding(
+    { entryRepo: deps.entryRepo, invokeRepo: deps.invokeRepo },
+    item.invokeId,
+    item.triggerEntryId,
+  ).catch((): SchedulerBindingVerdict => ({ kind: 'unknown' }));
+  if (verdict.kind === 'unbound') return false;
+  if (verdict.kind === 'bound') {
+    await suspendSchedulerBoundRun(deps, item, verdict);
+  } else if (verdict.kind === 'unrebuildable') {
+    // v9 §5：确认根不可重建永久 pending 不可接受——source_unverifiable 终态（原因可查）
+    await suspendWithReason(
+      deps, item,
+      'source_unverifiable',
+      `[定时任务恢复终止] 一个中断运行的触发根不可重建（invoke/entry 行已不存在），`
+      + `无法判定是否绑定任务，按 source_unverifiable 落终态不再自动恢复。`
+      + `如需续跑请人工显式发起（挂起原因已持久留痕）。`,
+    );
+  }
+  return true;
+}
+
+/** 通用挂起（原子认领 + 终态 + 原因 + 提示 + healing）——bound 与 unrebuildable 共用机械。 */
+async function suspendWithReason(
+  deps: GuardDeps,
+  item: GuardItem,
+  reason: string,
+  noticeBody: string,
+): Promise<void> {
+  const won = await deps.resumePendingRepo.suspendResumeItem?.(
+    item.invokeId, reason, new Date().toISOString(),
+  ).catch(() => false);
+  if (!won) return; // 他人已认领/已终态——提示归赢家（幂等）
+  try {
+    await deps.sendSystemEntry(item.conversationId, noticeBody);
+  } catch (err) {
+    deps.logger.warn('resume suspend notice failed (non-fatal, reason persisted)', {
+      invokeId: item.invokeId, reason, error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  if (!deps.healingRepo) return;
+  try {
+    await deps.healingRepo.create({
+      id: randomUUID(), messageId: '', conversationId: item.conversationId, otterId: item.otterId,
+      errorType: 'other', severity: 'medium',
+      description: `恢复队列项已挂起：invoke ${item.invokeId}，原因 ${reason}`,
+      suggestion: '人工核对后显式重跑或忽略',
+      context: { invokeId: item.invokeId, reason, reasonCode: reason },
+      status: 'open', resolution: null,
+      createdAt: new Date().toISOString(), resolvedAt: null,
+    });
+  } catch (err) {
+    deps.logger.warn('resume suspend healing write failed', {
+      invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+  /** 挂起绑定 scheduler 运行：failed 终态 + settle_reason 原子同写（原因可查——
+   *  崩溃在终态后、提示前时原因仍可从队列行直查）+ 赢得方发提示（原子认领幂等）
+   *  + healing 落账。提示尽力，终态可靠。 */
+async function suspendSchedulerBoundRun(
+  deps: GuardDeps,
+  item: GuardItem,
+  verdict: Extract<SchedulerBindingVerdict, { kind: 'bound' }>,
+): Promise<void> {
+    const reason = `scheduler-bound:${verdict.machineIds.join(',')}`;
+    const won = await deps.resumePendingRepo.suspendResumeItem?.(
+      item.invokeId, reason, new Date().toISOString(),
+    ).catch(() => false);
+    if (!won) return; // 他人已认领/已终态——提示归赢家（幂等）
+    const senderName = verdict.rootEntry.senderName ?? '';
+    const taskName = senderName.startsWith('scheduler:') ? senderName.slice('scheduler:'.length) : null;
+    const body = `[定时任务恢复挂起] ${taskName ? `定时任务「${taskName}」` : '一个绑定定时任务'}的中断运行未自动续跑：`
+      + `目标机 ${verdict.machineIds.join(', ')} 离线或结果未确认。请人工核对执行效果后显式重跑`
+      + `（挂起原因已持久留痕：${reason}）。`;
+    try {
+      await deps.sendSystemEntry(item.conversationId, body);
+    } catch (err) {
+      deps.logger.warn('scheduler-bound suspend notice failed (non-fatal, reason persisted)', {
+        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!deps.healingRepo) return;
+    try {
+      await deps.healingRepo.create({
+        id: randomUUID(), messageId: '', conversationId: item.conversationId, otterId: item.otterId,
+        errorType: 'other', severity: 'medium',
+        description: `绑定定时任务中断运行已挂起（不自动续跑）：invoke ${item.invokeId}，目标机 ${verdict.machineIds.join(', ')}`,
+        suggestion: '人工核对原执行效果后显式重跑；禁止改派其他机器',
+        context: { invokeId: item.invokeId, reason, reasonCode: 'scheduler-bound-suspend' },
+        status: 'open', resolution: null,
+        createdAt: new Date().toISOString(), resolvedAt: null,
+      });
+    } catch (err) {
+      deps.logger.warn('scheduler-bound suspend healing write failed', {
+        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+

@@ -212,17 +212,27 @@ export class ManageScheduledTask {
     }
   }
 
+  /** 组合+存在性联合校验（create/update 共用，自两处拆出控复杂度）。 */
+  private async assertTargetMachineValid(
+    executorType: 'agent' | 'function',
+    targetMachineId: string | null | undefined,
+    checkExists = true,
+  ): Promise<void> {
+    const combinationError = validateTargetMachineCombination(executorType, targetMachineId);
+    if (combinationError) {
+      throw new DomainError(combinationError, 'validation');
+    }
+    if (checkExists) {
+      await this.assertTargetMachineExists(targetMachineId);
+    }
+  }
+
   async create(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
     const validationError = validateCreateInput(input);
     if (validationError) {
       throw new DomainError(validationError, 'validation');
     }
-    const executorType = input.executorType ?? 'agent';
-    const combinationError = validateTargetMachineCombination(executorType, input.targetMachineId);
-    if (combinationError) {
-      throw new DomainError(combinationError, 'validation');
-    }
-    await this.assertTargetMachineExists(input.targetMachineId);
+    await this.assertTargetMachineValid(input.executorType ?? 'agent', input.targetMachineId);
 
     const now = new Date().toISOString();
     const task: ScheduledTask = {
@@ -277,13 +287,7 @@ export class ManageScheduledTask {
     const effectiveExecutorType = input.executorType ?? task.executorType;
     const effectiveTargetMachineId =
       input.targetMachineId !== undefined ? input.targetMachineId : task.targetMachineId;
-    const combinationError = validateTargetMachineCombination(effectiveExecutorType, effectiveTargetMachineId);
-    if (combinationError) {
-      throw new DomainError(combinationError, 'validation');
-    }
-    if (input.targetMachineId) {
-      await this.assertTargetMachineExists(input.targetMachineId);
-    }
+    await this.assertTargetMachineValid(effectiveExecutorType, effectiveTargetMachineId, !!input.targetMachineId);
 
     // watchlist patch——与 body 显式互斥，双传说明调用方语义混乱，拒之。
     let effectiveBody = input.body ?? task.body;

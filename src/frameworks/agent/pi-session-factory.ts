@@ -298,7 +298,7 @@ export interface InvokeOptions {
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
   /** 定时任务执行证据句柄（F20261223schof）——注入 invoke 上下文 store，闸落证据用。 */
-  scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle;
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
@@ -400,6 +400,7 @@ export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
 }
 
 import { type HandoffWriteFence } from './handoff-write-fence';
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;

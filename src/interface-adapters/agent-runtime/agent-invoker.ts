@@ -184,6 +184,7 @@ import type { AgentTurnPort, AgentTurnResult, InvokeConversationParams } from "@
 import type { AgentDispatchService } from "@usecases/conversation/agent-dispatch-service";
 import { externalTokenBudgetExceeded, shanghaiDayRange } from "@usecases/conversation/external-token-budget";
 import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 export interface ExternalTokenBudgetConfig {
   dailyTokenBudgetPerConversation: number;
@@ -795,7 +796,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; teamSourceId?: string; roomRecovery?: RoomRecoveryAdmission; markExactSdkEntry?: (() => void) | null },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; teamSourceId?: string; roomRecovery?: RoomRecoveryAdmission; markExactSdkEntry?: (() => void) | null },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处

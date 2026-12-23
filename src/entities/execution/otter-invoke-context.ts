@@ -11,6 +11,8 @@ import type { OtterPromptConfig } from "@contract/api/otter";
  */
 
 /** per-invoke 上下文，通过 AsyncLocalStorage 传递给 extension handler。 */
+import type { ScheduledExecutionEvidenceHandle } from './scheduled-evidence';
+
 export interface OtterInvokeContext {
   /** 当前 invoke id——动作台账归属用。 */
   currentInvokeId?: string;
@@ -21,7 +23,7 @@ export interface OtterInvokeContext {
   requiredExecutionMachineIds?: string[];
   /** 定时任务执行证据句柄（F20261223schof）：scheduler 触发 invoke 注入，
    *  闸 pre-RPC 拒绝/执行机结果不可证时落证据（单调合并，executionId 归属）。 */
-  scheduledEvidence?: import('./scheduled-evidence').ScheduledExecutionEvidenceHandle;
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** 当前正在执行的工具调用 id（DurableSession.beforeTool 写入、
    * 下一枚 beforeTool 覆盖）——动作台账按 toolCallId 铸造 actionId。 */
   currentToolCallId?: string;

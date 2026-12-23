@@ -34,6 +34,74 @@ function seedPendingRow(db: Database.Database, invokeId: string): void {
   `).run(invokeId);
 }
 
+describe("S4 组合验收（guard × 真库队列行终态）", () => {
+  let db: Database.Database;
+  let repo: SqliteResumePendingRepository;
+
+  beforeEach(() => {
+    db = createTestDb();
+    repo = new SqliteResumePendingRepository(db);
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function makeGuardDeps() {
+    const notices: string[] = [];
+    return {
+      notices,
+      deps: {
+        // 根不可重建：entry/invoke 查询成功但返回 null（确认缺失，非临时读错）
+        entryRepo: { getEntryById: async () => null },
+        invokeRepo: { getInvokeById: async () => null },
+        resumePendingRepo: repo,
+        sendSystemEntry: async (_cid: string, body: string) => { notices.push(body); },
+        healingRepo: null,
+        logger: createTestLogger(),
+      },
+    };
+  }
+
+  it("根不可重建（unrebuildable）→ source_unverifiable 终态：failed+原因可查+提示一次", async () => {
+    seedPendingRow(db, "invoke-ghost");
+    const { deps, notices } = makeGuardDeps();
+    const { guardSchedulerBoundResume } = await import("@usecases/conversation/resume-scheduler-binding");
+
+    const skipped = await guardSchedulerBoundResume(deps as never, {
+      invokeId: "invoke-ghost", conversationId: "conv-1", otterId: "otter-1", triggerEntryId: null,
+    });
+
+    expect(skipped).toBe(true);
+    const row = await repo.getByInvokeId("invoke-ghost");
+    expect(row?.status).toBe("failed");
+    expect(row?.settleReason).toBe("source_unverifiable");
+    expect(notices.some(b => b.includes("source_unverifiable"))).toBe(true);
+    // 幂等：二次守卫不再发提示（原子认领归赢家）
+    await guardSchedulerBoundResume(deps as never, {
+      invokeId: "invoke-ghost", conversationId: "conv-1", otterId: "otter-1", triggerEntryId: null,
+    });
+    expect(notices).toHaveLength(1);
+  });
+
+  it("临时读失败（unknown）→ 保持 pending 不动终态、不发提示", async () => {
+    seedPendingRow(db, "invoke-1");
+    const { deps, notices } = makeGuardDeps();
+    deps.invokeRepo = { getInvokeById: async () => { throw new Error("db locked"); } };
+    const { guardSchedulerBoundResume } = await import("@usecases/conversation/resume-scheduler-binding");
+
+    const skipped = await guardSchedulerBoundResume(deps as never, {
+      invokeId: "invoke-1", conversationId: "conv-1", otterId: "otter-1", triggerEntryId: null,
+    });
+
+    expect(skipped).toBe(true);
+    const row = await repo.getByInvokeId("invoke-1");
+    expect(row?.status).toBe("pending"); // 临时读失败保持 pending，事件驱动再评估
+    expect(row?.settleReason).toBeNull();
+    expect(notices).toHaveLength(0);
+  });
+});
+
 describe("F20261223schof 恢复终态合同（restart_pending_resumes）", () => {
   let db: Database.Database;
   let repo: SqliteResumePendingRepository;

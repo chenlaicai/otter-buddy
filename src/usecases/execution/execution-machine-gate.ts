@@ -1,5 +1,6 @@
 import type { ExecutionMachinePoolEntry, ExecutionMachinePoolSnapshot } from "@usecases/ports/execution-machine";
 import { otterInvokeStorage } from "@entities/execution/otter-invoke-context";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /**
  * 执行机落点校验（动作级选择的 fail-closed 闸）。
@@ -142,7 +143,7 @@ export async function gateExecutionMachine(
  *  都是「约束机不可达」的表征；attempt 取约束机（换机尝试）或所调离线机。
  *  证据写失败不二次放大——闸拒绝本身已 fail-closed；重跑守卫的证据可读性先验兜底。 */
 async function recordGateEvidence(
-  store: { scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle } | undefined,
+  store: { scheduledEvidence?: ScheduledExecutionEvidenceHandle } | undefined,
   attemptMachineId: string,
 ): Promise<void> {
   const handle = store?.scheduledEvidence;

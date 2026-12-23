@@ -1,6 +1,6 @@
 import { resumeExactSignal, SerializeExactSignal, type ExactSignalDispatcher } from "./resume-handoff-signal";
 import { resumeWatermark, type ExactWatermarkDispatcher } from "./resume-watermark";
-import { classifySchedulerBinding, type SchedulerBindingVerdict } from "./resume-scheduler-binding";
+import { guardSchedulerBoundResume, type ResumeQueueItem, type ResumeTrigger } from "./resume-scheduler-binding";
 import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
 import type { EntryRepository } from "./entry-repository";
@@ -20,18 +20,6 @@ import {
 } from "./agent-turn-orchestrator/retry-policy";
 
 /** 恢复队列项（getPendingResumes 返回形态的最小消费面） */
-interface ResumeQueueItem {
-  invokeId: string;
-  conversationId: string;
-  otterId: string;
-  triggerEntryId: string | null;
-}
-
-interface ResumeTrigger {
-  /** connector 完成上线后的定向重查；缺省为进程重启恢复。 */
-  deviceOnline?: string;
-  handoffReady?: true;
-}
 
 /**
  * 服务重启自动恢复（invoke 模型重建版）。
@@ -260,62 +248,10 @@ export class ResumeInterruptedService {
     return "skipped";
   }
 
-  /** 绑定 scheduler 运行的恢复守卫（F20261223schof 拍板④）。
-   *  返回 true = 本轮跳过（bound 已挂起 / unknown 保持 pending 待事件驱动再评估——
-   *  临时读失败不误挂）；false = unbound 放行（legacy 语义不变）。 */
+  /** 绑定 scheduler 运行的恢复守卫（F20261223schof 拍板④）——实现落 resume-scheduler-binding.ts。 */
   private async guardSchedulerBoundResume(item: ResumeQueueItem): Promise<boolean> {
-    const verdict: SchedulerBindingVerdict = await classifySchedulerBinding(
-      { entryRepo: this.deps.entryRepo, invokeRepo: this.deps.invokeRepo },
-      item.invokeId,
-      item.triggerEntryId,
-    ).catch((): SchedulerBindingVerdict => ({ kind: 'unknown' }));
-    if (verdict.kind === 'unbound') return false;
-    if (verdict.kind === 'bound') {
-      await this.suspendSchedulerBoundRun(item, verdict);
-    }
-    return true;
-  }
-
-  /** 挂起绑定 scheduler 运行：failed 终态 + settle_reason 原子同写（原因可查——
-   *  崩溃在终态后、提示前时原因仍可从队列行直查）+ 赢得方发提示（原子认领幂等）
-   *  + healing 落账。提示尽力，终态可靠。 */
-  private async suspendSchedulerBoundRun(
-    item: ResumeQueueItem,
-    verdict: Extract<SchedulerBindingVerdict, { kind: 'bound' }>,
-  ): Promise<void> {
-    const reason = `scheduler-bound:${verdict.machineIds.join(',')}`;
-    const won = await this.deps.resumePendingRepo.suspendResumeItem?.(
-      item.invokeId, reason, new Date().toISOString(),
-    ).catch(() => false);
-    if (!won) return; // 他人已认领/已终态——提示归赢家（幂等）
-    const senderName = verdict.rootEntry.senderName ?? '';
-    const taskName = senderName.startsWith('scheduler:') ? senderName.slice('scheduler:'.length) : null;
-    const body = `[定时任务恢复挂起] ${taskName ? `定时任务「${taskName}」` : '一个绑定定时任务'}的中断运行未自动续跑：`
-      + `目标机 ${verdict.machineIds.join(', ')} 离线或结果未确认。请人工核对执行效果后显式重跑`
-      + `（挂起原因已持久留痕：${reason}）。`;
-    try {
-      await this.deps.sendSystemEntry(item.conversationId, body);
-    } catch (err) {
-      this.deps.logger.warn('scheduler-bound suspend notice failed (non-fatal, reason persisted)', {
-        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    if (!this.deps.healingRepo) return;
-    try {
-      await this.deps.healingRepo.create({
-        id: randomUUID(), messageId: '', conversationId: item.conversationId, otterId: item.otterId,
-        errorType: 'other', severity: 'medium',
-        description: `绑定定时任务中断运行已挂起（不自动续跑）：invoke ${item.invokeId}，目标机 ${verdict.machineIds.join(', ')}`,
-        suggestion: '人工核对原执行效果后显式重跑；禁止改派其他机器',
-        context: { invokeId: item.invokeId, reason, reasonCode: 'scheduler-bound-suspend' },
-        status: 'open', resolution: null,
-        createdAt: new Date().toISOString(), resolvedAt: null,
-      });
-    } catch (err) {
-      this.deps.logger.warn('scheduler-bound suspend healing write failed', {
-        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
-      });
-    }
+    const d = this.deps;
+    return guardSchedulerBoundResume({ ...d, sendSystemEntry: (cid, body) => d.sendSystemEntry(cid, body) }, item);
   }
 
   /** 持有校验 settle：行被他人接管时 changes=0 不覆盖（交接管者

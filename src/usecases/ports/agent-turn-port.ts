@@ -9,6 +9,7 @@
  */
 import type { FailureReturn, PublishCommittedYield, RoomRecoveryAdmission } from "./yield-routing";
 import type { SSEEvent } from "@contract/sse/events";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /** Agent 发言轮结果（彻底切换：invokeId 主体；messageId 为兼容别名=invokeId） */
 export interface AgentTurnResult {
@@ -55,7 +56,7 @@ export interface InvokeConversationParams {
   requiredExecutionMachineIds?: string[];
   /** 定时任务执行证据句柄（F20261223schof）——scheduler 触发路径注入；
    *  普通对话 invoke 缺省（无证据面，行为不变）。 */
-  scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle;
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;

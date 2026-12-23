@@ -13,6 +13,7 @@ import type { ConnectorActionChannel } from "./connector-ws-gateway";
 import type { RemoteActionRegistry } from "@usecases/ports/remote-action-registry";
 import type { ConnectorRegistryRepository } from "@usecases/ports/connector-registry-repository";
 import { RemoteExecutionEnv } from "./remote-execution-env";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /** 远程动作失败保留机器可读分类与部分结果，供 ExecutionEnv 还原 SDK 错误面。 */
 export class RemoteActionError extends Error {
@@ -33,7 +34,7 @@ interface PendingWaiter {
   sessionId: string;
   /** 定时任务证据句柄（invoke 上下文注入，F20261223schof）——waiter 闭包捕获，
    *  证据归属 executionId 不串账；终态呈现前先落证据（持久化先于 reject）。 */
-  scheduledEvidence?: import('@entities/execution/scheduled-evidence').ScheduledExecutionEvidenceHandle;
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
 }
 
 /**
@@ -97,10 +98,12 @@ export class RemoteExecutionMachine implements ExecutionMachine {
     });
     this.deps.channel.onSessionDown((sessionId, deviceId, reason) => {
       if (deviceId !== this.id) return;
-      // F20261223schof：session-down 结果不可证——verdict 统一 unknown（interrupted 分支退役：
-      // device-offline 同样无法证明动作未生效，「可能已产生效果」必须按未知处理）。
-      const verdict = "unknown";
-      void this.deps.remoteActions.markSessionRequests(sessionId, verdict, this.isoNow(), `device offline before result (${reason})`).catch(err => {
+      // 通用 verdict 合约不变：device-offline（优雅下线）=interrupted（可安全重做），
+      // 其余=unknown。scheduler 证据语义独立——waiter 句柄路径恒落 action_result_unknown
+      // （F20261223schof：绑定定时任务对「可能已产生效果」保守标未知，不改通用协议）。
+      const verdict = reason === "device-offline" ? "interrupted" : "unknown";
+      const batchError = verdict === "interrupted" ? "device offline before result (graceful: interrupted)" : "device offline before result";
+      void this.deps.remoteActions.markSessionRequests(sessionId, verdict, this.isoNow(), batchError).catch(err => {
         this.deps.warn?.("remote action session-down settle failed (rows stay requested)", { sessionId, verdict, error: String(err) });
       });
       for (const [actionId, waiter] of [...this.pending.entries()]) {
@@ -109,7 +112,7 @@ export class RemoteExecutionMachine implements ExecutionMachine {
         this.clearPending(actionId, waiter);
         // 证据持久化先于终态呈现（方案：先落证据再 reject）
         void this.recordWaiterUnknown(waiter).finally(() => {
-          waiter.reject(new Error(`device session down before result (unknown): ${sessionId}`));
+          waiter.reject(new Error(`device session down before result (${verdict}): ${sessionId}`));
         });
       }
     });
