@@ -1,1 +1,0 @@
-订正 F20260821i336 frontmatter capability_test 悬空指针：dispatch-guard 机制与测试随本 PR 拆除（搭档 2026-12-23 拍板），原指针 tests/usecases/conversation/dispatch-guard.test.ts 已不存在，改为 n/a 退役标注。仅 frontmatter 单行修改，正文未动。
