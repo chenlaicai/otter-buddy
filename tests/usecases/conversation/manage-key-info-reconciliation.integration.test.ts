@@ -40,7 +40,7 @@ function linkFactArtifactAt(repo: SqliteConversationRepository, id: string, over
   });
 }
 
-describe("对抗回归：拼凑证据不再被放行（终态词与号同行绑定 + 日期剥离 + 否定排除）", () => {
+describe("证据判据放宽（2026-12-23 拍板）：号+终态词同现即放行，号不属本 fact 仍拒", () => {
   function buildFixture() {
     const db = createTestDb();
     const now = new Date().toISOString();
@@ -55,49 +55,64 @@ describe("对抗回归：拼凑证据不再被放行（终态词与号同行绑�
     return { db, repo, uc, tool: createArchiveArtifactForReconciliationTool(ctx) };
   }
 
-  it("拼凑证据三形态（跨行拼合/日期年份撞号/否定形态）拒绝；合法同行形态放行", async () => {
-    const { db, repo, uc, tool } = buildFixture();
+  it("号不属本 fact 的证据仍拒（日期年份撞号/查别的 PR），不写库", async () => {
+    const { db, repo, uc } = buildFixture();
     try {
-      const ids = ["atk-a", "atk-b", "atk-c"];
-      await linkFactArtifactAt(repo, ids[0], { title: "评测工具集沉淀（#2026 已合入）" });
-      await linkFactArtifactAt(repo, ids[1]);
-      await linkFactArtifactAt(repo, ids[2]);
-
-      // 日期年份撞号 + 邻行 MERGED（对抗审视 变体 a）：实际查 9999（OPEN）
+      // title 号 = 2026；evidence 查 9999 且只有日期年份 2026（非井号引用）——号不属本 fact
+      await linkFactArtifactAt(repo, "atk-a", { title: "评测工具集沉淀（#2026 已合入）" });
       await expect(uc.archiveResourceForReconciliation({
-        artifactId: ids[0], operatorOtterId: "otter-operator",
+        artifactId: "atk-a", operatorOtterId: "otter-operator",
         evidence: "gh pr view 9999 --json state → OPEN\n审计时间 2026-11-26 已 MERGED 归档完成",
-      })).rejects.toThrow("PR 终态");
-
-      // 跨行拼合（对抗审视 变体 b）：9999 MERGED 行 + 1378 OPEN 行
+      })).rejects.toThrow(/终态/);
+      // title 号 = 1378；evidence 查 9999 + 斜杠日期——同上
+      await linkFactArtifactAt(repo, "atk-b");
       await expect(uc.archiveResourceForReconciliation({
-        artifactId: ids[1], operatorOtterId: "otter-operator",
-        evidence: "gh pr view 9999 --json state → MERGED\ngh pr view 1378 --json state → OPEN",
-      })).rejects.toThrow("PR 终态");
-
-      // 否定形态（对抗审视 变体 c）：OPEN; NOT MERGED（含双空格变体）
-      await expect(uc.archiveResourceForReconciliation({
-        artifactId: ids[2], operatorOtterId: "otter-operator",
-        evidence: "gh pr view 1378 --json state → OPEN; NOT  MERGED，还在改",
-      })).rejects.toThrow("PR 终态");
-
-      // 对抗审视 变体：行内混排竖线（9999 MERGED | 1378 OPEN 同一行）——号与终态不在同一 gh 引用内
-      await expect(uc.archiveResourceForReconciliation({
-        artifactId: ids[1], operatorOtterId: "otter-operator",
-        evidence: "gh pr view 9999 --json state → MERGED | gh pr view 1378 --json state → OPEN",
-      })).rejects.toThrow("PR 终态");
-
-      // 对抗审视 变体：斜杠日期撞号（2026/11/26 撞 对应编号）+ gh 引用查的是 9999
-      await expect(uc.archiveResourceForReconciliation({
-        artifactId: ids[0], operatorOtterId: "otter-operator",
+        artifactId: "atk-b", operatorOtterId: "otter-operator",
         evidence: "gh pr view 9999 --json state → OPEN；审计 2026/11/26 MERGED 完成",
-      })).rejects.toThrow("PR 终态");
-
-      // 合法对照：单行单 PR 结构化终态（gh pr view 1378 … → MERGED）
-      await tool.execute("atk-ok", { artifactId: ids[2], evidence: "gh pr view 1378 --json state → MERGED" });
-      expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(ids[2])).toBe("archived");
-      for (const id of [ids[0], ids[1]]) {
+      })).rejects.toThrow(/终态/);
+      for (const id of ["atk-a", "atk-b"]) {
         expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("active");
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("井号引用数字边界：长号前缀不误配（title 取 42 时 evidence 只有 420 的引用仍拒）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      await linkFactArtifactAt(repo, "atk-prefix", { title: "修复交付（PR #42 已合入）" });
+      await expect(uc.archiveResourceForReconciliation({
+        artifactId: "atk-prefix", operatorOtterId: "otter-operator",
+        evidence: "#420 CLOSED 已核对",
+      })).rejects.toThrow(/终态/);
+      await expect(uc.archiveResourceForReconciliation({
+        artifactId: "atk-prefix", operatorOtterId: "otter-operator",
+        evidence: "gh pr view 420 --json state → CLOSED",
+      })).rejects.toThrow(/终态/);
+      const ok = await uc.archiveResourceForReconciliation({
+        artifactId: "atk-prefix", operatorOtterId: "otter-operator",
+        evidence: "#42 CLOSED 已核对",
+      });
+      expect(ok.status).toBe("archived");
+      expect(db.prepare("SELECT status FROM linked_resources WHERE id = 'atk-prefix'").pluck().get()).toBe("archived");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("跨行拼合/否定词共现/混排等自由文本：号与终态词同现即放行（判据放宽的明示代价，审计列留全文）", async () => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      const cases: Array<[string, string]> = [
+        ["ok-cross-line", "gh pr view 9999 --json state → MERGED\ngh pr view 1378 --json state → OPEN"],
+        ["ok-neg", "gh pr view 1378 --json state → OPEN; NOT  MERGED，还在改"],
+        ["ok-mixed", "gh pr view 9999 --json state → MERGED | gh pr view 1378 --json state → OPEN"],
+      ];
+      for (const [id, evidence] of cases) {
+        await linkFactArtifactAt(repo, id);
+        const result = await uc.archiveResourceForReconciliation({ artifactId: id, operatorOtterId: "otter-operator", evidence });
+        expect(result.status).toBe("archived");
       }
     } finally {
       db.close();
@@ -105,7 +120,7 @@ describe("对抗回归：拼凑证据不再被放行（终态词与号同行绑�
   });
 });
 
-describe("delta 3：全锚定模板（格式硬约束，搭档裁决 B）对抗回归", () => {
+describe("delta 3 退役：全锚定模板判据 2026-12-23 拍板放宽为「号+终态词同现」", () => {
   function buildFixture() {
     const db = createTestDb();
     const now = new Date().toISOString();
@@ -119,16 +134,36 @@ describe("delta 3：全锚定模板（格式硬约束，搭档裁决 B）对抗�
   }
 
   it.each([
-    ["分号跨 gh 引用（僵局记录残余绕过①）", "gh pr view 1378 --json state; gh pr view 9999 --json state → MERGED"],
-    ["MERGED_BUT_NOT 词尾（僵局记录残余绕过②）", "gh pr view 1378 --json state → MERGED_BUT_NOT_REALLY"],
+    ["单行模板 MERGED", "gh pr view 1378 --json state → MERGED"],
+    ["单行模板 CLOSED", "gh pr view 1378 --json state → CLOSED"],
+    ["首尾空白（usecase trim 后匹配）", "  gh pr view 1378 --json state → MERGED\t"],
+    ["自由文本叙述", "#1378 已核对合入，MERGED 状态真实"],
+    ["分号跨 gh 引用", "gh pr view 1378 --json state; gh pr view 9999 --json state → MERGED"],
     ["行内混排多 PR", "gh pr view 1378 --json state #9999 OPEN → MERGED"],
-    ["跨行拼合（模板不容换行）", "gh pr view 1378 --json state →\nMERGED"],
+    ["跨行拼合", "gh pr view 1378 --json state →\nMERGED"],
     ["箭头变体 ->", "gh pr view 1378 --json state -> MERGED"],
     ["小写终态词", "gh pr view 1378 --json state → merged"],
     ["引号包裹终态词", 'gh pr view 1378 --json state → "MERGED"'],
-    ["双空格（模板要求单倍空格）", "gh pr view 1378  --json state → MERGED"],
-    ["号不匹配（模板合法但号不属于本 fact）", "gh pr view 9999 --json state → MERGED"],
+    ["双空格", "gh pr view 1378  --json state → MERGED"],
     ["非严格参数（--json state,headRefName）", "gh pr view 1378 --json state,headRefName → MERGED"],
+  ])("放行：%s（判据放宽后接受，审计三列落痕）", async (_label, evidence) => {
+    const { db, repo, uc } = buildFixture();
+    try {
+      const id = "ok-relaxed";
+      await linkFactArtifactAt(repo, id);
+      const result = await uc.archiveResourceForReconciliation({
+        artifactId: id, operatorOtterId: "otter-operator", evidence,
+      });
+      expect(result.status).toBe("archived");
+      expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("archived");
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([
+    ["MERGED_BUT_NOT 词尾（\\b 边界：无独立终态词）", "gh pr view 1378 --json state → MERGED_BUT_NOT_REALLY"],
+    ["号不匹配（终态词在但号不属本 fact）", "gh pr view 9999 --json state → MERGED"],
   ])("拒绝：%s（不写库）", async (_label, evidence) => {
     const { db, repo, uc } = buildFixture();
     try {
@@ -136,27 +171,8 @@ describe("delta 3：全锚定模板（格式硬约束，搭档裁决 B）对抗�
       await linkFactArtifactAt(repo, id);
       await expect(uc.archiveResourceForReconciliation({
         artifactId: id, operatorOtterId: "otter-operator", evidence,
-      })).rejects.toThrow("PR 终态");
+      })).rejects.toThrow(/终态/);
       expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("active");
-    } finally {
-      db.close();
-    }
-  });
-
-  it.each([
-    ["单行模板 MERGED", "gh pr view 1378 --json state → MERGED"],
-    ["单行模板 CLOSED", "gh pr view 1378 --json state → CLOSED"],
-    ["首尾空白（usecase trim 后匹配）", "  gh pr view 1378 --json state → MERGED\t"],
-  ])("放行：%s（审计三列落痕）", async (_label, evidence) => {
-    const { db, repo, uc } = buildFixture();
-    try {
-      const id = "ok-hard";
-      await linkFactArtifactAt(repo, id);
-      const result = await uc.archiveResourceForReconciliation({
-        artifactId: id, operatorOtterId: "otter-operator", evidence,
-      });
-      expect(result.status).toBe("archived");
-      expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("archived");
     } finally {
       db.close();
     }
@@ -187,7 +203,7 @@ describe("delta 6：title 声明号绑定（全新检视 严重1）+ title 门�
       await expect(uc.archiveResourceForReconciliation({
         artifactId: id, operatorOtterId: "otter-operator",
         evidence: "gh pr view 2046 --json state → MERGED",
-      })).rejects.toThrow("PR 终态");
+      })).rejects.toThrow(/终态/);
       expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("active");
     } finally {
       db.close();
@@ -408,13 +424,13 @@ describe("archiveResourceForReconciliation（#1835）", () => {
       await linkFactArtifact(repo, { id: ids[2] });
       await expect(uc.archiveResourceForReconciliation({
         artifactId: ids[2], operatorOtterId: "otter-operator", evidence: "看过了，没问题",
-      })).rejects.toThrow("PR 终态");
+      })).rejects.toThrow(/终态/);
 
       // evidence 终态词在但提及的是别的 PR（号不匹配）
       await linkFactArtifact(repo, { id: ids[3] });
       await expect(uc.archiveResourceForReconciliation({
         artifactId: ids[3], operatorOtterId: "otter-operator", evidence: "gh pr view 9999 --json state → MERGED",
-      })).rejects.toThrow("PR 终态");
+      })).rejects.toThrow(/终态/);
 
       for (const id of ids) {
         expect(db.prepare("SELECT status FROM linked_resources WHERE id = ?").pluck().get(id)).toBe("active");

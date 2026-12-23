@@ -2,8 +2,9 @@
  * 主动记忆层（belief）写入守卫。
  *
  * 四维出处校验（otter-memory-design v4）+ 状态机迁移守卫+ 防环。
- * 机器校验挡「无源之水」：空出处 / ID 不存在 / 来源身份不符 = 拒收（视为编造）。
- * 代码校验不靠提示词（v4 硬约束 2）。
+ * 2026-12-23 搭档拍板：四维出处校验（空/ID 不存在/身份不符/无推断依据）降级为
+ * 警告（随结果返回、调用方落日志），不再拒收；保留拒收的硬约束：
+ * ≤500 字长度上限、新条目 status=recorded、supersedes 防环。
  */
 import type { BeliefKind, BeliefStatus } from "@entities/memory/belief";
 import type { MemoryEntry } from "@entities/memory/memory-entry";
@@ -47,7 +48,7 @@ export interface BeliefGuardError {
 }
 
 export type BeliefGuardResult =
-  | { ok: true }
+  | { ok: true; warnings: BeliefGuardError[] }
   | { ok: false; errors: BeliefGuardError[] };
 
 /**
@@ -76,7 +77,8 @@ export function isLegalBeliefTransition(from: BeliefStatus, to: BeliefStatus): b
 export class BeliefGuard {
   constructor(private readonly ports: BeliefGuardPorts) {}
 
-  /** 校验一条新 belief 的完整合法性（写入前调用；新条目 status 必须为 recorded） */
+  /** 校验一条新 belief（写入前调用；新条目 status 必须为 recorded）。
+   *  四维出处校验结果入 warnings（不拒收）；长度/状态迁移/防环入 errors（拒收）。 */
   async validate(input: ValidateBeliefInput): Promise<BeliefGuardResult> {
     // 新条目只能以 recorded 出生（verified/disputed/superseded 是后续迁移态，不由写入路径产生）
     if (input.status !== "recorded") {
@@ -90,17 +92,18 @@ export class BeliefGuard {
     }
 
     const errors: BeliefGuardError[] = [];
-    this.validateBasicConstraints(input, errors);
-    await this.validateAnchors(input, errors);
-    await this.validateInferenceBasis(input, errors);
+    const warnings: BeliefGuardError[] = [];
+    this.validateBasicConstraints(input, errors, warnings);
+    await this.validateAnchors(input, warnings);
+    await this.validateInferenceBasis(input, warnings);
     await this.validateSupersede(input, errors);
-    return errors.length === 0 ? { ok: true } : { ok: false, errors };
+    return errors.length === 0 ? { ok: true, warnings } : { ok: false, errors };
   }
 
-  /** 空出处 + 内容长度上限（两者都属「拒收」级硬约束） */
-  private validateBasicConstraints(input: ValidateBeliefInput, errors: BeliefGuardError[]): void {
+  /** 空出处（警告）+ 内容长度上限（拒收级硬约束） */
+  private validateBasicConstraints(input: ValidateBeliefInput, errors: BeliefGuardError[], warnings: BeliefGuardError[]): void {
     if (input.anchors.length === 0) {
-      errors.push({ dimension: "anchor_existence", message: "出处锚点为空——空出处拒收（v4 硬约束 2：空 = 拒收）" });
+      warnings.push({ dimension: "anchor_existence", message: "出处锚点为空——无源 belief 仅以警告记录，不再拒收" });
     }
     if (input.content.trim().length > BELIEF_MAX_CONTENT_CHARS) {
       errors.push({
@@ -110,29 +113,29 @@ export class BeliefGuard {
     }
   }
 
-  /** 四维 1/2/3：anchors 存在性 + 来源身份 + 引用范围 */
-  private async validateAnchors(input: ValidateBeliefInput, errors: BeliefGuardError[]): Promise<void> {
+  /** 四维 1/2/3：anchors 存在性 + 来源身份 + 引用范围（警告，不拒收） */
+  private async validateAnchors(input: ValidateBeliefInput, warnings: BeliefGuardError[]): Promise<void> {
     for (const anchorId of input.anchors) {
       const entry = await this.ports.getEntryById(anchorId);
       if (!entry) {
-        errors.push({ dimension: "anchor_existence", message: `出处锚点 ${anchorId} 不存在——空/编造出处拒收` });
+        warnings.push({ dimension: "anchor_existence", message: `出处锚点 ${anchorId} 不存在（警告，仍写入）` });
         continue;
       }
-      await this.validateAnchorIdentityAndScope(input, entry, anchorId, errors);
+      await this.validateAnchorIdentityAndScope(input, entry, anchorId, warnings);
     }
   }
 
-  /** 四维 4：state（推断类）必须给推断依据，且依据条目存在 */
-  private async validateInferenceBasis(input: ValidateBeliefInput, errors: BeliefGuardError[]): Promise<void> {
+  /** 四维 4：state（推断类）必须给推断依据，且依据条目存在（警告，不拒收） */
+  private async validateInferenceBasis(input: ValidateBeliefInput, warnings: BeliefGuardError[]): Promise<void> {
     if (input.kind !== "state") return;
     if (!input.inferredFrom || input.inferredFrom.length === 0) {
-      errors.push({ dimension: "inference_basis", message: "state 类 belief 必须标注「推断」并给出 inferredFrom 依据条目" });
+      warnings.push({ dimension: "inference_basis", message: "state 类 belief 未给 inferredFrom 依据条目（警告，仍写入）" });
       return;
     }
     for (const basisId of input.inferredFrom) {
       const basis = await this.ports.getEntryById(basisId);
       if (!basis) {
-        errors.push({ dimension: "inference_basis", message: `推断依据条目 ${basisId} 不存在` });
+        warnings.push({ dimension: "inference_basis", message: `推断依据条目 ${basisId} 不存在（警告，仍写入）` });
       }
     }
   }
@@ -159,37 +162,37 @@ export class BeliefGuard {
     }
   }
 
-  /** 四维 2 + 3：单个锚点的来源身份与引用范围 */
+  /** 四维 2 + 3：单个锚点的来源身份与引用范围（警告，不拒收） */
   private async validateAnchorIdentityAndScope(
     input: ValidateBeliefInput,
     anchorEntry: MemoryEntry,
     anchorId: string,
-    errors: BeliefGuardError[],
+    warnings: BeliefGuardError[],
   ): Promise<void> {
     if (input.kind !== "preference") {
       // state 类不卡来源身份（推断本就来自消息）；message 锚点仍卡本对话引用范围
       if (anchorEntry.contentType === "message" && anchorEntry.conversationId !== input.conversationId) {
-        errors.push({
+        warnings.push({
           dimension: "anchor_scope",
-          message: `出处锚点 ${anchorId} 属于其他对话，不在本会话可引用范围`,
+          message: `出处锚点 ${anchorId} 属于其他对话，不在本会话可引用范围（警告，仍写入）`,
         });
       }
       return;
     }
 
-    // preference：锚点必须 senderType=user ∧ senderId=本对话搭档
+    // preference：锚点应为本对话搭档原话（senderType=user ∧ senderId=搭档）——违者警告不拒收
     const sender = await this.ports.getMessageSender(anchorId);
     if (!sender) {
-      errors.push({
+      warnings.push({
         dimension: "anchor_identity",
-        message: `preference 锚点 ${anchorId} 无法解析发送者身份（非消息条目或已不存在）`,
+        message: `preference 锚点 ${anchorId} 无法解析发送者身份（非消息条目或已不存在）（警告，仍写入）`,
       });
       return;
     }
     if (sender.senderType !== "user" || sender.senderId !== input.partnerUserId) {
-      errors.push({
+      warnings.push({
         dimension: "anchor_identity",
-        message: `preference 锚点 ${anchorId} 不是本对话搭档原话（senderType=${sender.senderType}, senderId=${sender.senderId}）——搭档喜好只能锚搭档原话`,
+        message: `preference 锚点 ${anchorId} 不是本对话搭档原话（senderType=${sender.senderType}, senderId=${sender.senderId}）（警告，仍写入）`,
       });
     }
   }

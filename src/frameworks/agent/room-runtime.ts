@@ -2,7 +2,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
-  Harness, InboxDoc, LiveDoc, createRegistry, defineExtension, type AgentChange, type Conversation,
+  Harness, createRegistry, defineExtension, type AgentChange, type Conversation,
   type ConversationId, type EntryId, type HarnessOptions, type Registry, type SubmissionId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -10,11 +10,10 @@ import type Database from "better-sqlite3";
 import type { Logger } from "@usecases/ports/logger";
 import type { Models } from "@earendil-works/pi-ai";
 import { bindRoomSession, readRoomActorBinding } from "./room-session-binding";
-import type { RetirementSnapshot, RoutineRetirementScope } from "@usecases/otter/routine-retirement";
 import { isRootWorkflowTask, markColdTask, readColdInventory } from "./room-cold-open";
 import {
-  RoomFormalSlot, RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
-  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult, type Workflow,
+  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, admitHotRoomAssignment, claimRoomAssignment, readHotRoomAssignment, recordRoomProgress,
+  settleRoomAssignment, settleRoomModelFailure, type PermissionCheck, type RoomAssignment, type RoomModelFailure, type RoomResult,
 } from "./room-task-commit";
 import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
 
@@ -261,19 +260,6 @@ export class RoomRuntimeManager {
     this.#entries.clear();
   }
 
-  /** Read the exact assignment keys from the host snapshot, never the filtered recovery inventory. */
-  async confirmRetirementIdle(scope: RoutineRetirementScope, snapshot: RetirementSnapshot): Promise<boolean> {
-    const route = this.route(scope.conversationId);
-    if (!route || route.epoch !== snapshot.roomEpoch) return false;
-    const storage = await openExistingDurableStorageReadOnly(this.roomFile(scope.conversationId));
-    const reader = await Harness.open(storage, { models: this.models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
-    try {
-      return await confirmRetiredActorWork(reader, scope, snapshot);
-    } finally {
-      await reader.close(BACKGROUND_CONTEXT);
-    }
-  }
-
   /** Read-only discovery never opens a writer and never resumes a room. */
   async recoverableAssignments(): Promise<Array<RecoverableRoomAssignment & { conversationId: string }>> {
     const routes = this.db.prepare(
@@ -363,42 +349,6 @@ async function assignmentKeys(harness: OpenHarness, context: Context): Promise<s
     cursor = page.next;
   } while (cursor);
   return keys;
-}
-
-async function confirmRetiredActorWork(reader: OpenHarness, scope: RoutineRetirementScope, snapshot: RetirementSnapshot): Promise<boolean> {
-  const { otterId, callerOtterId } = scope;
-  const actors = new Set<ConversationId>();
-  const current = await readRoomActorBinding(reader, { otterId, generation: snapshot.generation }, BACKGROUND_CONTEXT);
-  if (current) actors.add(current);
-  for (const key of snapshot.roomKeys) {
-    const actor = await readSettledRoomActor(reader, key, otterId, key === snapshot.roomDeliveryKey ? callerOtterId : undefined);
-    if (!actor) return false;
-    actors.add(actor);
-  }
-  for (const actor of actors) if (!(await isRoomActorDrained(reader, actor))) return false;
-  return true;
-}
-
-async function readSettledRoomActor(reader: OpenHarness, key: string, otterId: string, recipient?: string) {
-  const state = await reader.snapshot(RoomWorkflows, key, BACKGROUND_CONTEXT);
-  if (!state?.accepted || state.accepted.assigneeOtterId !== otterId || state.accepted.key !== key) return undefined;
-  if (recipient !== undefined && (state.accepted.recipientId ?? state.accepted.fromOtterId) !== recipient) return undefined;
-  // 世代失配墓碑 = 派工终态（永不认领）——视同闭环并继续核验其会话已排空；
-  // needs_review 与未交付的 result 仍然是阻断项。
-  if (state.hold === "stale_generation") return state.accepted.assignee;
-  if (isUndelivered(state, key)) return undefined;
-  return state.accepted.assignee;
-}
-
-function isUndelivered(state: Workflow, key: string): boolean {
-  return state.hold !== undefined || state.result?.key !== key || !state.result.projected;
-}
-
-async function isRoomActorDrained(reader: OpenHarness, actor: ConversationId): Promise<boolean> {
-  return !!(await reader.conversation(actor, BACKGROUND_CONTEXT))
-    && !(await reader.snapshot(RoomFormalSlot, actor, BACKGROUND_CONTEXT))?.keys.length
-    && !(await reader.snapshot(LiveDoc, actor, BACKGROUND_CONTEXT))?.run
-    && !(await reader.snapshot(InboxDoc, actor, BACKGROUND_CONTEXT))?.items.length;
 }
 
 type StaleBindingAssignment = { key: string; assigneeOtterId: string; assignee: ConversationId };

@@ -49,12 +49,7 @@ import { stripHtmlCardFences } from "@entities/conversation/message-body-project
 import { textResponse, errorResponse } from "@usecases/ports/agent-tools";
 // 领域规则下沉到 usecases 层
 import { validateAndResolve } from "@usecases/conversation/talking-stone";
-import { confirmDispatchesClear } from "@usecases/conversation/dispatch-guard";
 import { parseGitHubPrUrl } from "@usecases/conversation/github-pr-identity";
-// PR 卡片闸事故 PR 呈递拍板机械闸：双闸判定核心（辅闸 speak 落库前 / 主闸 yield to user 前）
-import {
-  checkSpeakGate, checkYieldGate, hasDecisionRequestWide, hasPrReference, isPrPresentationRequest,
-} from "@usecases/conversation/pr-card-gate";
 
 
  
@@ -76,16 +71,10 @@ function validateAndPersistSpeakParams(
   return null;
 }
 
-/** PR 卡片闸事故 speak 侧内容校验组合（空 body/卡片外写 + PR 呈递拍板辅闸）——
- *  拆出控 execute 复杂度；返回首个错误文本，null 放行。辅闸判定点在 strip/validate 之后：
- *  非法 body 优先报原错，闸只拦可发言的呈递形态（纯请求措辞表不含「可以合入」——
- *  检视报告常态无卡，收进来误拦非呈递方）。 */
+/** speak 侧内容校验（空 body/卡片外写）。 */
 function runSpeakBodyChecks(turnAssistantText: string | undefined, cleanBody: string): string | null {
   /** 空 body + 卡片写在 speak 外的统一校验（后者：assistant 文本不持久化，搭档看不到，拒绝并指导重试） */
-  const bodyError = validateSpeakBody(turnAssistantText, cleanBody);
-  if (bodyError) return bodyError;
-  const prCardGateError = checkSpeakGate(cleanBody, hasCardFences);
-  return prCardGateError;
+  return validateSpeakBody(turnAssistantText, cleanBody);
 }
 
 /** 受限外部会话的 speak 参数面——只留 body。
@@ -131,7 +120,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
     // 判断标准归位（原设计 L81，在 description 压缩中失传）。
     // 勿再移出：行为触发类引导必须在工具 description（每请求随 tools 参数注入，pi-ai
     // anthropic-messages.js convertTools），references 指针对「要不要用」的决策无效。
-    description: restricted ? RESTRICTED_SPEAK_DESCRIPTION : "发言工具——你在聊天室里唯一的发言通道：普通文本输出其他人不可见，只有 speak(body) 的内容会被所有人看到；进展/结论/提问/汇报一律 speak. 纯内容输出不移交行动权，调用后 agent loop 继续，可连续多次 speak（body 按顺序拼接）. TIP: 形态选择（六形态平权，什么场景选什么形态）——短问答/代码片段/简单列表等纯对话用 md 言语直答；方案对比/设计思路/排查结论/结构化数据正文先写 1-2 句结论、html-card 卡片放详情（每条都出卡等于没出卡）；可交互演示/游戏/小工具用 html-card-play 围栏（默认展开运行，自动登记产物）；外部链接/PR 呈递把 URL 裸写独占一段（勿 [label](url)、勿句中夹带——独占一段才自动 unfurl 预览卡；编排者动作）；PR/文档/报告等产物用 create_linked_resource 登记（摘要卡自动混排进时间轴）；技术图解（架构/流程/时序/关系图）用图类卡＝html-card 内联 SVG（importance=\"high\" 默认展开——图的感知动词是「看」，折叠态没意义；绘制规范见 diagram skill）；图片文件类暂无我方发图通道（lightbox 只管消息附件）；形态选对 ≠ 内容讲清——内容纪律仍由 SYSTEM.md 兑住. GOTCHA: speak 不是结束——如果还有授权范围内可执行的下一步，继续做，不要因为已汇报就 yield。先验证结果落在指定交付位置；真需要搭档行动时，正文先说清楚具体要做什么；满足收尾条件后才单独调用 yield；HTML 卡片（```html-card 围栏）必须完整写在 body 内（写在外面系统会拒绝并指导重试），一条消息最多 2 张、单卡体积限制等具体数值以 get_html_card_contract 返回的契约为准；写卡前必调该工具. 议题汇报卡（L2 拍板）用 importance=\"high\" 默认展开——写进 meta 属性（如 ```html-card title=\"议题\" importance=\"high\"），不豁免单消息卡片预算；折叠态摘要行取卡内首个有效文本行（≤120 字符），关键结论放可见文本靠前位置. 呈递 PR 请拍板时必出一张带授权按钮的决策卡（脚本内 otterCard.submit({ summary: '<PR号>合入' })，搭档点按即合法授权源）——这是机械闸校验项，缺卡 speak/yield 会被拒. 搭档回复中的 ```html-card-reply 围栏是卡片回执（内嵌 JSON 可解析）. 系统自愈：遇系统问题（工具故障/检索缺失/格式异常/工具难用等）用 healing 参数上报——数组，每条 {type, severity, description, suggestion}；type 选 tool_failure/missing_context/wrong_tool/format_violation/knowledge_gap/performance/other/tool_use_feedback/runtime_status_mismatch，severity 缺省 low。禁止在 body 文本里写 <healing> 标签——body 原样展示给搭档，不再解析剥离。工具难用报 type=tool_use_feedback，description 以 [tool:工具名] 开头写清痛点与建议；该报的时机：调用失败且自行绕路解决/同一意图连试多个工具/参数语义反直觉/疑似与相邻工具职责重叠. 獭间信号：对派工的事实性异议/卡住升级用 signal 参数上报（objection/blocked，每条 {type, severity, payload}）；禁止在 body 文本写 <signal> 标签——body 原样展示，不再解析剥离；halt 只能大獭经 halt_otter 工具发出。",
+    description: restricted ? RESTRICTED_SPEAK_DESCRIPTION : "发言工具——你在聊天室里唯一的发言通道：普通文本输出其他人不可见，只有 speak(body) 的内容会被所有人看到；进展/结论/提问/汇报一律 speak. 纯内容输出不移交行动权，调用后 agent loop 继续，可连续多次 speak（body 按顺序拼接）. TIP: 形态选择（六形态平权，什么场景选什么形态）——短问答/代码片段/简单列表等纯对话用 md 言语直答；方案对比/设计思路/排查结论/结构化数据正文先写 1-2 句结论、html-card 卡片放详情（每条都出卡等于没出卡）；可交互演示/游戏/小工具用 html-card-play 围栏（默认展开运行，自动登记产物）；外部链接/PR 呈递把 URL 裸写独占一段（勿 [label](url)、勿句中夹带——独占一段才自动 unfurl 预览卡；编排者动作）；PR/文档/报告等产物用 create_linked_resource 登记（摘要卡自动混排进时间轴）；技术图解（架构/流程/时序/关系图）用图类卡＝html-card 内联 SVG（importance=\"high\" 默认展开——图的感知动词是「看」，折叠态没意义；绘制规范见 diagram skill）；图片文件类暂无我方发图通道（lightbox 只管消息附件）；形态选对 ≠ 内容讲清——内容纪律仍由 SYSTEM.md 兑住. GOTCHA: speak 不是结束——如果还有授权范围内可执行的下一步，继续做，不要因为已汇报就 yield。先验证结果落在指定交付位置；真需要搭档行动时，正文先说清楚具体要做什么；满足收尾条件后才单独调用 yield；HTML 卡片（```html-card 围栏）必须完整写在 body 内（写在外面系统会拒绝并指导重试），一条消息最多 4 张、单卡体积限制等具体数值以 get_html_card_contract 返回的契约为准；写卡前必调该工具. 议题汇报卡（L2 拍板）用 importance=\"high\" 默认展开——写进 meta 属性（如 ```html-card title=\"议题\" importance=\"high\"），不豁免单消息卡片预算；折叠态摘要行取卡内首个有效文本行（≤120 字符），关键结论放可见文本靠前位置. 呈递 PR 请拍板时必出一张带授权按钮的决策卡（脚本内 otterCard.submit({ summary: '<PR号>合入' })，搭档点按即合法授权源）. 搭档回复中的 ```html-card-reply 围栏是卡片回执（内嵌 JSON 可解析）. 系统自愈：遇系统问题（工具故障/检索缺失/格式异常/工具难用等）用 healing 参数上报——数组，每条 {type, severity, description, suggestion}；type 选 tool_failure/missing_context/wrong_tool/format_violation/knowledge_gap/performance/other/tool_use_feedback/runtime_status_mismatch，severity 缺省 low。禁止在 body 文本里写 <healing> 标签——body 原样展示给搭档，不再解析剥离。工具难用报 type=tool_use_feedback，description 以 [tool:工具名] 开头写清痛点与建议；该报的时机：调用失败且自行绕路解决/同一意图连试多个工具/参数语义反直觉/疑似与相邻工具职责重叠. 獭间信号：对派工的事实性异议/卡住升级用 signal 参数上报（objection/blocked，每条 {type, severity, payload}）；禁止在 body 文本写 <signal> 标签——body 原样展示，不再解析剥离；halt 只能大獭经 halt_otter 工具发出。",
     parameters: restricted ? RESTRICTED_SPEAK_PARAMETERS : {
       type: "object",
       properties: {
@@ -169,7 +158,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
         return errorResponse("[错误] 受限外部会话不支持 ```html-card-play 活类卡。请改为纯文本或普通 ```html-card 静态卡（无法使用就不写卡）。");
       }
 
-      // PR 卡片闸事故：空 body/卡片外写 + PR 呈递拍板辅闸（单条命中 [PR 引用 + 纯请求措辞] 且无卡 → 拒落库指导补卡）
+      // 空 body/卡片外写校验
       const bodyError = runSpeakBodyChecks(ctx.getTurnAssistantText?.(), cleanBody);
       if (bodyError) return errorResponse(bodyError);
 
@@ -188,8 +177,8 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
         // 复用 lastSpeakMessageId 字段存 entry id。
         ctx.lastSpeakMessageId = speakEntry.id;
 
-        // PR 卡片闸事故：本回合 speak body 累计（yield 主闸判定面）。fail-open：装配未注入字段时
-        // 静默跳过（宁漏勿误——闸失效不能反过来阻断发言）。
+        // 本回合 speak body 累计（matter 自动绑定的判定面）。fail-open：装配未注入字段时
+        // 静默跳过（台账是增强，不能反过来阻断发言）。
         if (ctx.speakBodiesThisTurn) ctx.speakBodiesThisTurn.push(cleanBody);
 
         // 活类产物登记挂钩：宪法「产物=主体×时刻×形态」——活类卡是产物就该进
@@ -522,98 +511,6 @@ async function emitYieldEvent(
   });
 }
 
-type PresentedPrTargets = Map<number, string | undefined>;
-
-function bindPresentedPr(targets: PresentedPrTargets, prNumber: number, repo?: string): void {
-  if (!Number.isSafeInteger(prNumber) || prNumber < 1) throw new Error("PR 编号不明确，请提供完整 GitHub PR 链接。");
-  const existing = targets.get(prNumber);
-  if (existing && repo && existing !== repo) {
-    throw new Error(`PR #${prNumber} 目标仓不明确（${existing}、${repo}），请单独用完整链接指明本次呈递对象。`);
-  }
-  targets.set(prNumber, existing ?? repo);
-}
-
-function collectExplicitPrTargets(text: string, targets: PresentedPrTargets): void {
-  for (const match of text.matchAll(/https?:\/\/github\.com[^\s<>()[\]{}"',，。；]+/gi)) {
-    if (!/\/pull\//i.test(match[0])) continue;
-    // 只剥正文句末标点，完整 URL 仍必须通过严格的身份解析。
-    const identity = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ""));
-    if (!identity) throw new Error("无法解析 GitHub PR 链接，请提供完整 https://github.com/owner/repo/pull/编号 链接。");
-    bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
-  }
-  for (const match of text.matchAll(/\bPR\s*#(\d{3,})/gi)) bindPresentedPr(targets, Number(match[1]));
-}
-
-/** 只有「交给搭档 + PR 引用 + 请求决策」才查闭环；獭间回传、普通答疑与已合入通报不受影响。 */
-async function presentedPrTargets(ctx: ToolContext, params: Record<string, unknown>): Promise<PresentedPrTargets> {
-  const targets: PresentedPrTargets = new Map();
-  if (!(params.to as string[]).includes("user")) return targets;
-  const texts = [...(ctx.speakBodiesThisTurn ?? []), String(params.reason ?? "")];
-  if (!hasDecisionRequestWide(texts.join("\n"))) return targets;
-  // 呈递对象优先从完整链接 / PR 加编号确定；只在两者均无时读纯编号，免把 issue 引用也送审。
-  for (const text of texts) collectExplicitPrTargets(text, targets);
-  if (targets.size === 0) {
-    for (const text of texts.filter(hasPrReference)) {
-      for (const match of text.matchAll(/#(\d{3,})/g)) bindPresentedPr(targets, Number(match[1]));
-    }
-  }
-  await bindRegisteredPrTargets(ctx, targets);
-  return targets; // 零登记的裸号保留默认本仓行为。
-}
-
-/** 只为未指定仓的编号查登记，完整链接不受历史同号登记干扰。 */
-async function bindRegisteredPrTargets(ctx: ToolContext, targets: PresentedPrTargets): Promise<void> {
-  const unqualified = new Set([...targets].filter(([, repo]) => !repo).map(([number]) => number));
-  if (unqualified.size === 0) return;
-  const registered = await ctx.client.resource.list(ctx.conversationId, { resourceType: "pr" });
-  for (const { url } of registered) {
-    const identity = url ? parseGitHubPrUrl(url) : null;
-    if (identity && unqualified.has(identity.prNumber)) {
-      bindPresentedPr(targets, identity.prNumber, `${identity.owner}/${identity.repo}`);
-    }
-  }
-}
-
-/** 交棒闭环机械校验：有决策卡只证明「呈递形态齐」，不证明当前 head 已被独立复核。 */
-async function runYieldReviewClosureGate(ctx: ToolContext, params: Record<string, unknown>): Promise<string | null> {
-  let targets: PresentedPrTargets;
-  try {
-    targets = await presentedPrTargets(ctx, params);
-  } catch (err) {
-    return `[错误] 不能确定呈递的 PR（fail-closed）：${err instanceof Error ? err.message : String(err)}`;
-  }
-  const checker = ctx.reviewClosureChecker ?? (async (prNumber: number, repo?: string) => {
-    const result = await checkPresentationClosureOnPr(prNumber, repo);
-    return result.terminal?.content[0]?.text ?? null;
-  });
-  for (const [prNumber, repo] of targets) {
-    try {
-      const error = await checker(prNumber, repo);
-      if (error) return error;
-    } catch (err) {
-      return `[错误] PR #${prNumber}${repo ? `（${repo}）` : ""} 的独立检视闭环查询失败，按 fail-closed 拒绝呈递：${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
-  return null;
-}
-
-/** 同回合累计而非只看末条，獭间检视回传仍不走拍板闸。
- *  PR + 请求拍板必须带 L2 标（受限/夜审档没有该参数，跳过）——恢复单一 to 参数后，
- *  「等你拍板」的可见性只由 matter 承载，不强制 L2 会让呈递退化成列表绿点。 */
-function runYieldPrCardGate(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean): string | null {
-  if (!(params.to as string[]).includes("user")) return null;
-  const speaks = ctx.speakBodiesThisTurn ?? [];
-  const reason = params.reason as string | undefined;
-  const error = checkYieldGate(speaks, reason, cardFenceValues);
-  if (error) return error;
-  if (legacyUserReturn) return null;
-  if (!isPrPresentationRequest(speaks, reason)) return null;
-  if (params.expects_partner_decision !== true) {
-    return "[错误] 呈 PR 请搭档拍板必须打 L2 标：加 expects_partner_decision: true（系统自动登记待办，让「等你拍板」在列表可见），并确保决策卡与残留披露齐全。";
-  }
-  return null;
-}
-
 /** yield 成功路径的后置动作（检视轮次记账/派工台账/L2 matter 登记/重置发言标记）——
  *  拆出控 createYieldTool 行数；返回附在交棒回执后的待办注记（空串 = 无登记）。 */
 async function finalizeYieldSideEffects(
@@ -631,11 +528,6 @@ async function finalizeYieldSideEffects(
   return registerMatterOnTaggedYield(ctx, params, resolvedIds, yieldResult.yieldEntry.id, sourceRef);
 }
 
-function shouldClearCommittedDispatch(ctx: ToolContext, params: Record<string, unknown>, result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>, origin: { invokeId: string; conversationId: string }): boolean {
-  return !params.replyToYield && result.roomHandover === false && result.invoke.id === origin.invokeId &&
-    ctx.currentInvokeId === origin.invokeId && ctx.conversationId === origin.conversationId;
-}
-
 /** A committed yield cannot be retried just because a projection or auxiliary write failed. */
 async function publishYieldPresentation(
   ctx: ToolContext,
@@ -644,10 +536,6 @@ async function publishYieldPresentation(
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
   origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId: string; logger?: Logger },
 ): Promise<string> {
-  // 池命中新轮会复用同一张 Map，迟到回执不能动新轮的票；清票也不能等附属动作。
-  if (shouldClearCommittedDispatch(ctx, params, result, origin)) {
-    confirmDispatchesClear(ctx, result.yieldEntry.yieldTargets);
-  }
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
   if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
   try { origin.onYieldCommitted?.(result.yieldEntry.id, origin.speakEntryId); } catch (err) { report(err); }
@@ -657,20 +545,18 @@ async function publishYieldPresentation(
   return note ?? "";
 }
 
-/** PR 呈递三件套守卫（yield 复核拆出，控 execute 行数）：拒绝顶回返回 reject；
- *  零进展放行返回 graceNote（调用方附在交棒回执留声，不静默吞掉仍存缺口）。
+/** PR 呈递三件套提醒（yield 复核拆出，控 execute 行数）：检测缺口但不拒绝——
+ *  2026-12-23 拍板拆除「PR 未登记产物拒绝」，提醒附进交棒成功回执留声。
  *  复核失败不阻断交棒（best-effort）。 */
-async function runYieldPrRemindGate(
+async function runYieldPrRemind(
   ctx: ToolContext,
   logger?: Logger,
-): Promise<{ reject?: string; graceNote?: string }> {
+): Promise<string> {
   try {
-    const verdict = await verifyTurnPrsOnYield(ctx);
-    if (!verdict.pass) return { reject: verdict.remind };
-    return { graceNote: verdict.remind };
+    return (await verifyTurnPrsOnYield(ctx)).remind ?? "";
   } catch (err) {
     logger?.warn?.(`[yield] pr-remind 复核失败（不阻断交棒）: ${err instanceof Error ? err.message : String(err)}`);
-    return {};
+    return "";
   }
 }
 
@@ -722,18 +608,14 @@ const ROUTED_YIELD_PARAMETERS = {
   },
 };
 
-async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: { reject?: string; graceNote?: string } }> {
+async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: string }> {
   const msgError = validateMessageHasContent(ctx);
-  if (msgError) return { error: errorResponse(msgError), prRemind: {} };
+  if (msgError) return { error: errorResponse(msgError), prRemind: "" };
   const paramsError = validateYieldParams(params, legacyUserReturn);
-  if (paramsError) return { error: paramsError, prRemind: {} };
-  const prCardGateError = runYieldPrCardGate(ctx, params, legacyUserReturn);
-  if (prCardGateError) return { error: errorResponse(prCardGateError), prRemind: {} };
-  const reviewClosureError = await runYieldReviewClosureGate(ctx, params);
-  if (reviewClosureError) return { error: errorResponse(reviewClosureError), prRemind: {} };
-  // PR 呈递三件套守卫（yield 复核侧）：缺席拒绝顶回；零进展放行留声（拆出控行数，best-effort）
-  const prRemind = await runYieldPrRemindGate(ctx, logger);
-  return prRemind.reject ? { error: errorResponse(prRemind.reject), prRemind } : { prRemind };
+  if (paramsError) return { error: paramsError, prRemind: "" };
+  // PR 呈递三件套提醒（yield 复核侧）：缺口不拒绝，提醒留声（拆出控行数，best-effort）
+  const prRemind = await runYieldPrRemind(ctx, logger);
+  return { prRemind };
 }
 
 function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
@@ -749,7 +631,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。回合收尾动作序列：先 speak，再 yield，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次；交棒后还有事就继续做。"
       : routedOnly
         ? "路由工具——指定回合交给谁（to）。回合收尾动作序列：先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。呈 PR 拍板时当前 head 必须有独立检视通过回执，且必须打 L2 标，决策卡不能替代，闭环闸 fail-closed。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。消化排队派工时：每消化完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。消化排队派工时：每消化完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -792,9 +674,9 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       }
       // 房间交棒 = 执行权移交：让出发言权的獭不得继续生成（保持终结语义）；普通交棒不终结回合。
       if (yieldResult.roomHandover) {
-        return { ...textResponse(`[系统控制信号] 交棒成功，房间执行权已移交，本回合结束。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`), terminate: true };
+        return { ...textResponse(`[系统控制信号] 交棒成功，房间执行权已移交，本回合结束。${matterNote}${prRemind ? ` ${prRemind}` : ""}`), terminate: true };
       }
-      return { ...textResponse(`[系统控制信号] 交棒成功，已路由（回合未终结——还有其他事就继续做；全部做完后不再调用任何工具，自然停手即结束本回合）。${matterNote}${prRemind.graceNote ? ` ${prRemind.graceNote}` : ""}`) };
+      return { ...textResponse(`[系统控制信号] 交棒成功，已路由（回合未终结——还有其他事就继续做；全部做完后不再调用任何工具，自然停手即结束本回合）。${matterNote}${prRemind ? ` ${prRemind}` : ""}`) };
     },
   };
 }
@@ -1022,8 +904,6 @@ function createCreateOtterTool(ctx: ToolContext, healingRepo?: HealingEventRepos
       /** 创建后自动加入当前对话参与者 */
 
       const joined = await ctx.client.conversation.participant.join(ctx.conversationId, otter.id);
-      /** 注册待派工票据，供 speak 软守卫检测 */
-      ctx.pendingDispatches?.set(otter.id, otter.name);
       /** 创建派工台账记录（created：獭就位待命） */
       await ctx.client.dispatch.createRecord({
         conversationId: ctx.conversationId,
@@ -1621,40 +1501,6 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<
   }
 }
 
-async function checkPresentationClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
-  try {
-    const repoRoot = getRepoRoot();
-    const scriptPath = resolve(repoRoot, "scripts", "check-pr-review-closure.mjs");
-    // 呈递兼容的本仓简写锚在服务安装仓，而不是任意的进程 cwd。
-    const cwd = !repo ? repoRoot : undefined;
-    await execFileAsync(
-      "node",
-      [scriptPath, "--presentation", "--pr-number", String(prNumber), ...(repo ? ["--repo", repo] : [])],
-      { cwd, timeout: 60_000, maxBuffer: 1024 * 1024 },
-    );
-    return {}; // exit 0 = 闭环放行
-  } catch (err) {
-    return { terminal: presentationClosureFailure(err, prNumber, repo) };
-  }
-}
-
-function presentationClosureFailure(err: unknown, prNumber: number, repo: string | undefined) {
-  const e = err as { code?: number | string; stdout?: string; stderr?: string };
-  // 文件证据查询失败可以伴随真实断环；保留断环原因与回执格式，而非用辅助警告覆盖。
-  const closureOutput = e.code === 1 && e.stdout?.startsWith("❌ 检视断环") ? e.stdout : undefined;
-  const output = String(closureOutput || e.stderr || e.stdout || "").trim();
-  const brief = output.split("\n").slice(0, 6).join("\n");
-  // 退出码 1 也可能是进程出错，保留原始输出供实际排障。
-  const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
-  return errorResponse(
-    `[错误] 检视闭环闸拒绝呈递（fail-closed），子进程退出码 ${exitCode}。\n` +
-    `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
-    `若上方输出为检视缺口描述：PR #${prNumber}${repo ? `（${repo}）` : ""} 当前 head 未持有有效独立检视通过回执，` +
-    `请让独立检视者覆盖当前 head 复核并提交回执后重试；` +
-    `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
-  );
-}
-
 type MergeFailedCheck = { name: string; url?: string; conclusion: string };
 
 /** 合入拒绝后的只读诊断：把 GitHub 的通用 policy 文案落到可定位的 PR 状态与失败检查。 */
@@ -1931,7 +1777,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
 function createDissolveOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "dissolve_otter",
-    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已交接、无在途或排队工作且无需保留时，收尾直接解散；搭档明确指示清理同一合格目标，不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场或保留回执；有待处理或状态不能确证就保留，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 原执行体不可恢复；会话归档，不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
+    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已交接、无在途或排队工作且无需保留时，收尾直接解散；搭档明确指示清理同一合格目标，不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场或保留回执；目标物理执行中、或绑定/状态不能核实时保留，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 原执行体不可恢复；会话归档，不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
     parameters: {
       type: "object",
       properties: {
@@ -1964,67 +1810,9 @@ function createDissolveOtterTool(ctx: ToolContext): AgentTool {
   };
 }
 
-/** + : 自重启循环防护——当前 session 是否由自重启创建且无用户消息介入（tool 层第一道防线）
- *  意图来源维度：session 由自重启创建后，若搭档发过新指令（senderType=user 消息晚于 startedAt），
- *  重启是正常运维 → 不拦；纯 LLM 自发（无用户消息介入）才是循环，拦。
- * 三件套：①时间衰减豁免（存活超 2h 不拦，同构 熔断健康窗口）
- *  ②判据查询重试一次（瞬时故障自愈）③降级落 healing event（判据失效可观测，不再静默）。
- *  Why 走 OtterToolClient 端口：tool 层无 queryMessage 依赖，复用 message 客户端的只读查询。
- * 窗口常量与介入判据收敛到 circuit-break-support 单点——tool 层包一层
- *  async wrapper 复用 hasUserMessageSince（重试/降级语义同源），窗口常量 import 导出值，不再双定义。 */
-import { SELF_RESTART_LOOP_WINDOW_MS, hasUserMessageSince } from '../circuit-break-support';
-async function isSelfRestartLoop(ctx: ToolContext, healingRepo?: HealingEventRepository): Promise<boolean> {
-  if (!healingRepo) return false;
-  const activeSession = await ctx.client.otter.getActiveSession(ctx.otterId).catch(() => null);
-  if (!activeSession) return false;
-  const events = await healingRepo.findRecentByOtter(ctx.otterId, 'self_restart', 20);
-  const selfRestartCreated = events.some(e => {
-    const ectx = e.context as { newSessionId?: string } | null;
-    return ectx?.newSessionId === activeSession.id;
-  });
-  if (!selfRestartCreated) return false;
-  // 时间衰减豁免——防循环只需防「紧邻连环」（分钟级），
-  // 2h 后仍在工作的 session 不是循环。兕住判据失效类故障（9/28 现场：5h 前的自重启产物被拦）。
-  const sessionAgeMs = Date.now() - Date.parse(activeSession.startedAt);
-  if (sessionAgeMs > SELF_RESTART_LOOP_WINDOW_MS) return false;
-  // 用户介入检测——复用 invoker 层共享判据（收敛，重试一次 +
-  // 重试后仍失败降级为无介入（维持拦截，保守）+ 降级事件落 healing 台账，不再静默）。
-  const intervened = await hasUserMessageSince(
-    async () => {
-      const lastUsers = await ctx.client.conversation.entry.getEntries(ctx.conversationId, { entryType: 'user', limit: 1 });
-      return lastUsers[0] ?? null;
-    },
-    activeSession.startedAt,
-    {
-      // 降级可观测——重试后仍失败，落 healing event（判据失效不再静默）。
-      // 与 invoker 层降级语义同源，仅 context.layer 标记防织层归属。
-      onDegrade: async (err, isFinal) => {
-        if (!isFinal) return;
-        await healingRepo.create({
-          id: crypto.randomUUID(),
-          messageId: ctx.currentInvokeId ?? ctx.currentMessageId,
-          conversationId: ctx.conversationId,
-          otterId: ctx.otterId,
-          errorType: 'tool_failure',
-          severity: 'low',
-          description: '自重启用户介入判据查询降级（重试后仍失败），维持拦截——判据失效留痕（排查 entries 查询链路）',
-          suggestion: '排查 entries 查询链路健康；若为搭档显式重启被拦，可从 UI 手动重启',
-          context: { sessionId: activeSession.id, layer: 'tool', error: String(err) },
-          status: 'open',
-          resolution: null,
-          createdAt: new Date().toISOString(),
-          resolvedAt: null,
-        }).catch(() => { /* 落账失败不阻断拦截判定 */ });
-      },
-    },
-  );
-  if (intervened) return false;
-  return true;
-}
-
 /** restart_otter 工具。小獭只能重启自己，大獭可重启任意 otter。 */
 // eslint-disable-next-line max-lines-per-function -- synthesizePast 参数 +3 行（61/60）
-function createRestartOtterTool(ctx: ToolContext, healingRepo?: HealingEventRepository): AgentTool {
+function createRestartOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "restart_otter",
     description: "重启指定 Otter 的獭生——封存当前 Session（前世），以全新上下文开启新一世. When: Otter 上下文污染需要重置 / 退化熔断触发 / 显式要求重启. Not for: 解散 Otter（销毁身份）→ dissolve_otter. Output: 新 Session ID 确认. GOTCHA: **前世 session 封存不可逆**——前世记录靠交接档案（引擎叙事合成 + 机械供料）注入新世，jsonl 文件保留可审计. TIP: 手动交接时 summary 按交接摘要模板填写——模板与填写要点见特性文档「system-md-entropy-reduction」附录 B（docs/features/ 下按 slug grep 文件名唯一命中，内容或记忆检索亦可定位）. BOUNDARY: 访问控制——小獭只能重启自己，大獭可重启任意 Otter.",
@@ -2078,13 +1866,6 @@ function createRestartOtterTool(ctx: ToolContext, healingRepo?: HealingEventRepo
       if (modelAlias && modelAlias.trim().length > 0 && ctx.modelPool && !ctx.modelPool.hasModel(modelAlias)) {
         const available = ctx.modelPool.describeModels().map(m => m.alias).join(", ");
         return errorResponse(`[错误] 未知的模型别名「${modelAlias}」。可用模型：${available}`);
-      }
-
-      // 自重启循环防护（第一道防线）。
-      // Why 在 tool 层拦截而非 agent-invoker 层：LLM 调用 restart_otter(self) 时立即返回错误，
-      // 避免设置 pendingRestart 后再由 invoker 层拦截——tool 层拦截更早、更省 token。
-      if (targetOtterId === ctx.otterId && await isSelfRestartLoop(ctx, healingRepo)) {
-        return errorResponse('[系统保护] 当前 session 已由自重启创建且未检测到新的用户指令（距上次自重启不足 2h），不允许连续自重启。如确需重启：请搭档从 UI 手动重启，或新开对话重派任务。');
       }
 
       // 自重启时延迟执行——session.prompt() 是原子的，
@@ -2214,14 +1995,14 @@ function createGetMemoryDetailTool(ctx: ToolContext): AgentTool {
 function createRecordBeliefTool(ctx: ToolContext): AgentTool {
   return {
     name: "record_belief",
-    description: `现场记录一条主动记忆（belief）——搭档喜好（preference）或獭自己推断的当前认识（state）。必须带精确出处（anchors=消息/文档条目 ID），机器四维校验挡无源：空/ID 不存在/非搭档原话/无推断依据均拒收。新条目以 recorded 出生，检索标 [未核实]；发现旧认识错了可带 supersedes 提议即时降权（旧条目迁 superseded + 建边）。When: 干活中识别出搭档喜好（“我习惯用 X”）或旧认识需要纠正时。Not for: 长期规则/边界（走系统提示词，仅搭档显式确认才写，不能记成 belief）。`,
+    description: `现场记录一条主动记忆（belief）——搭档喜好（preference）或獭自己推断的当前认识（state）。应带精确出处（anchors=消息/文档条目 ID）；出处校验（空/ID 不存在/非搭档原话/无推断依据）仅日志警告不拒收，≤500 字长度上限保留。新条目以 recorded 出生，检索标 [未核实]；发现旧认识错了可带 supersedes 提议即时降权（旧条目迁 superseded + 建边）。When: 干活中识别出搭档喜好（“我习惯用 X”）或旧认识需要纠正时。Not for: 长期规则/边界（走系统提示词，仅搭档显式确认才写，不能记成 belief）。`,
     parameters: {
       type: "object",
       properties: {
         kind: { type: "string", enum: ["preference", "state"], description: "preference=搭档喜好（只能锚搭档原话）；state=獭推断的当前认识（必须给 inferredFrom 依据）" },
         content: { type: "string", description: "belief 正文（≤500 字符，超长拒收）" },
-        anchors: { type: "array", items: { type: "string" }, description: "出处锚点：本 belief 依据的原始消息/文档条目 ID（非空；preference 必须搭档原话）" },
-        inferredFrom: { type: "array", items: { type: "string" }, description: "state 类必填：推断依据条目 ID" },
+        anchors: { type: "array", items: { type: "string" }, description: "出处锚点：本 belief 依据的原始消息/文档条目 ID（应非空——缺失或无效仅记日志警告不拒收；preference 应锚搭档原话）" },
+        inferredFrom: { type: "array", items: { type: "string" }, description: "state 类应给：推断依据条目 ID（缺失仅记日志警告不拒收）" },
         supersedes: { type: "string", description: "可选：被本 belief 取代的旧 belief 条目 ID（旧条目迁 superseded 并建边降权）" },
       },
       required: ["kind", "content", "anchors"],
@@ -2765,7 +2546,7 @@ export function createTools(ctx: ToolContext, healingRepo?: HealingEventReposito
     createCreateOtterTool(ctx, healingRepo),
     createDissolveOtterTool(ctx),
     createMergePrTool(ctx, logger),
-    createRestartOtterTool(ctx, healingRepo),
+    createRestartOtterTool(ctx),
     createLinkedResourceTool(ctx),
     createGetMemoryDetailTool(ctx),
     createLinkMemoryTool(ctx),

@@ -65,15 +65,15 @@ describe("F20261118belif: RecordBelief 写入路径", () => {
     expect(meta!.anchors).toEqual(["m1"]);
   });
 
-  it("非法 preference（非搭档原话）拒收且不写入", async () => {
+  it("非法 preference（非搭档原话）：警告不拒收，仍写入（2026-12-23 拍板降级）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: "conv-A" });
     const { record, stored } = build({ m1 }, { m1: { senderType: "otter", senderId: "otter-x" } });
 
-    await expect(record.execute({
-      kind: "preference", content: "不该通过的喜好",
+    await record.execute({
+      kind: "preference", content: "无源喜好也照常写",
       anchors: ["m1"], conversationId: "conv-A", partnerUserId: partner,
-    })).rejects.toThrow(/出处校验未通过/);
-    expect(stored).toHaveLength(0);
+    });
+    expect(stored).toHaveLength(1);
   });
 
   it("合法 state（推断+依据）入库且 metadata 含 inferredFrom", async () => {

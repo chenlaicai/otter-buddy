@@ -9,7 +9,7 @@ import { CARD_MAX_PER_MESSAGE, CARD_MAX_BYTES } from "@contract/api/html-card";
  */
 export const HTML_CARD_CONTRACT = `# HTML 卡片写作契约
 
-⚠️ **硬性限制**：一条消息最多 ${CARD_MAX_PER_MESSAGE} 张卡片，单卡 ≤${CARD_MAX_BYTES / 1024}KB。第 3 张起用户会看到降级的源码块（不可读）。如果需要展示超过 2 张卡片的内容，请合并为 2 张，或分多次 speak 输出。
+⚠️ **硬性限制**：一条消息最多 ${CARD_MAX_PER_MESSAGE} 张卡片，单卡 ≤${CARD_MAX_BYTES / 1024}KB。第 ${CARD_MAX_PER_MESSAGE + 1} 张起用户会看到降级的源码块（不可读）。如果需要展示超过 ${CARD_MAX_PER_MESSAGE} 张卡片的内容，请合并为 ${CARD_MAX_PER_MESSAGE} 张，或分多次 speak 输出。
 
 ## 语法骨架
 
@@ -20,7 +20,7 @@ export const HTML_CARD_CONTRACT = `# HTML 卡片写作契约
 \`\`\`
 
 - title 属性必填，用双引号；用户看到的是标题栏
-- **importance 属性**（F20261013csv3 T4）：\`importance="high"\` 的卡片默认展开（简报卡分级——L2 议题不埋折叠态）；缺省/不写 = 默认折叠。约束：**不豁免单消息卡片预算**（第 3 张起仍降级源码块）——importance 是展开态信号不是预算旁路
+- **importance 属性**（F20261013csv3 T4）：\`importance="high"\` 的卡片默认展开（简报卡分级——L2 议题不埋折叠态）；缺省/不写 = 默认折叠。约束：**不豁免单消息卡片预算**（第 ${CARD_MAX_PER_MESSAGE + 1} 张起仍降级源码块）——importance 是展开态信号不是预算旁路
 - 卡片 HTML 内含三反引号时，外层围栏用四个反引号
 - **普通卡默认折叠**——用户点开展开，消息流干净；**活类卡（html-card-play）默认展开运行**——游戏的感知动词是「玩」，折叠态没有玩法
 - 折叠态摘要行（F20261013csv3 T3）：折叠时卡面显示标题 + 正文首个文本片段（≤120 字符）——卡内 HTML 的第一个有效文本行会自动提取为摘要，跳过 <script>/<style>/<textarea>；纯标点行视同空。写卡时把关键结论放在卡内 HTML 靠前的可见文本位置，折叠态即承载信息增量
@@ -37,7 +37,7 @@ export const HTML_CARD_CONTRACT = `# HTML 卡片写作契约
 \`\`\`\`
 
 - 默认展开运行，头部「🎮 活类 · 运行中」徽章，搭档可暂停（卸载即停）/重启（脚本归零重跑）
-- 与 html-card 共享单消息 ${CARD_MAX_PER_MESSAGE} 张卡数预算（1 普通 + 1 活类 = 2 张，合法；再多会被拒）
+- 与 html-card 共享单消息 ${CARD_MAX_PER_MESSAGE} 张卡数预算（普通卡与活类卡合计不得超过 ${CARD_MAX_PER_MESSAGE} 张，超预算会被拒）
 - 发言后自动登记为产物（fact 类，时间轴上会出现摘要卡）——不用手动 create_linked_resource。摘要提取规则（PR #1396）：<script>/<style> 块整块剔除，只取 HTML 文本。若卡内九成是 script（游戏卡常态），建议在 HTML 里写一段隐藏 div（style="display:none"）承载人话摘要——否则摘要只能取可见文案；若除 script/style 外无可见文本，摘要卡会退化成「（无可提取文本）」
 - 游戏循环建议 rAF/setTimeout 自带节制；暂停卸载时脚本随之销毁，无需清理钩子
 

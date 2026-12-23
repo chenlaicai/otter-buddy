@@ -129,9 +129,9 @@ export function validateSpeakBody(turnAssistantText: string | undefined, cleanBo
   const cardNodes = collectCardFenceNodes(cleanBody);
   const cardCount = cardNodes.length;
 
-  /** 检测卡片数量（第 3 张起用户看到降级的源码块，不可读） */
+  /** 检测卡片数量（超预算用户看到降级的源码块，不可读） */
   if (cardCount > CARD_MAX_PER_MESSAGE) {
-    return `[错误] 检测到 ${cardCount} 张 html-card 卡片，但单消息最多支持 ${CARD_MAX_PER_MESSAGE} 张（第 3 张起用户会看到降级的源码块，不可读）。请将内容合并为 ${CARD_MAX_PER_MESSAGE} 张卡片，或分多次 speak 输出。`;
+    return `[错误] 检测到 ${cardCount} 张 html-card 卡片，但单消息最多支持 ${CARD_MAX_PER_MESSAGE} 张（第 ${CARD_MAX_PER_MESSAGE + 1} 张起用户会看到降级的源码块，不可读）。请将内容合并为 ${CARD_MAX_PER_MESSAGE} 张卡片，或分多次 speak 输出。`;
   }
 
   /** 校验单卡体积（只量围栏内 HTML，不量正文散文） */

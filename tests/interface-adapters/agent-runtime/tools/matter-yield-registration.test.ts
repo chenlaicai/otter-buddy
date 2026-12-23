@@ -102,7 +102,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
 
     const result = await runYield(ctx, {
@@ -121,7 +120,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
     const mutableCtx = ctx as unknown as { currentInvokeId?: string; conversationId: string };
     ctx.onYieldCommitted = () => {
@@ -141,7 +139,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
     const result = await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
     expect(result.content[0]!.text).toContain('merge_target=已绑定');
@@ -157,7 +154,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
     const result = await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
     const text = result.content[0]!.text;
@@ -175,7 +171,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
     await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
     expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toEqual({
@@ -192,7 +187,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
     expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
   });
@@ -206,7 +200,6 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     seedSpeakEvidence(body);
     const { ctx } = makeCtx(repo);
     ctx.speakBodiesThisTurn = [body];
-    ctx.reviewClosureChecker = async () => null;
     ctx.turnPrUrls = { strong: urls, weak: [], registered: urls };
     await runYield(ctx, { to: ['user'], reason: '请拍板合入', expects_partner_decision: true });
     expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
@@ -349,14 +342,15 @@ describe('transition_matter 代执行（§3.5 通道 A 工具面——S1 修复�
     return id;
   }
 
-  it('无代执行声明：獭以自己身份执行 partner 专属迁移被拒（S1 断路修复前行为）', async () => {
+  it('无代执行声明：獭以自己身份执行原 partner 专属迁移放行（触发者守卫 2026-12-23 拍板移除）', async () => {
     const id = await seedWaitingPartner();
     const ctx = makeCtx(repo).ctx;
     const tool = createTools(ctx).find(t => t.name === 'transition_matter')!;
     const result = await tool.execute('c1', {
       matter_id: id, to: 'DONE_PENDING_CONFIRM', resolution: '批准',
     });
-    expect(result.content[0].text).toContain('非法迁移触发者');
+    expect(result.isError).not.toBe(true);
+    expect(result.content[0].text).toContain('DONE_PENDING_CONFIRM');
   });
 
   it('on_behalf_of=partner：代执行声明放行 partner 专属迁移 + resolution 留痕', async () => {

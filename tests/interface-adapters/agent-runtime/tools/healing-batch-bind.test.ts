@@ -51,7 +51,7 @@ describe('manage_healing_events batch_bind 工具层', () => {
     db = createTestDb();
     repo = new SqliteHealingEventRepository(db);
     // 既有仓储/批处理测试不触真实 gh 外部边界；显式注入 OPEN 对照。
-    tool = createManageHealingEventsTool(mockCtx, repo, async () => ({ ok: true }));
+    tool = createManageHealingEventsTool(mockCtx, repo);
   });
   afterEach(() => { db.close(); });
 
@@ -181,32 +181,20 @@ describe('manage_healing_events batch_bind 工具层', () => {
     expect(body.bound).toBe(2);
   });
 
-  it('收尾环：已归口 high 可 batch_resolve（闸豁免），未归口 high 仍拦', async () => {
+  it('收尾环：未归口 high 批量闸已移除（2026-12-23 拍板）——high 与 low 同样可 batch_resolve', async () => {
     await repo.create(seedEvent({ id: 'h1', errorType: 'guard_intercept', severity: 'high', context: { ruleId: 'r-x' } }));
     await repo.create(seedEvent({ id: 'h2', errorType: 'guard_intercept', severity: 'high', context: { ruleId: 'r-x' } }));
     await repo.create(seedEvent({ id: 'h3', errorType: 'guard_intercept', severity: 'high', context: { ruleId: 'r-z' } }));
 
-    // 未归口 high：批量闸仍然拦（本体语义不变）
-    const blocked = await tool.execute('c1', { action: 'batch_resolve', filterErrorType: 'guard_intercept' });
-    expect(blocked.isError).toBe(true);
-    expect(blocked.content[0].text).toContain('high');
-
-    // 归口 r-x 族到 issue 42
-    await tool.execute('c1', {
-      action: 'batch_bind', issueNumber: 42,
-      filterErrorType: 'guard_intercept', filterRuleId: 'r-x',
-    });
-    // 收窄到 issue 42 面：h1/h2 已归口可批量收尾；h3 未归口仍被闸拦
-    const stillBlocked = await tool.execute('c1', { action: 'batch_resolve', filterErrorType: 'guard_intercept', filterBoundIssue: 42 });
-    // h3 不匹配 filterBoundIssue=42，探测面只含已归口 h1/h2 → 放行
-    const body = JSON.parse(stillBlocked.content[0].text);
-    expect(body.resolved).toBe(2);
-    for (const id of ['h1', 'h2']) {
+    // 未归口 high 不再拦批量
+    const r = await tool.execute('c1', { action: 'batch_resolve', filterErrorType: 'guard_intercept' });
+    expect(r.isError).not.toBe(true);
+    const body = JSON.parse(r.content[0].text);
+    expect(body.resolved).toBe(3);
+    for (const id of ['h1', 'h2', 'h3']) {
       const evt = await repo.findById(id);
       expect(evt?.status).toBe('resolved');
     }
-    const h3 = await repo.findById('h3');
-    expect(h3?.status).toBe('open'); // 未归口 high 不被误伤
   });
 
   it('r1-S1 场景 X：不传 filterBoundIssue 的普通批量不终结已归口事件（更新面隔离）', async () => {

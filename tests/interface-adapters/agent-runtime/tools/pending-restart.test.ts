@@ -187,15 +187,20 @@ describe('restart_otter pendingRestart 路径（F20260815rstrt）', () => {
   });
 });
 
-describe('restart_otter 自重启循环防护（F20260824srst）', () => {
+describe('restart_otter 自重启循环防护已移除（F20260824srst 退役——2026-12-23 搭档拍板拆闸）', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  /** self_restart 事件指向 new-session-otter-1 的 healingRepo mock（多用例共享） */
-  function createSelfRestartHealingRepo(overrides?: { create?: (e: Record<string, unknown>) => Promise<void> }) {
-    return {
-      create: overrides?.create ?? (async () => {}),
+  it('窗口内连续自重启不再拦截：正常走 pendingRestart 路径', async () => {
+    const ctx = createMockToolContext();
+    // 模拟「当前 session 由 1h 前的自重启创建」——原防护的拦截场景
+    (ctx.client.otter.getActiveSession as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: 'new-session-otter-1', otterId: 'otter-1', status: 'active',
+      startedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    });
+    const healingRepo = {
+      create: async () => {},
       findById: async () => null,
       findOpen: async () => [],
       findAll: async () => [],
@@ -211,228 +216,14 @@ describe('restart_otter 自重启循环防护（F20260824srst）', () => {
       autoStaleDismiss: async () => 0,
       findAgedUnboundHigh: async () => [],
     } as unknown as import('@usecases/healing/healing-event-repository').HealingEventRepository;
-  }
-
-  /** mock active session（自重启创建，ageMinutes 分钟前启动） */
-  function mockActiveSession(ctx: ToolContext, ageMinutes: number) {
-    (ctx.client.otter.getActiveSession as ReturnType<typeof vi.fn>).mockResolvedValue({
-      id: 'new-session-otter-1', otterId: 'otter-1', status: 'active',
-      startedAt: new Date(Date.now() - ageMinutes * 60 * 1000).toISOString(),
-    });
-  }
-
-  it('session 由自重启创建时（窗口内），返回系统保护错误', async () => {
-    const ctx = createMockToolContext();
-    const healingRepo = createSelfRestartHealingRepo();
-    // 显式带 startedAt，验证无用户消息介入时的降级路径；
-    // startedAt 用窗口内相对时间（1h 前）——固定旧日期会被时间衰减豁免放行
-    mockActiveSession(ctx, 60);
     const tools = createTools(ctx, healingRepo, createRecordingLogger());
     const restartTool = tools.find(t => t.name === 'restart_otter');
     if (!restartTool) throw new Error('restart_otter tool not found');
 
-    const result = await restartTool.execute('call-1', { summary: '测试' });
+    const result = await restartTool.execute('call-1', { summary: '窗口内再次自重启' });
 
-    // 验证返回系统保护错误（文案含替代通道引导）
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('系统保护');
-    expect(result.content[0].text).toContain('不允许连续自重启');
-    expect(result.content[0].text).toContain('UI 手动重启');
-    // 验证 restart 未被调用
-    expect(ctx._restartCalls).toHaveLength(0);
-  });
-
-  it('healingRepo 未注入时，降级放行（不拦截）', async () => {
-    const ctx = createMockToolContext();
-    const tools = createTools(ctx, undefined, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '测试' });
-
-    // 无 healingRepo → isSelfRestartLoop 返回 false → 放行
-    expect(result.isError).toBeUndefined();
+    expect(result.isError).not.toBe(true);
     expect(ctx.pendingRestart).toBeDefined();
-  });
-
-  it('session 不是由自重启创建时，正常放行', async () => {
-    const ctx = createMockToolContext();
-    const healingRepo = {
-      create: async () => {},
-      findById: async () => null,
-      findOpen: async () => [],
-      findAll: async () => [],
-      findByConversation: async () => [],
-      findRecentByOtter: async () => [], // 无 self_restart 事件
-      updateStatus: async () => {},
-      resolve: async () => {},
-      getStats: async () => ({ open: 0, resolved: 0, dismissed: 0, byType: {}, bySeverity: {} }),
-      autoStaleDismiss: async () => 0,
-      findAgedUnboundHigh: async () => [],
-    } as unknown as import('@usecases/healing/healing-event-repository').HealingEventRepository;
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '测试' });
-
-    // 无 self_restart 事件 → 放行
-    expect(result.isError).toBeUndefined();
-    expect(ctx.pendingRestart).toBeDefined();
-  });
-
-  it('#811：session 由自重启创建但用户消息已介入 → 放行（不再误拦）', async () => {
-    const ctx = createMockToolContext();
-    const healingRepo = createSelfRestartHealingRepo();
-    // session 由自重启创建，startedAt 早于用户消息
-    // 改窗口内相对时间（30min 前）——固定旧日期会被时间衰减豁免短路，
-    // 该用例将不再测介入判据路径（退化为与豁免用例重复）
-    mockActiveSession(ctx, 30);
-    // 最新 user entry 晚于 session 创建（搭档重启后发过新指令；批3 切 entries 数据源）
-    (ctx.client.conversation.entry.getEntries as ReturnType<typeof vi.fn>) = vi.fn(async (_convId: string, opts?: { entryType?: string }) => {
-      if (opts?.entryType === 'user') {
-        return [{ id: 'user-entry-1', entryType: 'user', body: '新指令', senderId: 'chen', senderType: 'user', createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString() }];
-      }
-      return [];
-    });
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '搭档指令重启' });
-
-    // 用户消息介入 → 正常运维，放行
-    expect(result.isError).toBeUndefined();
-    expect(ctx.pendingRestart).toBeDefined();
-  });
-
-  it('#811：用户消息早于 session 创建（重启前的旧消息）→ 仍拦截', async () => {
-    const ctx = createMockToolContext();
-    const healingRepo = createSelfRestartHealingRepo();
-    // 窗口内相对时间（30min 前）——旧固定日期会被时间衰减豁免放行
-    mockActiveSession(ctx, 30);
-    // 最新 user entry 早于 session 创建 → 无新介入，维持拦截（批3 切 entries 数据源）
-    (ctx.client.conversation.entry.getEntries as ReturnType<typeof vi.fn>) = vi.fn(async (_convId: string, opts?: { entryType?: string }) => {
-      if (opts?.entryType === 'user') {
-        return [{ id: 'user-entry-0', entryType: 'user', body: '旧指令', senderId: 'chen', senderType: 'user', createdAt: new Date(Date.now() - 60 * 60 * 1000).toISOString() }];
-      }
-      return [];
-    });
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '测试' });
-
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('系统保护');
-    expect(ctx._restartCalls).toHaveLength(0);
-    expect(ctx.pendingRestart).toBeUndefined();
-  });
-
-  it('#1203：session 由自重启创建但存活超 2h（窗口外）→ 时间衰减豁免放行', async () => {
-    const ctx = createMockToolContext();
-    const healingRepo = createSelfRestartHealingRepo();
-    // 9/28 现场形态：07:27 自重启创建，12:38 搭档指令重启（间隔 5h）——旧逻辑被拦，新逻辑豁免放行
-    mockActiveSession(ctx, 5 * 60);
-    // 介入判据查询抛错（模拟 9/28 判据失效）——豁免层在其之前生效，查询都不该被触发
-    let interventionQueries = 0;
-    (ctx.client.conversation.entry.getEntries as ReturnType<typeof vi.fn>) = vi.fn(async () => {
-      interventionQueries++;
-      throw new Error('query degraded');
-    });
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '搭档指令重启' });
-
-    // 豁免放行：不拦 + 不再触发介入判据查询
-    expect(result.isError).toBeUndefined();
-    expect(ctx.pendingRestart).toBeDefined();
-    expect(interventionQueries).toBe(0);
-  });
-
-  it('#1203：窗口内判据查询瞬时失败 → 重试一次后成功判定（无介入仍拦，不落降级事件）', async () => {
-    const ctx = createMockToolContext();
-    const createCalls: Array<Record<string, unknown>> = [];
-    const healingRepo = createSelfRestartHealingRepo({ create: async (e) => { createCalls.push(e); } });
-    mockActiveSession(ctx, 30);
-    // 第一次抛错（瞬时故障），第二次成功返回无介入（旧消息）
-    let attempts = 0;
-    (ctx.client.conversation.entry.getEntries as ReturnType<typeof vi.fn>) = vi.fn(async (_convId: string, opts?: { entryType?: string }) => {
-      attempts++;
-      if (attempts === 1) throw new Error('transient');
-      if (opts?.entryType === 'user') {
-        return [{ id: 'user-entry-0', entryType: 'user', body: '旧指令', senderId: 'chen', senderType: 'user', createdAt: new Date(Date.now() - 60 * 60 * 1000).toISOString() }];
-      }
-      return [];
-    });
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '测试' });
-
-    // 重试成功 → 正常判定无介入 → 拦截；查询尝试了 2 次；无降级落账
-    expect(attempts).toBe(2);
-    expect(result.isError).toBe(true);
-    expect(createCalls).toHaveLength(0);
-  });
-
-  it('#1203：窗口内判据查询重试后仍失败 → 拦截且降级事件落 healing 台账（不再静默）', async () => {
-    const ctx = createMockToolContext();
-    const createCalls: Array<Record<string, unknown>> = [];
-    const healingRepo = createSelfRestartHealingRepo({ create: async (e) => { createCalls.push(e); } });
-    mockActiveSession(ctx, 30);
-    // 每次都抛错——重试耗尽后降级
-    let attempts = 0;
-    (ctx.client.conversation.entry.getEntries as ReturnType<typeof vi.fn>) = vi.fn(async () => {
-      attempts++;
-      throw new Error('persistent failure');
-    });
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '测试' });
-
-    // 重试耗尽 → 维持拦截 + 降级事件落账（可观测）
-    expect(attempts).toBe(2);
-    expect(result.isError).toBe(true);
-    expect(createCalls).toHaveLength(1);
-    expect(createCalls[0].errorType).toBe('tool_failure');
-    expect(String(createCalls[0].description)).toContain('判据失效');
-  });
-
-  it('#1288 审视严重1回归：介入判据查询降级且落账 deferred → 工具返回前最终落账已 settle', async () => {
-    const ctx = createMockToolContext();
-    // 窗口内自重启 session，介入判据查询两次都抛错 → 走最终降级落账
-    mockActiveSession(ctx, 30);
-    (ctx.client.conversation.entry.getEntries as ReturnType<typeof vi.fn>) = vi.fn(async () => {
-      throw new Error('query degraded');
-    });
-    // 落账 deferred：resolve 前挂起 20ms（模拟真实 DB 写延迟）——
-    // fire-and-forget 漂移时（工具不 await 落账）工具会在 settle 前返回，本用例即失败
-    let settled = false;
-    const createCalls: Array<Record<string, unknown>> = [];
-    const healingRepo = createSelfRestartHealingRepo({
-      create: async (e: Record<string, unknown>) => {
-        await new Promise(r => setTimeout(r, 20));
-        createCalls.push(e);
-        settled = true;
-      },
-    });
-    const tools = createTools(ctx, healingRepo, createRecordingLogger());
-    const restartTool = tools.find(t => t.name === 'restart_otter');
-    if (!restartTool) throw new Error('restart_otter tool not found');
-
-    const result = await restartTool.execute('call-1', { summary: '测试' });
-
-    // execute 返回时落账必须已 settle（共享 hasUserMessageSince await onDegrade 契约）
-    expect(settled).toBe(true);
-    expect(createCalls).toHaveLength(1);
-    expect(createCalls[0].errorType).toBe('tool_failure');
-    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('已标记重启');
   });
 });

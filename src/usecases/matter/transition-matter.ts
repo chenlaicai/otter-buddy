@@ -4,27 +4,24 @@
  * 单一真相源纪律的物理落点：所有状态迁移（獭侧 transition_matter 工具、
  * 板上按钮 扫描器兜底重派）必须走本 usecase，非法迁移在此拒绝。
  *
- * 代执行（通道 A）：被唤醒獭非 owner 时同样可代执行迁移——声明
- * `onBehalfOf` 后按被代理者身份过守卫，留痕（resolvedBy 记实际执行獭 + actor
- * 字段记被代理者；非终态迁移只记 actor）。裁决类迁移（partner 专属行）由獭
- * 代搭档执行是空窗期主路（对话直复 → 獭落账 → 复述确认），不声明 = 獭自己身份。
+ * 代执行（通道 A）：被唤醒獭非 owner 时同样可代执行迁移——声明 `onBehalfOf`
+ * 仅作留痕语义：持久化的是实际执行者 resolvedBy，被代理者身份经 resolution
+ * 「代X执行：<原话>」自由文本留痕（无结构化代理字段）。裁决类迁移由獭代搭档
+ * 执行是空窗期主路（对话直复 → 獭落账 → 复述确认），不声明 = 獭自己身份。
  *
- * 守卫分层（各守卫独立方法，execute 只做编排）：
+ * 守卫分层：
  * 1. 矩阵守卫：from×to 必须在 合法迁移矩阵内（未列入 = 一律非法）
- * 2. 触发者守卫：矩阵条目的 allowed 集合（owner/partner/any_otter/system），
- *    触发者身份 = onBehalfOf ?? actor
- * 3. 宣告权守卫（L2 闭环分权）：DONE_PENDING_CONFIRM/WAITING_PARTNER → CLOSED 时
- *    level=L2 必须搭档确认（触发者身份须为 partner，可代执行声明）；
- * L1 獭可自关留痕（搭档可翻案重开）；分流：
- *    closureKind='fact' 且 resolution 携机器证据时 owner 可直关；decision/null 闸不变
- *    （WAITING_PARTNER 直关一步闭环走同一分流——decision 型拒绝文案附两步路径）
- * 4. 幂等：已是目标态短路返回；repo.transition 条件更新（WHERE state = ?）——
+ * 2. 幂等：已是目标态短路返回；repo.transition 条件更新（WHERE state = ?）——
  *    并发迁移只有一方成功，另一方读到 changes=0 走幂等/冲突语义
+ *
+ * 2026-12-23 搭档拍板：触发者守卫（allowed 身份集合）与宣告权守卫（L2 闭环分权
+ * + fact 分流）已移除（过度防御安全闸拆除）——矩阵内迁移任何獭/搭档均可触发，
+ * onBehalfOf 仅作留痕语义（resolvedBy 记实际执行者）；closure_kind 保留为留痕标注。
  */
 
 import { DomainError } from '@entities/errors';
 import type { Matter, MatterCarrierKind, MatterClosureKind, MatterState } from '@entities/matter/matter';
-import { findMatterTransition, type MatterTransition } from '@entities/matter/matter-transitions';
+import { findMatterTransition } from '@entities/matter/matter-transitions';
 import type { MatterRepository } from './matter-repository';
 import { assertCarrier } from './register-matter';
 import { assertMergeTargetEvidence } from './merge-target';
@@ -37,7 +34,8 @@ export interface TransitionMatterInput {
   to: MatterState;
   /** 实际执行者：'partner' | otterId */
   actor: string;
-  /** 代执行声明：'partner' | otterId——声明后按被代理者身份过守卫（留痕 actor 字段） */
+  /** 代执行声明：'partner' | otterId——仅留痕语义（2026-12-23 拍板后不再按身份过闸）；
+   *  被代理者经 resolution「代X执行：<原话>」文本留痕，无结构化代理字段。 */
   onBehalfOf?: string;
   /** 补标闭环口径（迁移时可标，写入留痕）：'fact' | 'decision'；未传不改动存量值 */
   closureKind?: MatterClosureKind | null;
@@ -51,77 +49,6 @@ export interface TransitionMatterInput {
   waitingOn?: string | null;
   waitingFor?: string | null;
   payload?: string | null;
-}
-
-/**
- * 机器证据判定（）：fact 型 owner 直关的补偿条件。
- * 认可形态（须命中其一）：
- * ① /issue 号（#后 2-6 位数字）
- * ② 7-40 位 hex commit sha
- * mergedAt/mergeCommit 关键词仅是辅助描述信号，不单独构成证据（对抗审视
- * 建议 1 收紧：否则「见上文 mergedAt」零锚点散文可直关，违背验收标准③
- * 「必含机器事实锚点」——关键词须与①或②同现，而同现时①/②已独立成立）
- */
-export function hasMachineEvidence(text: string): boolean {
-  return /#[0-9]{2,6}\b/.test(text)
-    || /\b[0-9a-f]{7,40}\b/i.test(text);
-}
-
-/** 触发者分类（守卫 2/3 的输入） */
-function classifyActor(actor: string, ownerOtterId: string | null): 'partner' | 'owner' | 'any_otter' {
-  if (actor === 'partner') return 'partner';
-  if (ownerOtterId && actor === ownerOtterId) return 'owner';
-  return 'any_otter';
-}
-
-/** 触发者是否有权触发该迁移（any_otter = 任意獭，含 owner——通道 A 代执行路径） */
-function actorAllowed(transition: MatterTransition, actorType: 'partner' | 'owner' | 'any_otter', actor: string): boolean {
-  if (transition.allowed.includes(actorType)) return true;
-  return transition.allowed.includes('any_otter') && actor !== 'partner';
-}
-
-/**
- * 宣告权守卫（闭环宣告权表 + fact 分流）：
- * - L1：獭自关留痕（搭档可翻案）——不变
- * - L2 decision/null：必须搭档确认（触发者身份须为 partner，含代执行声明）——不变
- * - L2 fact：owner 可携机器证据直关（resolution 必含 号/commit sha 锚点，缺证据照拒）；
- *   partner 确认路径不受影响（搭档永远有权确认）
- */
-function assertCloseAuthority(
-  matter: Matter, to: MatterState, actorIdentity: string,
-  resolution: string | null | undefined, patchedClosureKind: MatterClosureKind | null | undefined,
-): void {
-  // 两个直达闭环起点：DONE_PENDING_CONFIRM（标准）/ WAITING_PARTNER（一步闭环）
-  const isDirectClose = (matter.state === 'DONE_PENDING_CONFIRM' || matter.state === 'WAITING_PARTNER')
-    && to === 'CLOSED';
-  if (!isDirectClose || matter.level !== 'L2' || actorIdentity === 'partner') {
-    return; // 非 L2 直关场景 / 搭档亲自确认——不拦
-  }
-  // 补标优先于存量值（本次调用补标 fact + 直关一步合法；审计面 closure_kind 列留痕）
-  const effectiveKind = patchedClosureKind ?? matter.closureKind ?? null;
-  if (effectiveKind === 'fact') {
-    if (!resolution || !hasMachineEvidence(resolution)) {
-      throw new DomainError(
-        '宣告权拒绝：fact 型 L2 matter 的 owner 直关必须携机器证据——resolution 须含 PR/issue 号（如 #1535）'
-        + '或 7-40 位 commit sha（mergedAt/mergeCommit 关键词不单独构成证据）',
-        'validation',
-      );
-    }
-    return; // fact 型 + 机器证据齐备 → owner 直关放行
-  }
-  if (matter.state === 'WAITING_PARTNER') {
-    throw new DomainError(
-      '宣告权拒绝：L2 decision 型 matter 不可从 WAITING_PARTNER 由 owner 直关——须两步：'
-      + 'partner 裁决（WAITING_PARTNER → DONE_PENDING_CONFIRM，可代执行声明）后 partner 确认闭环；'
-      + 'fact 型 owner 携机器证据（closure_kind=fact 或补标）可一步直关',
-      'validation',
-    );
-  }
-  throw new DomainError(
-    '宣告权拒绝：L2 matter 的闭环必须搭档确认（DONE_PENDING_CONFIRM → CLOSED 仅 partner（含代执行声明）可触发；'
-    + 'fact 型可由 owner 携机器证据直关——本件不是 fact 型或未补标）',
-    'validation',
-  );
 }
 
 /**
@@ -145,7 +72,7 @@ function defaultWaitingOnForTransition(matter: Matter, to: MatterState, actor: s
   return matter.ownerOtterId ? `otter:${matter.ownerOtterId}` : `otter:${actor}`;
 }
 
-/** 守卫编排：矩阵 + 触发者 + 宣告权（execute 只做编排；触发者身份 = 代执行声明 ?? 实际执行者） */
+/** 守卫编排：仅迁移矩阵（触发者/宣告权守卫 2026-12-23 搭档拍板移除；onBehalfOf 仅留痕） */
 function assertTransitionAllowed(matter: Matter, input: TransitionMatterInput): void {
   const { to } = input;
   const transition = findMatterTransition(matter.state, to);
@@ -155,16 +82,6 @@ function assertTransitionAllowed(matter: Matter, input: TransitionMatterInput): 
       'validation',
     );
   }
-  const identity = input.onBehalfOf ?? input.actor;
-  const actorType = classifyActor(identity, matter.ownerOtterId);
-  if (!actorAllowed(transition, actorType, identity)) {
-    throw new DomainError(
-      `非法迁移触发者：${matter.state} → ${to} 只能由 ${transition.allowed.join('/')} 触发，` +
-      `当前触发者 ${identity}（${actorType}${input.onBehalfOf ? `，代执行声明于 ${input.actor}` : ''}）无权`,
-      'validation',
-    );
-  }
-  assertCloseAuthority(matter, to, identity, input.resolution, input.closureKind);
 }
 
 /** resolvedBy 归一化（口径：partner / otter:<id>） */
@@ -188,8 +105,7 @@ function resolveCarrierRefPatch(matter: Matter, input: TransitionMatterInput): s
 /**
  * 同态载体补救写白名单（守卫旁路收窄——对检视发现「同态 patch 写边界未限定」的处置）：
  * 同态补救只接受 carrier 与 merge_target 列；payload/resolution/closureKind/waitingOn/waitingFor/onBehalfOf
- * 显式传入一律拒绝。closureKind 是宣告权分流输入（assertCloseAuthority 读「补标优先于存量」），
- * 同态预写 fact + 真迁 CLOSED 的两步绕过由此堵死——改这些字段请走真迁移路径过三重守卫。
+ * 显式传入一律拒绝——改这些字段请走真迁移路径。
  */
 function assertSameStatePatchInput(input: TransitionMatterInput): void {
   const forbidden = ['payload', 'resolution', 'closureKind', 'waitingOn', 'waitingFor', 'onBehalfOf'] as const;
@@ -282,7 +198,7 @@ export class TransitionMatter {
     assertTransitionPatchShape(input);
     if (matter.state === input.to) return this.applySameStatePatch(matter, input);
 
-    // ---- 守卫 1+2+3：矩阵 + 触发者 + 宣告权 ----
+    // ---- 守卫：迁移矩阵 ----
     assertTransitionAllowed(matter, input);
     if (input.mergeTarget !== undefined) {
       throw new DomainError('merge_target 是补证字段，只能随同态窄补丁写入', 'validation');

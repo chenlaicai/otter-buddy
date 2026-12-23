@@ -227,7 +227,7 @@ function buildMemoryUseCases(
       return { senderType: e.senderType ?? null, senderId: e.senderId ?? null };
     },
   });
-  const recordBelief = new RecordBelief(beliefGuard, storeMemory);
+  const recordBelief = new RecordBelief(beliefGuard, storeMemory, logger);
   const transitionBelief = new TransitionBelief({
     getEntryById: (id) => repos.memoryReader.getById(id),
     replaceEntry: (entry) => repos.memoryWriter.replaceEntryBySource(entry),

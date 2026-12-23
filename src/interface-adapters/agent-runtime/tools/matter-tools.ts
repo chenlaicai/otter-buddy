@@ -7,8 +7,8 @@
  * 非 owner 獭代 owner 执行同理（`on_behalf_of=<ownerId>`）。不声明 = 獭以自己身份。
  * 空窗期裁决仍走对话直复（通道 A），板上按钮（通道 B）在 
  *
- * 权限模型：守卫在 TransitionMatter usecase（矩阵 + 触发者身份 + 宣告权三层），
- * 工具层透传代执行声明，不做身份判定。
+ * 权限模型：守卫在 TransitionMatter usecase（仅迁移矩阵——触发者/宣告权守卫
+ * 2026-12-23 搭档拍板移除），工具层透传代执行声明，不做身份判定。
  */
 
 import type { ToolContext, AgentTool } from "@usecases/ports/agent-tools";
@@ -92,12 +92,12 @@ export function createListMattersTool(ctx: ToolContext, matterRepo: MatterReposi
   };
 }
 
-/** closure_kind 参数校验（影响宣告权分流，非法值显式报错不静默吞） */
+/** closure_kind 参数校验（非法值显式报错不静默吞——宣告权分流已移除，本参数仅作留痕标注） */
 function validateClosureKindParam(params: Record<string, unknown>): string | null {
   if (params.closure_kind === undefined) return null;
   const kind = (params.closure_kind as string | undefined)?.trim();
   if (kind !== 'fact' && kind !== 'decision') {
-    return `[错误] closure_kind 只能是 'fact'（事实型——owner 可携机器证据直关 L2）或 'decision'（判断型——搭档确认闸），不传=不改存量值。`;
+    return `[错误] closure_kind 只能是 'fact'（事实型）或 'decision'（判断型）——纯留痕标注，不传=不改存量值。`;
   }
   return null;
 }
@@ -135,7 +135,7 @@ function validateTransitionParams(params: Record<string, unknown>): string | nul
     return "[错误] 迁移到 SUPERSEDED 必须填 resolution（被哪件新 matter 取代——写新 matter 的短锚或标题）。";
   }
   if ((to === 'CLOSED' || to === 'ABANDONED' || to === 'DONE_PENDING_CONFIRM') && !resolution) {
-    return "[错误] 闭环类迁移（CLOSED/ABANDONED/DONE_PENDING_CONFIRM）必须填 resolution——结果/理由留痕是宣告权分权的审计面。";
+    return "[错误] 闭环类迁移（CLOSED/ABANDONED/DONE_PENDING_CONFIRM）必须填 resolution——结果/理由留痕是闭环的审计面。";
   }
   return null;
 }
@@ -188,14 +188,14 @@ function buildTransitionInput(ctx: ToolContext, params: Record<string, unknown>,
   return input;
 }
 
-/** 代执行声明校验：on_behalf_of 非空即强制 resolution 留痕（——宣告权分权的审计面） */
+/** 代执行声明校验：on_behalf_of 非空即强制 resolution 留痕（代执行的审计面） */
 function validateProxyParams(params: Record<string, unknown>): string | null {
   const onBehalf = (params.on_behalf_of as string | undefined)?.trim();
   if (!onBehalf) return null;
   const resolution = (params.resolution as string | undefined)?.trim();
   if (!resolution) {
     return `[错误] 代执行迁移（on_behalf_of=${onBehalf}）必须填 resolution——` +
-      `代${onBehalf === 'partner' ? '搭档' : '执行'}留痕是宣告权分权的审计面。`;
+      `代${onBehalf === 'partner' ? '搭档' : '执行'}留痕是代执行的审计面。`;
   }
   return null;
 }
@@ -223,14 +223,14 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
   };
   return {
     name: "transition_matter",
-    description: "迁移本对话一件待办的状态（matters 表——状态迁移走 usecase 单入口）. When: 通道 A 对话直复——搭档回复了某件 open matter 的裁决，獭代执行板上迁移并复述确认（on_behalf_of='partner'）；或獭认领 OPEN 事项（→WAITING_OTTER）、宣称完成（→DONE_PENDING_CONFIRM）. Not for: 查清单（用 list_matters）/ 跨对话迁移（守卫拒绝）. Output: 迁移确认（新状态 + 结果/等待方回显）. GOTCHA: ①迁移矩阵守卫（非法组合拒绝）；②触发者守卫——partner 专属迁移（裁决/翻案/不做）须 on_behalf_of='partner' 代执行声明，owner 专属迁移（干完呈拍板/宣称完成）须 owner 自己或 on_behalf_of=<ownerId>；③宣告权（闭环口径分流）——L2 闭环（DONE_PENDING_CONFIRM 或 WAITING_PARTNER →CLOSED）：未补标 decision 型（含未标注的存量件）必须搭档确认，代执行声明 on_behalf_of='partner' 也算（resolution 必填「代搭档执行：<原话>」）；fact 型（closure_kind='fact'，可迁移时补标）owner 可直关，但 resolution 必带机器证据（#PR号 / commit sha；mergedAt 关键词不单独算），缺证据照拒；WAITING_PARTNER 直关的 decision 型拒绝文案附两步路径；④闭环类迁移必须填 resolution；⑤代执行（on_behalf_of 非空）任何迁移都必须填 resolution——写明「代搭档执行：<原话>」留痕.",
+    description: "迁移本对话一件待办的状态（matters 表——状态迁移走 usecase 单入口）. When: 通道 A 对话直复——搭档回复了某件 open matter 的裁决，獭代执行板上迁移并复述确认（on_behalf_of='partner'）；或獭认领 OPEN 事项（→WAITING_OTTER）、宣称完成（→DONE_PENDING_CONFIRM）. Not for: 查清单（用 list_matters）/ 跨对话迁移（守卫拒绝）. Output: 迁移确认（新状态 + 结果/等待方回显）. GOTCHA: ①迁移矩阵守卫（非法组合拒绝——矩阵内迁移任何獭/搭档均可触发，无触发者身份限制）；②闭环类迁移必须填 resolution；③代执行（on_behalf_of 非空）任何迁移都必须填 resolution——写明「代搭档执行：<原话>」留痕（on_behalf_of 仅作留痕语义，不再过身份守卫）.",
     parameters: {
       type: "object",
       properties: {
         matter_id: { type: "string", description: "matter 短锚（M-xxxxxxxx）或完整 UUID" },
         to: { type: "string", enum: [...VALID_STATES], description: "目标状态" },
-        resolution: { type: "string", description: "裁决/闭环结果（闭环类迁移必填；代搭档执行写明「代搭档执行：<原话>」；fact 型直关必带机器证据：#PR号或 commit sha）" },
-        closure_kind: { type: "string", enum: ["fact", "decision"], description: "补标闭环口径（可选）：fact=机器可验证事实（PR MERGED/issue CLOSED——owner 可携机器证据直关 L2）；decision=判断型（保留搭档确认闸）；不传=不改存量值（存量未标注视同 decision）" },
+        resolution: { type: "string", description: "裁决/闭环结果（闭环类迁移必填；代搭档执行写明「代搭档执行：<原话>」）" },
+        closure_kind: { type: "string", enum: ["fact", "decision"], description: "补标闭环口径（可选）：fact=机器可验证事实（PR MERGED/issue CLOSED）；decision=判断型——纯留痕标注，不再影响闭环权限；不传=不改存量值" },
         carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体补救（可选——给无载体祖父件补登记载体）：传时 partner_board 自动清空 ref，scheduled_task/issue 必须携 carrier_ref；不传=不改存量载体" },
         carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         merge_target: {
@@ -343,14 +343,14 @@ export function createRegisterMatterTool(ctx: ToolContext, matterRepo: MatterRep
   };
   return {
     name: "register_matter",
-    description: "登记本对话一件待办（matters 表——准入路径 2）。When: 獭在对话里识别搭档说「回头再说/记下这件事」时主动登记（initialState=OPEN）. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——面板入口已随定位重排移除（2026-12-22）：搭档登记走对话区让獭代登，本分支保留仅兼容既有回执处理，新登记强制 scheduled_task/issue）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等，owner 后续可携证据直关 L2）/decision=判断型（默认，需搭档确认闭环）；⑥待办不做 PR 关联的等待机制（搭档 2026-12-23 裁定）：mergeTarget 仅为登记元数据，不做同 PR 检测/提醒/去重——同一 PR 多条待决策点是正常的多条独立待办",
+    description: "登记本对话一件待办（matters 表——准入路径 2）。When: 獭在对话里识别搭档说「回头再说/记下这件事」时主动登记（initialState=OPEN）. Not for: L2 决策拍板项（那走 yield 打标自动登记，准入路径 1）/ 迁移状态（用 transition_matter）. Output: 登记确认（新 matter 短锚 + 状态 OPEN + 载体）. GOTCHA: ①登记即 OPEN（非 WAITING_PARTNER——那是 yield 打标路径的态）；②owner 缺省=登记獭自己（认领）；③载体三选一必填——scheduled_task（携 carrier_ref=任务 ID）/issue（携 carrier_ref=issue 编号）/partner_board（搭档看板，无 ref，须携 origin=partner-manual——面板入口已随定位重排移除（2026-12-22）：搭档登记走对话区让獭代登，本分支保留仅兼容既有回执处理，新登记强制 scheduled_task/issue）；④不值得做的事别登记（或登记后 transition 到 ABANDONED 写明理由）——无载体登记会被拒；⑤closure_kind 可选标注闭环口径：fact=事实型（交付物机器可验证——PR MERGED 等）/decision=判断型——纯留痕标注，不再影响闭环权限；⑥待办不做 PR 关联的等待机制（搭档 2026-12-23 裁定）：mergeTarget 仅为登记元数据，不做同 PR 检测/提醒/去重——同一 PR 多条待决策点是正常的多条独立待办",
     parameters: {
       type: "object",
       properties: {
         title: { type: "string", description: "一句话事情名（必填）" },
         owner_otter_id: { type: "string", description: "负责獭（缺省=登记獭自己认领）" },
         level: { type: "string", enum: ["L1", "L2"], description: "决策分级（缺省不标；L0 不产生 matter——准入白名单产生不了）" },
-        closure_kind: { type: "string", enum: ["fact", "decision"], description: "闭环口径（可选）：fact=事实型（交付物机器可验证——PR MERGED/issue CLOSED，L2 闭环 owner 可携证据直关）/decision=判断型（保留搭档确认闸）；缺省不标（视同 decision）" },
+        closure_kind: { type: "string", enum: ["fact", "decision"], description: "闭环口径（可选）：fact=事实型（交付物机器可验证——PR MERGED/issue CLOSED）/decision=判断型——纯留痕标注，不再影响闭环权限；缺省不标（视同 decision）" },
         waiting_for: { type: "string", description: "在等什么动作（一句话，可选）" },
         carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体（必填，三选一）：scheduled_task=定时任务承载（携 carrier_ref=任务 UUID/短锚）；issue=正式 issue 承载（携 carrier_ref=issue 编号）；partner_board=搭档看板承载（仅限搭档手动登记回执——须携 origin=partner-manual，无 ref）" },
         carrier_ref: { type: "string", description: "载体引用：scheduled_task=任务 UUID 或 8 位短锚；issue=井号加 issue 编号；partner_board 不填" },

@@ -27,7 +27,7 @@ modules:
   - src/usecases/ports/otter-tool-client.ts
   - src/bootstrap/clients.ts
   - src/interface-adapters/agent-runtime/tools/tool-factory.ts
-capability_test: "tests/usecases/conversation/dispatch-guard.test.ts"
+capability_test: "n/a：机制已随 F20261223rgate 拆除退役（dispatch-guard.ts 及其测试已删除，2026-12-23 搭档拍板）"
 ---
 
 # 编排对话软守卫 + 派工台账

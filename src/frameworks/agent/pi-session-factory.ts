@@ -134,7 +134,6 @@ import type { CircuitBreakerConfig } from "./tool-call-circuit-breaker";
 import { getConfig } from "@frameworks/config";
 import type { OtterConfigProvider } from "@usecases/ports/otter-config-provider";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
-import type { RetirementSnapshot, RoutineRetirementScope } from "@usecases/otter/routine-retirement";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 import type { SignalEventRepository } from "@usecases/signal/signal-event-repository";
 import type { MatterRepository } from "@usecases/matter/matter-repository";
@@ -191,7 +190,6 @@ import { updateLastReadSeq } from "@frameworks/db/conversation/conversation-repo
 import { readSessionEntries } from "./session-slicer";
 import type { SessionEntryLike } from "@usecases/ports/sdk-invoke-port";
 import { attachGuards, buildResult } from "./circuit-breaker-helpers";
-import { checkOrchestrationGuard } from "@usecases/conversation/dispatch-guard";
 import { haltRegistry, type HaltDirective } from "@usecases/signal/halt-registry";
 
 import type { ModelPool } from "@frameworks/llm/model-pool";
@@ -229,8 +227,6 @@ const EMPTY_TOOL_CONTEXT_BASE: ToolContext = {
   currentMessageId: "",
   lastSpeakMessageId: undefined,
   turnPrUrls: undefined,
-  turnYieldPrRemindCount: 0,
-  turnYieldPrGapSnapshot: null,
 };
 
 /** Agent 执行结果 */
@@ -401,7 +397,7 @@ export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
   return batchMaxSeq > 0;
 }
 
-import { confirmLegacyRetirementIdle, type HandoffWriteFence } from './handoff-write-fence';
+import { type HandoffWriteFence } from './handoff-write-fence';
 
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;
@@ -781,12 +777,6 @@ export class PiSessionFactory implements AgentGateway {
     this.assertNotRunningForReset(otterId);
     this.pool.markStale(otterId);
     this.poolMeta.delete(otterId);
-  }
-
-  async confirmIdle(scope: RoutineRetirementScope, read: RetirementSnapshot): Promise<boolean> {
-    if (read.roomEpoch !== null) return this.roomRuntime.confirmRetirementIdle(scope, read);
-    const file = this.durableFile(scope.otterId);
-    return confirmLegacyRetirementIdle(file, read.lastInvoke !== null);
   }
 
   holdsGenerationWrite(otterId: string): boolean {
@@ -1595,10 +1585,10 @@ export class PiSessionFactory implements AgentGateway {
         // 1. session 已由 _acquirePooled 提供（池化：命中复用 / 未命中冷启动入池）
         this.logger.debug('[execute] Using pooled session', { otterId, sessionKey });
 
-        // 2. 熔断器 + 输出退化检测 + 编排守卫+ 循环熔断拦截 healing。
+        // 2. 熔断器 + 输出退化检测 + 循环熔断拦截 healing。
         // （guard-v4）：bash 守卫已迁 tool_call 门（model-runtime-registry
         //    bashGuardGate 直读 store 的 guard* 参数），不再经本链传参。
-        const { activeEntry, circuitBreaker, unregisterToolCall, outputGuard, cleanupOutputGuard, armFirstByte } = attachGuards({ session, sessionKey, otterId, activeSessions: this.activeSessions, circuitBreakerConfig: this.circuitBreakerConfig, logger: this.logger, orchestrationCheck: (toolName: string, _args?: unknown) => checkOrchestrationGuard(toolContext, toolName), loopBlockedTools });
+        const { activeEntry, circuitBreaker, unregisterToolCall, outputGuard, cleanupOutputGuard, armFirstByte } = attachGuards({ session, sessionKey, otterId, activeSessions: this.activeSessions, circuitBreakerConfig: this.circuitBreakerConfig, logger: this.logger, loopBlockedTools });
 
         // 3. 构建用户消息（dynamicContext 仍拼在 user message；system prompt 已编译为唯一 renderedPrompt）
         const fullMessage = buildMessageWithContext("", message, options?.dynamicContext);
