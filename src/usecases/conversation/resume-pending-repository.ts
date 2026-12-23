@@ -36,7 +36,7 @@ export interface ResumePendingRepository {
     status: ResumePendingStatus,
     settledAt: string,
   ): Promise<void>;
-  /** 持有校验 settle（F20261223schof 收紧）：必须持有认领 token 且行仍 pending
+  /** 持有校验 settle（收紧）：必须持有认领 token 且行仍 pending
    *  才流转终态（原子前置）；changes=0 返回 false（行已被他人接管或已终态）。
    *  settleReason 可选——挂起/异常终态的原因留痕（与终态原子同写）。 */
   settleResumeHeld(

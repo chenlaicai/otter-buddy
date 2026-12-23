@@ -21,7 +21,7 @@ export interface CreateScheduledTaskRequestDTO {
   restartBeforeInvoke?: boolean;
   /** 任务级链超时配置（分钟）。null/缺省 = 调度器默认（15 分钟） */
   timeoutMinutes?: number | null;
-  /** 目标执行机绑定（F20261223schof）。缺省/null=不绑定；仅 agent 任务可绑定。 */
+  /** 目标执行机绑定。缺省/null=不绑定；仅 agent 任务可绑定。 */
   targetMachineId?: string | null;
 }
 

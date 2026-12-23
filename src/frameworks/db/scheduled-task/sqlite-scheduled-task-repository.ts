@@ -164,7 +164,7 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     return row ? rowToExecution(row) : null;
   }
 
-  /** 单调合并证据（严重度只升不降，S2 修订）：结果不可证只能升级、不能被抹掉——
+  /** 单调合并证据（严重度只升不降）：结果不可证只能升级、不能被抹掉——
    *  先离线后未知必须升为 unknown；先未知后较轻原因不得覆盖。
    *  attempt_machine_id 仅在行内为空时补写。SQL 守卫落仓储层，不靠调用方自觉。 */
   async mergeExecutionEvidence(
@@ -203,7 +203,7 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
   }
 
   /** 启动对账误标「执行被中断」的 failed 行——对账分级修复时回查 invoke 是否真收尾。
-   *  F20261223schof 起仅打捞遗留行（failure_reason IS NULL）：新版对账落 reason=reconcile_stale
+   *  自本特性起仅打捞遗留行（failure_reason IS NULL）：新版对账落 reason=reconcile_stale
    *  的行已有结算决定，不得再被修复路径回捞。 */
   async getReconciliationFailedExecutions(): Promise<ScheduledTaskExecution[]> {
     const rows = this.db.prepare(`
@@ -252,7 +252,7 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     );
   }
 
-  /** 正向结算（F20261223schof）：status+settled_at 同一条 UPDATE 原子写入。
+  /** 正向结算：status+settled_at 同一条 UPDATE 原子写入。
    *  status='completed' 时成功写条件化 `AND failure_reason IS NULL`——已有证据的行
    *  不得被写成成功（返回 false，调用方降级为 failed+settlement_unconfirmed）。 */
   async settleExecution(

@@ -222,7 +222,7 @@ describe("RemoteExecutionMachine（C2 执行通道核心）", () => {
   });
 
   it("C3（方案 §6 第4步）：主动优雅下线（offline 帧）在途落 interrupted（确定性裁决）", async () => {
-    // F20261223schof 处置：通用 verdict 合约保留——scheduler 证据（waiter 句柄路径）
+    // 审视处置：通用 verdict 合约保留——scheduler 证据（waiter 句柄路径）
     // 独立恒落 action_result_unknown，不改普通连接器消费者的 interrupted 语义。
     await seedOnlineSession(h.connectorRepo, "sess-G");
     const p1 = h.machine.run({ type: "workspace.write", input: { conversationId: "c1", relativePath: "c.txt", content: "x" } });

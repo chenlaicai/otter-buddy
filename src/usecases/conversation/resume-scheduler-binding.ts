@@ -1,5 +1,5 @@
 /**
- * 恢复可信根分类（F20261223schof 拍板④）：绑定 scheduler 运行中断不自动续跑。
+ * 恢复可信根分类（拍板④）：绑定 scheduler 运行中断不自动续跑。
  *
  * 三种队列地址类型分别找可信根，不是 invoke 祖先遍历一把抓：
  * - 普通 invoke：invoke.triggerEntryId → entry 链上溯（yield entry.invokeId →
@@ -25,7 +25,7 @@ export type SchedulerBindingVerdict =
   /** 临时读失败（查询抛错）——保持 pending，事件驱动再评估，不误挂。 */
   | { kind: 'unknown' }
   /** 确认根不可重建（查询成功但行不存在/地址缺失/环/超深）——
-   *  v9 §5：永久 pending 不可接受，落 source_unverifiable 终态（原因可查）。 */
+   *  方案：永久 pending 不可接受，落 source_unverifiable 终态（原因可查）。 */
   | { kind: 'unrebuildable' };
 
 /** 上溯深度上限（防环/病态链）：真实獭链 hop 数远低于此。 */
@@ -154,7 +154,7 @@ export interface ResumeTrigger {
 /** 守卫队列项面（与 ResumeQueueItem 结构兼容）。 */
 export type GuardItem = ResumeQueueItem;
 
-  /** 绑定 scheduler 运行的恢复守卫（F20261223schof 拍板④）。
+  /** 绑定 scheduler 运行的恢复守卫（拍板④）。
    *  返回 true = 本轮跳过（bound 已挂起 / unknown 保持 pending 待事件驱动再评估——
    *  临时读失败不误挂）；false = unbound 放行（legacy 语义不变）。 */
 export async function guardSchedulerBoundResume(deps: GuardDeps, item: GuardItem): Promise<boolean> {
@@ -167,7 +167,7 @@ export async function guardSchedulerBoundResume(deps: GuardDeps, item: GuardItem
   if (verdict.kind === 'bound') {
     await suspendSchedulerBoundRun(deps, item, verdict);
   } else if (verdict.kind === 'unrebuildable') {
-    // v9 §5：确认根不可重建永久 pending 不可接受——source_unverifiable 终态（原因可查）
+    // 方案：确认根不可重建永久 pending 不可接受——source_unverifiable 终态（原因可查）
     await suspendWithReason(
       deps, item,
       'source_unverifiable',

@@ -137,7 +137,7 @@ export async function gateExecutionMachine(
   return { ok: true, machineId };
 }
 
-/** 闸 pre-RPC 拒绝落证据（F20261223schof）：仅绑定运行（invoke 上下文带约束）且
+/** 闸 pre-RPC 拒绝落证据：仅绑定运行（invoke 上下文带约束）且
  *  scheduler 注入证据句柄时落账——普通对话 invoke 无句柄跳过（遗留行为不变）。
  *  归因恒 target_machine_offline：绑定运行中任何机器类拒绝（换机尝试/约束机离线）
  *  都是「约束机不可达」的表征；attempt 取约束机（换机尝试）或所调离线机。

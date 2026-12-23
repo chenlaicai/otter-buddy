@@ -32,7 +32,7 @@ interface PendingWaiter {
   abortHandler?: () => void;
   /** 创建时的通道会话 id——session-down 只结算属于该会话的 waiter（修全量误伤）。 */
   sessionId: string;
-  /** 定时任务证据句柄（invoke 上下文注入，F20261223schof）——waiter 闭包捕获，
+  /** 定时任务证据句柄（invoke 上下文注入）——waiter 闭包捕获，
    *  证据归属 executionId 不串账；终态呈现前先落证据（持久化先于 reject）。 */
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
 }
@@ -100,7 +100,7 @@ export class RemoteExecutionMachine implements ExecutionMachine {
       if (deviceId !== this.id) return;
       // 通用 verdict 合约不变：device-offline（优雅下线）=interrupted（可安全重做），
       // 其余=unknown。scheduler 证据语义独立——waiter 句柄路径恒落 action_result_unknown
-      // （F20261223schof：绑定定时任务对「可能已产生效果」保守标未知，不改通用协议）。
+      // （绑定定时任务对「可能已产生效果」保守标未知，不改通用协议）。
       const verdict = reason === "device-offline" ? "interrupted" : "unknown";
       const batchError = verdict === "interrupted" ? "device offline before result (graceful: interrupted)" : "device offline before result";
       void this.deps.remoteActions.markSessionRequests(sessionId, verdict, this.isoNow(), batchError).catch(err => {
@@ -254,7 +254,7 @@ export class RemoteExecutionMachine implements ExecutionMachine {
     throw new Error(`connector channel unavailable: ${this.id}`);
   }
 
-  /** 结果不可证证据落账（F20261223schof）：session-down/超时/发送不可证统一 action_result_unknown。
+  /** 结果不可证证据落账：session-down/超时/发送不可证统一 action_result_unknown。
    *  写失败仅 warn——终态呈现不因此阻塞（守卫先验读失败时 fail-closed 禁跑，语义闭环）。 */
   private async recordWaiterUnknown(waiter: PendingWaiter | undefined): Promise<void> {
     if (!waiter?.scheduledEvidence) return;

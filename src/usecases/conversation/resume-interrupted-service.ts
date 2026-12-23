@@ -194,7 +194,7 @@ export class ResumeInterruptedService {
    */
   private async resumeExactItem(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (trigger?.deviceOnline) return "skipped";
-    // F20261223schof 拍板④：exact 地址同样过绑定守卫（signal key/watermark 触发 entry 直查）
+    // 拍板④：exact 地址同样过绑定守卫（signal key/watermark 触发 entry 直查）
     if (await this.guardSchedulerBoundResume(item)) return "skipped";
     if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
     if (!this.deps.exactWatermark) return "skipped";
@@ -203,7 +203,7 @@ export class ResumeInterruptedService {
 
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (isExactResumeKey(item.invokeId)) return this.resumeExactItem(item, trigger);
-    // F20261223schof 拍板④：绑定 scheduler 运行中断不自动续跑——根分类后挂起（有声，幂等）
+    // 拍板④：绑定 scheduler 运行中断不自动续跑——根分类后挂起（有声，幂等）
     if (await this.guardSchedulerBoundResume(item)) return "skipped";
     // Close/hold unproven old room rows before any routing or execution-device wait.
     if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
@@ -248,7 +248,7 @@ export class ResumeInterruptedService {
     return "skipped";
   }
 
-  /** 绑定 scheduler 运行的恢复守卫（F20261223schof 拍板④）——实现落 resume-scheduler-binding.ts。 */
+  /** 绑定 scheduler 运行的恢复守卫（拍板④）——实现落 resume-scheduler-binding.ts。 */
   private async guardSchedulerBoundResume(item: ResumeQueueItem): Promise<boolean> {
     const d = this.deps;
     return guardSchedulerBoundResume({ ...d, sendSystemEntry: (cid, body) => d.sendSystemEntry(cid, body) }, item);

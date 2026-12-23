@@ -104,7 +104,7 @@ export class WatchdogAbandonedError extends Error {
   }
 }
 
-/** 绑定机离线 / 结果不可证（F20261223schof）。重跑守卫 assertAutoRerunAllowed 抛出，
+/** 绑定机离线 / 结果不可证。重跑守卫 assertAutoRerunAllowed 抛出，
  *  绕过重试链（once 递归/配额 fallback 均不得自动重跑）——总纲：原执行可能已产生效果
  *  就不自动重跑。once 任务遇此错保留 error+通知不删除（拍板③）；离线/未确认不计连败（拍板②）。 */
 export class TargetMachineOfflineError extends Error {
@@ -117,11 +117,10 @@ export class TargetMachineOfflineError extends Error {
   }
 }
 
-/** 触发层结构化失败上下文（F20261223schof，R5/S2 终稿）：once 计时器把盒子交给
- *  triggerTask，外层 catch 重抛前把本次触发事实写进盒子——不再向来路不明的抛出值
- *  挂属性（R4-1 的 error 携带方案失守现场：非 Error 拒绝值挂不上；严格模式下向
- *  冻结 Error 赋值抛 TypeError 掩盖原错——两者都让计时器丢前驱转去「最新 finished」
- *  历史猜测，拿无关执行授权重跑）。
+/** 触发层结构化失败上下文：once 计时器把盒子交给 triggerTask，外层 catch 重抛前
+ *  把本次触发事实写进盒子——不再向来路不明的抛出值挂属性（早先 error 携带方案的
+ *  失守现场：非 Error 拒绝值挂不上；严格模式下向冻结 Error 赋值抛 TypeError 掩盖
+ *  原错——两者都让计时器丢前驱转去「最新 finished」历史猜测，拿无关执行授权重跑）。
  *  三分流：executionEstablished=false = 确知未发起（execution 行未建立，守卫查最新
  *  finished 合法——本笔从未开始）；=true 且 executionId 在场 = 已开始，守卫只锚定
  *  本笔；=true 但 executionId 缺失 = 已开始但身份不可证（内部不变量破坏）→ fail-closed。 */
@@ -251,7 +250,7 @@ export class SchedulerService {
   /** 挤占 skip 落 healing 的节流时间戳（taskId → 上次落账 epoch ms）。
    *  内存态即可：进程重启后挤占现场已由孤儿扫描清理，重复落账风险随现场消失。 */
   private readonly preemptionSkipHealingAt = new Map<string, number>();
-  /** 结果不可证旗标（内存快通道，按 executionId 归属，S2 修订）：证据句柄 record 落
+  /** 结果不可证旗标（内存快通道，按 executionId 归属）：证据句柄 record 落
    *  「不可证」类证据时置位——一次运行的证据不串到另一轮（任务级旗标只增不清曾误伤
    *  后续独立运行的 quota fallback）。重启后旗标消失由持久 failure_reason 兜底；
    *  写失败被吞+重启的极端窗失守是记录在案的残余风险（量级小：进程生命周期内
@@ -531,7 +530,7 @@ export class SchedulerService {
     return repaired;
   }
 
-  /** 找出「已结算但账面仍 running」的执行（F20261223schof 收紧）：只认 settled_at——
+  /** 找出「已结算但账面仍 running」的执行（收紧）：只认 settled_at——
    *  settleExecution 原子写 status+settled_at，running+settled_at 非空理论上不存在，
    *  本分支是防御性残留（旧版本混合写历史）；invoke_end 不再构成完成依据
    *  （重启丢结算的执行一律走 stale fail+reconcile_stale，正向证明缺失不得翻 completed）。 */
@@ -801,7 +800,7 @@ export class SchedulerService {
     });
   }
 
-  /** 创建本轮执行的证据句柄（F20261223schof）。record 落仓储单调合并（只升不降）；
+  /** 创建本轮执行的证据句柄。record 落仓储单调合并（只升不降）；
    *  「不可证」类证据同时置内存旗标（重跑守卫快通道）。 */
   private createEvidenceHandle(task: ScheduledTask, executionId: string): ScheduledExecutionEvidenceHandle {
     let unprovable = false;
@@ -809,7 +808,7 @@ export class SchedulerService {
       executionId,
       get hasUnprovableEvidence() { return unprovable; },
       record: async (reason, attemptMachineId) => {
-        // S2 修复：先置旗标再写库——写失败时「结果不可证」必须已生效（保守方向）：
+        // 证据时序：先置旗标再写库——写失败时「结果不可证」必须已生效（保守方向）：
         // 否则闸/waiter 吞写错后模型正常收尾，成功结算与重跑均可穿透。
         // 代价是写成功前的短暂窗口旗标先行（单向 conservative，无害）。
         if (reason !== 'reconcile_stale') {
@@ -822,11 +821,11 @@ export class SchedulerService {
     };
   }
 
-  /** 重跑守卫（F20261223schof，S2 修订）：任何「重跑」决策点先验——旗标 → 可读性 → 持久 reason。
+  /** 重跑守卫：任何「重跑」决策点先验——旗标 → 可读性 → 持久 reason。
    *  禁则抛 TargetMachineOfflineError（绕过重试链）；无证据普通失败放行（原重试链不变，对照测试锁定）。
    *  @param rerunOfExecutionId 同笔重跑（quota fallback）时传本笔 id——只验本笔证据；
-   *  @param previousExecutionId 新笔重跑（once 递归）锚定的「触发本次重试的那笔」（R3-1：
-   *    等待窗内的独立运行不得盖过原失败证据）；缺省降级为查最新 finished（无链路径）。 */
+   *  @param previousExecutionId 新笔重跑（once 递归）锚定的「触发本次重试的那笔」——
+   *    等待窗内的独立运行不得盖过原失败证据；缺省降级为查最新 finished（无链路径）。 */
   private async assertAutoRerunAllowed(
     task: ScheduledTask,
     rerunOfExecutionId?: string,
@@ -877,7 +876,7 @@ export class SchedulerService {
         'evidence_unreadable',
       );
     });
-    // R4-1：指定笔查不到行=证据不可核——绑定任务「已开始但证据查不到」不得自动重跑（fail-closed）
+    // 指定笔查不到行=证据不可核——绑定任务「已开始但证据查不到」不得自动重跑（fail-closed）
     if (!execution) {
       throw new TargetMachineOfflineError(
         `任务「${task.name}」${label}执行行不存在（executionId=${executionId}），证据不可核，fail-closed 禁止自动重跑`,
@@ -1233,8 +1232,8 @@ export class SchedulerService {
     const delay = triggerTime - Date.now();
 
     if (delay <= 0) {
-      // F20261223schof S3：过期装载删除同样过正向证明守卫——绑定 once 到期遇进程中断，
-      // 启动对账把 running 翻 failed 后，过期删除会把失败/未确认历史级联带走（S3 现场）。
+      // 过期装载删除同样过正向证明守卫——绑定 once 到期遇进程中断，
+      // 启动对账把 running 翻 failed 后，过期删除会把失败/未确认历史级联带走（打回现场）。
       this.metrics?.recordExpired();
       this.deleteOnceIfProvenSuccess(task, 'expired-load')
         .catch(err => {
@@ -1244,13 +1243,13 @@ export class SchedulerService {
     }
 
     const timer = setTimeout(async () => {
-      // R5/S2：失败上下文盒子随本次触发走——前驱身份不再依赖 error 形态
+      // 失败上下文盒子随本次触发走——前驱身份不再依赖 error 形态
       const failure: TriggerFailureContext = { executionEstablished: false };
       try {
         const { executionId } = await this.triggerTask(task, { failureContext: failure });
-        // F20261223schof S3：删除依赖本笔可核成功（completed+settledAt 正向证明，
+        // 删除依赖本笔可核成功（completed+settledAt 正向证明，
         // 按本次 executionId 精确判定——旧成功不得充当当前槽的成功）
-        // R3-2：清理失败≠执行失败——删除抛错只 log，绝不进执行重试（已成功不能重跑）
+        // 清理失败≠执行失败——删除抛错只 log，绝不进执行重试（已成功不能重跑）
         await this.deleteOnceIfProvenSuccess(task, 'trigger-success', executionId).catch(err => {
           this.logger.error(`Once task ${task.id} delete failed after success (no retry)`, err as Error);
         });
@@ -1261,7 +1260,7 @@ export class SchedulerService {
           this.logger.error(`Failed to trigger once task ${task.id}, starting retry`, error as Error);
         }
         // 重试链内部抛错不能从定时器回调逃逸成未处理的 rejection。
-        // R5/S2：锚定触发本次重试的 executionId（触发层结构化盒子，无陈旧窗）
+        // 锚定触发本次重试的 executionId（触发层结构化盒子，无陈旧窗）
         await this.continueOnceRetryChain(task, ONCE_MAX_RETRIES, error, failure).catch(err => {
           this.logger.error(`Once task ${task.id} retry chain crashed`, err as Error);
         });
@@ -1373,14 +1372,14 @@ export class SchedulerService {
     }
   }
 
-  /** once 删除守卫（F20261223schof 拍板③ + S3 修订）：删除必须绑定**本次**执行的
+  /** once 删除守卫（拍板③）：删除必须绑定**本次**执行的
    *  正向完成证明（completed+settledAt），不得拿旧成功充当当前槽的成功。
    *  @param executionId 本次触发的执行 id（首发/重试成功路径必传）；
    *    缺省（过期装载）查执行历史——无任何记录时保持存量行为直接删（从未触发就过期，
    *    无失败/未确认历史可保护）；有记录非正向完成则保留+healing。 */
   private async deleteOnceIfProvenSuccess(task: ScheduledTask, context: string, executionId?: string): Promise<void> {
     const latest = await this.resolveOnceDeleteProof(task, executionId);
-    // 过期装载判定（无 executionId）：独立出口——存量删除/绑定保留/R4-2 语义自包含
+    // 过期装载判定（无 executionId）：独立出口——存量删除与绑定保留语义自包含
     if (!executionId) {
       await this.resolveExpiredOnceDelete(task, context, latest ?? null);
       return;
@@ -1393,7 +1392,7 @@ export class SchedulerService {
   }
 
   /** 过期装载删除判定（自 deleteOnceIfProvenSuccess 拆出控复杂度）：
-   *  无执行记录→删（存量行为）；绑定 once 有历史一律保留（R4-2：手动成功≠预定槽证明——
+   * 无执行记录→删（存量行为）；绑定 once 有历史一律保留（手动成功≠预定槽证明——
    *  共享 source:'scheduler' 锚点形态无法区分，删除会级联清掉失败/未确认历史）；
    *  未绑定维持现状（最新正向完成才删）。 */
   private async resolveExpiredOnceDelete(
@@ -1432,7 +1431,7 @@ export class SchedulerService {
 
   /** 删除证明解析（自 deleteOnceIfProvenSuccess 拆出控复杂度）：有 executionId 查本笔；
    *  缺省（过期装载）查最新一笔（不存在=调用方按存量行为删）。
-   *  R3-2：查询异常原样上抛（fail-closed 保留）——历史查询失败不得当「从未执行」，
+   * 查询异常原样上抛（fail-closed 保留）——历史查询失败不得当「从未执行」，
    *  否则过期装载会把失败记录级联清掉；调用点各自 catch 只 log。 */
   private async resolveOnceDeleteProof(
     task: ScheduledTask,
@@ -1504,14 +1503,14 @@ export class SchedulerService {
     // 不自动重跑，直接 finishOnceRetries 保留 error+通知（拍板③ once 离线不删除）。
     if (await this.finishOnceIfGuardBlocks(task, current, previousExecutionId)) return;
 
-    // R5/S2：失败上下文盒子随本笔重试走——catch 段前驱身份不依赖 error 形态
+    // 失败上下文盒子随本笔重试走——catch 段前驱身份不依赖 error 形态
     const failure: TriggerFailureContext = { executionEstablished: false };
     try {
       // once 任务重试时跳过 handleExecutionFailure 的 consecutiveFailures 追踪，
       // 让 triggerOnceWithRetry 独立控制重试/error 语义。
       const { executionId } = await this.triggerTask(current, { skipConsecutiveFailureTracking: true, failureContext: failure });
-      // F20261223schof S3：重试成功删除同样过正向证明守卫（按本次 executionId 判定）
-      // R3-2：清理失败≠执行失败——删除抛错只 log，不递归重试
+      // 重试成功删除同样过正向证明守卫（按本次 executionId 判定）
+      // 清理失败≠执行失败——删除抛错只 log，不递归重试
       await this.deleteOnceIfProvenSuccess(current, 'retry-success', executionId).catch(err => {
         this.logger.error(`Once task ${task.id} delete failed after retry success (no retry)`, err as Error);
       });
@@ -1527,12 +1526,12 @@ export class SchedulerService {
       } else {
         this.logger.error(`Once task ${task.id} retry failed (${retriesLeft - 1} left)`, error as Error);
       }
-      // R5/S2：本笔失败身份由触发层结构化盒子给出——递归继续锚定它
+      // 本笔失败身份由触发层结构化盒子给出——递归继续锚定它
       await this.continueOnceRetryChain(task, retriesLeft - 1, error, failure);
     }
   }
 
-  /** 前驱身份解析（R5/S2 三分流）：确知未发起 → undefined（守卫查最新 finished 合法——
+  /** 前驱身份解析（三分流）：确知未发起 → undefined（守卫查最新 finished 合法——
    *  本笔从未建立，最新 finished 才是真正的上一笔）；已开始且身份在场 → 本笔 id；
    *  已开始但身份缺失 → 'unverifiable'（内部不变量破坏，调用方 fail-closed）。 */
   private static predecessorOf(failure: TriggerFailureContext): string | undefined | 'unverifiable' {
@@ -1540,7 +1539,7 @@ export class SchedulerService {
     return failure.executionId ?? 'unverifiable';
   }
 
-  /** once 失败进重试链的公共入口（R5/S2）：前驱身份三分流——「已开始但身份不可证」
+  /** once 失败进重试链的公共入口：前驱身份三分流——「已开始但身份不可证」
    *  fail-closed（保留 error+通知，拍板③形态，不拿无关历史授权）；其余照常进守卫
    *  裁决的递归。 */
   private async continueOnceRetryChain(
@@ -1839,7 +1838,7 @@ export class SchedulerService {
           });
           try {
             // 重跑守卫（配额 fallback 入口）：同笔 execution 重跑前先验——
-            // 闸已拒/结果未知的执行可能已产生效果，禁止自动重跑（F20261223schof）
+            // 闸已拒/结果未知的执行可能已产生效果，禁止自动重跑
             await this.assertAutoRerunAllowed(task, executionId);
             await this.retryInvokeAfterQuotaFallback(task, effectiveBody, executionId, now);
             status = 'completed';
@@ -1884,14 +1883,14 @@ export class SchedulerService {
         throw error;
       }
     } catch (error) {
-      // R5/S2：进 catch 第一件事——本次触发事实同步写进调用方的结构化盒子
+      // 进 catch 第一件事——本次触发事实同步写进调用方的结构化盒子
       // （TriggerFailureContext），不再向抛出的 error 挂属性（非 Error 拒绝值挂不上；
       // 冻结 Error 赋值在严格模式下抛 TypeError 掩盖原错）。Why 在 catch 入口同步写：
       // 下方落账 handler 自身再炸（DB 级联故障）时盒子已反映 catch 入口真相——
       // 「已开始」不会因 handler 二炸被谎报成「未发起」转去历史猜测。
       // 确知未发起（executionEstablished=false）盒子只记 false——守卫走「最新 finished」
       // 判定合法（本笔从未建立）。claim 被拒补落 skipped 行属账面落款非「已开始执行」，
-      // 不再像 R4-1 那样事后回填 id（两路守卫结论一致：skipped 行无证据均放行）。
+      // 不再像早先方案那样事后回填 id（两路守卫结论一致：skipped 行无证据均放行）。
       if (options?.failureContext) {
         options.failureContext.executionEstablished = executionEstablished;
         if (executionEstablished) options.failureContext.executionId = executionId;
@@ -2103,7 +2102,7 @@ export class SchedulerService {
       body: effectiveBody,
       yieldTargets: [executorOtterId],
       senderName: `scheduler:${task.name}`,
-      // F20261223schof：服务端写入的可信根标记 + 触发快照冻结的绑定约束。
+      // 服务端写入的可信根标记 + 触发快照冻结的绑定约束。
       // 调度器零机器决策——只把声明值冻进锚点 metadata；执行机决策全在闸（fail-closed）。
       // execution 行 attempt_machine_id 同源同值作佐证；删行不降级（可信根在 entry metadata）。
       metadata: {
@@ -2172,7 +2171,7 @@ export class SchedulerService {
         userMessageContent: body ?? task.body,
         senderId: task.senderId,
         initialTargets: [executorOtterId],
-        // F20261223schof：触发快照冻结的绑定约束（强制冷 invoke/热池旁路由闸保障）+ 证据句柄
+        // 触发快照冻结的绑定约束（强制冷 invoke/热池旁路由闸保障）+ 证据句柄
         requiredExecutionMachineIds: task.targetMachineId ? [task.targetMachineId] : undefined,
         scheduledEvidence: evidenceHandle,
         // 定时任务 prompt 是 scheduler 合成文本（senderType='system'）——
@@ -2206,7 +2205,7 @@ export class SchedulerService {
           userMessageContent: body ?? task.body,
           senderId: task.senderId,
           batchMaxSeq,
-          // F20261223schof：直连/降级路径同等保约束（方案：不得降级丢约束）
+          // 直连/降级路径同等保约束（方案：不得降级丢约束）
           requiredExecutionMachineIds: task.targetMachineId ? [task.targetMachineId] : undefined,
           scheduledEvidence: evidenceHandle,
         }),
@@ -2520,10 +2519,10 @@ export class SchedulerService {
     evidenceHandle?: ScheduledExecutionEvidenceHandle,
   ): Promise<void> {
     const now = new Date().toISOString();
-    // 正向结算证明（F20261223schof）：status+settled_at 原子同写；成功写条件化——
+    // 正向结算证明：status+settled_at 原子同写；成功写条件化——
     // 行内已有证据（闸拒绝/结果未知）时 completed 写被拒，降级 failed+settlement_unconfirmed。
     // 模型正常结束+invoke_end 不构成完成依据（总纲：原执行可能已产生效果就不认成功）。
-    // S2 修复：先查句柄旗标——证据写失败被闸/waiter 吞掉时 DB 行无 reason（SQL 条件化放行），
+    // 结算降级：先查句柄旗标——证据写失败被闸/waiter 吞掉时 DB 行无 reason（SQL 条件化放行），
     // 但旗标先置（record 先置后写）保证「写失败=结果不可证」在此同样拦下成功结算。
     if (evidenceHandle?.hasUnprovableEvidence) {
       await this.taskRepo.mergeExecutionEvidence(executionId, 'settlement_unconfirmed', null);

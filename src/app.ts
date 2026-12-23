@@ -861,7 +861,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 清扫完成前不接受新连接语义上更干净，且代价仅一行 UPDATE）。
   // 上线投影换真 RemoteExecutionMachine（总闸三道→登记→下发→等待/超时落 unknown）。
   const connectorRepo = new SqliteConnectorRegistryRepository(db);
-  // F20261223schof：定时任务 target_machine_id 存在性/在线状态目录（devices 台账含离线设备）。
+  // 定时任务 target_machine_id 存在性/在线状态目录（devices 台账含离线设备）。
   // 装配顺序注入（connectorRepo 晚于 usecases 诞生——同 attachSignalRouter 先例）。
   uc.manageScheduledTask.attachMachineDirectory({
     getOnlineStatus: async (machineId) => {

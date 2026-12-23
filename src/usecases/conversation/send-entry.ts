@@ -107,7 +107,7 @@ export interface CreateSystemEntryInput {
    *  仅 scheduler 生产者使用；无目标的居中系统条目不传 */
   yieldTargets?: string[];
   senderName?: string;
-  /** 创建即携带的 metadata（F20261223schof：scheduler 触发锚点写 source:'scheduler'
+  /** 创建即携带的 metadata（scheduler 触发锚点写 source:'scheduler'
    *  + 冻结的 requiredExecutionMachineIds——服务端可信根标记，约束快照源）。 */
   metadata?: Record<string, unknown> | null;
 }

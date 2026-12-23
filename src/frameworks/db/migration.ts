@@ -179,7 +179,7 @@ export function migrateDatabase(db: Database.Database, logger: Logger): void {
    *  回填存量助理对话（微信助理 · / 飞书助理 · → 'assistant'）。幂等：PRAGMA 检测。 */
   ensureConversationsKindColumn(db, logger);
 
-  /** F20261223schof 定时任务离线语义：正向结算与约束透传的新列。
+  /** 定时任务离线语义：正向结算与约束透传的新列。
    * scheduled_tasks.target_machine_id：绑定机透传（NULL=不绑定）；
    * scheduled_task_executions 三列：正向结算证明（单调合并只升不降）；
    * restart_pending_resumes.settle_reason：挂起原因与终态原子同写。幂等：PRAGMA 检测。 */
@@ -966,7 +966,7 @@ function ensureInvokesCtxWindowUsedColumn(db: Database.Database, logger: Logger)
  * 老库已跑过 rebuildDocumentTablesDropCheck（标记 done 不会重建），
  * 需要独立 ADD COLUMN 补列。PRAGMA table_info 检测列存在性作幂等。
  */
-/** F20261223schof：定时任务离线语义的 5 列（ADD COLUMN 幂等，PRAGMA 检测）。 */
+/** 定时任务离线语义的 5 列（ADD COLUMN 幂等，PRAGMA 检测）。 */
 function ensureScheduledOfflineColumns(db: Database.Database, logger: Logger): void {
   const addColumn = (table: string, column: string, ddl: string): void => {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;

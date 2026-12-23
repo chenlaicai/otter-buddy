@@ -57,7 +57,7 @@ function hasInjectionImages(injection?: InjectionPayload): boolean {
   return !!injection?.images?.length;
 }
 
-/** scheduler 锚点绑定约束投影（F20261223schof）：仅服务端 source==='scheduler' 标记可信；
+/** scheduler 锚点绑定约束投影：仅服务端 source==='scheduler' 标记可信；
  *  值必须是全 string 数组，否则按无约束降级（畸形 metadata 不放大为崩溃）。 */
 function schedulerBoundMachineIdsOf(entry: Entry): string[] | undefined {
   if (entry.metadata?.source !== 'scheduler') return undefined;
@@ -128,7 +128,7 @@ export interface SignalView {
   markConsumed: (action: "followed_up" | "steered") => Promise<void>;
   /** 附件 ID 持久投影（user entry.attachments → id 列表）——附件注入载荷重建数据源。 */
   attachmentIds?: string[];
-  /** scheduler 触发锚点冻结的绑定约束（F20261223schof）：仅 entry.metadata.source==='scheduler'
+  /** scheduler 触发锚点冻结的绑定约束：仅 entry.metadata.source==='scheduler'
    *  时投影（服务端可信根标记——LLM/外部不可伪造此 source）；缺省=无约束（现状）。 */
   schedulerBoundMachineIds?: string[];
 }
@@ -303,7 +303,7 @@ export class SignalRouter {
 
     // 2. 目标是否在热池且运行中
     if (!externalProfile && this.deps.factory.isRunning(targetId)) {
-      // F20261223schof S1：绑定信号强制冷 invoke——运行中 invoke 的 ALS 上下文无约束、
+      // 绑定信号强制冷 invoke——运行中 invoke 的 ALS 上下文无约束、
       // 无证据句柄，steer/followUp 注入 = 热池直投绕过绑定与证据（方案「带约束信号强制冷」）。
       // 跳过热池分支走 invokeTarget，由单写者 admission 延后到空闲后冷执行。
       if (!signal.schedulerBoundMachineIds?.length) {
@@ -580,7 +580,7 @@ export class SignalRouter {
       triggerSenderType: signal.senderType as SenderType,
       triggerSequenceNum: signal.sequenceNum,
       triggerSenderName: signal.senderName,
-      // F20261223schof：绑定约束端到端流转（强制冷 invoke/热池旁路由 ChainInput 消费）；
+      // 绑定约束端到端流转（强制冷 invoke/热池旁路由 ChainInput 消费）；
       // 证据句柄按触发锚点 id 从登记表取回（scheduler 触发时登记，fire-and-forget 路径的桥）。
       requiredExecutionMachineIds: signal.schedulerBoundMachineIds,
       scheduledEvidence: this.scheduledEvidenceRegistry?.get(signal.id),

@@ -119,7 +119,7 @@ export interface CreateScheduledTaskInput {
   executorType?: 'agent' | 'function';
   /** PR4: function executor 时注册的函数名 */
   functionName?: string;
-  /** 目标执行机绑定（F20261223schof）。null/缺省=不绑定。
+  /** 目标执行机绑定。null/缺省=不绑定。
    *  仅 agent 任务可绑定；离线机允许绑定（触发期由闸 fail-closed 裁决）。 */
   targetMachineId?: string | null;
 }
@@ -153,7 +153,7 @@ export interface UpdateScheduledTaskInput {
 
 export type TaskChangeCallback = (taskId: string, action: 'created' | 'updated' | 'deleted') => void;
 
-/** 机器目录端口（F20261223schof）：target_machine_id 存在性/在线状态查询。
+/** 机器目录端口：target_machine_id 存在性/在线状态查询。
  *  数据源为 devices 配对台账（含离线设备）；未配对返回 null。 */
 export interface MachineDirectory {
   getOnlineStatus(machineId: string): Promise<{ name: string; online: boolean } | null>;

@@ -54,7 +54,7 @@ export interface InvokeConversationParams {
   roomAssignmentKey?: string;
   roomRecovery?: RoomRecoveryAdmission;
   requiredExecutionMachineIds?: string[];
-  /** 定时任务执行证据句柄（F20261223schof）——scheduler 触发路径注入；
+  /** 定时任务执行证据句柄——scheduler 触发路径注入；
    *  普通对话 invoke 缺省（无证据面，行为不变）。 */
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */

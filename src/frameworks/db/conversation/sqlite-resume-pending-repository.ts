@@ -238,7 +238,7 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     settledAt: string,
     settleReason: string | null = null,
   ): Promise<boolean> {
-    // F20261223schof 收紧（恢复终态合同）：①未持有认领 token 不得结算——
+    // 收紧（恢复终态合同）：①未持有认领 token 不得结算——
     //   claim_token IS NULL 兼容路径退役（无主行按现行流程先认领再结算）；
     //   ②status='pending' 原子前置——已终态行不可再流转（赢得方才发提示的机械基础）。
     const result = this.db.prepare(
@@ -248,7 +248,7 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     return result.changes > 0;
   }
 
-  /** 挂起（F20261223schof 拍板④：绑定 scheduler 运行不自动续跑）——既有 failed 终态
+  /** 挂起（拍板④：绑定 scheduler 运行不自动续跑）——既有 failed 终态
    *  + settle_reason 原子同写 + 原子认领（status='pending' 且未被认领）：仅赢得方返回 true
    *  （由赢得方发提示——幂等防重，提示尽力、原因可查、终态可靠）。 */
   async suspendResumeItem(invokeId: string, reason: string, settledAt: string): Promise<boolean> {

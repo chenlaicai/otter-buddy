@@ -38,13 +38,13 @@ export interface ScheduledTaskRepository {
   // 执行记录
   createExecution(execution: ScheduledTaskExecution): Promise<void>;
   getExecutionById(id: string): Promise<ScheduledTaskExecution | null>;
-  /** 单调合并证据（只升不降，F20261223schof）：已写非空 failure_reason 的行不被覆盖。 */
+  /** 单调合并证据（只升不降）：已写非空 failure_reason 的行不被覆盖。 */
   mergeExecutionEvidence(
     executionId: string,
     reason: ScheduledFailureReason,
     attemptMachineId: string | null,
   ): Promise<void>;
-  /** 正向结算（F20261223schof）：completed 写条件化（failure_reason IS NULL），
+  /** 正向结算：completed 写条件化（failure_reason IS NULL），
    *  返回 false 表示行已有证据，调用方须降级。 */
   settleExecution(
     id: string,

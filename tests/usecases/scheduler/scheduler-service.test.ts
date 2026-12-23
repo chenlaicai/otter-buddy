@@ -163,7 +163,7 @@ function createMockTaskRepo() {
       }
     }),
     getExecutionById: vi.fn(async (id: string) => executions.get(id) ?? null),
-    // 单调合并（严重度只升不降，S2 修订）语义与真库对齐
+    // 单调合并（严重度只升不降）语义与真库对齐
     mergeExecutionEvidence: vi.fn(async (executionId: string, reason: string, attemptMachineId: string | null) => {
       const existing = executions.get(executionId);
       if (!existing) return;

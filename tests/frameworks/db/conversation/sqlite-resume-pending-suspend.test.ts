@@ -1,5 +1,5 @@
 /**
- * F20261223schof 恢复终态合同（数据层）——挂起原子认领 + settle 收紧。
+ * 恢复终态合同（数据层）——挂起原子认领 + settle 收紧。
  *
  * 覆盖方案验收断言：
  * - suspendResumeItem：failed 终态 + settle_reason 原子同写；仅 pending 未认领行可挂起

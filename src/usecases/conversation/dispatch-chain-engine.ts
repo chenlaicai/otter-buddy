@@ -54,7 +54,7 @@ export interface InvokeFnParams {
   roomRecovery?: RoomRecoveryAdmission;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
-  /** 定时任务执行证据句柄（F20261223schof）。 */
+  /** 定时任务执行证据句柄。 */
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
@@ -101,7 +101,7 @@ interface ChainInput {
   /** Recovery must report a rejected hop instead of mistaking it for a dispatched assignment. */
   failOnInvokeError?: boolean;
   requiredExecutionMachineIds?: string[];
-  /** 定时任务执行证据句柄（F20261223schof，scheduler 触发链注入；逐 hop 同句柄——
+  /** 定时任务执行证据句柄（scheduler 触发链注入；逐 hop 同句柄——
    *  证据归属 executionId，链内任何 hop 的闸拒绝都记本轮执行）。 */
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
 }

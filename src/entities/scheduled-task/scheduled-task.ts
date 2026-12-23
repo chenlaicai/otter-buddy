@@ -45,7 +45,7 @@ export interface ScheduledTask {
   executorType: ExecutorType;
   /** PR4: function executor 时注册的函数名 */
   functionName?: string;
-  /** 目标执行机绑定（F20261223schof，拍板①透传列）。null=不绑定（现状）。
+  /** 目标执行机绑定（拍板①透传列）。null=不绑定（现状）。
    *  纯透传+触发快照源：调度器零机器决策，触发时把本值冻结进锚点 entry metadata，
    *  约束经信号链端到端流转到既有闸 fail-closed。function 任务禁止绑定。 */
   targetMachineId: string | null;
@@ -62,11 +62,11 @@ export interface ScheduledTaskExecution {
   status: ExecutionStatus;
   errorMessage: string | null;
   messageId: string | null;
-  /** 触发快照冻结的绑定机（佐证，F20261223schof）。 */
+  /** 触发快照冻结的绑定机（佐证）。 */
   attemptMachineId: string | null;
-  /** 结构化失败归因（单调合并只升不降，F20261223schof）。 */
+  /** 结构化失败归因（单调合并只升不降）。 */
   failureReason: ScheduledFailureReason | null;
-  /** 正向结算证明时间戳：completed 必须带 settledAt 才算正向证明（F20261223schof）。 */
+  /** 正向结算证明时间戳：completed 必须带 settledAt 才算正向证明。 */
   settledAt: string | null;
 }
 
