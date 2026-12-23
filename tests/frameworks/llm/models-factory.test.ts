@@ -130,7 +130,7 @@ describe("initModels — custom provider routing", () => {
     expect(dictionaryModel?.api).toBe("openai-completions");
   });
 
-  // F20261223nomdl 回归：字典命中的模型 provider 必须改写为 alias，否则 durable Harness
+  // 回归：字典命中的模型 provider 必须改写为 alias，否则 durable Harness
   // 按 modelRef(model).provider 重取时查无 provider → no_model（XIAO-GPT/gpt-6.2-sol 首哑实证）
   it("rewrites dictionary model provider to alias so durable getModel(alias, id) resolves", async () => {
     await initModels(makeLlm({ alias: "XIAO-GPT", model: "gpt-4o", apiKey: "sk-test" }));
