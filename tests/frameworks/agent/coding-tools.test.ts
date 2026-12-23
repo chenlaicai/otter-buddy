@@ -107,7 +107,8 @@ describe("getOtterToolNamesForType", () => {
     expect(tools).toContain("merge_pr"); // PR 合入授权闸（big 型唯一合入通道）
     expect(tools).toContain("track_work"); // 工作账本登记
     expect(tools).toContain("restart_service"); // 受控服务重启
-    expect(tools).toHaveLength(42); // +find_pr_artifacts/get_rhi_score_history（40→42）
+    expect(tools).toContain("list_partner_pending_matters"); // 跨对话等待搭档清单（big 专属）
+    expect(tools).toHaveLength(43); // +list_partner_pending_matters（42→43）
   });
 
   it("small otter 应包含消息/记忆/上下文/术语/产物/参与者/工作区/定时任务/自愈管理/自身重启工具，不含管理类工具", () => {
@@ -147,7 +148,9 @@ describe("getOtterToolNamesForType", () => {
     expect(tools).not.toContain("resolve_signal"); // 裁决仅 big
     expect(tools).toContain("track_work"); // 工作账本登记（大小獭都可用）
     expect(tools).toContain("restart_service"); // 受控服务重启（两型都可用）
-    expect(tools).toHaveLength(34); // +restart_service（33→34）
+    // list_partner_pending_matters 跨对话决策证据仅 big 型可见，small 不在名单
+    expect(tools).not.toContain("list_partner_pending_matters");
+    expect(tools).toHaveLength(34); // -list_partner_pending_matters（35→34，权限收窄）
     // halt_otter / resolve_signal / unhalt_otter 是编排/裁决动作，仅 big 型
     expect(tools).not.toContain("halt_otter");
     expect(tools).not.toContain("unhalt_otter"); // 解除同样仅 big
@@ -208,7 +211,8 @@ describe("getOtterToolNamesForType", () => {
     expect(tools).toContain("workspace_delete"); // undefined 路径同样含回收动词
     expect(tools).toContain("track_work"); // 工作账本登记
     expect(tools).toContain("restart_service"); // 受控服务重启
-    expect(tools).toHaveLength(42); // +find_pr_artifacts/get_rhi_score_history（40→42）
+    expect(tools).toContain("list_partner_pending_matters"); // 跨对话等待搭档清单（big 专属）
+    expect(tools).toHaveLength(43); // +list_partner_pending_matters（42→43）
   });
 
   // belief 迁移三工具仅 night-reviewer 可见

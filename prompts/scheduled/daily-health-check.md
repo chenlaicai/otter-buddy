@@ -1,6 +1,6 @@
 ---
 task_name: 每日对话健康检查
-budget_bytes: 11000
+budget_bytes: 11800
 ---
 
 回顾昨日对话，按情绪/系统/獭行为拆 issue（label: daily-review）；自己干或派小獭。没信号不报；只查本系统，memory 先核实归属。
@@ -18,6 +18,9 @@ budget_bytes: 11000
 6. **signal_events**：`query_signals(status=pending)` 查悬置信号（跨对话统计同查库入口）
 7. **上下文压缩观测**：`grep '"msg":"SDK compaction failed"' <主仓>/data/logs/otter-buddy.log` 按日计数（禁 jq）。≥20 或连续 3 日递增 → bug issue（关联 messageId/otterId）；≥3 记观察行，连续 2 日 ≥3 升 issue；shadow 日配对差 ≥3 计异常；无异常写「failed=N，健康」
 8. **pending滞留**：`cd <主仓> && node scripts/query-system-db.mjs "SELECT p.id,t.name,p.role,p.triggered_at FROM scheduled_task_pending_items p LEFT JOIN scheduled_tasks t ON t.id=p.task_id WHERE p.status='pending' AND datetime(p.triggered_at)<datetime('now','-24 hours')"`。逐条提醒；超48h升issue附id；无行写「滞留0」
+
+## 等你决定段（必调 list_partner_pending_matters，逐条给动作话术）
+调 `list_partner_pending_matters`（跨对话全量）。有事项时逐行渲染：`<短锚+标题> · 已等 N 天 · 需要你：<waitingFor 动作话术>`，按已等天数降序，同一 PR 多条各自独立成行（待办不做 PR 关联机制，搭档 2026-12-23 裁定）。等待 >3 天的 L2 事项额外重发决策卡（importance="high"）：有 mergeTarget.sourceRef 的经它下钻原 speak 重放按钮与 submit 参数；非 PR 事项据 payload 摘要复述决策内容，不伪造按钮。waitingSinceFallback=true 行同口径计算天数。无事项写「等你决定：无」。
 
 ## RHI 信号处置段（必调 triage_signal，禁止只列数字）
 1. **critical**：`list_rhi_signals(severity=critical)` 全处置

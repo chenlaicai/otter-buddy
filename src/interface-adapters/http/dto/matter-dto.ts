@@ -21,6 +21,8 @@ export interface MatterDTO {
   payload: string | null;
   resolution: string | null;
   resolvedBy: string | null;
+  /** 本轮等待起点（进 WAITING_PARTNER 写入；NULL=存量行，前端回退 createdAt） */
+  waitingSince: string | null;
   createdAt: string;
   updatedAt: string;
   closedAt: string | null;
@@ -45,6 +47,7 @@ export function toMatterDTO(matter: Matter): MatterDTO {
     payload: matter.payload,
     resolution: matter.resolution,
     resolvedBy: matter.resolvedBy,
+    waitingSince: matter.waitingSince,
     createdAt: matter.createdAt,
     updatedAt: matter.updatedAt,
     closedAt: matter.closedAt,

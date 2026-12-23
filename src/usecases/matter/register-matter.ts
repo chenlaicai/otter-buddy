@@ -136,6 +136,32 @@ function assertRegisterInput(input: RegisterMatterInput): void {
   }
 }
 
+/** 登记记录构造（拆出控 execute 复杂度）：字段投影 + 等待起点 stamp */
+function buildMatterRecord(input: RegisterMatterInput, mergeTarget: Matter['mergeTarget'], now: string): Matter {
+  return {
+    id: crypto.randomUUID(),
+    conversationId: input.conversationId,
+    title: input.title.trim(),
+    originMessageId: input.originMessageId ?? null,
+    ownerOtterId: input.ownerOtterId ?? null,
+    level: input.level ?? null,
+    closureKind: input.closureKind ?? null,
+    ...resolveRegisterCarrier(input),
+    mergeTarget,
+    state: input.initialState,
+    waitingOn: input.waitingOn ?? (input.initialState === 'WAITING_PARTNER' ? 'partner' : null),
+    waitingFor: input.waitingFor ?? null,
+    payload: input.payload ?? null,
+    resolution: null,
+    resolvedBy: null,
+    // 进 WAITING_PARTNER 即本轮等待起点；OPEN（等认领）无等待起点，NULL 回退 createdAt
+    waitingSince: input.initialState === 'WAITING_PARTNER' ? now : null,
+    createdAt: now,
+    updatedAt: now,
+    closedAt: null,
+  };
+}
+
 export class RegisterMatter {
   constructor(private readonly repo: MatterRepository) {}
 
@@ -144,28 +170,7 @@ export class RegisterMatter {
     const mergeTarget = input.mergeTarget == null
       ? null
       : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
-
-    const now = new Date().toISOString();
-    const matter: Matter = {
-      id: crypto.randomUUID(),
-      conversationId: input.conversationId,
-      title: input.title.trim(),
-      originMessageId: input.originMessageId ?? null,
-      ownerOtterId: input.ownerOtterId ?? null,
-      level: input.level ?? null,
-      closureKind: input.closureKind ?? null,
-      ...resolveRegisterCarrier(input),
-      mergeTarget,
-      state: input.initialState,
-      waitingOn: input.waitingOn ?? (input.initialState === 'WAITING_PARTNER' ? 'partner' : null),
-      waitingFor: input.waitingFor ?? null,
-      payload: input.payload ?? null,
-      resolution: null,
-      resolvedBy: null,
-      createdAt: now,
-      updatedAt: now,
-      closedAt: null,
-    };
+    const matter = buildMatterRecord(input, mergeTarget, new Date().toISOString());
     await this.repo.create(matter);
     return matter;
   }
