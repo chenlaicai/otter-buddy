@@ -150,7 +150,7 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     const invokes = () => db.prepare('SELECT id,status FROM invokes WHERE conversation_id=?').all(conv) as Array<{ id: string; status: string }>;
     await expect.poll(() => invokes().map(r => r.status), { timeout: 20_000 }).toEqual(['completed']);
 
-    // **wire 级断言（议程真实到达模型）**：第 2 轮请求（第一条 speak 的工具结果回传）中
+    // **wire 级断言（议程真实到达模型）**：决策卡工具结果回传的那轮请求中
     // 必须含聚合议程注记与旧件短锚——上一轮测试的缺陷是无决策卡（议程恒空串）+ 预写锚点自证。
     // gw.requests 跨测试累积（describe 共享 gateway）——用场景起始快照的相对索引
     const agendaWireIdx = gw.requests.findIndex((r, i) => i >= requestBase && JSON.stringify(r).includes('[聚合呈递]'));

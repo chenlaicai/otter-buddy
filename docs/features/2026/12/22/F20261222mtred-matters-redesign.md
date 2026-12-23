@@ -141,7 +141,7 @@ supersedes: []
 > 2. **M1 真实入口拦截**：registerMatterOnTaggedYield 原在 yield 提交后登记、异常吞成回执注记——重复 L2 交棒已发生而台账无新件。新增 `validateSingleWaitingPreflight` 在 yield 参数校验链提交前拦截（解析本轮 speak 的 PR 目标命中非终态旧件即拒），后置登记仅作兑底。
 > 3. **M2a 修正**：WP → DONE_PENDING_CONFIRM 保留 waiting_since（等待搭档集合内部迁移；原实现清空导致现行事项被误当存量 fallback）。
 > 4. **M2b 权限收窄**：list_partner_pending_matters 从 manifest small tools 与 fallback 名单移除——跨对话 payload/决策证据仅 big 型（与 matter_sweep 同口径）；超期判定改按经过时长直判（>72h 即标，原 floor 天数比较要满 4 天）；重发口径分级（PR 事项经 sourceRef 下钻重放原卡；非 PR 事项 payload 为摘要，据实复述不伪造按钮）。
-> 5. **M5 capability 改造**：原用例直接调 usecase（不验行为）——重写为脚本驱动真对话形态（RecordingGateway 回放 + 真 orchestrator/工具执行环境，CI 可跑）：①确认只关锚定事项；②重复拍板预检拦截。另保留 LLM 采样用例（llmAvailable 才跑）验 prompt 纪律下模型真实行为。
+> 5. **M5 capability 改造**：原用例直接调 usecase（不验行为）——重写为脚本驱动真对话形态（RecordingGateway 回放 + 真 orchestrator/工具执行环境，CI 可跑）：①确认只关锚定事项；②同 PR 等待软闸并存（现行形态，三修后；「重复拍板预检拦截」为二轮时的旧形态，已随软闸化退役）。另保留 LLM 采样用例（llmAvailable 才跑）验 prompt 纪律下模型真实行为。
 > 6. 注释编号禁绝 39 处清零；web MatterDTO 补齐 mergeTarget（CI TS2353）；PR 标题改方案+实现。
 
 - **M1 落点（已被三修取代——现行实现见三修段）**：`register-matter.ts` 软闸——`findSameTargetWaiting` + `sameTargetWaitingNotice` 知情提醒（不拒绝，多决策点并存合法）；查重走 merge_target 精确索引无截断；写入回普通 `create`（事务守卫随硬拦一并拆除）。建行写 `waitingSince`（initialState=WAITING_PARTNER → now；OPEN → NULL）。
@@ -150,7 +150,7 @@ supersedes: []
 - **M2c/d 日报**：daily-health-check.md 新增「等你决定」段（渲染话术/降序/分级重发口径：PR 事项经 sourceRef 下钻重放原卡、非 PR 事项据实复述不伪造按钮（订正段 4）/fallback 同口径/空态显式）；per-file budget_bytes 11000→11800（正文贴限 0 余量，override 理由即本方案 2d——lint 允许 per-file override；DB 字符口径余量 3233 充足）。
 - **M3 面板**：MattersPanel.tsx 重写只读版（交互/表单/回执合成全删；独立时钟迁移；waiting_since 基准 NULL 回退 createdAt；「等你决定」条目附对话区处理引导）；useMatters.ts 删 act/register/回执构造（方案外顺带修正：interface transition Pick 补 ownerOtterId 既有漂移）；RightPanel/index 断开 onRouteToOtter 链；`data-testid="matters-panel"` 保留（既有契约）。
 - **M4**：register_matter 描述更新（路径 2 deprecated + 软闸提醒指引⑥）。
-- **M5**：BIG_OTTER.md/SMALL_OTTER.md 各补一行「代执行确认只关被锚定事项」——**等量出清**：删除面板按钮退役后的死纪律（html-matter-action 回执段，BIG 408B/SMALL 161B）；新增 `matter-dialog-confirm-scope.capability.test.ts` 脚本驱动真对话形态（订正段 5：真 orchestrator + RecordingGateway，确认只关被锚定事项/重复拍板预检拦截两用例 + LLM 采样用例分层）。
+- **M5**：BIG_OTTER.md/SMALL_OTTER.md 各补一行「代执行确认只关被锚定事项」——**等量出清**：删除面板按钮退役后的死纪律（html-matter-action 回执段，BIG 408B/SMALL 161B）；新增 `matter-dialog-confirm-scope.capability.test.ts` 脚本驱动真对话形态（真 orchestrator + RecordingGateway，确认只关被锚定事项/聚合呈递 wire 断言两用例 + LLM 采样用例分层；「预检拦截」旧用例已随软闸化退役）。
 - **二轮 delta 修复（审思獭 delta 复核 2 严重）**：①预检 fail-closed——证据/冲突查询异常拒绝交棒（原 catch 放行会退回「先交棒、后置未入台账」老路），非 PR 呈递是唯一合法放行路径（yield-single-waiting-preflight.test.ts 5/5）；②`createWithSingleWaitingGuard` 事务化守卫插入——查重与写入同一同步事务，原子性不依赖唯一索引存在，存量重复行致索引创建失败时应用层并发闸仍成立；索引创建失败改显式 console.warn（退化不静默，提示清理重复行）。
 
 ### 验证证据
