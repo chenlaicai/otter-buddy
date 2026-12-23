@@ -21,7 +21,7 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     id: crypto.randomUUID(), conversationId: 'conv-1', title: '合入后待处置', originMessageId: null,
     ownerOtterId: 'otter-owner', level: 'L2', closureKind: 'fact', carrierKind: 'partner_board', carrierRef: null,
     mergeTarget: target(2128), state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: '确认合入并处置',
-    payload: null, resolution: null, resolvedBy: null,
+    payload: null, resolution: null, resolvedBy: null, waitingSince: null,
     createdAt: '2026-12-16T00:00:00.000Z', updatedAt: '2026-12-16T00:00:00.000Z', closedAt: null,
     ...overrides,
   };
@@ -73,7 +73,8 @@ describe('MatterSweep 终态对账', () => {
       makeMatter({ id: '00000000-0000-4000-8000-000000000003', mergeTarget: target(3) }),
       makeMatter({ id: '00000000-0000-4000-8000-000000000004', mergeTarget: target(4) }),
       makeMatter({ id: '00000000-0000-4000-8000-000000000005', mergeTarget: null }),
-      makeMatter({ id: '00000000-0000-4000-8000-000000000006', state: 'DONE_PENDING_CONFIRM', mergeTarget: target(1) }),
+      // 同 PR 双非终态会被单等待唯一索引拒绝——DPC 用独立 PR 号，验证点不变（DPC 不进终态对账）
+      makeMatter({ id: '00000000-0000-4000-8000-000000000006', state: 'DONE_PENDING_CONFIRM', mergeTarget: target(6) }),
     ];
     for (const matter of matters) await repo.create(matter);
     const before = db.prepare('SELECT * FROM matters ORDER BY id').all();

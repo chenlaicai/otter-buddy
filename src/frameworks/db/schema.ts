@@ -1028,6 +1028,7 @@ function createMattersTable(db: Database.Database): void {
       payload TEXT,
       resolution TEXT,
       resolved_by TEXT,
+      waiting_since TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       closed_at TEXT
@@ -1066,6 +1067,19 @@ function createMattersTable(db: Database.Database): void {
   } catch {
     // 列已存在，忽略
   }
+
+  // 存量库迁移——waiting_since 列（本轮等待起点：进 WAITING_PARTNER 时写入；存量 NULL 回退 created_at）。
+  // 同 closure_kind 幂等模式：列已存在时 SQLite 抛错，静默忽略。
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN waiting_since TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
+
+  // 拆除同 PR 唯一索引（搭档 2026-12-23 裁定「不要跟 PR 关联、不要各种闸」）：
+  // 旧版曾建 idx_matters_single_waiting_per_target 部分唯一索引，待办不做 PR 关联的等待机制——
+  // 同一 PR 多条待决策点是正常的多条独立待办，不拦不去重不提醒，幂等 DROP 清掉存量库已建的。
+  db.exec('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target');
 }
 
 

@@ -40,7 +40,6 @@ interface RightPanelProps {
   onTriggerScheduledTask: (taskId: string) => void
   onViewScheduledTaskHistory: (taskId: string) => void
   /** 待办板裁决回执路由（handleSend 的 mention 路由封装——owner 为空时默认派发） */
-  onRouteToOtter?: (body: string, ownerOtterId: string | null) => void
 }
 
 /** 右侧栏 tab 类型（resources/关键资源 tab 已退役——产物改由中间栏时间轴混排展示
@@ -159,7 +158,7 @@ export function RightPanel(props: RightPanelProps) {
         )}
 
         {activeTab === 'matters' && (
-          <MattersPanel conversationId={props.conversation.id} onRouteToOtter={props.onRouteToOtter} />
+          <MattersPanel conversationId={props.conversation.id} />
         )}
       </div>
     </aside>

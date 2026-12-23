@@ -60,9 +60,8 @@ export function getOtterToolNamesForType(
   externalProfile?: 'restricted',
 ): string[] {
   if (externalProfile === 'restricted') return ['speak', 'yield'];
-  // night-reviewer 受限写者獭恒 5 工具（speak/yield + 三迁移）。
-  // 不依赖 manifest defaultType fallback——manifest 缺 night-reviewer 类型时
-  // getToolNamesFromManifest 会退到 defaultType='big' 的 "*" 全集（fail-open 风险）。
+  // night-reviewer 受限写者獭恒 5 工具（speak/yield + 三迁移）；不经 manifest（缺类型时
+  // getToolNamesFromManifest 退到 big 的 "*" 全集，fail-open 风险）。
   if (otterType === 'night-reviewer') {
     return ['speak', 'yield', ...BELIEF_MIGRATION_TOOLS];
   }
@@ -86,7 +85,8 @@ export function getOtterToolNamesForType(
     "query_signals", // 信号台账查询（halt 是编排动作，仅 big 型）
     "halt_otter", "unhalt_otter", "resolve_signal", // 编排/裁决仅 big 型；unhalt 解除同属编排
     "merge_pr", // PR 合入授权闸仅 big 型（fallback 列表；manifest 模式下 big="*" 自动包含，small 按组不含）
-    "find_pr_artifacts", "get_rhi_score_history", // 跨对话业务查询（fallback 仅 big；manifest 模式 big="*" 自动含、small 组未列入）
+    "find_pr_artifacts", "get_rhi_score_history", // 跨对话业务查询（fallback 仅 big）
+    "list_partner_pending_matters", // 跨对话等待搭档清单（只读）
   ];
 
   // 尝试从 manifest 加载
@@ -120,7 +120,8 @@ export function getOtterToolNamesForType(
     "sync_docs",
     "query_signals", // 小獭可查信号台账（halt_otter 仅 big 型）
     "list_matters", "transition_matter", // 待办板查/迁（transition 守卫在 usecase）
-    "track_work", // 工作账本登记（实现者与检视者都要留痕）
+    // list_partner_pending_matters 不对 small 开放：跨对话 payload/决策证据仅 big 型（与 matter_sweep 同口径）
+    "track_work", // 工作账本登记
     "restart_service", // deny signal 下保留既有受控重启正道
   ]);
 }

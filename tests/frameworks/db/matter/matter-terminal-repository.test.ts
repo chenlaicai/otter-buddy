@@ -11,7 +11,7 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     id: crypto.randomUUID(), conversationId: 'conv-1', title: '待拍板', originMessageId: null,
     ownerOtterId: 'otter-owner', level: 'L2', closureKind: 'fact', carrierKind: 'partner_board', carrierRef: null,
     mergeTarget: null, state: 'WAITING_PARTNER', waitingOn: 'partner', waitingFor: '拍板', payload: null,
-    resolution: null, resolvedBy: null, createdAt: now, updatedAt: now, closedAt: null, ...overrides,
+    resolution: null, resolvedBy: null, waitingSince: null, createdAt: now, updatedAt: now, closedAt: null, ...overrides,
   };
 }
 
@@ -97,6 +97,8 @@ describe('SqliteMatterRepository 终态对账端口', () => {
   it('可空列幂等补建保留数据、表结构与真实读写能力', async () => {
     const existing = makeMatter();
     await repo.create(existing);
+    // 模拟存量旧库：既无列也无依赖该列的表达式索引（DROP COLUMN 会被索引挡住）
+    db.prepare('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target').run();
     db.prepare('ALTER TABLE matters DROP COLUMN merge_target').run();
 
     initSchema(db);

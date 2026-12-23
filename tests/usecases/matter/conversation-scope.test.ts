@@ -27,6 +27,7 @@ function waitingMatter(): Matter {
     payload: null,
     resolution: null,
     resolvedBy: null,
+    waitingSince: null,
     createdAt: '2026-12-16T00:00:00.000Z',
     updatedAt: '2026-12-16T00:00:00.000Z',
     closedAt: null,
