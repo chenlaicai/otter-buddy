@@ -38,7 +38,12 @@ budget_bytes: 11000
 
 ## worktree/分支收敛段（判定矩阵真相源：post-merge-cleanup）
 
-`git worktree list --porcelain` + `git branch --format='%(refname:short)'` 全量扫（保护分支除外；勿用 glob 漏形态），逐分支 `gh pr list --head <b> --state all --json number,state --limit 1` 关联 PR，按 post-merge-cleanup 矩阵：已终结+干净→自动清理+产物 archived（硬验证）；dirty 一律不自动删→待裁决；OPEN→跳过；无 PR→两证核验；detached→待裁决注 sha。报告：`worktree 收敛: 自动清 N ｜ OPEN M ｜ 待裁决 K ｜ 登记缺失 L`（逐项列 K）。对账：active 产物 url 不在盘→archived；登记缺失计 L。
+`git worktree list --porcelain` + `git branch --format='%(refname:short)'` 全量扫（保护分支除外；勿用 glob 漏形态），逐分支 `gh pr list --head <b> --state all --json number,state --limit 1` 关联 PR，按 post-merge-cleanup 矩阵：已终结+干净→自动清理+产物 archived（硬验证）；dirty 一律不自动删→待裁决；OPEN→跳过；无 PR→两证核验；detached→待裁决注 sha。报告：`worktree 收敛: 自动清 N ｜ OPEN M ｜ 待裁决 K ｜ 登记缺失 L`（逐项列 K）。**待裁决老化升提醒**：待裁决项的 worktree mtime 或关联 PR 合入时间距今 >48h → 日报逐项点名（名称/分支/PR/停滞天数），仍只提醒不处置，决策归搭档。对账：active 产物 url 不在盘→archived；登记缺失计 L。
+
+## 磁盘卫生观测段（只提醒不处置）
+1. **对话工作区尺寸**：`du -d1 -g <主仓>/data/workspaces`（限时 120s，超时记「未扫完」不阻塞日报）；>2GiB 的逐条列「对话短 ID + 总量 + 大头目录（du -d2 top3）」；无超标写「工作区尺寸：无 >2GiB」。只提醒不处置——清理动作归归属会话/搭档（决策归属不变）。
+2. **docker 卫生清扫存活探针**：读 `~/.otter/host-logs/docker-hygiene-*.log` 最新一条 JSON 行，报「上次清扫时间 + 删除量 + OrbStack 镜像 GiB」；无日志或距今 >10 天 → 标「清扫任务疑似未运行」（launchd 静默失败探针）。未装 launchd 期间写「清扫未安装」。
+3. **报告行**：`磁盘卫生: 工作区 >2GiB N ｜ 上次清扫 <时间> ｜ 镜像 <n>GiB`
 
 ## 观测器信噪比自监控
 1. **昨日统计**（日报末尾固定段）：healing resolve X / dismiss Y（dismiss 率 = Y/(X+Y)）；RHI 不处置率 L/(M+K+L)（取昨日闭环自检行）；产搭档物件数；人工 dismiss 按时间差 <30 天分离
@@ -62,6 +67,7 @@ budget_bytes: 11000
 [ ] 11. 产物对账：归档 N ｜ 存量 active M ｜ 待人工 K
 [ ] 12. worktree 收敛：自动清 N ｜ 跳过 OPEN M ｜ 待裁决 K
 [ ] 13. 循环熔断拦截：门拦截 N（误拦 M/真复犯 K/待判 L）｜ terminate J
+[ ] 14. 磁盘卫生：工作区 >2GiB N ｜ 上次清扫 <时间> ｜ 镜像 <n>GiB
 ```
 
 ## 循环熔断拦截观测段（昨日=UTC 日界）
