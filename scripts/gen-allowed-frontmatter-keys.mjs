@@ -41,6 +41,7 @@ export function deriveAllowedConfig(truth) {
     { glob: "prompts/identity/SMALL_OTTER.md", allowed: ["name", "description"] },
     { glob: "prompts/scheduled/daily-ai-radar.md", allowed: ["task_name"] },
     { glob: "prompts/scheduled/daily-health-check.md", allowed: ["task_name", "budget_bytes"] },
+    { glob: "prompts/scheduled/docker-hygiene.md", allowed: ["task_name"] },
     { glob: "prompts/scheduled/monthly-prune-review.md", allowed: ["task_name"] },
     { glob: "prompts/scheduled/regression-verify.md", allowed: ["task_name", "dynamic"] },
     { glob: "prompts/scheduled/self-healing-analysis.md", allowed: ["task_name", "dynamic"] },

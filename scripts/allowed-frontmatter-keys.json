@@ -107,6 +107,12 @@
     ]
   },
   {
+    "glob": "prompts/scheduled/docker-hygiene.md",
+    "allowed": [
+      "task_name"
+    ]
+  },
+  {
     "glob": "prompts/scheduled/monthly-prune-review.md",
     "allowed": [
       "task_name"
