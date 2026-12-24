@@ -101,6 +101,20 @@ describe('SqliteMatterRepository', () => {
     expect(conv1[0].title).toBe('A 对话事项');
   });
 
+  it('findWaitingOnPartner：默认跨对话全量，传 conversationId 时 SQL 下推只读本对话', async () => {
+    await repo.create(makeMatter({ conversationId: 'conv-1', state: 'WAITING_PARTNER', title: '本对话等待', waitingSince: '2026-10-05T09:00:00.000Z' }));
+    await repo.create(makeMatter({ conversationId: 'conv-1', state: 'DONE_PENDING_CONFIRM', title: '本对话待确认', waitingSince: '2026-10-05T08:00:00.000Z' }));
+    await repo.create(makeMatter({ conversationId: 'conv-1', state: 'OPEN', title: '本对话未等待' }));
+    await repo.create(makeMatter({ conversationId: 'conv-other', state: 'WAITING_PARTNER', title: '他对话等待', waitingSince: '2026-10-05T07:00:00.000Z' }));
+
+    const all = await repo.findWaitingOnPartner();
+    expect(all.map(m => m.title)).toEqual(['他对话等待', '本对话待确认', '本对话等待']);
+
+    const scoped = await repo.findWaitingOnPartner('conv-1');
+    expect(scoped.map(m => m.title)).toEqual(['本对话待确认', '本对话等待']);
+    expect(scoped.every(m => m.conversationId === 'conv-1')).toBe(true);
+  });
+
   it('created_at 倒序（最新在前——板上先看到新事项）', async () => {
     await repo.create(makeMatter({ createdAt: '2026-10-01T10:00:00.000Z', updatedAt: '2026-10-01T10:00:00.000Z' }));
     await repo.create(makeMatter({ createdAt: '2026-10-05T10:00:00.000Z', updatedAt: '2026-10-05T10:00:00.000Z' }));

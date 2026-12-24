@@ -422,7 +422,7 @@ export async function buildPartnerDecisionAgenda(
 ): Promise<string> {
   if (opts.forOtterType === 'small' || !opts.conversationId) return '';
   try {
-    const waiting = (await repo.findWaitingOnPartner()).filter(
+    const waiting = (await repo.findWaitingOnPartner(opts.conversationId)).filter(
       m => m.conversationId === opts.conversationId && m.id !== justRegisteredId,
     );
     if (waiting.length === 0) return '';
