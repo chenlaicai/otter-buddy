@@ -22,7 +22,7 @@
  */
 /** Web 端消息 senderId 恒值（web/src 硬编码同源约定）——本机登录态即搭档本人。
  *  一切代表「web 端搭档本人」落 entry 的路径都必须用这个值（普通消息、卡片回执），
- *  不得改用 session 身份的 userId（那是审计身份，归 metadata——#2282 事故锚）。 */
+ *  不得改用 session 身份的 userId（那是审计身份，归 metadata——事故锚）。 */
 export const WEB_USER_SENDER_ID = 'user';
 
 export class PartnerResolver {

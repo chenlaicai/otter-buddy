@@ -47,7 +47,7 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
       VALUES ('card','conv',1,'speak','otter','author',?,'completed',datetime('now'))`).run(card);
     const http = new Hono();
     // 生产真实登录态：session userId = OWNER_SESSION_USER_ID（'owner'，auth-controller 登录固定值）——
-    // #2282 回归锚：旧 fixture 用 'user' 恰好与 web senderId 约定同值，永远复现不了访客误标
+    // 回归锚：旧 fixture 用 'user' 恰好与 web senderId 约定同值，永远复现不了访客误标
     http.use('/api/*', identityMiddleware(cookie => cookie === 'fixture-session' ? { userId: OWNER_SESSION_USER_ID, role: 'admin' } : null));
     http.post('/api/conversations/:id/card-confirmations', c => app.controllers.message.confirmCard(c));
     http.post('/api/conversations/:id/messages', c => app.controllers.message.sendMessage(c));
@@ -77,7 +77,7 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
     expect(entries.find(e => e.metadata?.verifiedMergeCard)?.metadata?.verifiedMergeCard).toEqual({
       host: 'github.com', repository: 'sample/target', number: 12, cardId: 'card:0', actorId: OWNER_SESSION_USER_ID,
     });
-    // #2282 核心断言：卡片回执 entry 的 senderId 必须是 web 渠道约定（'user'，PartnerResolver 恒搭档），
+    // 核心断言：卡片回执 entry 的 senderId 必须是 web 渠道约定（'user'，PartnerResolver 恒搭档），
     // 不得是 session 身份（'owner'）——审计身份只进 metadata.actorId
     expect(entries.find(e => e.metadata?.verifiedMergeCard)?.senderId).toBe(WEB_USER_SENDER_ID);
   } finally {
