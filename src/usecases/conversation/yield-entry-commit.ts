@@ -34,7 +34,7 @@ function buildYieldEntry(input: CreateYieldEntryInput, otterName: string, now: s
     id: crypto.randomUUID(), conversationId: input.conversationId, sequenceNum: 0, entryType: "yield",
     senderType: null, senderId: null, body: `→ 交给 ${input.yieldTargets.join(", ")}`, invokeId: input.invokeId,
     yieldTargets: input.yieldTargets, status: "completed", source: null,
-    metadata: input.assignmentRole || input.yieldMode || input.replyToYield || input.terminate ? {
+    metadata: input.assignmentRole || input.yieldMode || input.yieldReason || input.replyToYield || input.terminate ? {
       ...(input.replyToYield && { replyToYield: input.replyToYield }),
       ...(input.terminate && { terminateRequested: true }),
       ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
@@ -101,7 +101,7 @@ async function commitYield(deps: YieldDeps, input: CommitInput, signal?: AbortSi
   // 宿主可先收到取消而 SDK 尚未同步。最后一次查阅已结束；检查后同步进入事务。
   if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未提交本次交棒。", "validation");
   const committed = await deps.entryRepo.commitYieldAtomic(input);
-  if (!committed) throw new DomainError("当前回合不能交棒：发言不属于本轮、已更新/结束/中断，或角色不允许。", "validation");
+  if (!committed) throw new DomainError("当前回合不能交棒：同一目标刚完成紧邻交棒（重复提交已拦截），或当前回合已结束/中断、执行权归属已变更。", "validation");
   return committed;
 }
 

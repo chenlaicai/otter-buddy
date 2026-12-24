@@ -453,7 +453,9 @@ export class DispatchChainEngine {
     const reviewer = entry.metadata?.assignmentRole === "reviewer";
     const protectedRoute = this.isProtectedAssignment(input, entry);
     const liveRoute = await this.canRouteLive(entry, protectedRoute, targets, hop.otterId);
-    const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry) : undefined;
+    const hasExplicitAnchor = event.speakEntryId !== undefined || entry.metadata?.yieldSpeakEntryId !== undefined;
+    // 无显式锚点时仅当紧邻边界的最新条目是 speak（中间未隔其他 yield/invoke_end）才取正文，避免重投上一棒正文
+    const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry, hasExplicitAnchor) : undefined;
     const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
       : { aborted: false };
@@ -466,9 +468,10 @@ export class DispatchChainEngine {
     };
     return targets.flatMap<ChainHop>(otterId => {
       if (otterId === hop.otterId) return self.aborted ? [] : [{ ...common, otterId, serialYield: protectedRoute, steerText: self.steerText }];
-      if (liveRoute && !source) return [];
+      // 显式绑定的 speak 锚点校验失败时仍拒投（防跨会话/跨 invoke 串话）；未绑锚点的交棒走兜底文本照常投递
+      if (liveRoute && !source && hasExplicitAnchor) return [];
       return [{ ...common, otterId, serialYield: protectedRoute || liveRoute,
-        committedText: source ? this.renderCommittedYield(entry, source, otterId) : undefined }];
+        committedText: liveRoute ? (source ? this.renderCommittedYield(entry, source, otterId) : this.renderYieldWithoutSpeech(entry, otterId, hop.otterId)) : undefined }];
     });
   }
 
@@ -488,15 +491,19 @@ export class DispatchChainEngine {
     return entry.metadata?.assignmentRole === "reviewer" || input.requiredExecutionMachineIds !== undefined;
   }
 
-  private async readYieldSpeech(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow): Promise<CommittedYieldRow | undefined> {
+  private async readYieldSpeech(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>, entry: CommittedYieldRow, hasExplicitAnchor: boolean): Promise<CommittedYieldRow | undefined> {
     try {
       const speak = await this.getCanonicalYieldSpeech(conversationId, event.invokeId, entry);
       if (speak && (event.speakEntryId === undefined || event.speakEntryId === speak.id)
         && this.matchesYieldSpeech(speak, event, entry, conversationId)) return speak;
     } catch (error) {
       this.deps.logger.warn("Committed yield speech lookup failed", { conversationId, yieldEntryId: entry.id, error: String(error) });
+      if (!hasExplicitAnchor) return undefined;
     }
-    await this.reportYieldRoutingGap(conversationId, `交棒（${entry.id}）未能校验对应发言，未将其他发言替代投递。`);
+    if (hasExplicitAnchor) {
+      await this.reportYieldRoutingGap(conversationId, `交棒（${entry.id}）未能校验对应发言，未将其他发言替代投递。`);
+    }
+    // 无显式锚点且无可投递 speak：由 renderYieldWithoutSpeech 用交棒 reason/上下文说明照常投递
     return undefined;
   }
 
@@ -528,6 +535,22 @@ export class DispatchChainEngine {
       ? `工作号：${replyWorkId}（原派工）\n关联回执（不是新派工，无需再回执）`
       : `工作号：${entry.id}（此处与交棒 ID 相同）\n若这是需要交结果的新派工，replyToYield 填本次交棒 ID。`;
     return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${from}；接收者：${target}。${reason}\n${guidance}\n\n${speak.body}${this.appendUnreadAttachmentLine(speak.attachments)}`;
+  }
+
+  private renderYieldWithoutSpeech(entry: CommittedYieldRow, target: string, fromOtterId: string): string {
+    const mode = entry.metadata?.yieldMode === "interrupt" ? "steer 打断" : "followUp 投递";
+    const safeReason = typeof entry.metadata?.yieldReason === "string"
+      ? entry.metadata.yieldReason.replace(/\s*\n+\s*/g, " / ").trim().slice(0, 200)
+      : "";
+    const interruptLabel = mode === "steer 打断" && safeReason ? `\n打断理由：${safeReason}` : "";
+    const body = safeReason
+      ? (mode === "steer 打断" ? "（本次交棒未附带 speak 正文，背景请查看对话上下文。）" : safeReason)
+      : "（本次交棒未附带 speak 正文，背景请查看对话上下文。）";
+    const replyWorkId = this.replyWorkId(entry);
+    const guidance = replyWorkId
+      ? `工作号：${replyWorkId}（原派工）\n关联回执（不是新派工，无需再回执）`
+      : `工作号：${entry.id}（此处与交棒 ID 相同）\n若这是需要交结果的新派工，replyToYield 填本次交棒 ID。`;
+    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${fromOtterId}；接收者：${target}。${interruptLabel}\n${guidance}\n\n${body}`;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {

@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { truncateToolResult, textResponse, MAX_TOOL_RESULT_CHARS } from "@usecases/ports/agent-tools";
-import { validateSpeakBody, hasCardFences, extractPlayableCardSummary, stripToolCallSerializationLeak } from "../../src/interface-adapters/agent-runtime/tools/tool-helpers";
+import { validateSpeakBody, hasCardOutsideSpeak, hasCardFences, extractPlayableCardSummary, stripToolCallSerializationLeak } from "../../src/interface-adapters/agent-runtime/tools/tool-helpers";
 
 /** validateSpeakBody 新校验逻辑测试 */
 describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
@@ -84,11 +84,11 @@ describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
     expect(validateSpeakBody(undefined, body)).toBeNull();
   });
 
-  it("卡片写在 speak 外被拒绝", () => {
+  it("卡片写在 speak 外：#2317 起放行正文并标记提醒（不再硬拒死循环）", () => {
     const turnText = '```html-card title="外"\n<div>outside</div>\n```';
     const body = "正文没有卡片";
-    const result = validateSpeakBody(turnText, body);
-    expect(result).toContain("speak 之外");
+    expect(validateSpeakBody(turnText, body)).toBeNull();
+    expect(hasCardOutsideSpeak(turnText, body)).toBe(true);
   });
 
   it("html-card-reply 不算卡片", () => {
@@ -133,10 +133,11 @@ describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
   });
 
   // （补牙）：两条行为变化的有牙回归——旧正则下修复前红（case A 丢卡放行、case B 误拦）。
-  it("F20261022cfme（S2 行为）：body 假围栏字样 + assistant 真卡——仍报 speak 之外（防静默丢卡回退）", () => {
+  it("F20261022cfme（S2 行为）：body 假围栏字样 + assistant 真卡——放行并标记提醒（不再硬拒）", () => {
     const turn = '```html-card title="外"\n<div>x</div>\n```';
     const body = '说明：\n\n    ```html-card\n    字样\n';
-    expect(validateSpeakBody(turn, body)).toContain("speak 之外");
+    expect(validateSpeakBody(turn, body)).toBeNull();
+    expect(hasCardOutsideSpeak(turn, body)).toBe(true);
   });
 
   it("F20261022cfme（S2 行为）：assistant 散文提及围栏字样——不误报 speak 之外（防误拦回退）", () => {
