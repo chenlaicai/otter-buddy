@@ -62,6 +62,7 @@ intent:
 
 ## 取舍与边界
 
+- **与已合入 main 的 #2325（卡片回执 `senderId` 对齐 `'user'`）的关系**：本分支基于的 `c0074fe3e` 上确认卡后端落库 `sender_id` 为 `'owner'`（生产库实证）；#2325 合入后新落确认卡的 `senderId` 已对齐为 `'user'`。两者文件域零重叠，且本 PR 的 `mergeMessages`（忽略 user 角色 `si`）与 `upsertUserEntryMessage`（按 `st='user'` + `content` 消 tmp）**不依赖特定 senderId 取值**：对 `'owner'`（历史存量消息）与 `'user'` 同样成立，并继续防御快照与 SSE 任意先后顺序造成的 tmp 残留。因此与 #2325 是互补双保险而非替代关系，合流后 web 测试全绿。
 - **不按纯 `st` 匹配 tmp**：`st` 本就不同，靠 `content` 与角色 `st='user'` 匹配同一条确认卡的乐观占位（`upsertUserEntryMessage` 不看 `si` 和 `ts`，所以不受时间戳差影响）；确认卡正文含唯一 `html-card-reply` 回执围栏，同一时刻连点两次同卡时后端幂等只产一条 entry，多条 tmp 也会一次性收敛成 1 条。
 - **普通发消息（`sendMessage`）链路**：普通消息每次点击一条 tmp 对应一条真 entry，`upsertUserEntryMessage` 原位替换末尾同 content 的 tmp，行为不变；连发两条同文消息时两条真 entry 依次各替换一条 tmp，不会合并真消息。既有边界（非本 PR 引入）：连发两条完全相同文本时，真 entry 总是替换**末尾** tmp，若第一条真 entry 先到而后一条 tmp 仍在列表中，会出现短暂的位置与 `seq` 顺序颠倒（原内联实现同为替换末尾 tmp；单条逐条发送无此现象）。
 - 不动后端幂等与广播模型，改动半径仅限 `web/`。
