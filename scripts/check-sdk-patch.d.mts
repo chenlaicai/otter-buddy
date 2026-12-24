@@ -14,4 +14,5 @@ export declare function checkSdkPatch(cwd: string, sandboxDir?: string): SdkPatc
 export declare function shouldHeal(errors: SdkPatchError[]): boolean;
 export declare function patchPackageEntry(cwd: string): string | null;
 export declare function packageNameFromPatch(patchFileName: string): string | null;
+export declare function packageSpecFromPatch(patchFileName: string): { name: string; version: string } | null;
 export declare function healWithPatchPackage(cwd: string): boolean;
