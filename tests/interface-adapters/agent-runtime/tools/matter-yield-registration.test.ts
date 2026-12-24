@@ -390,3 +390,93 @@ describe('transition_matter 代执行（§3.5 通道 A 工具面——S1 修复�
     expect(after!.payload).toBe('{"brief":"三层简报 JSON"}');
   });
 });
+
+
+describe('并发 speak 乱序落库下交棒 ID 与 L2 merge_target 一致性', () => {
+  let db: Database.Database;
+  let repo: SqliteMatterRepository;
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    initSchema(db);
+    db.prepare("INSERT INTO otters (id, name, type) VALUES ('otter-big', '大獭', 'big')").run();
+    db.prepare("INSERT INTO conversations (id, title, status) VALUES ('conv-1', '测试对话', 'active')").run();
+    repo = new SqliteMatterRepository(db);
+  });
+
+it('并发 speak 乱序落库（普通 A 慢、含决策卡 B 快）：交棒 ID 与 L2 merge_target 的 sourceRef/正文均绑定 B', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const bodyB = `请拍板合入\n\n${url}\n\n`
+      + '```html-card title="合入"\n<div>无残留</div>\n'
+      + '<button id="merge-action">合入</button>\n<script>'
+      + "document.getElementById('merge-action').addEventListener('click', () => { "
+      + "otterCard.submit({ summary: '2128合入', data: { pr: 2128, choice: 'merge' } });"
+      + ' });</script>\n```';
+    const yieldEntryId = crypto.randomUUID();
+    const yieldCalls: Array<{ speakEntryId?: string }> = [];
+    const seqState = { count: 0 };
+    let nextDbSeq = 100;
+    const client = {
+      conversation: {
+        participant: {
+          getActive: async () => [
+            { otterId: 'otter-big', otterName: '大獭', status: 'active' },
+            { otterId: 'user', otterName: 'user', status: 'active' },
+          ],
+        },
+        entry: {
+          createSpeakEntry: async ({ body }: { body: string }) => {
+            seqState.count += 1;
+            const id = `speak-${seqState.count}-${body.startsWith('普通') ? 'A' : 'B'}`;
+            if (body.startsWith('普通')) {
+              // 先发普通 A 但慢落库：等 B 先落库后再写入 DB
+              await new Promise(r => setTimeout(r, 40));
+            }
+            db.prepare(`
+              INSERT INTO entries (
+                id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
+                body, invoke_id, yield_targets, status, source, metadata, sender_name,
+                context_tokens, context_tokens_max, created_at, completed_at
+              ) VALUES (?, 'conv-1', ?, 'speak', 'otter', 'otter-big', ?,
+                NULL, NULL, 'completed', NULL, NULL, '大獭', NULL, NULL,
+                '2026-12-24T04:00:00.000Z', NULL)
+            `).run(id, nextDbSeq++, body);
+            return { id, entryType: 'speak', sequenceNum: seqState.count, createdAt: '2026-12-24T04:00:00.000Z' };
+          },
+          createYieldEntry: async (input: { speakEntryId?: string }) => {
+            yieldCalls.push(input);
+            return { yieldEntry: { id: yieldEntryId }, invokeEndEntry: { id: crypto.randomUUID() } };
+          },
+        },
+      },
+      otter: { getById: async () => ({ id: 'otter-big', name: '大獭', type: 'big', color: null }) },
+      dispatch: { markDispatched: async () => {} },
+    } as unknown as OtterToolClient;
+    const ctx: ToolContext = {
+      client, otterId: 'otter-big', conversationId: 'conv-1', currentMessageId: 'msg-1',
+      currentInvokeId: 'invoke-1', matterRepo: repo,
+    };
+    const tools = createTools(ctx);
+    const speak = tools.find(t => t.name === 'speak')!;
+    const yieldTool = tools.find(t => t.name === 'yield')!;
+
+    const pA = speak.execute('sA', { body: '普通进度说明 A' });
+    const pB = speak.execute('sB', { body: bodyB });
+    const y = yieldTool.execute('y1', { to: ['user'], reason: '2128合入', expects_partner_decision: true });
+    await Promise.all([pA, pB, y]);
+    const yr = await y;
+
+    const matters = await repo.findByConversation('conv-1');
+    expect(matters).toHaveLength(1);
+    const bRow = db.prepare("SELECT id FROM entries WHERE entry_type = 'speak' AND body LIKE '%PR %2128%' OR entry_type = 'speak' AND body LIKE '%pull/2128%'").all() as Array<{ id: string }>;
+    const bEntryId = matters[0]?.mergeTarget?.sourceRef ?? bRow.at(-1)?.id;
+    expect(bEntryId).toBeTruthy();
+    expect(String(bEntryId)).toContain('-B');
+    // 工具层 yield 落库不再写 speakEntryId 锚点（与 speak 解耦），但 mergeTarget 仍绑定同源最新卡正文
+    expect(yieldCalls[0] && 'speakEntryId' in yieldCalls[0]).toBe(false);
+    expect(matters[0]?.mergeTarget).toEqual({
+      host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2128, sourceRef: bEntryId,
+    });
+    expect(yr.content[0]!.text).toContain('merge_target=已绑定');
+  });
+});
