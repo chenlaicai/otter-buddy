@@ -136,7 +136,7 @@ describe('list_partner_pending_matters 工具行为', () => {
     expect(text).toContain('已等 2 小时');
   });
 
-  it('DPC 仍在等待搭档清单内；空清单输出提示文案', async () => {
+  it('DPC 仍在等待搭档清单内（工具描述要求与拍板区分呈现）；空清单输出提示文案', async () => {
     insertWaiting({
       id: 'oo000000-0000-4000-8000-000000000005', title: '等确认收尾的事项',
       state: 'DONE_PENDING_CONFIRM', waitingSince: hoursAgo(4), createdAt: hoursAgo(5),

@@ -92,8 +92,12 @@ export interface OtterToolClient {
         yieldMode?: "interrupt";
         /** interrupt 时的打断理由（链引擎 steer 注入文本用） */
         yieldReason?: string;
+        /** 面向搭档的交棒说明（对话流交棒条目展示） */
+        handoffNote?: string;
+        /** 是否请搭档拍板 */
+        expectsPartnerDecision?: boolean;
       }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<{
-        yieldEntry: { id: string; entryType: string; yieldTargets: string[] };
+        yieldEntry: { id: string; entryType: string; yieldTargets: string[]; sequenceNum: number; createdAt: string };
         invokeEndEntry?: { id: string; entryType: string };
         invoke: { id: string; status: string; endedAt: string | null; toolCallCount: number; tokenUsageInput: number | null; tokenUsageOutput: number | null; tokenUsageCacheRead: number | null; tokenUsageCacheWrite: number | null; metadata: Record<string, unknown> | null };
         /** 房间执行权随本次交棒移交——工具层据此保持终结语义（让出发言权的獭不得继续生成） */
