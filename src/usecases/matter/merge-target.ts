@@ -14,14 +14,20 @@ const BUTTON_DISPLAY_RE = /<!--[\s\S]*?-->|<(code|pre|textarea|script|style)\b[^
 const SCRIPT_DISPLAY_RE = /<!--[\s\S]*?-->|<(code|pre|textarea|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const MERGE_SUMMARY_RE = /^(?:PR\s*)?#?(\d+)\s*合入$/i;
 const SCRIPT_SUBMIT_RE = /^(otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?)/;
-const OBJECT_ARG_RE = /otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?/;
-const SUBMIT_OBJECT_GLOBAL_RE = /otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?/g;
 const DATA_OBJECT_RE = /(?:^|,)\s*data\s*:\s*\{([^}]*)\}/;
-const PR_FIELD_RE = /(?:^|,)\s*pr\s*:\s*(\d+)\s*(?=,|$)/g;
+const PR_KEY_VALUE_RE = /(?:^|,)\s*pr\s*:\s*([^,}]+)/g;
+const DYNAMIC_PR_IDENT_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
 const SUMMARY_LITERAL_RE = /(?:^|,)\s*summary\s*:\s*(['"`])([^'"`]*)\1/;
+
+type SubmitBodyClass =
+  | { kind: 'static'; number: number }
+  | { kind: 'dynamic'; number: number }
+  | { kind: 'invalid' }
+  | { kind: 'ignore' };
 
 interface SubmissionScan {
   numbers: number[];
+  dynamicMergeNumbers: number[];
   invalid: boolean;
 }
 
@@ -96,29 +102,30 @@ function matchedGroup(source: string, pattern: RegExp, group = 1): string | null
   return source.match(pattern)?.[group] ?? null;
 }
 
-function submissionFromObjectBody(body: string): number | null | undefined {
+function bodySummaryMergeNumber(body: string): string | null {
   const summaryText = body.match(SUMMARY_LITERAL_RE)?.[2];
-  // 非字面量 summary（如变量 label）交由点击时 confirmCard fail-closed 核验；
-  // 发卡预检只拒可静态证明格式错误的合入字面量，不误伤带 data.pr 讨论对象号的普通卡。
-  if (summaryText === undefined) return undefined;
-  const summaryNumber = summaryText.trim().match(MERGE_SUMMARY_RE)?.[1];
-  // 与前端 mergeConfirmationNumber 同口径：summary 非「<PR号>合入」固定格式即普通卡回执，不是合入确认。
-  if (!summaryNumber) return undefined;
-  const dataBody = body.match(DATA_OBJECT_RE)?.[1] ?? '';
-  const prMatches = [...dataBody.matchAll(PR_FIELD_RE)];
-  if (prMatches.length !== 1 || prMatches[0]?.[1] !== summaryNumber) return null;
-  return Number(summaryNumber);
+  return summaryText === undefined ? null : (summaryText.trim().match(MERGE_SUMMARY_RE)?.[1] ?? null);
 }
 
-/** number=合入提交；undefined=非合入选项；null=合入意图存在但载荷不完整或矛盾。 */
-function submissionNumber(source: string): number | null | undefined {
-  const objectBody = source.match(OBJECT_ARG_RE)?.[1];
-  return objectBody === undefined ? undefined : submissionFromObjectBody(objectBody);
+/** 把单个字面量 submit 对象体归为：静态合入、动态 data.pr 合入、明确格式错或普通非合入选项。 */
+function classifySubmitObjectBody(body: string): SubmitBodyClass {
+  const summaryNumber = Number(bodySummaryMergeNumber(body) ?? 0);
+  if (!summaryNumber) return { kind: 'ignore' };
+  const dataBody = body.match(DATA_OBJECT_RE)?.[1];
+  if (dataBody === undefined) return { kind: 'invalid' };
+  const prValues = [...dataBody.matchAll(PR_KEY_VALUE_RE)].map(m => m[1]!.trim());
+  if (prValues.length !== 1) return { kind: 'invalid' };
+  const value = prValues[0]!;
+  if (/^\d+$/.test(value)) {
+    return value === String(summaryNumber) ? { kind: 'static', number: summaryNumber } : { kind: 'invalid' };
+  }
+  return DYNAMIC_PR_IDENT_RE.test(value) ? { kind: 'dynamic', number: summaryNumber } : { kind: 'invalid' };
 }
 
-function recordSubmission(scan: SubmissionScan, submission: number | null | undefined): void {
-  if (submission === null) scan.invalid = true;
-  if (typeof submission === 'number') scan.numbers.push(submission);
+function recordSubmission(scan: SubmissionScan, submission: SubmitBodyClass): void {
+  if (submission.kind === 'invalid') scan.invalid = true;
+  else if (submission.kind === 'static') scan.numbers.push(submission.number);
+  else if (submission.kind === 'dynamic') scan.dynamicMergeNumbers.push(submission.number);
 }
 
 function skipQuoted(source: string, start: number): number {
@@ -155,10 +162,13 @@ function scanScriptCalls(source: string, scan: SubmissionScan): void {
       continue;
     }
     if (source.startsWith('otterCard.submit', index) && !/[\w$.]/.test(source[index - 1] ?? '')) {
-      const rest = source.slice(index);
-      const call = rest.match(SCRIPT_SUBMIT_RE)?.[1];
-      recordSubmission(scan, submissionNumber(call ?? rest));
-      index += call ? call.length : 'otterCard.submit'.length;
+      const match = source.slice(index).match(SCRIPT_SUBMIT_RE);
+      if (match) {
+        recordSubmission(scan, classifySubmitObjectBody(match[2] ?? ''));
+        index += (match[1] ?? '').length;
+      } else {
+        index += 'otterCard.submit'.length;
+      }
       continue;
     }
     index++;
@@ -166,20 +176,20 @@ function scanScriptCalls(source: string, scan: SubmissionScan): void {
 }
 
 function scanButtonSubmissions(cards: string[]): SubmissionScan {
-  const scan: SubmissionScan = { numbers: [], invalid: false };
+  const scan: SubmissionScan = { numbers: [], dynamicMergeNumbers: [], invalid: false };
   for (const card of cards) {
     for (const button of card.replace(BUTTON_DISPLAY_RE, '').matchAll(BUTTON_RE)) {
       const onclick = matchedGroup(button[1] ?? '', ONCLICK_RE, 2);
       if (!onclick) continue;
-      const source = decodeOnclick(onclick);
-      if (source.includes('otterCard.submit')) recordSubmission(scan, submissionNumber(source));
+      const match = decodeOnclick(onclick).trim().match(SCRIPT_SUBMIT_RE);
+      if (match) recordSubmission(scan, classifySubmitObjectBody(match[2] ?? ''));
     }
   }
   return scan;
 }
 
 function scanScriptSubmissions(cards: string[]): SubmissionScan {
-  const scan: SubmissionScan = { numbers: [], invalid: false };
+  const scan: SubmissionScan = { numbers: [], dynamicMergeNumbers: [], invalid: false };
   for (const card of cards) {
     for (const script of card.replace(SCRIPT_DISPLAY_RE, '').matchAll(SCRIPT_RE)) {
       scanScriptCalls(script[1] ?? '', scan);
@@ -191,7 +201,8 @@ function scanScriptSubmissions(cards: string[]): SubmissionScan {
 function mergeSubmissionNumbers(cards: string[]): number[] | null {
   const buttons = scanButtonSubmissions(cards);
   const scripts = scanScriptSubmissions(cards);
-  return buttons.invalid || scripts.invalid ? null : [...buttons.numbers, ...scripts.numbers];
+  const dynamicCount = buttons.dynamicMergeNumbers.length + scripts.dynamicMergeNumbers.length;
+  return buttons.invalid || scripts.invalid || dynamicCount > 0 ? null : [...buttons.numbers, ...scripts.numbers];
 }
 
 function canonicalTargetsForNumber(text: string, prNumber: number): Map<string, MatterMergeTargetIdentity> {
@@ -322,37 +333,22 @@ function isTargetIdentity(identity: MatterMergeTargetIdentity | null, target: Ma
   return identity?.number === target.number && identity.repository === target.repository;
 }
 
-/** 静态核验失败时的窄回退：仅当卡内字面量合入 summary 全部指向目标编号、且无字面量 data.pr 矛盾，
- *  因动态表达式无法静态补全提交时才允许按全消息唯一仓库匹配；纯非合入卡/冲突卡不回退。 */
-function dynamicMergeFallbackAllowed(fenceContent: string, body: string, target: MatterMergeTarget): boolean {
-  const summaries: number[] = [];
-  const dataPrs: number[] = [];
-  for (const match of fenceContent.matchAll(SUBMIT_OBJECT_GLOBAL_RE)) {
-    const callBody = match[1] ?? '';
-    const summaryNum = Number(bodySummaryMergeNumber(callBody) ?? 0);
-    if (!summaryNum) continue;
-    summaries.push(summaryNum);
-    const dataBody = callBody.match(DATA_OBJECT_RE)?.[1] ?? '';
-    for (const m of dataBody.matchAll(PR_FIELD_RE)) dataPrs.push(Number(m[1]));
-  }
-  if (summaries.length === 0 || !summaries.every(n => n === target.number)) return false;
-  if (dataPrs.some(n => n !== target.number)) return false;
-  const repo = uniqueRepoForPrNumber(body, target.number);
-  return repo !== null && isTargetIdentity(repo, target);
-}
-
-function bodySummaryMergeNumber(callBody: string): string | null {
-  const summaryText = callBody.match(SUMMARY_LITERAL_RE)?.[2];
-  return summaryText === undefined ? null : (summaryText.trim().match(MERGE_SUMMARY_RE)?.[1] ?? null);
-}
-
-/** 人工补证目标核对：静态可解析按被点卡严格比对；仅无冲突动态脚本走窄回退（真伪归人工核验）。 */
+/** 人工补证目标核对：静态可解析严格按被点卡比对；回退只认「可执行区扫描器正向识别的纯动态 data.pr」。
+ *  复用按钮/脚本可执行区扫描（剔展示区、跳过注释与字符串），要求无静态格式错、无其他静态合入目标、
+ *  动态合入 summary 编号唯一且等于 target.number，且全消息该编号对应唯一仓库。 */
 function receiptTargetMatches(body: string, fenceIndex: number, target: MatterMergeTarget): boolean {
   const clicked = parseMergeConfirmationTarget(body, fenceIndex);
   if (clicked !== null) return isTargetIdentity(clicked, target);
   const fence = defaultCardFenceEntries(body)[fenceIndex];
   if (!fence || fence.language !== 'html-card') return false;
-  return dynamicMergeFallbackAllowed(fence.content, body, target);
+  const cards = [fence.content];
+  const buttons = scanButtonSubmissions(cards);
+  const scripts = scanScriptSubmissions(cards);
+  if (buttons.invalid || scripts.invalid || buttons.numbers.length > 0 || scripts.numbers.length > 0) return false;
+  const dynamicNumbers = [...new Set([...buttons.dynamicMergeNumbers, ...scripts.dynamicMergeNumbers])];
+  if (dynamicNumbers.length !== 1 || dynamicNumbers[0] !== target.number) return false;
+  const repo = uniqueRepoForPrNumber(body, target.number);
+  return repo !== null && isTargetIdentity(repo, target);
 }
 
 async function assertReceiptReference(
