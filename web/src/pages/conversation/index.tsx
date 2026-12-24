@@ -5,7 +5,7 @@ import { PanelLeft, PanelRight } from 'lucide-react'
 import type { LocalOtter, LocalConversation, LocalMessage, LocalLinkedResource, LocalOtterSession, LocalScheduledTask, LocalAttachment } from '../../lib/mappers'
 
 import { mapOtterDTO, mapConversationDTO, mapEntryDTO, mapLinkedResourceDTO, mapSessionDTO, mapParticipantDTO } from '../../lib/mappers'
-import { isInFlight, upsertMessage, insertBySeq, upsertTerminalMessage, insertCenteredByTs, mergeMessages, settleInvokeToTerminal, rollbackOptimisticAbort } from '../../lib/message-stream'
+import { isInFlight, upsertMessage, upsertUserEntryMessage, insertBySeq, upsertTerminalMessage, insertCenteredByTs, mergeMessages, settleInvokeToTerminal, rollbackOptimisticAbort } from '../../lib/message-stream'
 import { applyInvokeStart, applyInvokeEnd, applyInvokeTick, mergeInvokesFromServer, conversationInvokes, updateInvokeViews, type InvokeStates, type InvokeViews } from '../../lib/invoke-tracker'
 import { MessageBatcher } from '../../lib/batch-update'
 import { nowTs } from '../../lib/utils'
@@ -572,24 +572,8 @@ export default function ConversationPage() {
           sn: d.senderName || undefined,
           ...(d.attachments && d.attachments.length > 0 && { atts: d.attachments }),
         }
-        let added = false
-        batchUpdateMessages(activeId!, (current) => {
-          if (current.some(m => m.id === userMsg.id)) return current
-          // 补漏：tmp 乐观气泡替换（同会话末尾同内容 user tmp → 真实 entryId）——
-          // POST 流与常驻通道都会收到 entry.user，不替换则同一句话渲染两条
-          const tmpIdx = [...current].reverse().findIndex(m =>
-            m.id.startsWith('tmp-') && m.st === 'user' && m.content === userMsg.content)
-          if (tmpIdx !== -1) {
-            const idx = current.length - 1 - tmpIdx
-            added = true
-            const next = [...current]
-            next[idx] = userMsg
-            return next
-          }
-          added = true
-          return [...current, userMsg]
-        })
-        if (added) { if (!pinRef.current) setNewMessagesCount(c => c + 1) }
+        // 统一走 upsertUserEntryMessage——即使真 entry 已先由快照/另一通道插入，也顺带清掉同内容残留 tmp
+        batchUpdateMessages(activeId!, (current) => upsertUserEntryMessage(current, userMsg))
       },
       'entry.speak': (data) => {
         /** speak entry 全量 body——speak 是原子工具调用（无流式生命周期），落库即 completed。
@@ -1022,31 +1006,20 @@ export default function ConversationPage() {
           // 补漏：POST 流收到的 entry.user = 后端确认落库——替换 tmp 气泡
           //（真实 entryId + seq 接管排序；常驻通道同款去重逻辑幂等）
           const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[]; verifiedCardId?: string }
+          const realMsg: LocalMessage = {
+            id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
+            content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
+            yieldTargets: d.yieldTargets ?? null,
+            ...(d.attachments && d.attachments.length > 0 ? { atts: d.attachments } : {}),
+          }
           batchUpdateMessages(activeId!, (current) => {
-            if (current.some(m => m.id === d.entryId)) {
-              return d.verifiedCardId ? current.map(m => m.id === d.entryId ? { ...m, verifiedCardId: d.verifiedCardId } : m) : current
+            const hadReal = current.some(m => m.id === d.entryId)
+            const next = upsertUserEntryMessage(current, realMsg)
+            // 已存在的真 entry 若仅补 verifiedCardId 标记，保留原位更新
+            if (hadReal && d.verifiedCardId) {
+              return next.map(m => m.id === d.entryId ? { ...m, verifiedCardId: d.verifiedCardId } : m)
             }
-            const realMsg: LocalMessage = {
-              id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
-              content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
-              // 收尾：yieldTargets = 发言石目标（user 气泡「→ 目标」传递行）
-              yieldTargets: d.yieldTargets ?? null,
-              // 终审修复：载荷可能不带 attachments（发送时未带附件）——保留 tmp 已有 atts，
-              // 服务端带回则覆盖（tmp 本地预览字段被剥离前先合并服务端投影）
-              ...(d.attachments && d.attachments.length > 0 ? { atts: d.attachments } : {}),
-            }
-            const tmpIdx = [...current].reverse().findIndex(m =>
-              m.id.startsWith('tmp-') && m.st === 'user' && m.content === realMsg.content)
-            if (tmpIdx !== -1) {
-              const idx = current.length - 1 - tmpIdx
-              const next = [...current]
-              // 终审修复：服务端未回附件投影时保留 tmp 附件（本地已上传完成的服务端 id +
-              // 预览 URL——刷新后历史路径由 entries DTO 补齐）
-              const tmpMsg = current[idx]!
-              next[idx] = realMsg.atts ? realMsg : { ...realMsg, atts: tmpMsg.atts }
-              return next
-            }
-            return [...current, realMsg]
+            return next
           })
         },
         'entry.speak': (data) => {
