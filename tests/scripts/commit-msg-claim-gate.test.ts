@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { extractCommitIssueNumbers } from "../../scripts/check-pr-claim.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const SCRIPTS = ["scripts/commit-msg-claim-gate.mjs", "scripts/check-pr-claim.mjs", "scripts/check-pr-evidence.mjs", "scripts/golden-gate-policy.mjs"];
+const SCRIPTS = ["scripts/commit-msg-claim-gate.mjs", "scripts/check-pr-claim.mjs", "scripts/check-pr-evidence.mjs", "scripts/golden-gate-policy.mjs", "scripts/validate-commit-date.mjs"];
 const N = 999000001; // 不存在的 issue：fake gh 对它 exit 1 → fail-open 路径
 const N2 = 999000002; // fake gh 返回空评论（存在但零认领）→ 拒 commit 路径
 
@@ -137,13 +137,13 @@ describe("commit-msg 认领闸 marker 隔离（BLOCK-2 回归）", () => {
   });
 });
 
-describe("hook F/R 分流（MINOR-2 回归）", () => {
-  it("R 类提交引用 #N 同样过认领闸（不再被分流提前 exit 绕过）", () => {
+describe("hook F/R 分流（MINOR-2 回归，F20261224flpgr 拆闸后语义）", () => {
+  it("R 类提交提前 exit 0 放行，且不再调用认领闸（接线已拆，闸脚本本体仍在）", () => {
     const msgFile = join(tmp, "r-msg.txt");
     writeFileSync(msgFile, `[R20261119abcde][docs] 研究记录（#${N}）\n`);
     const r = spawnSync("sh", [join(wtB, ".githooks", "commit-msg"), msgFile], { encoding: "utf8", cwd: wtB, env: ENV });
-    expect(r.status).toBe(0); // 模板/中文/认领 fail-open 均放行
-    expect(`${r.stdout}${r.stderr}`).toContain("认领闸"); // 闸被真调用（修复前 R 类静默绕过）
+    expect(r.status).toBe(0); // R 类分流放行不变
+    expect(`${r.stdout}${r.stderr}`).not.toContain("认领闸"); // F20261224flpgr：认领闸接线已拆，不再被真调用
   });
 });
 
@@ -154,12 +154,12 @@ describe("拒 commit 与退出码传播（修复轮新坦）", () => {
     expect(r.out).toContain("无有效认领");
   });
 
-  it("hook 中间位退出码传播：闸 exit 1 → hook 整体 exit 1（sh 无 set -e 坏，曾实证 commit 照常落地）", () => {
+  it("hook 不再调用认领闸：F 类引用零认领 issue 也放行（拆闸后语义；夹具补 validate-commit-date 防脚本缺失假阳性）", () => {
     const msgFile = join(tmp, "block-msg.txt");
     writeFileSync(msgFile, `[F20261119abcde][ci][New Feature] 测试提交（#${N2}）\n`);
     const r = spawnSync("sh", [join(wtB, ".githooks", "commit-msg"), msgFile], { encoding: "utf8", cwd: wtB, env: ENV });
-    expect(r.status).toBe(1); // 修复前：闸 exit 1 被 hook 后续命令覆盖 → exit 0
-    expect(`${r.stdout}${r.stderr}`).toContain("无有效认领");
+    expect(`${r.stdout}${r.stderr}`).not.toContain("无有效认领"); // 认领闸接线已拆，不再拒认领
+    expect(r.status).toBe(0); // 日期合法（--warn-on-drift 仅警告）且无认领拦截 → hook 放行
   });
 });
 
