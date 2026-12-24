@@ -136,3 +136,5 @@ PR 为标准 squash commit：直接 `git revert` 该合并提交（或回退到�
 - **S6（PR 缺修复前失败证据）→ 采纳补齐**：在隔离临时 detached worktree（基线 `2849c7ecdb9258bb973141f1424d5ba97ca91423`）原样拷入本 PR 的目标测试跑出红，再在修复后 worktree 跑同一命令跑绿，临时 worktree 已清理；命令与原始断言输出已写入 PR `## Verification` 的「基线红 / 修复后绿对照」代码块（另含单卡 `先不合入` 按钮单测级前后对照）。
 
 修复后圈复杂度经 `npm run lint` 复验 0 error；相关后端测试与前端测试全绿。
+
+补充合并记录：合并主干带入的呈递回执按对话隔离改动后，同步更新了 `yield-agenda.test.ts` 中对 `parseMergeConfirmationTarget(combined, i)` 的旧断言——保留 `parseMergePresentationTarget` 在多 PR 消息上返回 null（自动绑定唯一口径不变），点击确认断言更新为两张卡各自解析到对应 PR 与仓库。

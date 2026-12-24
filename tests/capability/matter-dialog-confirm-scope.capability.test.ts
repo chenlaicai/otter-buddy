@@ -3,8 +3,7 @@
  *
  * 场景：面板交互移除后，「确认后不续做/不关别件」走对话区代执行形态——
  * 代执行确认只关被锚定事项、不关闭同对话其他事项、不产生范围外授权回执；
- * 同 PR 多条等待并存（待办不做 PR 关联机制，搭档 2026-12-23 裁定）：交棒回执附聚合议程，
- * 存量事项一并带到搭档面前。
+ * 同对话存量等待事项在回执附注主动提出；跨对话待办按对话隔离默认完全零出现（不列明细、不给计数）。
  *
  * 两种形态分层：
  * ①脚本驱动（RecordingGateway）——SDK/编排器/工具执行环境全链路真跑，模型输出脚本化，
@@ -124,10 +123,12 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     expect(waiting.map(m => m.title)).toEqual(['PR 4002 终审']);
   }, 60_000);
 
-  it('呈递时聚合议程：存量等待事项经交棒回执带入（并存合法，无关联机制）', async () => {
+  it('呈递回执附注：本对话待办一并提出，跨对话待办完全零出现', async () => {
     const conv = await createConversation(ctx, '聚合呈递-脚本驱动');
+    const otherConv = await createConversation(ctx, '其他对话存量板');
     const db = ctx.built.db;
     const oldAnchor = await seedPrMatter(db, conv, 4003, 'e40030001-0000-4000-8000-000000000001');
+    const crossAnchor = await seedPrMatter(db, otherConv, 4099, 'e40990001-0000-4000-8000-000000000001');
 
     const requestBase = gw.requests.length;
     // 模型脚本：第一条 speak 是**真实决策卡**（含 otterCard.submit——speak 议程钩子的
@@ -141,8 +142,8 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
       + '</script>\n```\n';
     gw.queue([
       speakScript(sdkCard),
-      speakScript(`另有待你一并裁决的存量事项（${oldAnchor}「PR 4003 终审」，等你拍板是否合入）：\n\n请逐条回复裁决，我逐条代执行。`),
-      yieldScript({ to: ['user'], reason: 'SDK 裁决卡已呈；另有 4003 终审待裁决' }),
+      speakScript(`本对话待办一并提出（${oldAnchor}「PR 4003 终审」，建议一起看下）：\n\n请拍板 SDK 授权事项。`),
+      yieldScript({ to: ['user'], reason: 'SDK 授权卡请拍板', expects_partner_decision: true }),
       { text: '（交棒回合已结束）' },
       { text: '（兜底吸收确认回合）' },
     ]);
@@ -151,12 +152,42 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     const invokes = () => db.prepare('SELECT id,status FROM invokes WHERE conversation_id=?').all(conv) as Array<{ id: string; status: string }>;
     await expect.poll(() => invokes().map(r => r.status), { timeout: 20_000 }).toEqual(['completed']);
 
-    // **wire 级断言（议程真实到达模型）**：决策卡工具结果回传的那轮请求中
-    // 必须含聚合议程注记与旧件短锚——上一轮测试的缺陷是无决策卡（议程恒空串）+ 预写锚点自证。
-    // gw.requests 跨测试累积（describe 共享 gateway）——用场景起始快照的相对索引
-    const agendaWireIdx = gw.requests.findIndex((r, i) => i >= requestBase && JSON.stringify(r).includes('[聚合呈递]'));
+    // **wire 级断言（议程真实到达模型）**：只抽取回传给模型的 tool_result 文本（排除请求外层 tools 静态描述），
+    // 分别定位 speak 决策卡回执与 L2 yield 登记回执。
+    const toolResultTexts = (req: unknown): string[] => {
+      const msgs = (req as { messages?: Array<{ content?: unknown }> }).messages ?? [];
+      const out: string[] = [];
+      for (const m of msgs) {
+        if (!Array.isArray(m.content)) continue;
+        for (const part of m.content) {
+          if (part && typeof part === 'object' && (part as { type?: string }).type === 'tool_result') {
+            const c = (part as { content?: unknown }).content;
+            out.push(typeof c === 'string' ? c : JSON.stringify(c));
+          }
+        }
+      }
+      return out;
+    };
+    const agendaWireIdx = gw.requests.findIndex((r, i) => i >= requestBase && toolResultTexts(r).some(t => t.includes('本对话等你拍板的其他事项')));
     expect(agendaWireIdx).toBeGreaterThanOrEqual(requestBase + 1); // 场景内、第一条 speak 的结果轮
-    expect(JSON.stringify(gw.requests[agendaWireIdx])).toContain(oldAnchor); // 议程含旧件短锚（真实到达模型）
+    const agendaReceipt = toolResultTexts(gw.requests[agendaWireIdx]).find(t => t.includes('本对话等你拍板的其他事项'))!;
+    expect(agendaReceipt).toContain(oldAnchor); // 同对话旧件短锚可见（真实到达模型）
+
+    // L2 yield（expects_partner_decision=true）登记回执同样走议程附注：必须覆盖第二入口
+    const yieldWireIdx = gw.requests.findIndex((r, i) => i > agendaWireIdx && toolResultTexts(r).some(t => t.includes('[待办] 已登记')));
+    expect(yieldWireIdx).toBeGreaterThan(agendaWireIdx);
+    const yieldReceipt = toolResultTexts(gw.requests[yieldWireIdx]).find(t => t.includes('[待办] 已登记'))!;
+    expect(yieldReceipt).toContain(oldAnchor);
+
+    // 对话隔离：speak 回执与 L2 yield 回执都不得带出任何跨对话痕迹（连计数行、跨对话工具指引都不出现）
+    for (const receipt of [agendaReceipt, yieldReceipt]) {
+      expect(receipt).not.toContain(crossAnchor);
+      expect(receipt).not.toContain('4099 终审');
+      expect(receipt).not.toContain('跨对话');
+      expect(receipt).not.toContain('其他对话');
+      expect(receipt).not.toContain('list_partner_pending_matters');
+      expect(receipt).not.toContain('并入本次决策卡');
+    }
 
     // 补呈行为落库：第二条 speak（存量事项卡）把旧件短锚带到搭档面前
     const spokeBodies = () => db.prepare("SELECT body FROM entries WHERE conversation_id=? AND entry_type='speak' ORDER BY sequence_num").all(conv).map(r => (r as { body: string }).body);
@@ -164,9 +195,10 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     // 交棒成功提交：yield 条目落库
     const entryTypes = () => db.prepare('SELECT entry_type FROM entries WHERE conversation_id=? ORDER BY sequence_num').all(conv).map(r => (r as { entry_type: string }).entry_type);
     expect(entryTypes()).toContain('yield');
-    // 两条等待并存：预插旧件未被动
+    // 等待并存：预插旧件未被动，且 L2 yield 新登记了一件（证明确实走了 yield 登记回执路径）
     const rows = matterRows(db, conv);
-    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(1);
+    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(2);
+    expect(rows.some(r => r.title.includes('SDK 授权卡请拍板'))).toBe(true);
     expect(oldAnchor).toBeTruthy();
   }, 90_000);
 });
