@@ -398,6 +398,51 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(matters.find(m => m.title === '请决定报告日期')?.mergeTarget ?? null).toBeNull();
   });
 
+  it('合入卡归属收紧：无关 URL 编号（21280）与非合入语义的编号事项不抢卡，即使无关事项先登记', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    for (const unrelatedReason of [
+      '请拍板合入 https://github.com/chenlaicai/otter-buddy/pull/21280',
+      '请决定工单 #2128 的报告日期',
+    ]) {
+      const round = await turn();
+      round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+      await round.speak(cardBody);
+      const beforeCount = (await repos.matter.findByConversation('conv')).length;
+      const unrelated = await round.end({ to: ['user'], expects_partner_decision: true, reason: unrelatedReason });
+      expect(unrelated.isError).toBeFalsy();
+      expect(String(unrelated.content[0].text)).not.toContain('merge_target=未绑定');
+      expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入' })).isError).toBeFalsy();
+      const created = (await repos.matter.findByConversation('conv')).slice(beforeCount);
+      expect(created).toHaveLength(2);
+      expect(created.find(m => m.title === unrelatedReason)?.mergeTarget ?? null).toBeNull();
+      expect(created.find(m => m.title === '2128合入')?.mergeTarget).toMatchObject({ number: 2128 });
+    }
+  });
+
+  it('合入卡归属支持常见合入表达：完整同号 URL、合入带编号、编号紧邻合入均绑定正确 PR', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    for (const reason of [
+      `请拍板合入 ${url}`,
+      '请拍板合入 #2128',
+      '合入 PR #2128',
+      'PR #2128 合入',
+      '2128 合入',
+    ]) {
+      const round = await turn();
+      round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+      await round.speak(cardBody);
+      const beforeCount = (await repos.matter.findByConversation('conv')).length;
+      expect((await round.end({ to: ['user'], expects_partner_decision: true, reason })).isError).toBeFalsy();
+      const created = (await repos.matter.findByConversation('conv')).slice(beforeCount);
+      expect(created).toHaveLength(1);
+      expect(created[0]?.mergeTarget).toMatchObject({ number: 2128 });
+    }
+  });
+
   it('合入卡事项写库失败时释放占位：同一 speak 后续重呈仍可正常绑定', async () => {
     const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
     const cardBody = `请拍板合入 ${url}\n\n` +

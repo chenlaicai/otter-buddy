@@ -385,12 +385,17 @@ function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType
   return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
 }
 
-/** 交棒 reason 是否明确指向目标 PR：编号（带数字井号、PR 前缀编号、编号紧邻合入）或该仓库 canonical PR URL。 */
+/** 交棒 reason 是否明确指向目标 PR：完整同仓同号 PR URL，或带「合入」语义的编号表达（避免把其它 PR URL 前缀或 issue 编号误认作本卡）。 */
 function reasonReferencesMergeTarget(reason: string, target: { number: number; repository: string }): boolean {
   const n = target.number;
-  const numberRef = new RegExp(`#${n}(?!\\d)|\\bPR\\s*#?${n}(?!\\d)|(?<!\\d)${n}\\s*合入`, 'i');
-  const urlRef = `https://github.com/${target.repository}/pull/${n}`.toLowerCase();
-  return numberRef.test(reason) || reason.toLowerCase().includes(urlRef);
+  const repo = target.repository.toLowerCase();
+  for (const match of reason.matchAll(/https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi)) {
+    const parsed = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ''));
+    if (parsed && parsed.prNumber === n && `${parsed.owner}/${parsed.repo}` === repo) return true;
+  }
+  const summaryForm = new RegExp(`(?<!\\d)${n}\\s*合入`);
+  const adjacentMerge = new RegExp(`合入\\s*(?:PR\\s*)?#?${n}(?!\\d)|PR\\s*#?${n}(?!\\d)\\s*合入`, 'i');
+  return summaryForm.test(reason) || adjacentMerge.test(reason);
 }
 
 /** L2 合入卡目标绑定（可选）：先核对 reason 指向该卡 PR 再同步占位；无关 L2 不占位，未匹配/写库失败释放。 */
