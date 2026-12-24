@@ -9,6 +9,8 @@ import { ModelPool } from "@frameworks/llm/model-pool";
 import { initFauxModels } from "@frameworks/llm/models-factory";
 import { registerModelSource } from "@frameworks/agent/durable-model-runtime";
 import { identityMiddleware } from "@interface-adapters/http/identity-middleware";
+import { OWNER_SESSION_USER_ID } from "@interface-adapters/http/controllers/auth-controller";
+import { WEB_USER_SENDER_ID } from "@usecases/im/partner-resolver";
 import { SESSION_COOKIE_NAME } from "@interface-adapters/http/auth/session-cookie";
 import { createCapturingLogger } from "../helpers/logger";
 
@@ -44,7 +46,9 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
     app.db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,sender_type,sender_id,body,status,created_at)
       VALUES ('card','conv',1,'speak','otter','author',?,'completed',datetime('now'))`).run(card);
     const http = new Hono();
-    http.use('/api/*', identityMiddleware(cookie => cookie === 'fixture-session' ? { userId: 'user', role: 'user' } : null));
+    // 生产真实登录态：session userId = OWNER_SESSION_USER_ID（'owner'，auth-controller 登录固定值）——
+    // #2282 回归锚：旧 fixture 用 'user' 恰好与 web senderId 约定同值，永远复现不了访客误标
+    http.use('/api/*', identityMiddleware(cookie => cookie === 'fixture-session' ? { userId: OWNER_SESSION_USER_ID, role: 'admin' } : null));
     http.post('/api/conversations/:id/card-confirmations', c => app.controllers.message.confirmCard(c));
     http.post('/api/conversations/:id/messages', c => app.controllers.message.sendMessage(c));
     const send = (path: string, body: unknown, site = 'same-origin') => http.request(`/api/conversations/${path}`, {
@@ -71,8 +75,11 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
     expect(entries.find(e => e.metadata?.verifiedMergeCard)?.id).toBe(persisted.entry.entryId);
     expect(entries.find(e => e.body === 'fixture ordinary chat')?.metadata?.verifiedMergeCard).toBeUndefined();
     expect(entries.find(e => e.metadata?.verifiedMergeCard)?.metadata?.verifiedMergeCard).toEqual({
-      host: 'github.com', repository: 'sample/target', number: 12, cardId: 'card:0', actorId: 'user',
+      host: 'github.com', repository: 'sample/target', number: 12, cardId: 'card:0', actorId: OWNER_SESSION_USER_ID,
     });
+    // #2282 核心断言：卡片回执 entry 的 senderId 必须是 web 渠道约定（'user'，PartnerResolver 恒搭档），
+    // 不得是 session 身份（'owner'）——审计身份只进 metadata.actorId
+    expect(entries.find(e => e.metadata?.verifiedMergeCard)?.senderId).toBe(WEB_USER_SENDER_ID);
   } finally {
     await app.dispose();
     vi.unstubAllEnvs();
