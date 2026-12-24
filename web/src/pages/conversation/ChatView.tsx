@@ -334,6 +334,7 @@ export function ChatView(props: ChatViewProps) {
           <span className="absolute inset-x-0 -top-0.5 bottom-1 flex items-start justify-center pointer-events-none">
             <GripHorizontal className="w-4 h-2 text-stone-300 opacity-0 group-hover:opacity-100 transition-opacity" aria-hidden="true" />
           </span>
+          <JumpToMyLastButton />
         </div>
         {/* 卡片提交预览槽位（强制且永久，无直接发送开关）：summary 全文 +
             data JSON 全文默认可见。根治（搭档 10-16 报告「交互卡片触发的回答点不了」）：
@@ -379,9 +380,6 @@ export function ChatView(props: ChatViewProps) {
             </div>
           </div>
         )}
-        <div className="flex shrink-0 justify-end px-3 pb-1">
-          <JumpToMyLastButton />
-        </div>
         <MessageInput
           onSend={handleSendWithStaging}
           disabled={c?.status === 'archived'}

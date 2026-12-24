@@ -24,7 +24,8 @@ export function JumpToMyLastButton() {
     title="在主时间线定位我最近一次发送的消息"
     disabled={busy || !reader}
     aria-busy={busy}
-    className={`${actionStyle} shrink-0 rounded-full border border-stone-200/90 bg-white/95 shadow-sm`}
+    className={`${actionStyle} absolute right-3 bottom-full z-10 mb-1 shrink-0 rounded-full border border-stone-200/90 bg-white/95 shadow-sm`}
+    onPointerDown={event => event.stopPropagation()}
     onClick={event => reader?.jumpLatestMine(event.currentTarget)}
   >{busy ? '定位中…' : '跳到我的最近发言'}</button>
 }

@@ -28,7 +28,7 @@ modules: [web/src/pages/conversation/ReplyReader.tsx, web/src/pages/conversation
 - **最近一条本人发言的判据**：直接复用 `GET /api/conversations/:id/reply-reader?mode=mine` 第一页第一条（服务端 `entry_type='user' AND sender_type='user' AND source='web' AND authoredByUserId=当前用户`，按 `sequence_num DESC` 排序）。不在前端凭消息列表猜测哪条算用户本人发言，避免把外部来源、工具卡片或未入库乐观消息当成最近发言。与既有「我的发言」面板口径完全一致。
 - **定位行为**：拿到条目 ID 后复用 `ReplyReader` 既有 `show(id, button)` 路径——已加载时主时间线滚动到目标并加 `highlight-message` 高亮、显示既有「回到刚才」按钮；未加载时自动补历史（最多 5 批）定位；超出预算才回退原话窗口面板。**不主动打开「我的发言」弹层**。
 - **交互细节**：请求期间按钮置为 `定位中…` 并 `disabled` 防连点；切换会话或卸载时 `AbortController` 取消未完成请求并用独立序号丢弃迟到响应；无本人发言或请求失败时在顶部给 3 秒自动消失的轻提示，不弹窗。跳转期间关闭贴底跟随以免新消息拽走视口（沿用既有 `show` 语义）。
-- **按钮挂点**：渲染在 `ChatView` 输入覆盖层内、`MessageInput` 正上方的一行右对齐位置。覆盖层高度由既有 `ResizeObserver` 自动同步给消息列表底部衬垫，不会遮挡最后几条消息或输入文字；按钮高度约 24px，对消息视口占用极小。
+- **按钮挂点**：渲染在 `ChatView` 输入覆盖层的分割条节点内，以 `absolute right-3 bottom-full` 悬浮在输入覆盖层右上角上方，不占额外布局高度。因此既不改变覆盖层高度（既有 `ResizeObserver` 同步的列表衬垫保持不变、不挤压最后一条消息），也保持覆盖层直接子节点严格为「分割条 + 输入容器」2 个的既有契约（`card-preview-overlay.test.tsx`）。按钮自身拦截 `onPointerDown` 冒泡，点击定位不会误触分割条拖拽改高。
 - **机制判定**：仅新增一个前端按钮与既有读取/定位函数调用，不新增后端接口、存储字段、守卫或后台机制，修法决策树的机制检查点均未命中。
 - **最简实现检查**：零后端改动、零新依赖，新增生产代码集中在 `ReplyReader.tsx` 一个上下文方法与一个按钮组件、`ChatView.tsx` 两处挂载行——已过最简检查。
 - **负面向核对**：不改写聊天排序、不确认已读、不改变既有「我的发言」按钮与弹层行为；请求失败不静默（有轻提示），不会把用户强拉到底部（定位到最近发言位置而非底部锚点）。
