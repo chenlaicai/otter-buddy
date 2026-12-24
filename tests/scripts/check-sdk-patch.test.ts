@@ -13,12 +13,14 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
+import * as sdkPatch from "../../scripts/check-sdk-patch.mjs";
 import {
   checkSdkPatch,
   buildGitApplyCheck,
   shouldHeal,
   patchPackageEntry,
 } from "../../scripts/check-sdk-patch.mjs";
+const { healWithPatchPackage } = sdkPatch;
 
 const PATCH = `diff --git a/node_modules/@earendil-works/pi-durable/dist/env/data.js b/node_modules/@earendil-works/pi-durable/dist/env/data.js
 --- a/node_modules/@earendil-works/pi-durable/dist/env/data.js
@@ -216,5 +218,104 @@ describe("start 入口接线（防自愈被移除/挪序）", () => {
   it("start 以 check-sdk-patch --fix 开头（先校验、失败补打、补打后复核）", () => {
     const pkg = JSON.parse(readFileSync(join(__dirname, "../../package.json"), "utf8"));
     expect(pkg.scripts.start.startsWith("node scripts/check-sdk-patch.mjs --fix &&")).toBe(true);
+  });
+});
+
+describe("patch 文件演进（旧版补丁残留）自愈——#2306", () => {
+  it("packageNameFromPatch 解析 scoped/非 scoped 包名并拒绝越界与畸形文件名", () => {
+    const parse = sdkPatch.packageNameFromPatch as ((name: string) => string | null) | undefined;
+    expect(typeof parse).toBe("function");
+    expect(parse!("@earendil-works+pi-durable+1.10.0.patch")).toBe("@earendil-works/pi-durable");
+    expect(parse!("patch-package+8.0.1.patch")).toBe("patch-package");
+    expect(parse!("../evil+1.0.0.patch")).toBeNull();
+    expect(parse!("..+evil+1.0.0.patch")).toBeNull();
+    expect(parse!("@scope+1.0.0.patch")).toBeNull();
+    expect(parse!("bad name+1.0.0.patch")).toBeNull();
+    expect(parse!("foo.patch")).toBeNull();
+  });
+
+  it("补丁失败文案不误诊 pnpm（区分未打补丁与旧版补丁残留）", () => {
+    const cwd = sandbox();
+    makeFixture(cwd, { patched: false });
+    const errors = checkSdkPatch(cwd);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.some((e) => e.kind === "patch")).toBe(true);
+    expect(errors.some((e) => e.message.includes("pnpm"))).toBe(false);
+  });
+
+  it("build 脚本接 check-sdk-patch --fix（restart 走 npm run build 可自愈）", () => {
+    const pkg = JSON.parse(readFileSync(join(__dirname, "../../package.json"), "utf8"));
+    expect(pkg.scripts.build).toContain("check-sdk-patch.mjs --fix");
+  });
+
+  it("真实 npm + patch-package：symlink node_modules 下旧补丁残留经 --fix 自愈为新补丁，且不碰无关文件", { timeout: 90000 }, async () => {
+    // 造本地 tgz 依赖（离线、非 file: 软链目录，保证 npm install 还原真实目录副本）。
+    // 用 pi-durable 包名因 checkSdkPatch 的版本/接口面核对绑定该包。
+    const installRoot = sandbox();
+    const srcDir = join(installRoot, "vendor-src");
+    mkdirSync(join(srcDir, "dist/tools"), { recursive: true });
+    mkdirSync(join(srcDir, "dist/env"), { recursive: true });
+    writeFileSync(join(srcDir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-durable", version: "1.0.0" }));
+    writeFileSync(join(srcDir, "dist/index.d.ts"), "export { Harness };\n");
+    writeFileSync(join(srcDir, "dist/tools/index.d.ts"), "export declare function createCodingTools(): void;\n");
+    writeFileSync(join(srcDir, "dist/env/index.d.ts"), "onSpawn?: (pid: number) => void\n");
+    writeFileSync(join(srcDir, "dist/env/node.js"), "options?.onSpawn?.(child.pid)\n");
+    writeFileSync(join(srcDir, "dist/env/data.js"), "line1\nline2\nline3\n");
+    // 第二个无关依赖 keep-pkg：用于验证「只删补丁涉及的包，不碰其他包目录内容」
+    const keepSrc = join(installRoot, "keep-src");
+    mkdirSync(keepSrc, { recursive: true });
+    writeFileSync(join(keepSrc, "package.json"), JSON.stringify({ name: "keep-pkg", version: "1.0.0", main: "index.js" }));
+    writeFileSync(join(keepSrc, "index.js"), "keep-original\n");
+    const keepPack = spawnSync("npm", ["pack", "--pack-destination", join(installRoot)], { cwd: keepSrc, encoding: "utf8" });
+    expect(keepPack.status).toBe(0);
+    const keepTarball = keepPack.stdout.trim().split("\n").pop()!;
+
+    const pack = spawnSync("npm", ["pack", "--pack-destination", join(installRoot)], { cwd: srcDir, encoding: "utf8" });
+    expect(pack.status).toBe(0);
+    const tarball = pack.stdout.trim().split("\n").pop()!;
+    // patch-package 也写进依赖（与生产 package.json 一致，防 npm install 清掉 extraneous 包）；
+    // file: 目录形态为 symlink，保留其真实路径解析主仓现有依赖、不走网络拉传递依赖。
+    const realPatchPkg = join(__dirname, "../../node_modules/patch-package");
+    writeFileSync(join(installRoot, "package.json"), JSON.stringify({
+      name: "install-root",
+      version: "1.0.0",
+      dependencies: {
+        "@earendil-works/pi-durable": `file:./${tarball}`,
+        "keep-pkg": `file:./${keepTarball}`,
+        "patch-package": `file:${realPatchPkg}`,
+      },
+    }));
+    const pre = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts"], { cwd: installRoot, encoding: "utf8" });
+    expect(pre.status).toBe(0);
+
+    // 模拟主仓 node_modules 已带「旧版补丁」+ 无关哨兵文件
+    const realPkgDir = join(installRoot, "node_modules/@earendil-works/pi-durable");
+    writeFileSync(join(realPkgDir, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeFileSync(join(installRoot, "node_modules/keep-pkg/custom-marker.txt"), "untouched\n");
+
+    // worktree：package.json 与 patches/ 为本分支版本（新补丁上下文 line2），node_modules 软链到 installRoot
+    const cwd = sandbox();
+    writeFileSync(join(cwd, "package.json"), JSON.stringify({ dependencies: { "@earendil-works/pi-durable": "1.0.0" } }));
+    symlinkSync(join(installRoot, "node_modules"), join(cwd, "node_modules"));
+    mkdirSync(join(cwd, "patches"));
+    writeFileSync(join(cwd, "patches/@earendil-works+pi-durable+1.0.0.patch"), `diff --git a/node_modules/@earendil-works/pi-durable/dist/env/data.js b/node_modules/@earendil-works/pi-durable/dist/env/data.js
+--- a/node_modules/@earendil-works/pi-durable/dist/env/data.js
++++ b/node_modules/@earendil-works/pi-durable/dist/env/data.js
+@@ -1,3 +1,3 @@
+ line1
+-line2
++line2-NEW-patch
+ line3
+`);
+
+    const before = checkSdkPatch(cwd);
+    expect(before.length).toBeGreaterThan(0);
+    expect(shouldHeal(before)).toBe(true);
+
+    expect(healWithPatchPackage(cwd)).toBe(true);
+    expect(checkSdkPatch(cwd)).toEqual([]);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-NEW-patch\nline3\n");
+    expect(readFileSync(join(installRoot, "node_modules/keep-pkg/custom-marker.txt"), "utf8")).toBe("untouched\n");
+    expect(readFileSync(join(installRoot, "node_modules/keep-pkg/index.js"), "utf8")).toBe("keep-original\n");
   });
 });

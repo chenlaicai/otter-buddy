@@ -13,4 +13,5 @@ export declare function buildGitApplyCheck(
 export declare function checkSdkPatch(cwd: string, sandboxDir?: string): SdkPatchError[];
 export declare function shouldHeal(errors: SdkPatchError[]): boolean;
 export declare function patchPackageEntry(cwd: string): string | null;
+export declare function packageNameFromPatch(patchFileName: string): string | null;
 export declare function healWithPatchPackage(cwd: string): boolean;

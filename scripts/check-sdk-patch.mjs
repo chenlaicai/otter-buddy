@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** the execution runtime is durable, not a patched coding-agent. 版本与根 package.json 联动，面校验不变。 */
 import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 
@@ -88,7 +88,7 @@ export function checkSdkPatch(cwd, sandboxDir) {
         // git 无法运行是校验环境故障，补打修不了，不归为可自愈的补丁缺失
         errors.push({ kind: "env", message: `[sdk-patch] git apply 执行失败（${applied.error.message}），校验环境异常。` });
       } else if (applied.status !== 0) {
-        errors.push({ kind: "patch", message: `[sdk-patch] patches/${name} 未完整应用到 node_modules（pnpm 安装的依赖不会带 patch-package 补丁）。` });
+        errors.push({ kind: "patch", message: `[sdk-patch] patches/${name} 未完整应用到 node_modules（未打补丁，或旧版补丁残留导致新补丁无法落上）。` });
         if (applied.stderr) errors.push({ kind: "patch", message: applied.stderr.trim() });
       }
     }
@@ -109,7 +109,88 @@ export function patchPackageEntry(cwd) {
   return existsSync(entry) ? entry : null;
 }
 
-/** 启动自愈：补丁缺失时用本地 patch-package 补打（幂等，已打标时不改写文件）。 */
+/**
+ * 从 patch-package 文件名解析目标包在 node_modules 下的相对目录。
+ * 命名形如 `@scope+pkg+1.0.0.patch` 或 `pkg+1.0.0.patch`（最后一段是版本号，前面是包路径段）。
+ * 只做标准 npm 包名白名单校验，越界/含路径分隔符/非法字符一律返回 null——结果会用于 rmSync，fail-closed。
+ */
+export function packageNameFromPatch(patchFileName) {
+  if (typeof patchFileName !== "string" || !patchFileName.endsWith(".patch")) return null;
+  const stem = patchFileName.slice(0, -".patch".length);
+  const parts = stem.split("+");
+  if (parts.length < 2) return null;
+  const segs = parts.slice(0, -1);
+  // 标准 npm 包只有「name」或「@scope/name」两层；不合法段（空、. ..、越界字符）直接拒
+  if (segs.length > 2) return null;
+  if (segs.some((seg) => seg === "." || seg === ".." || !/^[A-Za-z0-9._-]+$/.test(seg.replace(/^@/, "")))) return null;
+  const scoped = segs[0].startsWith("@");
+  if (scoped) {
+    if (segs.length !== 2 || segs[0].length < 2 || segs[1].startsWith("@")) return null;
+  } else if (segs.length !== 1) {
+    return null;
+  }
+  return segs.join("/");
+}
+
+/** 执行本地 patch-package --error-on-fail（cwd 决定 patches/ 与 node_modules 解析）。 */
+function runPatchPackage(entry, cwd) {
+  const r = spawnSync(process.execPath, [entry, "--error-on-fail"], { cwd, stdio: "inherit" });
+  return !r.error && r.status === 0;
+}
+
+/**
+ * 旧版补丁残留兜底：在干净原版包上重打补丁。
+ * 1) 只删 patches/*.patch 涉及的包目录（绝不全量 rm -rf node_modules）；
+ * 2) 在 node_modules 真实父目录（symlink worktree 场景即主仓）重跑 npm install --ignore-scripts 还原干净包，
+ *    跳过 postinstall 防止按主仓旧 patches 打标；
+ * 3) 回到原 cwd 跑 patch-package --error-on-fail，用当前分支的 patches/ 给真实包打新补丁。
+ */
+function reinstallPatchedPackages(cwd, nmReal) {
+  const installRoot = dirname(nmReal);
+  let patchNames;
+  try {
+    patchNames = readdirSync(resolve(cwd, "patches")).filter((n) => n.endsWith(".patch"));
+  } catch (err) {
+    console.error(`[sdk-patch] 读取 patches/ 失败：${err.message}`);
+    return false;
+  }
+  const pkgNames = [...new Set(patchNames.map(packageNameFromPatch).filter(Boolean))];
+  if (pkgNames.length === 0) {
+    console.error("[sdk-patch] 未能从 patches/*.patch 解析出合法的包名，拒绝执行目录删除。");
+    return false;
+  }
+  for (const pkgName of pkgNames) {
+    const pkgDir = resolve(nmReal, pkgName);
+    if (!pkgDir.startsWith(nmReal + sep)) {
+      console.error(`[sdk-patch] 包路径越出 node_modules（${pkgDir}），拒绝删除。`);
+      return false;
+    }
+    console.error(`[sdk-patch] 旧版补丁残留，删除 ${pkgDir} 并还原干净包…`);
+    try {
+      rmSync(pkgDir, { recursive: true, force: true });
+    } catch (err) {
+      console.error(`[sdk-patch] 删除旧包目录失败（${pkgDir}）：${err.message}`);
+      return false;
+    }
+  }
+  const installed = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts"], {
+    cwd: installRoot,
+    stdio: "inherit",
+  });
+  if (installed.error || installed.status !== 0) {
+    console.error(`[sdk-patch] 在 ${installRoot} 重跑 npm install 失败（退出码 ${installed.status}），请检查 npm 环境。`);
+    return false;
+  }
+  const entry = patchPackageEntry(cwd);
+  if (!entry) return false;
+  console.error("[sdk-patch] 干净包已还原，按当前 patches/ 重新打补丁…");
+  return runPatchPackage(entry, cwd);
+}
+
+/**
+ * 启动/构建自愈：先尝试幂等补打（处理干净包未打补丁）；补打失败或复核未过（如旧补丁残留），
+ * 再走只针对补丁涉及包的重装兜底，最后以 checkSdkPatch 实际结果判定。
+ */
 export function healWithPatchPackage(cwd) {
   const entry = patchPackageEntry(cwd);
   if (!entry) {
@@ -117,20 +198,28 @@ export function healWithPatchPackage(cwd) {
     return false;
   }
   console.error("[sdk-patch] 校验未过，尝试 patch-package --error-on-fail 自动补打…");
-  const healed = spawnSync(process.execPath, [entry, "--error-on-fail"], { cwd, stdio: "inherit" });
-  return !healed.error && healed.status === 0;
+  if (runPatchPackage(entry, cwd) && checkSdkPatch(cwd).length === 0) return true;
+
+  const nmReal = nodeModulesRealPath(cwd);
+  if (!nmReal) {
+    console.error(`[sdk-patch] node_modules 缺失或不可解析（${resolve(cwd, "node_modules")}），无法重装兜底。`);
+    return false;
+  }
+  if (!reinstallPatchedPackages(cwd, nmReal)) return false;
+  return checkSdkPatch(cwd).length === 0;
 }
 
 function main() {
   const cwd = process.cwd();
   const fix = process.argv.includes("--fix");
   let errors = checkSdkPatch(cwd);
-  if (shouldHeal(errors) && fix && healWithPatchPackage(cwd)) {
-    errors = checkSdkPatch(cwd); // 补打后复核，仍不过才失败
+  if (shouldHeal(errors) && fix) {
+    healWithPatchPackage(cwd);
+    errors = checkSdkPatch(cwd); // 无论补打/重装成败都回读磁盘真实现状，仍不过才失败
   }
   if (errors.length > 0) {
     for (const e of errors) console.error(e.message);
-    console.error(`[sdk-patch] 修复：rm -rf node_modules pnpm-lock.yaml && npm install`);
+    console.error("[sdk-patch] 修复：node scripts/check-sdk-patch.mjs --fix（自动补打或只针对补丁涉及包重装）；仍失败请检查上方 npm/patch-package 报错。");
     process.exit(1);
   }
   const pkg = JSON.parse(readFileSync(resolve(cwd, "node_modules/@earendil-works/pi-durable/package.json"), "utf8"));
