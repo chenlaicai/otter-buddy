@@ -41,7 +41,7 @@ budget_bytes: 12800
 
 ## worktree/分支收敛段（判定矩阵真相源：post-merge-cleanup）
 
-`git worktree list --porcelain` + `git branch --format='%(refname:short)'` 全量扫（保护分支除外；勿用 glob 漏形态），逐分支 `gh pr list --head <b> --state all --json number,state --limit 1` 关联 PR，按 post-merge-cleanup 矩阵：已终结+干净→自动清理+产物 archived（硬验证）；dirty 一律不自动删→待裁决；OPEN→跳过；无 PR→两证核验；detached→待裁决注 sha。报告：`worktree 收敛: 自动清 N ｜ OPEN M ｜ 待裁决 K ｜ 登记缺失 L`（逐项列 K）。**待裁决老化升提醒**：待裁决项的 worktree mtime 或关联 PR 合入时间距今 >48h → 日报逐项点名（名称/分支/PR/停滞天数），仍只提醒不处置，决策归搭档。对账：active 产物 url 不在盘→archived；登记缺失计 L。
+运行 `node /Users/orca/ai/otter-buddy/scripts/worktree-cleanup.mjs --repo <主仓> --min-age-hours 48 --dry-run` 取只读预演数（判定与批量任务同口径：ignored 依赖与 unborn 假脏不算 dirty，OPEN PR/占用/活跃保护；实际多仓清理归 worktree-converge 任务）。对账：active 产物 url 不在盘→archived；登记缺失计 L。`humanReview` 非零时同步报告本对话 open「worktree 待裁决」matter 短锚与最老停滞天数（提醒拍板，不另起清理）。报告：`worktree 收敛: 预演可清 N ｜ 待裁决 K（matter <短锚或无>）｜ 保护 P ｜ 登记缺失 L`
 
 ## 磁盘卫生观测段（只提醒不处置）
 1. **工作区尺寸**：`du -d1 -g <主仓>/data/workspaces`（限 120s，超时记未扫完不阻塞）；>2GiB 逐条列对话短 ID+总量+大头目录（du -d2 top3），无超标写无。清理归归属会话/搭档。
@@ -68,7 +68,7 @@ budget_bytes: 12800
 [ ] 5. RHI 健康信号  [ ] 6. signal_events  [ ] 7. RHI 处置：critical N=M+K+D 已处置
 [ ] 8. 锚点抽查：N/M/K/U + 模型对照  [ ] 9. 信噪比：dismiss 率/不处置率/物件数  [ ] 10. 压缩观测：failed 计数
 [ ] 11. 产物对账：归档 N ｜ 存量 active M ｜ 待人工 K
-[ ] 12. worktree 收敛：自动清 N ｜ 跳过 OPEN M ｜ 待裁决 K
+[ ] 12. worktree 收敛：预演可清 N ｜ 待裁决 K ｜ 保护 P ｜ 登记缺失 L
 [ ] 13. 循环熔断拦截：门拦截 N（误拦 M/真复犯 K/待判 L）｜ terminate J
 [ ] 14. 磁盘卫生：工作区 >2GiB N ｜ 上次清扫 <时间> ｜ 镜像 <n>GiB
 ```

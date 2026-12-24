@@ -51,8 +51,8 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
    - 证据字段缺失或 URL/编号与目标不一致 → 不处置 Matter，列入「Matter 未决」，不得编造 SHA
    - **独立核对本轮检视獭退场**：合入确认后，按 `otter-summon` 的退场步骤核对本对话由自己召唤、确切对应本 PR 的临时小獭。符合条件就解散并回查；有在途复核或证据没交接就保留。即使工作树保留、未移除或没有清理授权，这项核对仍要做；不得从 PR 合入或名字（如「检视」）推定小獭空闲。
 
-3. **清理 worktree**：按 [单次移除与独立回查](references/worktree-remove.md) 执行。先核实归属、实例、锁、脏状态与授权；只允许一次有界移除。仅当明确退出 0，且独立回查确认目标路径、实际 Git 管理目录均不存在，精确登记查询成功且无该树，才标记「已确认移除」。有可靠证据表明一开始就没有需移除的 worktree，则记「无目标」，不冒充移除成功。
-   - **目标停止条件**：其他情形一律记「未完成」，输出只读现状，停止该工作树及其关联资产动作并汇报。此目标不再重试、解锁、`prune`、删分支、关闭议题、流转 Matter、归档产物或清理工作区证据。它不拦第 2 步独立判定的小獭退场，也不因退场而解除停止。批量中只可继续独立确认并已授权的其他目标；本轮任何后续全局扫尾都必须保留已停止目标及其归属不明的关联项。
+3. **清理 worktree**：按 [单次移除与独立回查](references/worktree-remove.md) 执行。先核实归属、实例、锁、脏状态与授权；以独立回查（目标路径、实际 Git 管理目录均不存在，精确登记查询成功且无该树）确认「已确认移除」。有可靠证据表明一开始就没有需移除的 worktree，则记「无目标」，不冒充移除成功。
+   - **目标停止条件**：单次移除失败/超时先按 `references/worktree-remove.md` 第 2–3 节走有界重试与目录兜底；最终回查仍不能确认移除 → 记「未完成」，输出只读现状，停止该工作树的关联资产动作（不删分支、不解锁、不流转 Matter、不归档产物）。此停止只针对该目标的关联资产，不拦第 2 步独立判定的小獭退场，也不阻止其他独立目标与无冲突的目录清理。
 
 4. **删除本地分支**（只对第 3 步「已确认移除」或「无目标」继续；仍需既有授权）：
    - **保护分支检查**：若分支名为 `main` / `develop` / `production`（或仓库定义的保护分支），**跳过**，不删除
@@ -102,32 +102,35 @@ PR 合入后的资源回收：worktree、本地分支、远程分支、源头 is
 
 ### 批量扫尾模式
 
-搭档说"清理一下过期分支/堆积"时触发：
+搭档说"清理一下过期分支/堆积"或定时批量收敛时触发。**批量执行统一走 `scripts/worktree-cleanup.mjs`**，不再由执行者逐棵手工拼装 `git worktree remove`（手工逐棵是超时弃疗与假脏停手的主要来源）：
 
-1. **扫描**：`git worktree list --porcelain` + `git branch --list 'feature/*' 'fix/*' 'refactor/*' 'chore/*' 'feat/*' 'hotfix/*'`
-2. **关联 PR 状态**：对每个本地分支查 `gh pr list --head <branch> --state all --json number,state,mergedAt`
-3. **分类**：
-   - PR 已合入 → 可清理
-   - PR 已关闭（未合入）→ 可清理
-   - PR 仍 OPEN → 保留
-   - 无关联 PR → **零 commit ≠ 废弃**：空/无 commit 的 worktree 唯一合法结论是「可能正在开工」，禁止直接判残留。删前必核两证：① 目录 mtime >48h 无更新；② 无活跃 otter-claim 认领（在 issue 评论 otter-claim 注释中精确匹配 `worktree=<worktree名>` 字段，禁止模糊搜短名，认领协议见 worktree-isolation 步骤 2）。两证皆成立才列废弃候选；任一不成立 → 保留并在报告中标注「疑似在途」（撞车事故的镜像风险：清理线误删刚开工的现场与撞车同源）
-4. **呈现清单**：列出待清理项（worktree 路径 + 分支名 + PR 状态），等搭档确认
-5. **执行清理**：确认后逐目标执行同一移除与回查协议。MERGED 才复用 issue / Matter 等合入动作；CLOSED（未合入）或无 PR 候选仅做清单明确授权的资源动作。各目标独立对账；「未完成」跳到该目标汇报。批量归档只合并当轮各目标按第 8 步形成的正向名单，并按第 10 步逐 ID 执行；未处理目标不得借批量或会话扫尾流转。
+1. **预演扫描（dry-run）**：`node scripts/worktree-cleanup.mjs --repo <仓绝对路径> --min-age-hours 48 --dry-run`（多仓逐仓传 `--repo`，或多次调用分别核对）。候选严格限定在各仓 `.otter/worktrees` 目录下（可用 `--worktree-root` 指定其他专用根），**位于其他路径的人工注册 worktree 只列入 `outOfScope` 报告，一律不自动删**。脚本自动查 OPEN PR、进程占用、近期活动与真实内容差异；`openPrKnown: false`（gh 不可用）时保守保护所有本地分支。
+2. **呈现/确认范围**：
+   - 定时任务 `worktree-converge` 已获常驻执行授权 → 直接执行第 3 步。
+   - 对话内搭档口令触发的批量清理 → 若搭档指令已明确授权清理（如「清理堆积的 worktree」），按授权范围执行，不重复索要确认；未明确授权删除范围时先给清单确认。
+3. **正式执行**：去掉 `--dry-run` 运行（可附 `--backup-dir` 指定小文件备份目录，脚本内置默认 `--max-runtime-minutes 20` 全局预算，到期不再启动新目标但保证落报告）。单棵删除预算 15 分钟、超时自动重试 1 次，单棵失败不阻断全局；完成后脚本统一 `git worktree prune` 并清理指向已消失目录的孤儿管理目录。lsof 占用探针失效时正式执行整仓 fail-closed 中止。**脚本从不删除本地或远程分支、从不触碰保护分支**。
+4. **待裁决闭环（硬规则）**：JSON 中 `humanReview` 非空时，不得只在回复里列文字——用 `register_matter` 登记（若需置为等搭档状态，用矩阵合法迁移 `OPEN -> WAITING_PARTNER`，**严禁 `OPEN -> OPEN` 等自环迁移，矩阵无自环必报错**）；若已有 `WAITING_PARTNER` 状态的待裁决 matter，不迁移改字段，直接把本轮最新清单写进报告并附该 matter 短锚。真需要连 tracked 修改一起清的，搭档授权后加 `--clean-dirty`（先备份 `.patch` 与未跟踪包再删）。
+5. **独立回查与报告**：脚本已重新查询 `git worktree list` 和磁盘剩余数，填入「清理状态对账」格式报告（含实际剩余数与失败清单）。关联产物归档只处理本轮回查确认已移除的正向名单，规则同单件第 8、10 步。
 
 ### 判定矩阵（worktree/分支收敛口径唯一真相源）
 
-daily-health-check 收敛段与 worktree-converge 定时任务均引用本表，不复制细则（防多副本漂移）：
+`scripts/worktree-cleanup.mjs`、daily-health-check 收敛段与 worktree-converge 定时任务共用同一语义：
 
-| PR 终态 | worktree/分支状态 | 处置 |
+| PR / 分支状态 | 内容状态（判脏定义见下） | 处置 |
 |---|---|---|
-| MERGED/CLOSED | 干净 | 具备现有授权才清理；只有独立回查确认后才进入后续步骤 |
-| MERGED/CLOSED | dirty | 待裁决（报告搭档）；不得由本轮自动重试或清盘 |
-| OPEN | 任意 | 跳过（活跃工作） |
-| 无 PR | 干净 | 两证核验（mtime >48h + issue 评论精确匹配 `worktree=<名>` 无 otter-claim；两证缺一保留标「疑似在途」）→ 废弃候选入待裁决 |
-| 无 PR | dirty | WIP 待认领 |
-| detached-HEAD 无分支 | — | 待裁决（注 HEAD sha，禁自动删） |
+| OPEN PR（或 gh 不可用时本地分支仍在） | 任意 | 跳过（保护） |
+| 任意 | 进程 cwd 占用、<48h 内源码有变动、显式 `--protect` | 跳过（保护） |
+| MERGED/CLOSED 或无 PR 或分支 ref 已删（unborn）/ detached | 无真实 tracked 修改，未跟踪 ≤100（先备份） | 自动清理（含 node_modules 等 ignored 依赖） |
+| 同上 | 有真实 tracked 修改，或未跟踪 >100 | `humanReview`（默认不删）→ 登记 matter 待搭档裁决；获授权 `--clean-dirty` 可备份后清 |
+| 未在 `git worktree list` 的残骸目录（`.git` 缺失/悬空/指错仓库，位于 `.otter/worktrees` 下） | 通过上述保护规则 | 孤儿清理（`--no-clean-orphans` 可关） |
 
-安全边界：dirty 一律不自动删；自动清理仅限「已终结 + 干净」；保护分支（main/develop/production 或仓库定义）一律跳过不删；无 PR 判定沿用「零 commit ≠ 废弃」两证纪律。
+注：**候选边界**——上述自动处置仅限 `.otter/worktrees` 目录下（或显式 `--worktree-root` 指定的专用根）的目标；位于其他路径的已注册 worktree（如人工实验目录）一律只报告于 `outOfScope`，不自动清理。
+
+**判脏定义（修正旧口径三处失真）**：
+- **dirty 仅指真实内容修改**：`git diff-files`（工作区 vs index）非空，或 `git diff --cached <基准 commit>`（index vs 基准）非空。
+- **不算 dirty 的两类假脏**：① `node_modules`、`dist` 等被 `.gitignore` 忽略的依赖/构建产物（检查命令禁用 `--ignored`）；② 分支 ref 已删导致 HEAD unborn 时，index 中全量文件相对空 HEAD 显示为 `A`——**unborn 时不拿空树比，而选定远端同名分支 ref 或 `origin/HEAD` 等可信基准 commit 做 `diff --cached <baseRef>` 比对；无可用基准 ref 或比对非空一律进 humanReview（fail-closed）**。
+- **严防向上穿透**：目标目录 `.git` 文件缺失或指向不存在的管理目录时，`git -C` 会借用上级主仓的 HEAD/index 算出假状态——必须先核验 `rev-parse --absolute-git-dir` 确为本仓 `.git/worktrees/` 下的独立管理目录，否则按孤儿/残骸处理，禁止把穿透出来的 status 当修改。
+- **零 commit ≠ 废弃的适用边界**：该纪律保护的是**分支 ref 与 commit 不被删除**（脚本绝不删本地分支）；worktree 目录在满足上述超龄、无占用、无真实修改或已备份条件下可以回收，防止分支保护异化成目录永不清。
 
 ## 产出
 
