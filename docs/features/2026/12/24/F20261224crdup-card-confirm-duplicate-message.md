@@ -51,7 +51,7 @@ intent:
 
 ### 2. 两个 `entry.user` handler 统一接入
 
-- 常驻 `handlers['entry.user']`：改为 `upsertUserEntryMessage(prev, realMsg)`（保留原有 `mergeCardActions` 卡片 actions 增量合并）。非 active 对话仍只 bump `unreadBump` 不动列表。
+- 常驻 `handlers['entry.user']`：保留原有 `userMsg` 字段构造（含 `sn`、`atts`、`yieldTargets`、`verifiedCardId` 等映射）与 `batchUpdateMessages(activeId!, ...)` 批量更新入口，仅将更新函数替换为 `upsertUserEntryMessage`（替代原「同 id 已存在早退、否则末尾同 content tmp 原位替换」的内联逻辑）。代码中不存在 `mergeCardActions` 增量合并或非 active 对话 `unreadBump` 分支，此处按实际实现订正。
 - POST `postHandlers['entry.user']`：保留原有的 `verifiedCardId` 原位补标分支（`confirmedCardId` 且真 entry 已存在时打标返回）；其余路径统一调用 `upsertUserEntryMessage(list, realMsg)` 替代原 `[...prev, realMsg]` / `mergeMessages`。
 
 ### 3. `mergeMessages` 的 user 去重键兜底
@@ -63,7 +63,7 @@ intent:
 ## 取舍与边界
 
 - **不按纯 `st` 匹配 tmp**：`st` 本就不同，靠 `content` 与角色 `st='user'` 匹配同一条确认卡的乐观占位（`upsertUserEntryMessage` 不看 `si` 和 `ts`，所以不受时间戳差影响）；确认卡正文含唯一 `html-card-reply` 回执围栏，同一时刻连点两次同卡时后端幂等只产一条 entry，多条 tmp 也会一次性收敛成 1 条。
-- **普通发消息（`sendMessage`）链路**：普通消息每次点击一条 tmp 对应一条真 entry，`upsertUserEntryMessage` 原位替换末尾同 content 的 tmp，行为不变；连发两条同文消息时两条真 entry 依次各替换一条 tmp，不会合并真消息。
+- **普通发消息（`sendMessage`）链路**：普通消息每次点击一条 tmp 对应一条真 entry，`upsertUserEntryMessage` 原位替换末尾同 content 的 tmp，行为不变；连发两条同文消息时两条真 entry 依次各替换一条 tmp，不会合并真消息。既有边界（非本 PR 引入）：连发两条完全相同文本时，真 entry 总是替换**末尾** tmp，若第一条真 entry 先到而后一条 tmp 仍在列表中，会出现短暂的位置与 `seq` 顺序颠倒（原内联实现同为替换末尾 tmp；单条逐条发送无此现象）。
 - 不动后端幂等与广播模型，改动半径仅限 `web/`。
 
 ## 测试验证
