@@ -19,7 +19,7 @@ intent:
 
 硬约束：`F20261223rgate` 记录 partner 拍板拆过度防御闸时，明确把「定向工作无精确终态」列在**仍拦**保留面内（`docs/features/2026/12/23/F20261223rgate-gate-removal.md`）。本修复**不删除、不豁免该闸**。
 
-修改类别 `Modification-Class: scope-reduction`：本 PR 的核心是收窄退场终态证据的接受边界，剔除一切不能唯一绑定到真实定向任务 ID 的近似匹配；尤其第二轮（D1–D3）是在已落地的回执框架上进一步收窄判定条件，而非新增独立机制。
+修改类别 `Modification-Class: mechanism-addition`（基线 = 本 PR 合入前的 `origin/main`）：相对基线，本 PR 在既有退场终态判定中新增了回执元数据凭证读写（`deliveredEntryIds`、`signalReceipts`）与跨库 durable 任务证明只读模块（`routine-retirement-durable-proof.ts`）。第二轮（D1–D3）的局部 diff 是在本 PR 自建的回执框架内进一步收窄误放条件（子口径近似 `scope-reduction`），但不得把「相对本 PR 前一轮提交的增量收窄」混同于「相对 `origin/main` 的变更类别」——PR 级声明统一按 `mechanism-addition`。
 
 ## 两轮审查问题与闭合概览
 
@@ -64,11 +64,11 @@ intent:
 
 ## 取舍与机制识别检查点
 
-- **诚实接受 8/10 而非凑 10/10**：收紧后生产样本 `cbe56559` 与 `fe9e5548` 只剩「对应 speak 正文进过后续 invoke 的对话历史 prompt」，找不到含精确 yield ID 的交棒信封、`deliveredEntryIds`、`yieldEntryId` 或回复链凭证。虽然对应獭后续确有推进任务，但那是 speak 历史可见性，不能证明该笔 yield 作为定向交棒已交付。按保险丝原意让它们继续 veto，需搭档/owner 事后显式核对或重新确认，不放松闸。
+- **诚实接受 8/10 而非凑 10/10**：收紧后生产样本 `cbe56559` 与 `fe9e5548` 只剩「对应 speak 正文进过后续 invoke 的对话历史 prompt」，找不到含精确 yield ID 的交棒信封、`deliveredEntryIds`、`yieldEntryId` 或回复链凭证。虽然对应獭后续确有推进任务，但那是 speak 历史可见性，不能证明该笔 yield 作为定向交棒已交付。按保险丝原意让它们继续 veto，需搭档/owner 事后显式核对或重新确认，不放松闸。该 2 个残余样本的 owner 核对已拆到 #2349 独立跟踪；PR 与收尾提交统一改用 `Refs #2326`（分支前两笔提交历史 trailer 含 `Closes #2326`，squash 合并消息按仓库 `COMMIT_MESSAGES` 设置仍可能触发自动关闭，#2349 保证跟踪载体不丢失）。
 - **followUp 排队不消账的保守代价**：仅经 followUp 入队且没有 `steered` 回执、`deliveredEntryIds` 或 durable 精确信封佐证的条目可能继续被拦——这比在 abort 撤队时误放未完成工作更符合保留保险丝的原意。
 - **不采纳纯时间窗或时间下界**：D1 反例证明即使加 `invoke.started_at >= yield.created_at` 时间下界也无法区分同一篇旧 speak 对应的不同 yield 任务（新 yield 在 speak 读取后才创建，或时间相近仍不可靠）；唯一可靠锚点是 yield entry 自身 ID。
-- **机制识别七项检查点**（支撑 `Modification-Class: scope-reduction` 而非 `mechanism-addition`）：新增配置字段/枚举 ✗；新增状态机生命周期 ✗（仅收窄既有 `finished` 判定接受的回执值与 ID 类型，`queued` 只是回执 JSON 值标签）；新增定时任务 ✗；新增信号类型 ✗；新增持久化表/列或新存储职责 ✗（复用既有 `metadata` JSON 中 R1 已引入的 `deliveredEntryIds`/`signalReceipts` 键，不新增键名）；新增被记住的后台分支 ✗（无后台任务）；新增跨模块调用路径 ✗（复用 R1 已建立的引擎→仓储与路由→仓储调用点，durable 兜底沿用既有只读模式）。本轮净变化是删除误放分支、收窄匹配条件。
-- **B5 基线核对**：`git fetch origin main` 后 `origin/main` 为 `fe79d0921758edf02064ce50894f246e74fe590e`；`git merge-tree $(git merge-base HEAD origin/main) HEAD origin/main` 无冲突标记。与 `origin/main` 新增提交同改的文件仅 `src/usecases/conversation/dispatch-chain-engine.ts` 且行级可干净合并，故不 rebase、保持线性增量提交。
+- **机制识别七项检查点**（基线 = 本 PR 前的 `origin/main`，支撑 `Modification-Class: mechanism-addition`）：新增配置字段/枚举 ✗；新增状态机生命周期 ✗（不改退场状态机本身，仅改变 `finished` 的证据判定规则）；新增定时任务 ✗；新增信号类型 ✗（`queued` 仅为回执 JSON 中 `action` 既有值语义沿用，`steered` 同理）；新增持久化存储职责 ✓（在回执 `metadata` JSON 中新增写入并读取 `deliveredEntryIds`、`signalReceipts` 两个键——`origin/main` 基线代码中不存在这两个键的读写逻辑，属本 PR 引入的新记录职责，不依赖「R1 已引入」的自指基线）；新增被记住的后台分支 ✗（无后台任务）；新增跨模块/跨库读取调用路径 ✓（新增模块 `src/frameworks/db/otter/routine-retirement-durable-proof.ts` 跨 SQLite 读取接收方 durable session 的 `entries` 与 `tasks`，并由 `sqlite-routine-retirement` 退场判定路径调用）。第二轮子 diff 的净变化确为删除误放分支、收窄匹配条件，但不改变 PR 相对 `origin/main` 的机制新增定性。
+- **B5 基线核对**：经合并最新 `origin/main`（`7f71d6617cbaec97c8ff795ad4b941970e5fa892`）后 `merge-base` 已对齐最新主线；合并提交纯净化由第三轮检视亲验（PR 改动文件未出现在合并 diff 中，`merge-tree` 冲突标记 0），不 rebase、保持普通 merge 增量提交。
 
 ## 验证
 
