@@ -145,7 +145,7 @@ export class SqliteEntryRepository implements EntryRepository {
       if (!invoke) return null;
       const { yieldEntry, endEntry } = input;
       this.insertWithSequence({
-        ...yieldEntry, metadata: { ...yieldEntry.metadata, yieldSpeakEntryId: input.speakEntryId, ...(input.roomUserAttempt && { roomUserAttempt: input.roomUserAttempt.token }) },
+        ...yieldEntry, metadata: { ...yieldEntry.metadata, ...(input.speakEntryId ? { yieldSpeakEntryId: input.speakEntryId } : {}), ...(input.roomUserAttempt && { roomUserAttempt: input.roomUserAttempt.token }) },
       });
       if (endEntry) this.insertWithSequence(endEntry);
       const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");
@@ -239,11 +239,12 @@ export class SqliteEntryRepository implements EntryRepository {
   }
 
   async getLegacyYieldSpeech(conversationId: string, invokeId: string, yieldSequence: number): Promise<Entry | null> {
-    // The old commit predicate required the referenced speak to be the latest speak/end
-    // boundary in this invoke. Do not cross an end marker or consult another invoke.
+    // The referenced speak must be the latest boundary in this invoke and not already
+    // precede an earlier yield. An intervening yield consumes that speech for routing:
+    // a subsequent yield without a fresh speak must not re-deliver the prior body.
     const candidate = this.db.prepare(`
       SELECT id, entry_type FROM entries
-      WHERE conversation_id = ? AND invoke_id = ? AND sequence_num < ? AND entry_type IN ('speak', 'invoke_end')
+      WHERE conversation_id = ? AND invoke_id = ? AND sequence_num < ? AND entry_type IN ('speak', 'invoke_end', 'yield')
       ORDER BY sequence_num DESC LIMIT 1
     `).get(conversationId, invokeId, yieldSequence) as { id: string; entry_type: string } | undefined;
     return candidate?.entry_type === 'speak' ? this.getEntryById(candidate.id) : null;

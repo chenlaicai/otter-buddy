@@ -81,7 +81,7 @@ export interface OtterToolClient {
         conversationId: string;
         invokeId: string;
         otterId: string;
-        speakEntryId: string;
+        speakEntryId?: string;
         yieldTargets: string[];
         replyToYield?: string;
         terminate?: true;
