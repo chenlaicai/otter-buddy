@@ -523,7 +523,7 @@ async function buildTaggedMatterNote(
     : hasUnboundMergeCard(ctx, sourceRef, reason)
       ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
       : '';
-  // 呈递议程附注：只列本对话其他待拍板事项（跨对话零出现，与 #2333 对话隔离一致）；
+  // 呈递议程附注：只列本对话其他待拍板事项（跨对话零出现，与对话隔离规则一致）；
   // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
   const agenda = await buildPartnerDecisionAgenda(repo, matterId, { forOtterType: ctx.otterType, conversationId: ctx.conversationId });
   return `\n[待办] 已登记 ${matterShortAnchor(matterId)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${agenda}`;

@@ -117,7 +117,7 @@ intent:
 - **修复后通过输出**（当前分支 worktree 实测，上述核心文件加 `matter-yield-registration.test.ts`、`dispatch-chain-engine.test.ts`、`dispatch-committed-yield-e2e.test.ts`、`yield-speak-decoupling-e2e.test.ts`、`turn-text-buffer.test.ts`、`durable-speak-yield.test.ts`）：
   - 11 个测试文件全部经 `test -f` 核对存在后执行，`Test Files 11 passed (11)`、`Tests 228 passed (228)`（`dispatch-committed-yield-e2e` 45、`dispatch-chain-engine` 79、`room-yield` 41、`yield-handoff` 23、`matter-yield-registration` 19、`turn-text-buffer` 7、`speak-yield-race` 5、`dispatch-yield-without-speak` 3、`yield-orphan-text` 2、`yield-speak-decoupling-e2e` 2、`durable-speak-yield` 2）；
   - 第 3 轮曾把 `yield-speak-decoupling-e2e.test.ts` 以 0 字节空文件提交（Vitest 对空文件报 pass 但贡献 0 用例），本轮已补真实内容（6155 字节、2 例）并实跑验证单文件贡献 2 例；
-  - 另跑 `tests/usecases/conversation/`、`tests/interface-adapters/agent-runtime/tools/`、`tests/frameworks/db/conversation/` 全目录：`Test Files 100 passed | 1 skipped (101)`，`Tests 1353 passed | 1 skipped`；
+  - 另跑 `tests/usecases/conversation/`、`tests/interface-adapters/agent-runtime/tools/`、`tests/frameworks/db/conversation/` 全目录：`Test Files 100 passed | 1 skipped (101)`，`Tests 1355 passed | 1 skipped`；
 - **关键回归测试的修复前失败对照（独立临时 worktree 实测）**：
   - D1 新测试在上一轮目标 head `e9ae84ea` 上运行：`Test Files 1 failed (1)`、`Tests 1 failed | 1 passed (2)`（退出码 1），第 1 例断言失败 `AssertionError: expected '## 链式交棒（followUp 投递）…' to contain '请确定报告日期'`（实际投递正文不含第二棒 reason，即重投旧正文；第 2 例两棒各有 speak 通过）；
   - S2 两个乱序测试（markDispatched 等待点乱序、user-only getActive 等待点乱序）在修复前 `3b305da1` 上运行：退出码 1，`Tests 2 failed | 19 skipped (21)`，均报 `AssertionError: expected null to match object { number: 2128 }`（合入事项的卡片被无关事项抢走）；在本 head 修复后 2 例均通过。
