@@ -111,11 +111,10 @@ for (const width of [414, 1190]) {
     await expect(button).toBeVisible()
 
     // 覆盖层直接子节点契约保持不变（分割条 + 输入容器 = 2），且按钮绝对定位不撑高输入区
-    const overlayChildren = await page.locator('[data-reply-reader-scroll]').evaluate(el => {
-      const main = el.parentElement!
-      const overlay = Array.from(main.children).find(c => c.className.includes('absolute bottom-0')) as HTMLElement
-      return { count: overlay.children.length, height: overlay.getBoundingClientRect().height }
-    })
+    const overlayChildren = await page.locator('.absolute.bottom-0').first().evaluate(overlay => ({
+      count: overlay.children.length,
+      height: overlay.getBoundingClientRect().height,
+    }))
     expect(overlayChildren.count).toBe(2)
 
     // 按钮在输入区正上方，不与输入框重叠，且完整落在视口内
@@ -132,10 +131,7 @@ for (const width of [414, 1190]) {
     await button.click()
     await expect(scroller.locator('[data-message-id="old-anchor"]')).toHaveClass(/highlight-message/)
     // 点击按钮没有触发外层分割条拖拽改高
-    const afterHeight = await page.locator('[data-reply-reader-scroll]').evaluate(el => {
-      const overlay = Array.from(el.parentElement!.children).find(c => (c as HTMLElement).className.includes('absolute bottom-0')) as HTMLElement
-      return overlay.getBoundingClientRect().height
-    })
+    const afterHeight = await page.locator('.absolute.bottom-0').first().evaluate(overlay => overlay.getBoundingClientRect().height)
     expect(Math.abs(afterHeight - overlayChildren.height)).toBeLessThanOrEqual(1)
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(page.getByRole('button', { name: '回到刚才' })).toBeVisible()
