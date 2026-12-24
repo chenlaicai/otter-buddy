@@ -31,12 +31,13 @@ const stuck = (i: number, size: number) => `STUCK-${i}:`.padEnd(size, 's');
 const CURRENT = "CURRENT-USER: use every tool result in the answer";
 type WireRequest = {
   max_tokens: number;
+  thinking?: { type: string; budget_tokens?: number };
   messages: { role: string; content: { type: string; text?: string; id?: string; tool_use_id?: string }[] }[];
   system?: unknown;
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; expansionBytes?: number; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number; userText?: string; thinkingLevel?: string; hookExpandInput?: number; protectedTurn?: { rounds: number; bytes: number } };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -70,7 +71,8 @@ function installWire(scenario: Scenario, calls: Call[]) {
     const kind = body.includes("structured context checkpoint summary") ? "summary" : "normal";
     const input = Math.ceil(new TextEncoder().encode(body).length / (scenario.bytesPerToken ?? 3));
     const total = input + request.max_tokens;
-    let status = total > (scenario.window ?? ctxLimit) || (kind === "summary" && scenario.rejectSummary) ? 400 : 200;
+    const invalidThinking = request.thinking?.budget_tokens !== undefined && request.max_tokens <= request.thinking.budget_tokens;
+    let status = total > (scenario.window ?? ctxLimit) || invalidThinking || (kind === "summary" && scenario.rejectSummary) ? 400 : 200;
     if (isContinuationRetry(scenario, kind, body, continuationFailures)) {
       continuationFailures++;
       status = 500;
@@ -83,13 +85,31 @@ function installWire(scenario: Scenario, calls: Call[]) {
     }
     if (status !== 200) return Response.json({ type: "error", error: {
       type: status === 400 ? "invalid_request_error" : "api_error",
-      message: status === 400 ? `Your request exceeded model token limit: ${scenario.window ?? ctxLimit}` : "temporary fixture failure",
+      message: status === 400 ? (invalidThinking ? `thinking.budget_tokens must be less than max_tokens` : `Your request exceeded model token limit: ${scenario.window ?? ctxLimit}`) : "temporary fixture failure",
     } }, { status });
     const useTools = shouldUseTools(scenario, kind, body);
     const content = useTools ? Array.from({ length: 5 }, (_, i) => ({ type: "tool_use", id: `toolu_${i}`,
       name: "fixture_lookup", input: { i } })) : [text(kind === "summary" ? "COMPACTED-CHECKPOINT" : "actual answer")];
     return sse(content, input, useTools);
   });
+}
+
+function extraInputHooks(scenario: Scenario) {
+  if (scenario.hookExpandInput === undefined) return [];
+  const count = scenario.hookExpandInput;
+  return [hook(GenerationTask, {
+    beforeRequest({ messages }) {
+      let injected = false;
+      return { messages: messages.map(message => {
+        if (injected || message.role !== "user") return message;
+        injected = true;
+        const extraText = "x".repeat(count);
+        const content = typeof message.content === "string" ? message.content + extraText
+          : [...(Array.isArray(message.content) ? message.content : []), text(extraText)];
+        return { ...message, content };
+      }) };
+    },
+  })];
 }
 
 function fixtureModels(wire: Model<Api>) {
@@ -104,17 +124,18 @@ async function run(scenario: Scenario, cancelSummary = false) {
   const summaryStarted = new Promise<void>(resolve => { if (cancelSummary) scenario = { ...scenario, summaryStarted: resolve }; });
   const calls: Call[] = [];
   installWire(scenario, calls);
-  const wire = { ...model, contextWindow: scenario.window ?? ctxLimit, maxTokens: scenario.maxTokens ?? model.maxTokens };
+  const wire = { ...model, contextWindow: scenario.window ?? ctxLimit, maxTokens: scenario.maxTokens ?? model.maxTokens,
+    ...(scenario.thinkingLevel && scenario.thinkingLevel !== "off" ? { reasoning: true } : {}) };
   const models = fixtureModels(wire);
   const registry = createRegistry();
   const reasons: string[] = [];
   const executed: number[] = [];
   const fixture = defineExtension({ name: "budget-fixture", hooks: [hook(CompactionTask, {
     beforeCompact({ reason }) { reasons.push(reason); },
-  }), ...(scenario.expandContinuation ? [hook(GenerationTask, {
+  }), ...extraInputHooks(scenario), ...(scenario.expandContinuation || scenario.expansionBytes !== undefined ? [hook(GenerationTask, {
     beforeProviderRequest({ payload }) {
       if (!JSON.stringify(payload).includes("COMPACTED-CHECKPOINT")) return undefined;
-      return { payload: { ...(payload as object), fixtureExpansion: "x".repeat(200_000) } };
+      return { payload: { ...(payload as object), fixtureExpansion: "x".repeat(scenario.expansionBytes ?? 200_000) } };
     },
   })] : [])], sections: [{ key: "fixture-context", render: () => "ACTIVE-SYSTEM@@" }], tools: [defineTool({ name: "fixture_lookup", description: "Return a synthetic result",
     outputLimits: { maxBytes: 180_000 },
@@ -129,7 +150,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
   const options = buildDurableHarnessOptions({ model: wire, models, registry, cwd: process.cwd(), onCwd: () => {} });
   const harness = await Harness.open(new MemoryStorage(), options, ctx);
   try {
-    const conv = await harness.root(ctx, { agent: { extensions: [fixture], model: { provider: wire.provider, modelId: wire.id }, thinkingLevel: "off" } });
+    const conv = await harness.root(ctx, { agent: { extensions: [fixture], model: { provider: wire.provider, modelId: wire.id }, thinkingLevel: (scenario.thinkingLevel ?? "off") as "off" | "low" | "medium" | "high" } });
     await conv.commit(async (tx) => {
       for (let i = 0; i < scenario.old; i++) {
         await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(history(i, scenario.size))] });
@@ -140,8 +161,20 @@ async function run(scenario: Scenario, cancelSummary = false) {
         await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(stuck(i, scenario.errorSize ?? scenario.size))] });
         await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [errorAnswer()] });
       }
+      if (scenario.protectedTurn) {
+        await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(CURRENT)] });
+        for (let i = 0; i < scenario.protectedTurn.rounds; i++) {
+          const id = `seed_call_${i}`;
+          await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [{ ...answer(), stopReason: "toolUse",
+            content: [{ type: "toolCall", id, name: "fixture_lookup", arguments: { i } }] }] });
+          await tx.appendEntry(conv.id, { kind: ToolResultEntry.kind, model: [{ role: "toolResult", toolCallId: id,
+            toolName: "fixture_lookup", content: [text(`SEEDED-${i}:`.padEnd(scenario.protectedTurn.bytes, "z"))],
+            isError: false, timestamp: i }] });
+        }
+      }
     }, ctx);
-    const sub = await conv.submit({ type: "input", content: CURRENT }, ctx);
+    const inputText = scenario.userText ?? CURRENT;
+    const sub = await conv.submit(scenario.protectedTurn ? { type: "continue" } : { type: "input", content: inputText }, ctx);
     const settledWait = sub.wait(ctx);
     if (cancelSummary) {
       const started = await Promise.race([summaryStarted.then(() => true), settledWait.then(() => false)]);
@@ -155,7 +188,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
     const stuckTurns = scenario.errorTurns ?? 0;
     assert.equal(archivedUsers.length, scenario.old + stuckTurns + 1);
     for (const [i, entry] of archivedUsers.entries()) {
-      const original = i === scenario.old + stuckTurns ? CURRENT
+      const original = i === scenario.old + stuckTurns ? inputText
         : i >= scenario.old ? stuck(i - scenario.old, scenario.errorSize ?? scenario.size)
         : history(i, scenario.size);
       assert.ok(entry.model?.some(m => m.role === "user" && JSON.stringify(m.content).includes(original)), `input ${i} preserved`);
@@ -264,13 +297,97 @@ describe("SDK compaction request budget", () => {
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
   });
-  it.each([false, true])("does not commit a compaction head when the real continuation budget rejects it (hook expansion=%s)", async expandContinuation => {
+  it.each([false, true])("rejects an unsalvageable continuation at preflight without spending a summary or committing a head (hook expansion=%s)", async expandContinuation => {
     const result = await run({ old: 40, size: 10_000, resultSize: 123_000, maxTokens: 64_000, expandContinuation });
-    expect(shape(result)).toEqual(["normal:200", "summary:200"]);
+    expect(shape(result)).toEqual(["normal:200"]);
     expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
     expect(result.summaryCount).toBe(0);
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("still rejects a hook-expanded candidate at the final payload gate after a summary", async () => {
+    const result = await run({
+      old: 60, size: 20_000, maxTokens: 64_000, expansionBytes: 600_000, protectedTurn: { rounds: 2, bytes: 30_000 },
+    });
+    expect(shape(result)).toEqual(["summary:200"]);
+    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error",
+      detail: expect.stringContaining("prepared provider request exceeds the context window estimate") });
+    expect(result.summaryCount).toBe(0);
+    expect(result.results).toBe(2);
+  });
+
+  it("salvages a large pending tool span when the request carries the model default maxTokens", async () => {
+    const result = await run({
+      old: 40, size: 10_000, maxTokens: 128_000,
+      protectedTurn: { rounds: 14, bytes: 36_000 },
+    });
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(1);
+    expect(result.calls.at(-1)?.body).toContain("COMPACTED-CHECKPOINT");
+    expect(result.calls.at(-1)?.request.max_tokens).toBe(128_000);
+  });
+
+  it("shrinks the planning reserve with pi-ai's input-aware output clamp when model maxTokens equals the window", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144 });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
+    expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + result.calls[0].request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+  });
+
+  it.each([50_000, 52_000, 54_000])("does not preflight-reject a %d-byte ASCII input accepted by pi-ai clamp and the final budget", async extraLength => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, userText: `${CURRENT} ${"r".repeat(extraLength)}` });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
+    expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + result.calls[0].request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+  });
+
+  it("caps an unsalvageable 630k-character input to its fitting wire budget and verifies it before sending", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, userText: `${CURRENT} ${"r".repeat(630_000)}` });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
+    expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + result.calls[0].request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+  });
+
+  it("rejects a 700k-character protected input locally without sending a request", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, userText: `${CURRENT} ${"r".repeat(700_000)}` });
+    expect(shape(result)).toEqual([]);
+    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
+    expect(result.summaryCount).toBe(0);
+  });
+
+  it("keeps explicit thinking budget below max_tokens on an exempted 630k-character input", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, thinkingLevel: "high", userText: `${CURRENT} ${"r".repeat(630_000)}` });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    const request = result.calls[0].request;
+    expect(request.thinking?.budget_tokens).toBeDefined();
+    expect(request.thinking!.budget_tokens!).toBeLessThan(request.max_tokens);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+  });
+
+  it("keeps explicit thinking budget legal or rejects locally without requests when a request hook expands input", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, thinkingLevel: "high", hookExpandInput: 90_000, userText: `${CURRENT} ${"r".repeat(630_000)}` });
+    for (const call of result.calls) {
+      expect(call.status).toBe(200);
+      expect(call.request.thinking!.budget_tokens!).toBeLessThan(call.request.max_tokens);
+      expect(Math.ceil(Buffer.byteLength(call.body) / 2.8) + 512 + call.request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+    }
+    if (result.calls.length === 0) {
+      expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
+    } else {
+      expect(result.settled.status).toBe("done");
+    }
   });
 
   it("reuses an already committed candidate after a transient continuation failure", { timeout: 20_000 }, async () => {
