@@ -88,6 +88,10 @@ export interface CreateYieldEntryInput {
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
   yieldMode?: "interrupt"; // 投递方式：interrupt=标急打断（缺省 queue 排队），随 entry metadata 传给链引擎
   yieldReason?: string; // interrupt 时的打断理由（链引擎 steer 注入文本用）
+  /** 面向搭档的交棒说明（非 interrupt 时来自 yield reason）——落 metadata.handoffNote 供对话流展示，不进 steer 注入 */
+  handoffNote?: string;
+  /** 本交棒是否显式请搭档拍板（expects_partner_decision）——落 metadata.expectsPartnerDecision 供前端区分仅告知/请拍板 */
+  expectsPartnerDecision?: boolean;
 }
 
 /** 创建 invoke_end 条目输入 */

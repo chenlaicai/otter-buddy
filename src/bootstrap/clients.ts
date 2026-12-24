@@ -213,7 +213,9 @@ export function buildOtterToolClient(
         createYieldEntry: async (params, signal, isHostAborted) => {
           const result = await uc.sendEntry.createYieldEntry(params, signal, isHostAborted);
           return {
-            yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [] },
+            // 契约收口：返回 sequenceNum/createdAt——SSE 投影必含字段，消费方（前端 live handler）
+            // 不再用发射时间顶替创建时间、也不丢序号（时序透传）
+            yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [], sequenceNum: result.yieldEntry.sequenceNum, createdAt: result.yieldEntry.createdAt },
             ...(result.invokeEndEntry && { invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType } }),
             invoke: {
               id: result.invoke.id,

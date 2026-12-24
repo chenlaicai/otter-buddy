@@ -212,6 +212,124 @@ describe('insertCenteredByTs', () => {
     expect(twice.filter(m => m.id === 'b1')).toHaveLength(1)
     expect(twice.find(m => m.id === 'b1')?.content).toBe('v2')
   })
+  it('D4 反证（reviewer 探针）：同毫秒延迟插入按持久化 seq 定序——11 在先，延迟到的 10 插其前', () => {
+    const T = '2026-09-10T06:00:00.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'm11', ts: T, seq: 11, entryType: 'yield' }))
+    l = insertCenteredByTs(l, msg({ id: 'm10', ts: T, seq: 10, entryType: 'yield' }))
+    expect(l.map(m => m.id)).toEqual(['m10', 'm11'])
+    l = insertCenteredByTs(l, msg({ id: 'm12', ts: T, seq: 12, entryType: 'yield' }))
+    expect(l.map(m => m.id)).toEqual(['m10', 'm11', 'm12'])
+  })
+
+  it('混合有/无序号不短路：迟到的较小序号消息穿过无序号条目排到正确位置', () => {
+    const T = '2026-09-10T06:00:00.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'm11', ts: T, seq: 11, entryType: 'yield' }))
+    // 无 seq 的 invoke 边界条目夹在中间
+    l = insertCenteredByTs(l, msg({ id: 'inv1', ts: T, entryType: 'invoke_start' }))
+    l = insertCenteredByTs(l, msg({ id: 'm10', ts: T, seq: 10, entryType: 'yield' }))
+    // 关键断言：较早序号的消息排在较晚序号之前（中间的无 seq 条目不截断比较）
+    expect(l.findIndex(m => m.id === 'm10')).toBeLessThan(l.findIndex(m => m.id === 'm11'))
+    // 再来的更大序号排在 m11 之后
+    l = insertCenteredByTs(l, msg({ id: 'm12', ts: T, seq: 12, entryType: 'yield' }))
+    expect(l.findIndex(m => m.id === 'm11')).toBeLessThan(l.findIndex(m => m.id === 'm12'))
+  })
+
+  it('精确探针：尾部无序号乐观发言时间戳更晚时，迟到的序号交棒不越过它追加——随后投影确认序列与刷新一致', () => {
+    const t10 = '2026-09-10T06:00:10.000Z'
+    const t20 = '2026-09-10T06:00:20.000Z'
+    const t30 = '2026-09-10T06:00:30.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'report', ts: t10, seq: 9, entryType: 'speak' }))
+    l = insertCenteredByTs(l, msg({ id: 'tmp-user', ts: t30, entryType: 'user' }))
+    l = insertCenteredByTs(l, msg({ id: 'yield10', ts: t20, seq: 10, entryType: 'yield' }))
+    // 交棒插在乐观发言之前，而不是被追加到末尾
+    expect(l.map(m => m.id)).toEqual(['report', 'yield10', 'tmp-user'])
+    // 乐观发言随后原位确认为带序号条目：序列与刷新按序号排序一致
+    l = insertCenteredByTs(l, msg({ id: 'tmp-user', ts: t30, seq: 11, entryType: 'user' }))
+    expect(l.map(m => m.seq)).toEqual([9, 10, 11])
+  })
+
+  it('变体：尾部无序号 invoke 边界时间戳更晚时，迟到的序号交棒排在它之前', () => {
+    const t10 = '2026-09-10T06:00:10.000Z'
+    const t20 = '2026-09-10T06:00:20.000Z'
+    const t30 = '2026-09-10T06:00:30.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'report', ts: t10, seq: 9, entryType: 'speak' }))
+    l = insertCenteredByTs(l, msg({ id: 'inv', ts: t30, entryType: 'invoke_start' }))
+    l = insertCenteredByTs(l, msg({ id: 'yield10', ts: t20, seq: 10, entryType: 'yield' }))
+    expect(l.map(m => m.id)).toEqual(['report', 'yield10', 'inv'])
+  })
+
+  it('完整时序链：无序号 invoke 边界夹在两个已确认序号之间，迟到的中间序号交棒严格按序号落位', () => {
+    const t10 = '2026-12-24T08:00:10.000Z'
+    const t105 = '2026-12-24T08:00:10.500Z'
+    const t20 = '2026-12-24T08:00:20.000Z'
+    const t30 = '2026-12-24T08:00:30.000Z'
+    const t40 = '2026-12-24T08:00:40.000Z'
+    let l = insertBySeq([], msg({ id: 'r8', ts: t10, seq: 8, entryType: 'speak' }))
+    l = insertCenteredByTs(l, msg({ id: 'inv-1', ts: t30, entryType: 'invoke_start' }))
+    l = insertBySeq(l, msg({ id: 'r9', ts: t105, seq: 9, entryType: 'speak' }))
+    l = insertBySeq(l, msg({ id: 'r11', ts: t40, seq: 11, entryType: 'speak' }))
+    l = insertCenteredByTs(l, msg({ id: 'yield10', ts: t20, seq: 10, entryType: 'yield' }))
+    // 所有带序号元素严格升序，交棒落在它指向的报告之后、更大序号之前
+    expect(l.filter(m => typeof m.seq === 'number').map(m => m.seq)).toEqual([8, 9, 10, 11])
+    expect(l.findIndex(m => m.id === 'yield10')).toBeGreaterThan(l.findIndex(m => m.id === 'r9'))
+    expect(l.findIndex(m => m.id === 'yield10')).toBeLessThan(l.findIndex(m => m.id === 'r11'))
+  })
+
+  it('交叉变体：列表中部夹无序号项时插入中间序号，已知序号相对顺序恒不变', () => {
+    const T = '2026-12-24T08:00:00.000Z'
+    const tLater = '2026-12-24T08:00:50.000Z'
+    // 先构造 [8, 无seq项(更晚), 9, 11]
+    let l = insertBySeq([], msg({ id: 'r8', ts: T, seq: 8, entryType: 'speak' }))
+    l = insertBySeq(l, msg({ id: 'r9', ts: T, seq: 9, entryType: 'speak' }))
+    l = insertBySeq(l, msg({ id: 'r11', ts: T, seq: 11, entryType: 'speak' }))
+    l = insertCenteredByTs(l, msg({ id: 'inv-1', ts: tLater, entryType: 'invoke_start' }))
+    l = insertCenteredByTs(l, msg({ id: 'yield10', ts: tLater, seq: 10, entryType: 'yield' }))
+    expect(l.filter(m => typeof m.seq === 'number').map(m => m.seq)).toEqual([8, 9, 10, 11])
+    // 另一种构造顺序（invoke 边界在 8 与 9 之间进入）结果一致
+    let l2 = insertBySeq([], msg({ id: 'r8b', ts: T, seq: 8, entryType: 'speak' }))
+    l2 = insertCenteredByTs(l2, msg({ id: 'inv-2', ts: tLater, entryType: 'invoke_start' }))
+    l2 = insertBySeq(l2, msg({ id: 'r9b', ts: T, seq: 9, entryType: 'speak' }))
+    l2 = insertBySeq(l2, msg({ id: 'r11b', ts: T, seq: 11, entryType: 'speak' }))
+    l2 = insertCenteredByTs(l2, msg({ id: 'yield10b', ts: tLater, seq: 10, entryType: 'yield' }))
+    expect(l2.filter(m => typeof m.seq === 'number').map(m => m.seq)).toEqual([8, 9, 10, 11])
+  })
+
+  it('混合变体：前后都有无 seq 条目，迟到的较小序号仍排到带序号条目之前', () => {
+    const T = '2026-09-10T06:00:00.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'inv0', ts: T, entryType: 'invoke_start' }))
+    l = insertCenteredByTs(l, msg({ id: 'm11', ts: T, seq: 11, entryType: 'yield' }))
+    l = insertCenteredByTs(l, msg({ id: 'inv2', ts: T, entryType: 'invoke_start' }))
+    l = insertCenteredByTs(l, msg({ id: 'm10', ts: T, seq: 10, entryType: 'yield' }))
+    expect(l.findIndex(m => m.id === 'm10')).toBeLessThan(l.findIndex(m => m.id === 'm11'))
+  })
+
+  it('带序号新消息且无更大序号条目时追加到末尾', () => {
+    const T = '2026-09-10T06:00:00.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'm10', ts: T, seq: 10, entryType: 'yield' }))
+    l = insertCenteredByTs(l, msg({ id: 'm11', ts: T, seq: 11, entryType: 'yield' }))
+    expect(l.map(m => m.id)).toEqual(['m10', 'm11'])
+  })
+
+  it('无 seq 的 tmp- 乐观消息仍按 ts 排在前面（回退路径不回归）', () => {
+    const T = '2026-09-10T06:00:00.000Z'
+    let l = insertCenteredByTs([], msg({ id: 'tmp-1', ts: '2026-09-10T05:59:59.000Z', seq: undefined }))
+    l = insertCenteredByTs(l, msg({ id: 'm11', ts: T, seq: 11, entryType: 'invoke_start' }))
+    l = insertCenteredByTs(l, msg({ id: 'm10', ts: T, seq: 10, entryType: 'invoke_start' }))
+    // tmp 无 seq：按 ts 比较，两条居中条目都在 tmp 之后，且 seq 10 的条目在 11 之前
+    expect(l.map(m => m.id)).toEqual(['tmp-1', 'm10', 'm11'])
+  })
+
+  it('S4：同 id 替换保留 prev 未携带字段（seq/handoffNote），空 ts 不回退', () => {
+    const prev = msg({ id: 'b1', ts: '2026-09-10T06:00:20Z', seq: 42, handoffNote: '请回复确认', entryType: 'yield' })
+    const once = insertCenteredByTs([msg({ id: 'm0' })], prev)
+    // SSE 增补对象不带 seq/handoffNote、ts 为空（live handler 只补一部分字段的形态）
+    const twice = insertCenteredByTs(once, msg({ id: 'b1', ts: '', content: 'v2', entryType: 'yield' }))
+    const kept = twice.find(m => m.id === 'b1')!
+    expect(kept.content).toBe('v2')
+    expect(kept.seq).toBe(42)
+    expect(kept.handoffNote).toBe('请回复确认')
+    expect(kept.ts).toBe('2026-09-10T06:00:20Z')
+  })
   it('早于全部条目时插头部', () => {
     const next = insertCenteredByTs(base, msg({ id: 'b0', ts: '2026-09-10T05:59:00Z' }))
     expect(next[0].id).toBe('b0')

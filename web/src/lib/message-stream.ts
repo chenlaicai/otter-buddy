@@ -26,9 +26,40 @@ export function upsertMessage(list: LocalMessage[], msg: LocalMessage): LocalMes
 }
 
 /**
+ * 计算带持久化序号新消息的插入下标（insertBySeq 与 insertCenteredByTs 共用定位规则）。
+ * 区间 [start, end) 由两个边界决定：最后一个「序号不大于本条」的已持久化条目之后为 start，
+ * 第一个「序号大于本条」的已持久化条目之前为 end——保证区间内只含无数字序号的投影项，
+ * 已知持久化条目之间的相对顺序绝不被改变（实时列表与刷新后 REST 一致的不变量）。
+ * 区间内再用时间戳决定相对无序号投影的位置：遇到时间戳严格更晚的投影就插在它前面
+ * （同时间戳不触发），否则插在区间末尾（即下一个更大序号条目之前或列表尾部）。
+ * 防御性钳位：调用方传入已损坏列表时 end 不小于 start。 */
+function findSeqInsertIndex(list: LocalMessage[], msg: LocalMessage): number {
+  let start = 0
+  let end = list.length
+  let lastLe = -1
+  let firstGt = -1
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i]!
+    if (!m.id.startsWith('tmp-') && typeof m.seq === 'number') {
+      if (m.seq <= msg.seq!) lastLe = i
+      else if (firstGt === -1) firstGt = i
+    }
+  }
+  if (lastLe >= 0) start = lastLe + 1
+  if (firstGt >= 0) end = firstGt
+  if (end < start) end = start
+  for (let j = start; j < end; j++) {
+    const m = list[j]!
+    if (m.id.startsWith('err-') || !m.ts) continue
+    if ((m.ts || '') > (msg.ts || '')) return j
+  }
+  return end
+}
+
+/**
  * 按 seq 有序插入进行中消息（append 位置必须等于服务端 sequence 时序）。
- * 规则：同 id 原位替换；否则插到第一个 seq 更大的消息之前；
- * 无 seq 的消息（tmp 乐观消息）不参与比较，自然保持在尾部之前插入的消息之后。
+ * 规则：同 id 原位替换；带持久化序号的消息用共用定位规则——彼此严格按序号升序，
+ * 无序号投影（tmp 乐观消息）只影响区间内位置；无序号新消息保持追加末尾。
  */
 export function insertBySeq(list: LocalMessage[], msg: LocalMessage): LocalMessage[] {
   const idx = list.findIndex(m => m.id === msg.id)
@@ -38,8 +69,7 @@ export function insertBySeq(list: LocalMessage[], msg: LocalMessage): LocalMessa
     return next
   }
   if (msg.seq == null) return [...list, msg]
-  const pos = list.findIndex(m => m.seq != null && m.seq > msg.seq!)
-  if (pos === -1) return [...list, msg]
+  const pos = findSeqInsertIndex(list, msg)
   return [...list.slice(0, pos), msg, ...list.slice(pos)]
 }
 
@@ -88,24 +118,37 @@ export function rollbackOptimisticAbort(
   })
 }
 
-/** invoke 边界/yield/system 居中条目插入（无 seq，按 ts 时序）。
- *  从尾部向前找最后一个 ts <= msg.ts 的真实条目，插其后；越过 tmp-/err- 前缀的
- *  乐观/错误条目（它们无 seq 但时间上先于本次獭行动）；全部更新则插头部。
- *  幂等：同 id 已存在时原位替换 */
+/** invoke 边界/yield/system 居中条目插入：
+ *  - 新消息有持久化序号：从头扫描找插入点——
+ *    a) 遇已持久化带序号条目（非乐观投影）：其序号更大则插到它前面（穿过中间任意
+ *       无序号条目不截断比较，同毫秒/倒序到达的较小序号必排正确位置，与刷新后
+ *       REST 顺序一致）；
+ *    b) 遇无序号投影（乐观用户发言或无序号 invoke 边界）：其时间戳比本条更晚，
+ *       则本条插到它前面——绝不越过尾部更晚的无序号投影追加到末尾，否则该投影
+ *       随后原位确认成带序号条目时会插在本条之前，序列与刷新不一致；
+ *    循环结束仍未命中才追加到末尾。
+ *  - 新消息无序号：保留原 ts 回退插入（跳过无时间戳/err- 投影，乐观用户发言参与
+ *    ts 比较——它刚发在列表尾，后续居中条目应插在其后）。
+ *  幂等：同 id 原位替换（保留 prev 未被携带字段）。 */
 export function insertCenteredByTs(list: LocalMessage[], msg: LocalMessage): LocalMessage[] {
   const idx = list.findIndex(m => m.id === msg.id)
   if (idx !== -1) {
     const next = [...list]
-    next[idx] = msg
+    // 同 id 原位替换保留 prev 未被新对象携带的字段（seq/handoffNote 等）——
+    // live handler 逐字段增补时不整条覆盖既有投影
+    const prev = list[idx]!
+    next[idx] = { ...prev, ...msg, ts: msg.ts || prev.ts }
     return next
+  }
+  if (typeof msg.seq === 'number') {
+    // 与 insertBySeq 共用定位：已知持久化条目相对顺序不变量在此统一保证
+    const at = findSeqInsertIndex(list, msg)
+    return [...list.slice(0, at), msg, ...list.slice(at)]
   }
   const ts = msg.ts || ''
   for (let i = list.length - 1; i >= 0; i--) {
     const m = list[i]
-    // 实测修复：tmp 乐观消息参与 ts 比较（不跳过）——用户刚发的 tmp 在列表尾，
-    // 后续居中条目（invoke_start）ts 更晚，应插在 tmp 之后；旧逻辑 continue 跳过 tmp 后
-    // 插到更早的条目前，导致「开始行动」排到用户发言上方。
-    // ts 为空的 tmp 无时序语义，越过（与历史行为兼容）；err- 投影同越过。
+    // err- 投影条目越过；ts 为空的条目无时序语义，越过
     if (!m.ts || m.id.startsWith('err-')) continue
     if ((m.ts || '') <= ts) {
       return [...list.slice(0, i + 1), msg, ...list.slice(i + 1)]
