@@ -23,7 +23,7 @@ export interface YieldCommit {
   /** 仅房间交棒同时终结。 */
   endEntry?: Entry;
   otterId: string;
-  speakEntryId: string;
+  speakEntryId?: string;
   yieldEntry: Entry;
 }
 

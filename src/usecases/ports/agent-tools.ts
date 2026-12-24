@@ -201,9 +201,13 @@ export interface ToolContext {
   listExecutionMachines?: () => Promise<ExecutionMachinePoolSnapshot>;
   /** 条件探针复用宿主的 Bash 安全门。返回拒绝理由；缺省禁止条件探针。 */
   checkWaitProbeCommand?: (command: string) => string | undefined;
-  /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
+  /** 本 invoke 最近一次成功落库的 speak entry ID（仅作可选元数据参考，yield 不消费也不强制要求其存在）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;
+  /** 本 invoke 成功落库的 speak 正文映射（entry.id -> body，invoke 入口重置）：供交棒后处理按交棒的 speakEntryId 精确取正文 */
+  speakBodyById?: Map<string, string>;
+  /** 本 invoke 内已用于 L2 合入卡自动绑定的 speak entryId 集合（跨 yield 浅拷贝共享引用，防同一卡重复绑定） */
+  mergeTargetBoundSpeakIds?: Set<string>;
   /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
   otterType?: string;
 

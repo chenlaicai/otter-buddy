@@ -58,14 +58,26 @@ it("anchors multiple room handoffs to separate fresh speeches in the same invoke
   } finally { f.db.close(); }
 });
 
-it("keeps user-only room yields on the ordinary terminal path and rejects stale dispatch", async () => {
+it("retries of a user-only room yield with no intervening progress stay idempotent despite terminal invoke_end", async () => {
+  const f = fixture();
+  try {
+    await f.send.createYieldEntry({ ...src, yieldTargets: ["user"], yieldReason: "结束确认" });
+    await expect(f.send.createYieldEntry({ ...src, yieldTargets: ["user"], yieldReason: "结束确认" })).rejects.toThrow("重复提交已拦截");
+    // 改 reason 也不能重复终结同一已结束 invoke
+    await expect(f.send.createYieldEntry({ ...src, yieldTargets: ["user"], yieldReason: "另一个原因" })).rejects.toThrow();
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'yield'").get()).toEqual({ n: 1 });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'invoke_end'").get()).toEqual({ n: 1 });
+  } finally { f.db.close(); }
+});
+
+it("keeps user-only room yields on the ordinary terminal path without requiring a latest or fresh speak", async () => {
   const f = fixture();
   try {
     const first = await f.send.createSpeakEntry({ ...src, body: "first" });
-    const second = await f.send.createSpeakEntry({ ...src, body: "second" });
-    await expect(f.send.createYieldEntry({ ...src, speakEntryId: first.entry.id, yieldTargets: ["target"] }))
-      .rejects.toThrow("当前回合不能交棒");
-    const result = await f.send.createYieldEntry({ ...src, speakEntryId: second.entry.id, yieldTargets: ["user"] });
+    await f.send.createSpeakEntry({ ...src, body: "second" });
+    // 不绑 speak 新鲜度：旧 speak 引用与无 speakEntryId 均允许交棒
+    await f.send.createYieldEntry({ ...src, speakEntryId: first.entry.id, yieldTargets: ["target"] });
+    const result = await f.send.createYieldEntry({ ...src, yieldTargets: ["user"] });
     expect(result).toMatchObject({ roomHandover: true, invokeEndEntry: { entryType: "invoke_end" } });
     expect(f.db.prepare("SELECT id FROM entries WHERE entry_type = 'invoke_end'").all()).toEqual([{ id: result.invokeEndEntry!.id }]);
     expect(f.db.prepare("SELECT status FROM invokes WHERE id = 'invoke'").get()).toEqual({ status: "completed" });

@@ -18,7 +18,7 @@ import type { Logger } from "../../../src/usecases/ports/logger";
 const logger: Logger = { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } };
 
 describe("#1837 durable invoke 直出文本纠错后 speak→yield", () => {
-  it("普通文本+yield 收到专项错误；随后 speak 落库并允许交棒", async () => {
+  it("普通文本后直接 yield 立即成功交棒，不再强令补 speak 重发", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "otter-durable-speak-yield-"));
     const faux = fauxProvider({});
     const models = createModels();
@@ -28,8 +28,6 @@ describe("#1837 durable invoke 直出文本纠错后 speak→yield", () => {
         fauxText("这是只有模型自己可见的草稿"),
         fauxToolCall("yield", { to: ["大獭"] }, { id: "yield-before-speak" }),
       ], { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("speak", { body: "正式发言" }, { id: "speak-after-error" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "yield-after-speak" }), { stopReason: "toolUse" }),
       // yield 去终结化：交棒成功不再终止生成——补一条收尾响应让模型自然停手（否则 faux 队列耗尽报 model_error）
       fauxAssistantMessage([fauxText("交棒完成，本回合停手")]),
     ]);
@@ -71,17 +69,14 @@ describe("#1837 durable invoke 直出文本纠错后 speak→yield", () => {
     await session.prompt("scheduled task", undefined, stream, BACKGROUND_CONTEXT);
 
     expect(entries).toEqual([
-      { type: "speak", id: "speak-entry-1", body: "正式发言" },
       { type: "yield", id: "yield-entry-1" },
     ]);
     expect(ctx.lastSpeakMessageId).toBeUndefined();
-    expect(events.filter(event => event.type === "tool_execution_end").map(event => event.toolName)).toEqual(["yield", "speak", "yield"]);
+    expect(events.filter(event => event.type === "tool_execution_end").map(event => event.toolName)).toEqual(["yield"]);
     const context = await session.rawContext(BACKGROUND_CONTEXT);
     const results = context.entries.filter(entry => entry.kind === "pi.tool-result").map(entry => entry.model?.[0] as { toolName?: string; isError?: boolean; content?: Array<{ text?: string }> });
-    expect(results[0]).toMatchObject({ toolName: "yield", isError: true });
-    expect(results[0].content?.[0].text).toContain("speak(body)");
-    expect(results[1]).toMatchObject({ toolName: "speak", isError: false });
-    expect(results[2]).toMatchObject({ toolName: "yield", isError: false });
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ toolName: "yield", isError: false });
     await session.close(BACKGROUND_CONTEXT);
   });
 });

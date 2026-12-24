@@ -33,7 +33,8 @@ export function extractAssistantTextFromMessageEnd(e: AgentEvent): string {
 export function updateTurnText(turnText: { text: string }, e: AgentEvent): void {
   if (e.type === "message_start") {
     const msg = (e as Record<string, unknown>).message as Record<string, unknown> | undefined;
-    if (msg?.role === "assistant") turnText.text = "";
+    // 兼容未携带 message/role 的 message_start 事件（仅 assistant 消息发出该事件时同样需开启新缓冲）
+    if (!msg || msg.role === undefined || msg.role === "assistant") turnText.text = "";
     return;
   }
   if (e.type === "message_end") {
