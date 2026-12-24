@@ -3,15 +3,7 @@
  *  围栏扫描用 remark（mdast）解析：普通代码围栏是不透明块（内部的 reply 字样只是代码示例），
  *  支持 ~~~ 围栏与 blockquote/list 容器嵌套，与后端剥离函数同一解析语义 */
 
-import { unified } from 'unified'
-import remarkParse from 'remark-parse'
-import remarkGfm from 'remark-gfm'
-import type { Code, Nodes } from 'mdast'
-
-/** 解析管线必须与渲染管线（react-markdown 挂 remarkGfm singleTilde:false）逐字节对齐：
- * GFM 的 footnote definition 是容器块，裸 parse 与渲染对容器内围栏判定会分裂 */
-const parseMd = (body: string) =>
-  unified().use(remarkParse).use(remarkGfm, { singleTilde: false }).parse(body)
+import { collectMarkdownCodeNodes as collectCodeNodes } from '../../../src/entities/conversation/html-card-markdown'
 
 // Why: 转发共享常量（单一真相源在 @contract/api/html-card）——
 // 保持从 lib/html-card 的既有导入路径不变，避免改动全部消费方
@@ -23,17 +15,6 @@ export const CARD_DATA_MAX_BYTES = 2048
 /** UTF-8 字节长度 */
 export function byteLength(s: string): number {
   return new TextEncoder().encode(s).length
-}
-
-/** walk mdast 收集指定条件的 code 节点（容器内围栏同样覆盖；不透明块内部不会成为节点） */
-function collectCodeNodes(body: string): Code[] {
-  const codes: Code[] = []
-  const visit = (node: Nodes) => {
-    if (node.type === 'code') codes.push(node as Code)
-    if ('children' in node) for (const child of node.children) visit(child)
-  }
-  visit(parseMd(body))
-  return codes
 }
 
 /** 从围栏 meta 提取属性值（title="..." / card="..."；遇到首个引号截断） */

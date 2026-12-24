@@ -128,6 +128,7 @@ export interface AgentTool {
  */
 export interface ToolContext {
   onYieldCommitted?: YieldCommitted;
+  verifyPlacedTeamInput?: (yieldId: string, invokeId: string) => Promise<boolean>;
   client: OtterToolClient;
   otterId: string;
   conversationId: string;
@@ -165,16 +166,6 @@ export interface ToolContext {
    */
   /** synthesizePast 透传（restart_otter 工具参数→自重启统一交接） */
   pendingRestart?: { conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean };
-  /**
-   * 本轮待派工票据（otterId → otterName）。
-   * create_otter 创建后注册；speak 派工后清除已覆盖的；未清空时 speak 给一次软提醒（非阻断）。
-   * agent invoke 级生命周期（每次 invoke 新建）。可选——未注入时 no-op。
-   */
-  pendingDispatches?: Map<string, string>;
-  /** 本轮是否已展示过派工提醒。避免软守卫死循环——首次提醒后二次 speak 放行。 */
-  dispatchWarningShown?: boolean;
-  /** 本轮是否已展示过编排守卫提醒。二次放行——首次提醒后再次调用 write/edit/bash 放行。 */
-  orchestrationWarningShown?: boolean;
   /** signal_events 仓库（halt_otter/query_signals 注册条件；invoke 级注入） */
   signalRepo?: SignalEventRepository;
   /** matters 仓库（待办——list_matters/transition_matter 注册条件；invoke 级注入） */
@@ -210,30 +201,24 @@ export interface ToolContext {
   listExecutionMachines?: () => Promise<ExecutionMachinePoolSnapshot>;
   /** 条件探针复用宿主的 Bash 安全门。返回拒绝理由；缺省禁止条件探针。 */
   checkWaitProbeCommand?: (command: string) => string | undefined;
-  /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
+  /** 本 invoke 最近一次成功落库的 speak entry ID（仅作可选元数据参考，yield 不消费也不强制要求其存在）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;
+  /** 本 invoke 成功落库的 speak 正文映射（entry.id -> body，invoke 入口重置）：供交棒后处理按交棒的 speakEntryId 精确取正文 */
+  speakBodyById?: Map<string, string>;
+  /** 本 invoke 内已用于 L2 合入卡自动绑定的 speak entryId 集合（跨 yield 浅拷贝共享引用，防同一卡重复绑定） */
+  mergeTargetBoundSpeakIds?: Set<string>;
   /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
   otterType?: string;
 
-  /** PR 呈递三件套守卫（回合寄存器）：本回合 speak 中出现过的 GitHub PR URL，
+  /** PR 呈递三件套提醒（回合寄存器）：本回合 speak 中出现过的 GitHub PR URL，
    *  分强信号（独占段，unfurl 口径）/弱信号（句中等形态）——yield 边界复核台账，
-   *  缺席拒绝顶回（缺口快照比对，详见 turnYieldPrGapSnapshot）。invoke 入口重置。 */
+   *  缺口提醒随交棒回执留声（不拒绝——2026-12-23 拍板拆闸）。invoke 入口重置。 */
   turnPrUrls?: { strong: string[]; weak: string[]; registered: string[] };
-  /** yield 边界 PR 守卫的拒绝计数（观测用）。invoke 入口重置。 */
-  turnYieldPrRemindCount?: number;
-  /** yield 边界 PR 守卫的缺口快照（上次拒绝时缺口序列化，与当前相同 = 零进展
-   *  放行防死循环；不同 = 拒绝并附完整缺口回执）。invoke 入口重置。 */
-  turnYieldPrGapSnapshot?: string | null;
 
-  /** PR 卡片闸事故 PR 呈递拍板机械闸：本回合 speak body 累计（yield 主闸的判定面——防拆条规避：
-   * 先说「检视完了」再说「可以合入了」单条不共现，累计才能拼出呈递形态）。
-   *  invoke 级生命周期（与 lastSpeakMessageId 同步重置；重启归零后 yield 先被「尚未落账 speak」拦，
-   *  补 speak 即重新累计，两闸自洽）。 */
+  /** 本回合 speak body 累计（yield 自动绑定 matter 的判定面——同回合累计防拆条规避）。
+   *  invoke 级生命周期（与 lastSpeakMessageId 同步重置）。 */
   speakBodiesThisTurn?: string[];
-  /** PR 呈递前的当前 head 独立检视闭环查询。生产缺省走唯一闭环判定器；测试注入受控结果。
-   *  返回 null=闭环，字符串=拒绝原因；查询异常必须按 fail-closed 处理。 */
-  reviewClosureChecker?: (prNumber: number, repo?: string) => Promise<string | null>;
   /** 当前 invoke ID（invoke 级上下文）。合流：getter 化穿透寄存器 */
   readonly currentInvokeId?: string;
   readonly isHostAborted?: () => boolean;

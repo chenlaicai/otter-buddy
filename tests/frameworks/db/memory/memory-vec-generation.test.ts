@@ -18,7 +18,7 @@ function memoryEntry(id: string, content: string): MemoryEntry {
   return {
     id,
     layer: "working",
-    contentType: "message",
+    contentType: "fact",
     sourceId: id,
     sourceTable: "entries",
     conversationId: null,

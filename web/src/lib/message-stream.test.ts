@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { LocalMessage } from './mappers'
-import { isInFlight, isTerminal, upsertMessage, insertBySeq, mergeMessages, findStaleInFlight, upsertTerminalMessage, insertCenteredByTs, settleInvokeToTerminal, rollbackOptimisticAbort } from './message-stream'
+import { isInFlight, isTerminal, upsertMessage, upsertUserEntryMessage, insertBySeq, mergeMessages, findStaleInFlight, upsertTerminalMessage, insertCenteredByTs, settleInvokeToTerminal, rollbackOptimisticAbort } from './message-stream'
 
 function msg(overrides: Partial<LocalMessage> = {}): LocalMessage {
   return {
@@ -326,5 +326,36 @@ describe('rollbackOptimisticAbort（F20260930s1x0 delta：非 409 失败按快�
     const next = rollbackOptimisticAbort(current, 'inv-1', before)
     expect(next[0].status).toBe('streaming')
     expect(next[1].status).toBe('aborted')
+  })
+})
+describe('#2323 确认卡双消息修复', () => {
+  const cardBody = '2316合入\n\n```html-card-reply card="m1:0"\n{"pr":2316}\n```'
+
+  it('tmp si=user 而快照真 entry si=owner 时，轮询合并正确抵消 tmp 不残留双气泡', () => {
+    const tmp = msg({ id: 'tmp-1', st: 'user', si: 'user', content: cardBody })
+    const real = msg({ id: 'card-confirm-abc', st: 'user', si: 'owner', content: cardBody, seq: 50 })
+    const next = mergeMessages([tmp], [real])
+    expect(next.map(m => m.id)).toEqual(['card-confirm-abc'])
+  })
+
+  it('upsertUserEntryMessage：真 entry 已由快照/另一通道先插入时，后续 entry.user 到达仍清掉同内容残留 tmp', () => {
+    const real = msg({ id: 'card-confirm-abc', st: 'user', si: 'owner', content: cardBody, seq: 50 })
+    const tmp = msg({ id: 'tmp-1', st: 'user', si: 'user', content: cardBody })
+    const next = upsertUserEntryMessage([real, tmp], real)
+    expect(next.map(m => m.id)).toEqual(['card-confirm-abc'])
+  })
+
+  it('upsertUserEntryMessage：常规 tmp 原位替换为真 entry（无则 append）', () => {
+    const tmp = msg({ id: 'tmp-1', st: 'user', si: 'user', content: cardBody })
+    const real = msg({ id: 'card-confirm-abc', st: 'user', si: 'owner', content: cardBody, seq: 50 })
+    expect(upsertUserEntryMessage([tmp], real).map(m => m.id)).toEqual(['card-confirm-abc'])
+    expect(upsertUserEntryMessage([], real).map(m => m.id)).toEqual(['card-confirm-abc'])
+  })
+
+  it('upsertUserEntryMessage：多重集语义——两条同内容 tmp 只消被替换的一条', () => {
+    const t1 = msg({ id: 'tmp-1', st: 'user', si: 'user', content: cardBody })
+    const t2 = msg({ id: 'tmp-2', st: 'user', si: 'user', content: cardBody })
+    const real = msg({ id: 'card-confirm-abc', st: 'user', si: 'owner', content: cardBody, seq: 50 })
+    expect(upsertUserEntryMessage([t1, t2], real).map(m => m.id)).toEqual(['tmp-1', 'card-confirm-abc'])
   })
 })

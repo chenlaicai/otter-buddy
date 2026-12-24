@@ -6,12 +6,12 @@ import { WebSocket } from "ws";
 import type { Duplex } from "node:stream";
 import type { IncomingMessage } from "node:http";
 import { SqliteConnectorRegistryRepository } from "@frameworks/db/execution/sqlite-connector-registry-repository";
-import { ConnectorWsGateway, type ConnectorSessionDownReason } from "@frameworks/execution/connector-ws-gateway";
+import { ConnectorWsGateway, eventLoopDelaySnapshot, type ConnectorSessionDownReason } from "@frameworks/execution/connector-ws-gateway";
 import { ExecutionMachineRegistry } from "@usecases/execution/execution-machine-registry";
 import type { ExecutionMachine } from "@usecases/ports/execution-machine";
 import { CONNECTOR_HEARTBEAT_TIMEOUT_MS, CONNECTOR_PROTOCOL_VERSION, CONNECTOR_WS_SUBPROTOCOL, type ConnectorFrame } from "@entities/execution/connector-protocol";
 import { createTestDb } from "../../helpers/db";
-import { createCapturingLogger, createTestLogger } from "../../helpers/logger";
+import { createCapturingLogger } from "../../helpers/logger";
 import type { Device } from "@entities/execution/device";
 
 /** WSS 网关协议状态机端到端（真 http server + ws 客户端）。
@@ -39,7 +39,8 @@ function fakeProjection(id: string, name?: string): ExecutionMachine {
 async function startHub(db: Database.Database, now?: () => number, allowedOrigins?: string[]) {
   const repo = new SqliteConnectorRegistryRepository(db);
   const machines = new ExecutionMachineRegistry();
-  const gateway = new ConnectorWsGateway(repo, machines, createTestLogger(), {
+  const logger = createCapturingLogger();
+  const gateway = new ConnectorWsGateway(repo, machines, logger, {
     makeMachineProjection: (id, name) => fakeProjection(id, name),
     ...(now ? { now } : {}),
     ...(allowedOrigins ? { allowedOrigins } : {}),
@@ -53,7 +54,7 @@ async function startHub(db: Database.Database, now?: () => number, allowedOrigin
   });
   await new Promise<void>(resolve => server.listen(0, resolve));
   const port = (server.address() as { port: number }).port;
-  return { repo, machines, gateway, server, url: `ws://localhost:${String(port)}/connector-ws` };
+  return { repo, machines, gateway, logger, server, url: `ws://localhost:${String(port)}/connector-ws` };
 }
 
 /** 连接选项：subprotocol=null 模拟旧版/通用客户端（不声明子协议）；origin 模拟浏览器请求 */
@@ -87,6 +88,23 @@ function waitClosed(ws: WebSocket): Promise<void> {
     ws.once("close", () => resolve());
   });
 }
+
+describe("eventLoopDelaySnapshot", () => {
+  it("直方图无样本时平均与最大延迟均为 null（不把零样本输出成零延迟或 NaN）", () => {
+    // perf_hooks 空直方图实测：count=0, mean=NaN, max=0
+    expect(eventLoopDelaySnapshot({ count: 0, mean: NaN, max: 0 })).toEqual({
+      eventLoopDelayMeanMs: null,
+      eventLoopDelayMaxMs: null,
+    });
+  });
+
+  it("有样本时换算为毫秒", () => {
+    expect(eventLoopDelaySnapshot({ count: 4, mean: 2_000_000, max: 8_500_000 })).toEqual({
+      eventLoopDelayMeanMs: 2,
+      eventLoopDelayMaxMs: 8.5,
+    });
+  });
+});
 
 describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
   let db: Database.Database;
@@ -160,6 +178,7 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     const ack = await nextFrame(ws);
     expect(ack.data).toMatchObject({ version: 1 }); // 旧端协商落 v1
     const sid = ack.sid!;
+    const debugSpy = vi.spyOn(hub.logger, "debug");
 
     ws.send(JSON.stringify({ v: 1, type: "heartbeat", seq: 2, sid, data: {} }));
     const hbAck = await nextFrame(ws);
@@ -168,6 +187,13 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     const repo = new SqliteConnectorRegistryRepository(db);
     const session = await repo.getOnlineSession(sid);
     expect(typeof session?.lastSeenAt).toBe("string");
+    ws.send(JSON.stringify({ v: 1, type: "heartbeat", seq: 3, sid, data: {} }));
+    await nextFrame(ws);
+    const heartbeatLogs = debugSpy.mock.calls.filter(([message]) => message === "connector heartbeat received");
+    expect(heartbeatLogs[0]?.[1]).toMatchObject({ deviceId: "connector-test", sessionId: sid, seq: 2, sincePreviousHeartbeatMs: null });
+    expect(heartbeatLogs[1]?.[1]).toMatchObject({ deviceId: "connector-test", sessionId: sid, seq: 3 });
+    expect(heartbeatLogs[1]?.[1]?.sincePreviousHeartbeatMs).toEqual(expect.any(Number));
+    debugSpy.mockRestore();
     ws.close();
     await waitClosed(ws);
   });
@@ -212,6 +238,7 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     await new Promise<void>(r => ws.on("open", () => r()));
     ws.send(JSON.stringify({ v: 1, type: "hello", seq: 1, data: { supportedVersions: [1] } }));
     const ack = await nextFrame(ws);
+    const warnSpy = vi.spyOn(hub.logger, "warn");
 
     ws.send(JSON.stringify({ v: 1, type: "offline", seq: 2, sid: ack.sid!, data: {} }));
     await waitClosed(ws); // 服务端主动关
@@ -220,6 +247,14 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     expect(session?.status).toBe("offline");
     expect(session?.disconnectReason).toBe("device-offline");
     expect(hub.machines.list().map(m => m.id)).not.toContain("connector-test"); // 投影注销
+    await vi.waitFor(() => {
+      expect(warnSpy.mock.calls.find(([message]) => message === "connector socket closed")?.[1]).toMatchObject({
+        closeCode: 1001,
+        closeReason: "device requested offline",
+        shutdownReason: "device-offline",
+      });
+    });
+    warnSpy.mockRestore();
   });
 
   it("断线（未发 offline）：socket 关闭 → heartbeat-timeout 收尾 + 投影注销", async () => {
@@ -228,6 +263,7 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     await new Promise<void>(r => ws.on("open", () => r()));
     ws.send(JSON.stringify({ v: 1, type: "hello", seq: 1, data: { supportedVersions: [1] } }));
     const ack = await nextFrame(ws);
+    const warnSpy = vi.spyOn(hub.logger, "warn");
 
     ws.terminate(); // 模拟断线（不走优雅关闭）
     await new Promise(r => setTimeout(r, 300)); // 给服务端 close 事件处理窗口
@@ -236,6 +272,15 @@ describe("ConnectorWsGateway 协议状态机（C1 端到端）", () => {
     expect(session?.status).toBe("offline");
     expect(session?.disconnectReason).toBe("heartbeat-timeout");
     expect(hub.machines.list().map(m => m.id)).not.toContain("connector-test");
+    expect(warnSpy.mock.calls.find(([message]) => message === "connector socket closed")?.[1]).toMatchObject({
+      deviceId: "connector-test",
+      sessionId: ack.sid,
+      closeCode: 1006,
+      closeReason: "",
+      shutdownReason: "heartbeat-timeout",
+      lastSeenAgoMs: expect.any(Number),
+    });
+    warnSpy.mockRestore();
   });
 
   it("重连 = 新会话：二次 hello 拿新 sid，旧 sid 行已 offline", async () => {
@@ -267,6 +312,7 @@ describe("ConnectorWsGateway 会话收尾", () => {
     const repo = new SqliteConnectorRegistryRepository(db);
     const machines = new ExecutionMachineRegistry();
     const logger = createCapturingLogger();
+    const warnSpy = vi.spyOn(logger, "warn");
     const offline: Array<[string, ConnectorSessionDownReason]> = [];
     const down: Array<[string, string, ConnectorSessionDownReason]> = [];
     const device = deviceFixture();
@@ -309,6 +355,17 @@ describe("ConnectorWsGateway 会话收尾", () => {
       });
       await vi.advanceTimersByTimeAsync(CONNECTOR_HEARTBEAT_TIMEOUT_MS + CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3);
       expect(logger.captured.warns).toContain("connector heartbeat timeout");
+      const timeoutContext = warnSpy.mock.calls.find(([message]) => message === "connector heartbeat timeout")?.[1];
+      expect(timeoutContext).toMatchObject({
+        deviceId: device.id,
+        sessionId: old.sid,
+        lastSeenAgoMs: CONNECTOR_HEARTBEAT_TIMEOUT_MS + CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3,
+        sweepIntervalMs: CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3,
+      });
+      // 事件循环延迟：有样本时是有限数值，无样本时是 null（null=无数据，不伪装成零延迟）
+      for (const value of [timeoutContext?.eventLoopDelayMeanMs, timeoutContext?.eventLoopDelayMaxMs]) {
+        expect(value === null || (typeof value === "number" && Number.isFinite(value))).toBe(true);
+      }
       expect((await repo.getOnlineSession(old.sid))?.disconnectReason).toBe("heartbeat-timeout");
       expect(old.socket.readyState).toBe(WebSocket.OPEN); // 收尾仍被持久化返回阻塞
 
@@ -323,6 +380,12 @@ describe("ConnectorWsGateway 会话收尾", () => {
       expect.soft(offline).toEqual([[device.id, "heartbeat-timeout"]]);
       expect.soft(logger.captured.infos.filter(message => message === "connector device offline")).toHaveLength(1);
       expect.soft(old.socket.readyState).toBe(WebSocket.CLOSED);
+      expect(warnSpy.mock.calls.find(([message]) => message === "connector socket error")?.[1]).toMatchObject({
+        deviceId: device.id,
+        sessionId: old.sid,
+        error: "synthetic transport error during close",
+        shutdownReason: "heartbeat-timeout",
+      });
       expect.soft(gateway.listLiveSessions().map(({ sessionId }) => sessionId)).toEqual([fresh.sid]);
       expect.soft((await repo.getOnlineSession(fresh.sid))?.status).toBe("online");
       expect.soft(machines.list().map(machine => machine.id)).toEqual([device.id]);
@@ -337,6 +400,7 @@ describe("ConnectorWsGateway 会话收尾", () => {
       gateway.dispose();
       await vi.advanceTimersByTimeAsync(0);
       persist.mockRestore();
+      warnSpy.mockRestore();
       vi.useRealTimers();
       db.close();
     }

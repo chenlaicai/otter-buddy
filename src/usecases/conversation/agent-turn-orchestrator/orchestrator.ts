@@ -1,8 +1,9 @@
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 /**
  * AgentTurnOrchestrator - 发言轮编排（usecase 层）
  *
  * 彻底切换：turn 生命周期从 messages 行剥离到 invokes 行。
- * - invoke 是行动主体：TurnInput.invokeId 必填；成功检测 = invoke.status 离开 running（yield 工具置 completed）
+ * - invoke 是行动主体：TurnInput.invokeId 必填；普通回合在自然退出时凭已提交的 yield 落成功终态
  * - 状态机操作对象：updateInvokeStatus / createInvokeEndEntry（无 message 态回调）
  * - SSE 只发 entry / invoke 事件（message 类事件已退役）
  * - 重试不再建新 message：同 invoke 内重试（retryMsg 进 userMessageContent）
@@ -86,7 +87,13 @@ export class AgentTurnOrchestrator {
         result = attempt.result;
         toolCallCount = attempt.toolCallCount;
       } catch (e) {
-        err = e;
+        const hostInterrupted = e instanceof HostShutdownInterruption;
+        // Only host-only interruption may leave running. For an accepted stop,
+        // let the normal user-abort route claim the durable terminal transaction.
+        if (hostInterrupted && !driver.isUserAborted(currentInput.invokeId)) {
+          return { invokeId: currentInput.invokeId, duration: Date.now() - startTime };
+        }
+        err = hostInterrupted ? undefined : e; // The host marker is not an underlying API failure.
         // err 路径保留 _modelAlias——rate_limit 落账需要模型标识（与 toolCallCount 同模式提取）
         const errMeta = e as ErrorWithToolCallCount;
         result = {
@@ -110,24 +117,31 @@ export class AgentTurnOrchestrator {
       if (result.tokenUsageDelta === undefined) tokenUsageComplete = false;
       tokenUsageDelta = addTokenUsage(tokenUsageDelta, result.tokenUsageDelta);
       cumulativeToolCallCount += toolCallCount;
-      // invoke 成功检测——yield 工具置 invoke completed（离开 running 即成功）。
-      // 带错尝试不得抢成功：续轮复用同一 invoke 时，首轮 yield 已置 completed，
-      // 本轮报错须走 classifyExit 终态化，不能被旧终态吞掉。
-      const completedResult = err ? undefined : await this.tryCompleteInvoke(
-        currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
-      );
-      if (completedResult) return completedResult;
-
       // Classify exit reason
       const userAbortedSet = new Set<string>();
       if (driver.isUserAborted(currentInput.invokeId)) {
         userAbortedSet.add(currentInput.invokeId);
       }
-      const reason = classifyExit(
+      let reason = classifyExit(
         { messageId: currentInput.invokeId, result, err, toolCallCount },
         userAbortedSet,
         (id) => driver.getInternalAbortReason(id) ?? undefined,
       );
+
+      // 先排除异常、守卫中断和委托排队；只有自然停手才查交棒，不能让先前的路由吞掉错误。
+      if (reason.kind === 'no_yield') {
+        const completedResult = await this.tryCompleteInvoke(
+          currentInput, result, driver, { callbacks, startTime, attemptStartTime, toolCallCount, tokenUsageComplete }, tokenUsageDelta,
+        );
+        if (completedResult) return completedResult;
+        if (driver.isUserAborted(currentInput.invokeId)) reason = { kind: 'user_abort', toolCallCount };
+      }
+
+      const committed = reason.kind === 'user_abort' ? undefined : await callbacks.getInvokeById(currentInput.invokeId);
+      if (committed?.roomUserYieldCommitted || committed?.roomTeamYieldCommitted) {
+        // The route is already durable. Missing proof or guard/SDK error cannot replay the model or the yield.
+        return this.settleRoomUserEndUnconfirmed(currentInput,callbacks,startTime,tokenUsageDelta,tokenUsageComplete);
+      }
 
       // user_abort 且 err 通道无底层错误时，查 retry 观测窗——429 backoff 期间
       // abort 的 errorMessage 被 SDK retry 层抹掉，但 auto_retry_start 事件留有原文。
@@ -188,17 +202,27 @@ export class AgentTurnOrchestrator {
     }
   }
 
-  /**
-   * invoke 成功检测（取代 tryCompleteSpeaking 的 messages speaking 判据）。
-   *
-   * 判据：本 run 至少一次 yield——yield 提交即持久化 invoke.status=completed
-   *（invoke 每 run 新建、起始 running，completed ⟺ 本 run 已交棒）。
-   * yield 去终结化后回合由模型停手收尾：末次交棒后的尾随发言不再要求
-   * 再补交棒（旧 hasUnterminatedSpeak 判据会把正确收尾误判成 no_yield 重试）；
-   * 整 run 零 yield 才落 no_yield 提醒/重试。
-   * user abort 时不抢先完成（让 abort 路径收尾）。
-   */
-   
+  private async completeRunningAttempt(
+    input: TurnInput,
+    result: InvokeResultShape,
+    invoke: NonNullable<Awaited<ReturnType<TurnCallbacks["getInvokeById"]>>>,
+    otter: Awaited<ReturnType<TurnCallbacks["getOtterById"]>>,
+    ctx: { callbacks: TurnCallbacks; startTime: number; tokenUsageComplete: boolean; tokenUsageDelta: TurnResult["tokenUsageDelta"] },
+  ): Promise<{ end?: Awaited<ReturnType<TurnCallbacks["completeYieldedInvoke"]>>; early?: TurnResult | Promise<TurnResult> }> {
+    try {
+      const end = invoke.roomUserYieldCommitted
+        ? (result.roomUserNaturalEnd && ctx.callbacks.completeRoomUserInvoke?.(input, otter?.name ?? input.otterId, result.roomUserNaturalEnd))
+        : await ctx.callbacks.completeYieldedInvoke(input, otter?.name ?? input.otterId, result.roomTeamNaturalEnd);
+      return { end: end || undefined };
+    } catch (error) {
+      // 写入失败不等于没交棒。不能因此重跑模型、重派工作或发布假终态。
+      this.warnTerminalWrite(input.invokeId, error);
+      if (invoke.roomUserYieldCommitted) return { early: this.settleRoomUserEndUnconfirmed(input,ctx.callbacks,ctx.startTime,ctx.tokenUsageDelta,ctx.tokenUsageComplete) };
+      return { early: { invokeId: input.invokeId, duration: Date.now() - ctx.startTime, tokenUsageDelta: ctx.tokenUsageDelta, tokenUsageComplete: ctx.tokenUsageComplete } };
+    }
+  }
+
+  /** 末次交棒后的尾随发言无需再交棒。已完成的房间移交不重复写终态。 */
   private async tryCompleteInvoke(
     input: TurnInput,
     result: InvokeResultShape,
@@ -207,8 +231,16 @@ export class AgentTurnOrchestrator {
     tokenUsageDelta: TurnResult["tokenUsageDelta"],
   ): Promise<TurnResult | undefined> {
     const invoke = await ctx.callbacks.getInvokeById(input.invokeId);
-    if (invoke?.status !== "completed") return undefined;
+    if (!invoke || !["running", "completed"].includes(invoke.status)) return undefined;
+    const otter = await ctx.callbacks.getOtterById(input.otterId).catch(() => null);
     if (driver.isUserAborted(input.invokeId)) return undefined;
+    let end;
+    if (invoke.status === "running") {
+      const completion = await this.completeRunningAttempt(input, result, invoke, otter, { ...ctx, tokenUsageDelta });
+      if (completion.early) return completion.early;
+      if (!completion.end) return undefined;
+      end = completion.end;
+    }
 
     try {
       // token usage 落 invoke 行（整 turn 聚合，预算/账本唯一口径）：多 attempt
@@ -228,36 +260,28 @@ export class AgentTurnOrchestrator {
         manualRetry: input.manualRetry,
         startTime: ctx.attemptStartTime,
       }, ctx.callbacks);
-
-      const duration = Date.now() - ctx.startTime;
-      this.logger.info('Agent invocation completed', {
-        otterId: input.otterId,
-        conversationId: input.conversationId,
-        invokeId: input.invokeId,
-        duration,
-        tokenUsage: result.tokenUsage,
-        status: 'success',
-      });
-
-      // 终结工具先发送带条目 ID 的事件；此处仍发统计终态与 turn.complete。
-      // completed 路径补 otter 身份（前端气泡终态收敛时 upsert 占位用）
-      {
-        const otter = await ctx.callbacks.getOtterById(input.otterId);
-        ctx.callbacks.emitInvokeEnd(input.invokeId, "completed", duration, { toolCallCount: ctx.toolCallCount, tokenUsage: result.tokenUsage, otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null });
-      }
-
-      this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
-
-      return {
-        invokeId: input.invokeId,
-        duration,
-        tokenUsage: result.tokenUsage,
-        tokenUsageDelta,
-        tokenUsageComplete: ctx.tokenUsageComplete,
-      };
-    } catch {
-      return undefined;
+    } catch (error) {
+      this.logger.warn('Invoke completed but telemetry failed', { invokeId: input.invokeId, error: String(error) });
     }
+    const duration = Date.now() - ctx.startTime;
+    this.logger.info('Agent invocation completed', { otterId: input.otterId, conversationId: input.conversationId,
+      invokeId: input.invokeId, duration, tokenUsage: result.tokenUsage, status: 'success' });
+    try {
+      ctx.callbacks.emitInvokeEnd(input.invokeId, "completed", duration, this.successStats(ctx.toolCallCount, result.tokenUsage, otter, end));
+    } catch { /* 已提交成功，展示异常不能触发 no_yield 重试。 */ }
+    this.safeEmitEvent(ctx.callbacks, { event: "turn.complete", data: {} });
+    return { invokeId: input.invokeId, duration, tokenUsage: result.tokenUsage, tokenUsageDelta, tokenUsageComplete: ctx.tokenUsageComplete };
+  }
+
+  private successStats(
+    toolCallCount: number, tokenUsage: InvokeResultShape["tokenUsage"],
+    otter: Awaited<ReturnType<TurnCallbacks["getOtterById"]>>,
+    end: Awaited<ReturnType<TurnCallbacks["completeYieldedInvoke"]>> | undefined,
+  ) {
+    return {
+      toolCallCount, tokenUsage, otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null,
+      ...(end && { invokeEndEntryId: end.id, endBody: end.body ?? '' }),
+    };
   }
 
   private async persistCompletedTurnTokenUsage(
@@ -794,8 +818,18 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return;
     this.terminalInvokes.add(input.invokeId);
     try {
-      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody);
+      // 失败说明走系统消息通道（搭档拍板 2026-12-22：失败终态是系统消息，不应挂獭名下）；
+      // invoke_end body 置空，前端回退「先休息一下～」，归属与语义一致。
+      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', '');
       if (endEntry === null) return;
+      if (failBody) {
+        try {
+          await callbacks.sendSystem(input.conversationId, failBody);
+        } catch (err) {
+          // 通知性 IO——失败仅留痕，终态已落库；死因随异常丢失时至少有日志可查。
+          this.logger.warn('failed terminal system notice write failed', { invokeId: input.invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
       try {
@@ -1073,11 +1107,12 @@ export class AgentTurnOrchestrator {
     // 发言石回传触发者（终态时无 yield 目标）
     const recorded = await this.finalizeInvokeFailedWithTsp(ctx.input, failBody, [ctx.input.senderId], ctx.callbacks, ctx.startTime);
     if (!recorded) return { invokeId: ctx.input.invokeId, duration: Date.now() - ctx.startTime };
-    // entry.failed 补 otter 身份（前端 failed 气泡 upsert 占位用）
+    // entry.failed 补 otter 身份（前端 failed 占位消息/重试按钮数据源）——body 置空，死因只走系统消息通道，
+    // 否则实时处理器会把 body 投影成挂獭名下的 otter 气泡（与落库通道同一归属问题）。
     const failOtter = await ctx.callbacks.getOtterById(ctx.input.otterId).catch(() => null);
     this.safeEmitEvent(ctx.callbacks, {
       event: 'entry.failed',
-      data: { entryId: ctx.input.invokeId, invokeId: ctx.input.invokeId, otterId: ctx.input.otterId, body: failBody, otterName: failOtter?.name, otterType: failOtter?.type, otterColor: failOtter?.color ?? null },
+      data: { entryId: ctx.input.invokeId, invokeId: ctx.input.invokeId, otterId: ctx.input.otterId, body: '', otterName: failOtter?.name, otterType: failOtter?.type, otterColor: failOtter?.color ?? null },
     });
 
     return {
@@ -1100,8 +1135,17 @@ export class AgentTurnOrchestrator {
     if (this.terminalInvokes.has(input.invokeId)) return false;
     this.terminalInvokes.add(input.invokeId);
     try {
-      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', failBody, talkingStonePassedTo);
+      // 失败说明走系统消息通道（同 finalizeInvokeFailed）；invoke_end body 置空回退休息文案。
+      const endEntry = await callbacks.createInvokeEndEntry(input.invokeId, 'failed', '', talkingStonePassedTo);
       if (endEntry === null) return false;
+      if (failBody) {
+        try {
+          await callbacks.sendSystem(input.conversationId, failBody);
+        } catch (err) {
+          // 通知性 IO——失败仅留痕，终态已落库；死因随异常丢失时至少有日志可查。
+          this.logger.warn('failed terminal system notice write failed', { invokeId: input.invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       // 终态事件补 otter 身份
       const endOtter = await callbacks.getOtterById(input.otterId).catch(() => null);
       try {
@@ -1139,14 +1183,13 @@ export class AgentTurnOrchestrator {
       this.recordGuardBounceTerminal(invokeId, otterId, ctx);
     }
 
-    // 超时类自动重试耗尽终态 → L3 升级上报（healing 落账 + 会话内可见提示）
-    // 梯度对齐：L1 自动重试（软提示）→ L2 硬中断 → L3 上报；此前 L3 缺失，用户只见中断不知是重试失败终态
-    if (this.isTimeoutRetryExhaustedTerminal(ctx)) {
-      await this.escalateTimeoutRetryExhausted(ctx);
-    }
-
+    const exhaustedTimeout = this.isTimeoutRetryExhaustedTerminal(ctx);
+    if (exhaustedTimeout) void this.recordTimeoutRetryExhausted(ctx);
     const actualToolCallCount = ctx.toolCallCount || 0;
-    const body = await this.buildAbortBody(ctx, actualToolCallCount);
+    // The linked invoke_end is the only public terminal, not a separate system notice.
+    const body = exhaustedTimeout
+      ? buildTimeoutRetryExhaustedMsg(ctx.guardReason ?? 'unknown')
+      : await this.buildAbortBody(ctx, actualToolCallCount);
 
     let endEntry;
     try {
@@ -1195,30 +1238,22 @@ export class AgentTurnOrchestrator {
       && !ctx.input.manualRetry;
   }
 
-  /** 超时重试耗尽 L3 升级——healing medium 落账 + 会话内用户可见提示（均非致命，不阻断终态） */
-  private async escalateTimeoutRetryExhausted(ctx: TerminalContext): Promise<void> {
+  /** 超时重试耗尽 L3：独立于终态写入和发布，只尝试一次，不等待诊断写入。 */
+  private async recordTimeoutRetryExhausted(ctx: TerminalContext): Promise<void> {
     const guardReason = ctx.guardReason ?? 'unknown';
-    ctx.callbacks.recordHealingEvent({
-      invokeId: ctx.input.invokeId,
-      conversationId: ctx.input.conversationId,
-      otterId: ctx.input.otterId,
-      errorType: "timeout_retry_exhausted",
-      severity: "medium",
-      description: `超时自动重试耗尽终态（guardReason=${guardReason}, retry=${ctx.input.retryCount}）：L1 自动重试后仍超时，已硬中断`,
-      suggestion: "可手动重试该消息；若持续出现请检查模型服务连通性",
-      context: { layer: "orchestrator", guardReason, retryCount: ctx.input.retryCount, toolCallCount: ctx.toolCallCount },
-    }).catch((err) => {
-      // L3 机制自身失败留痕（对照 recordGuardBounceTerminal 静默先例：升级机制失败不该无痕）
-      this.logger.error('timeout_retry_exhausted healing_event write FAILED — L3 escalation data source degraded',
-        err instanceof Error ? err : new Error(String(err)),
-        { component: 'AgentTurnOrchestrator', otterId: ctx.input.otterId, invokeId: ctx.input.invokeId, guardReason },
-      );
-    });
-
     try {
-      await ctx.callbacks.sendSystem(ctx.input.conversationId, buildTimeoutRetryExhaustedMsg(guardReason));
+      await ctx.callbacks.recordHealingEvent({
+        invokeId: ctx.input.invokeId,
+        conversationId: ctx.input.conversationId,
+        otterId: ctx.input.otterId,
+        errorType: "timeout_retry_exhausted",
+        severity: "medium",
+        description: `超时自动重试耗尽终态（guardReason=${guardReason}, retry=${ctx.input.retryCount}）：L1 自动重试后仍超时，已硬中断`,
+        suggestion: "可手动重试该消息；若持续出现请检查模型服务连通性",
+        context: { layer: "orchestrator", guardReason, retryCount: ctx.input.retryCount, toolCallCount: ctx.toolCallCount },
+      });
     } catch (err) {
-      this.logger.error('sendSystem failed during timeout-retry-exhausted escalation (non-fatal)',
+      this.logger.error('timeout_retry_exhausted healing_event write FAILED — L3 escalation data source degraded',
         err instanceof Error ? err : new Error(String(err)),
         { component: 'AgentTurnOrchestrator', otterId: ctx.input.otterId, invokeId: ctx.input.invokeId, guardReason },
       );
@@ -1262,7 +1297,15 @@ export class AgentTurnOrchestrator {
     this.terminalInvokes.add(invokeId);
 
     try {
-      const endEntry = await callbacks.createInvokeEndEntry(invokeId, 'failed', `[错误] ${errorMessage}`);
+      // 失败说明走系统消息通道（同 finalizeInvokeFailed）；invoke_end body 置空回退休息文案。
+      const endEntry = await callbacks.createInvokeEndEntry(invokeId, 'failed', '');
+      if (endEntry) {
+        try {
+          await callbacks.sendSystem(input.conversationId, `[错误] ${errorMessage}`);
+        } catch (err) {
+          this.logger.warn('failed terminal system notice write failed', { invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       if (endEntry) {
         const endOtter = await callbacks.getOtterById(otterId).catch(() => null);
         try {
@@ -1271,6 +1314,38 @@ export class AgentTurnOrchestrator {
       }
     } catch (error) { this.warnTerminalWrite(invokeId, error); }
     return { invokeId, duration: Date.now() - startTime };
+  }
+
+  private async settleRoomUserEndUnconfirmed(input: TurnInput, callbacks: TurnCallbacks, startTime: number,
+    tokenUsageDelta: TurnResult['tokenUsageDelta'], tokenUsageComplete: boolean): Promise<TurnResult> {
+    const body='交棒已提交，但未确认结束；没有自动重跑。请先核实已产生的效果，不要直接重放。';
+    const duration=Date.now()-startTime;
+    let persisted=false;
+    try {
+      // 失败说明走系统消息通道（同 finalizeInvokeFailed）；invoke_end body 置空回退休息文案。
+      const failure=await callbacks.createInvokeEndEntry(input.invokeId,'failed','');
+      if (failure) {
+        persisted=true;
+        try {
+          await callbacks.sendSystem(input.conversationId, body);
+        } catch (err) {
+          this.logger.warn('unconfirmed terminal system notice write failed', { invokeId: input.invokeId, error: err instanceof Error ? err.message : String(err) });
+        }
+        try { callbacks.emitInvokeEnd(input.invokeId,'failed',duration,{invokeEndEntryId:failure.entryId,endBody:failure.body}); } catch { /* DB is authoritative. */ }
+      }
+    } catch (error) {
+      this.warnTerminalWrite(input.invokeId,error);
+      // An entry-specific failure must not leave the source running if a system notice can still be written.
+      try {
+        const notice=callbacks.markRoomUserEndUnconfirmed?.(input,body);
+        if (notice) {
+          persisted=true;
+          try { callbacks.emitInvokeEnd(input.invokeId,'failed',duration,{endBody:body}); } catch { /* DB is authoritative. */ }
+        }
+      } catch (second) { this.warnTerminalWrite(input.invokeId,second); }
+    }
+    if (!persisted) this.safeEmitEvent(callbacks,{event:'turn.error',data:{error:body+'未能确认故障记录已落库。'}});
+    return {invokeId:input.invokeId,duration,tokenUsageDelta,tokenUsageComplete,endUnconfirmed:{persisted,message:body}};
   }
 
   /** No terminal event can stand in for a rolled-back terminal transaction. */

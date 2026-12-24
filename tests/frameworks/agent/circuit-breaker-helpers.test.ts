@@ -598,11 +598,9 @@ describe("attachCircuitBreaker - steer 行为纠正", () => {
 
 describe("attachCircuitBreaker - #1788 rejected guard steer 不得浮空", () => {
   it.each([
-    ["circuit-breaker", "idle"],
-    ["circuit-breaker", "error"],
-    ["orchestration", "idle"],
-    ["orchestration", "error"],
-  ] as const)("%s / %s rejection 被捕获", async (source, kind) => {
+    ["idle"],
+    ["error"],
+  ] as const)("circuit-breaker / %s rejection 被捕获", async (kind) => {
     const session = mockSession();
     const logger = createCapturingLogger();
     const error = kind === "idle" ? new ConversationIdle(1 as never) : new Error("admission failed");
@@ -613,12 +611,11 @@ describe("attachCircuitBreaker - #1788 rejected guard steer 不得浮空", () =>
       attachCircuitBreaker(
         session,
         "otter-1",
-        makeConfig(source === "circuit-breaker" ? { maxConsecutiveIdentical: 1, maxRepeatAfterWarning: 5 } : {}),
+        makeConfig({ maxConsecutiveIdentical: 1, maxRepeatAfterWarning: 5 }),
         logger,
-        source === "orchestration" ? { orchestrationCheck: () => "call yield next" } : undefined,
       );
       session.emit(sdkToolStart("bash", { command: "git status" }));
-      if (source === "circuit-breaker") session.emit(sdkToolStart("bash", { command: "git status" }));
+      session.emit(sdkToolStart("bash", { command: "git status" }));
       expect(session.steer).toHaveBeenCalledOnce();
       await new Promise<void>(resolve => setImmediate(resolve));
       expect(unhandled).not.toHaveBeenCalled();

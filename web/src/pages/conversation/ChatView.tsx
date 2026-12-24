@@ -30,6 +30,7 @@ interface ChatViewProps {
   /** 回锚清零——MessageList floating→pinned 转换时透传（清 newMessagesCount） */
   onPinnedToBottom?: () => void
   onLoadMore?: () => void
+  onEnsureLoaded?: (messageId: string, maxBatches?: number) => Promise<boolean>
   loadingMore?: boolean
   hasMoreBefore?: boolean
   /** 加载历史失败态（透传给 MessageList 加载入口） */
@@ -217,7 +218,7 @@ export function ChatView(props: ChatViewProps) {
     // （CI 实测，检视獭发现；本地 dev 25px 绿是环境差异掩盖的断言失实）。relative 使两
     // 环境一致锚 main，不依赖 backdrop-filter 副作用。
     <main ref={chatRoot} className="relative min-w-0 flex-1 glass rounded-3xl flex flex-col overflow-hidden">
-      <ReplyReader key={props.conversationId} conversationId={props.conversationId} messages={props.messages} chatRoot={chatRoot} pinRef={props.pinRef}>
+      <ReplyReader key={props.conversationId} conversationId={props.conversationId} messages={props.messages} chatRoot={chatRoot} pinRef={props.pinRef} ensureLoaded={props.onEnsureLoaded}>
       {/* Chat Header */}
       <div className="px-1 py-3 flex items-center justify-between gap-1 border-b border-white/40 flex-shrink-0">
         <div className="flex min-w-0 items-center gap-2">

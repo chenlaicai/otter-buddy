@@ -2,6 +2,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 
 import type { Logger } from "@usecases/ports/logger";
 import type { ConnectorRegistryRepository } from "@usecases/ports/connector-registry-repository";
@@ -40,11 +41,25 @@ export interface ConnectorActionChannel {
 }
 import type { OnlineSession } from "@entities/execution/online-session";
 
+/** 事件循环延迟快照：直方图无样本时 mean=NaN、max=0——统一归为 null，
+ *  避免「无数据」被误读成「零延迟」（观测字段语义：null=该窗口无样本）。 */
+export function eventLoopDelaySnapshot(histogram: { count: number; mean: number; max: number }): {
+  eventLoopDelayMeanMs: number | null;
+  eventLoopDelayMaxMs: number | null;
+} {
+  if (histogram.count === 0 || !Number.isFinite(histogram.mean)) {
+    return { eventLoopDelayMeanMs: null, eventLoopDelayMaxMs: null };
+  }
+  return { eventLoopDelayMeanMs: histogram.mean / 1e6, eventLoopDelayMaxMs: histogram.max / 1e6 };
+}
+
 interface LiveConnection {
   socket: WebSocket;
   deviceId: string;
   sessionId: string;
   lastSeenAt: number;
+  lastHeartbeatAt: number | null;
+  shutdownReason: ConnectorSessionDownReason | null;
   /** hello 协商出的会话协议版本——帧校验（v 字段）与下行发帧（v 盖章 + 能力闸）
    *  一律用它而非全局常量（v1/v2 双栈共存窗口） */
   version: number;
@@ -74,6 +89,8 @@ export class ConnectorWsGateway {
   private readonly sessionDownHandlers: Array<(sessionId: string, deviceId: string, reason: ConnectorSessionDownReason) => void> = [];
   private readonly deviceOnlineHandlers: Array<(deviceId: string) => void> = [];
   private sweepTimer: NodeJS.Timeout | null = null;
+  private lastSweepAt: number | null = null;
+  private readonly eventLoopDelay: ReturnType<typeof monitorEventLoopDelay> = monitorEventLoopDelay();
   /** 旧 sid 帧丢弃计数（观测模块 C 红线命中情况） */
   private staleFrameDrops = 0;
 
@@ -89,12 +106,14 @@ export class ConnectorWsGateway {
        *  未配置（空）= fail-closed 拒所有带 Origin 请求——connector 是 node 客户端不发
        *  Origin 不受影响；防浏览器 CSWSH 与公网跨站探测。 */
       allowedOrigins?: string[];
+      verifyPeer?: (socket: Duplex) => boolean;
       /** 设备离线回调（每一次 online → offline，含原因）——统一注册制下的
        *  最高优先级掉线告警挂点：中枢本机 connector 掉线时装配层在此落 high healing
        *  （不等动作 fail 才暴露）。其余设备由装配层自行决定是否上报。 */
       onDeviceOffline?: (deviceId: string, reason: ConnectorSessionDownReason) => void;
     } = {},
   ) {
+    this.eventLoopDelay.enable();
     // noServer 模式：upgrade 事件由宿主 HTTP server 路由进来（同端口）；
     // 子协议回显：升级层已校验声明，握手响应回显 pin 值完成协商
     this.wss = new WebSocketServer({
@@ -118,6 +137,7 @@ export class ConnectorWsGateway {
   ): Promise<boolean> {
     const url = new URL(request.url ?? "/", "http://localhost");
     if (url.pathname !== "/connector-ws") return false;
+    if (this.deps.verifyPeer && !this.deps.verifyPeer(socket)) { reject(403, "independent executor required"); return true; }
     const fingerprintRejection = this.checkUpgradeFingerprint(request);
     if (fingerprintRejection) { reject(fingerprintRejection[0], fingerprintRejection[1]); return true; }
     const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
@@ -166,10 +186,27 @@ export class ConnectorWsGateway {
       })();
     });
 
-    socket.on("close", () => {
+    socket.on("close", (code, reason) => {
+      this.logger.warn("connector socket closed", {
+        deviceId: device.id,
+        sessionId: live?.sessionId,
+        closeCode: code ?? null,
+        closeReason: reason?.toString() ?? "",
+        lastSeenAgoMs: live ? this.now() - live.lastSeenAt : null,
+        shutdownReason: live?.shutdownReason ?? "heartbeat-timeout",
+        note: "transport close cannot independently identify the heartbeat cause; existing shutdown classification retained",
+      });
       if (live) void this.shutdown(live, "heartbeat-timeout", 1000, "socket closed").catch(() => {});
     });
-    socket.on("error", () => {
+    socket.on("error", err => {
+      this.logger.warn("connector socket error", {
+        deviceId: device.id,
+        sessionId: live?.sessionId,
+        error: err.message,
+        lastSeenAgoMs: live ? this.now() - live.lastSeenAt : null,
+        shutdownReason: live?.shutdownReason ?? "heartbeat-timeout",
+        note: "transport error cannot independently identify the heartbeat cause; existing shutdown classification retained",
+      });
       if (live) void this.shutdown(live, "heartbeat-timeout", 1011, "socket error").catch(() => {});
     });
   }
@@ -214,10 +251,18 @@ export class ConnectorWsGateway {
       return;
     }
     switch (frame.type) {
-      case "heartbeat":
+      case "heartbeat": {
+        this.logger.debug("connector heartbeat received", {
+          deviceId: device.id,
+          sessionId: live.sessionId,
+          seq: frame.seq,
+          sincePreviousHeartbeatMs: live.lastHeartbeatAt === null ? null : live.lastSeenAt - live.lastHeartbeatAt,
+        });
+        live.lastHeartbeatAt = live.lastSeenAt;
         await this.repo.touchOnlineSession(live.sessionId, new Date(this.now()).toISOString());
         this.send(socket, { v: live.version, type: "heartbeat.ack", seq: frame.seq, sid: live.sessionId, data: {} });
         break;
+      }
       case "offline":
         await this.shutdown(live, "device-offline", 1001, "device requested offline");
         break;
@@ -272,7 +317,7 @@ export class ConnectorWsGateway {
       }
     }
 
-    const live: LiveConnection = { socket, deviceId: device.id, sessionId: session.id, lastSeenAt: now, version };
+    const live: LiveConnection = { socket, deviceId: device.id, sessionId: session.id, lastSeenAt: now, lastHeartbeatAt: null, shutdownReason: null, version };
     this.connections.set(session.id, live);
     this.deviceIndex.set(device.id, session.id);
     this.ensureSweepTimer();
@@ -286,6 +331,7 @@ export class ConnectorWsGateway {
   private async shutdown(live: LiveConnection, reason: ConnectorSessionDownReason, code: number, message: string): Promise<void> {
     // 在通知和 await 前领取该 sid 的唯一收尾权；主动 close 回调可能再次进入。
     if (!this.connections.delete(live.sessionId)) return;
+    live.shutdownReason = reason;
     for (const handler of this.sessionDownHandlers) handler(live.sessionId, live.deviceId, reason);
     try {
       await this.repo.closeOnlineSession(live.sessionId, reason, new Date(this.now()).toISOString());
@@ -309,17 +355,30 @@ export class ConnectorWsGateway {
   /** 心跳判死扫描（90s 无心跳的连接判断开——半开检测） */
   private ensureSweepTimer(): void {
     if (this.sweepTimer) return;
+    this.lastSweepAt = this.now();
     this.sweepTimer = setInterval(() => {
-      const deadline = this.now() - CONNECTOR_HEARTBEAT_TIMEOUT_MS;
+      const now = this.now();
+      const sweepIntervalMs = this.lastSweepAt === null ? null : now - this.lastSweepAt;
+      this.lastSweepAt = now;
+      const eventLoopDelay = eventLoopDelaySnapshot(this.eventLoopDelay);
+      this.eventLoopDelay.reset();
+      const deadline = now - CONNECTOR_HEARTBEAT_TIMEOUT_MS;
       for (const live of [...this.connections.values()]) {
         if (live.lastSeenAt < deadline) {
-          this.logger.warn("connector heartbeat timeout", { deviceId: live.deviceId, sessionId: live.sessionId });
+          this.logger.warn("connector heartbeat timeout", {
+            deviceId: live.deviceId,
+            sessionId: live.sessionId,
+            lastSeenAgoMs: now - live.lastSeenAt,
+            sweepIntervalMs,
+            ...eventLoopDelay,
+          });
           void this.shutdown(live, "heartbeat-timeout", 1001, "heartbeat timeout").catch(() => {});
         }
       }
       if (this.connections.size === 0 && this.sweepTimer) {
         clearInterval(this.sweepTimer);
         this.sweepTimer = null;
+        this.lastSweepAt = null;
       }
     }, CONNECTOR_HEARTBEAT_TIMEOUT_MS / 3);
   }
@@ -398,6 +457,8 @@ export class ConnectorWsGateway {
   dispose(): void {
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = null;
+    this.lastSweepAt = null;
+    this.eventLoopDelay.disable();
     for (const live of [...this.connections.values()]) {
       void this.shutdown(live, "hub-restart", 1001, "hub shutting down").catch(() => {});
     }

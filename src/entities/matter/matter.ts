@@ -66,6 +66,19 @@ export const MATTER_OPEN_STATES: readonly MatterState[] = [
  */
 export type MatterWaitingOn = string;
 
+/**
+ * 履行本事项所对应的合入目标。与载体不同：载体说明事项挂在哪里，
+ * 本结构只把明确的 PR 交付与原始同会话证据关联起来，不代表搭档已经裁决闭环。
+ */
+export interface MatterMergeTarget {
+  host: 'github.com';
+  /** owner/name，小写规范形式 */
+  repository: string;
+  number: number;
+  /** 同一会话 entries.id；条目正文须含与目标一致的 canonical PR URL */
+  sourceRef: string;
+}
+
 /** Matter 实体（字段严格按字段表） */
 export interface Matter {
   id: string;
@@ -83,12 +96,17 @@ export interface Matter {
   carrierKind: MatterCarrierKind | null;
   /** 载体引用：scheduled_task=任务 UUID/短锚；issue=#号；partner_board=null */
   carrierRef: string | null;
+  /** 可空的结构化合入关联；null=没有足够强的证据，不从标题或裸号猜测 */
+  mergeTarget: MatterMergeTarget | null;
   state: MatterState;
   waitingOn: MatterWaitingOn | null;
   /** 在等什么动作（一句话） */
   waitingFor: string | null;
   /** 决策请求挂点内容（L2 时 = 简报卡三层结构 JSON；真相在 payload，流内卡片是渲染投影） */
   payload: string | null;
+  /** 本轮等待起点：进 WAITING_PARTNER 时写入/重开时重置；NULL=存量行（回退 createdAt）——
+   *  createdAt 是登记年龄、updatedAt 是最近任意更新，都不是等待起点 */
+  waitingSince: string | null;
   /** 裁决/闭环结果回写 */
   resolution: string | null;
   /** 闭环宣告者（partner / otter:<id>）——宣告权分权的可审计留痕 */

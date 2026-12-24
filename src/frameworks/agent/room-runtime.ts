@@ -3,35 +3,29 @@ import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import {
   Harness, createRegistry, defineExtension, type AgentChange, type Conversation,
-  type EntryId, type HarnessOptions, type Registry, type SubmissionId,
+  type ConversationId, type HarnessOptions, type Registry, type SubmissionId,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type Database from "better-sqlite3";
 import type { Logger } from "@usecases/ports/logger";
 import type { Models } from "@earendil-works/pi-ai";
-import { bindRoomSession } from "./room-session-binding";
-import { markColdTask, readColdInventory } from "./room-cold-open";
-import {
-  RoomWorkflows, RoomWorkflowTask, acceptRoomAssignment, claimRoomAssignmentWithProof, recordRoomProgress,
-  settleRoomAssignment, type PermissionCheck, type RoomAssignment, type RoomResult,
-} from "./room-task-commit";
-import { openExistingDurableStorageReadOnly } from "./durable-slice-source";
+import { bindRoomSession, readRoomActorBinding } from "./room-session-binding";
+import { isRootWorkflowTask, markColdTask, readColdInventory } from "./room-cold-open";
+import { RoomWorkflows, RoomWorkflowTask, type PermissionCheck } from "./room-task-commit";
+
+const ROOM_STEER_STALE = new Error("Room Steer owner changed during admission");
 
 type OpenHarness = Awaited<ReturnType<typeof Harness.open>>;
-type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; closing?: Promise<void> };
+type RuntimeEntry = { harness: OpenHarness; registry: Registry; refs: number; cleanOpen: boolean; closing?: Promise<void>; sweptAttachments?: Set<string> };
 
 export interface RoomSessionAttachment {
   readonly harness: OpenHarness;
   readonly conversation: Conversation;
-  readonly replyScope: { appConversationId: string; isCurrent: PermissionCheck };
-  accept(assignment: Omit<RoomAssignment, "from">, context: Context): Promise<unknown>;
-  claim(key: string, content: unknown, context: Context): Promise<{ submissionId: SubmissionId; fresh: boolean }>;
-  settle(key: string, projection: { entryId: string; text: string } | undefined, context: Context): Promise<RoomResult | undefined>;
-  progress(key: string, text: string, context: Context): Promise<void>;
+  isCurrent(): boolean;
+  steerUser(text: string, owns: PermissionCheck, context: Context): Promise<SubmissionId | undefined>;
+  readonly appConversationId: string;
   release(): Promise<void>;
 }
-
-export type RecoverableRoomAssignment = RoomAssignment & { taskId: unknown; entryId: EntryId };
 
 /**
  * Owns one writable Harness per application room. Every attached otter gets a
@@ -67,49 +61,57 @@ export class RoomRuntimeManager {
     agent: AgentChange;
     context: Context;
   }): Promise<RoomSessionAttachment> {
-    const file = this.roomFile(input.conversationId);
+    const routeEpoch = this.route(input.conversationId)?.epoch, file = this.roomFile(input.conversationId);
     const entry = await this.#acquire(file, input);
     try {
       this.#installActor(entry.registry, input.agent);
       const conversation = await bindRoomSession(entry.harness, {
         otterId: input.otterId, generation: input.generation,
       }, input.agent, input.context);
+      // 换世在驻留期即产生新 stale 绑定，冷开墓碑化每段驻留只跑一次——对「本驻留期首见的 獭:世代」补扫。
+      await this.#sweepStaleOnNewAttachment(entry, input);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
-      const epoch = this.route(input.conversationId)?.epoch;
       let released = false;
+      const sameRoute = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch;
       return {
         harness: entry.harness,
         conversation,
-        replyScope: {
-          appConversationId: input.conversationId,
-          isCurrent: () => !released && !entry.closing && epoch !== undefined
-            && this.route(input.conversationId)?.epoch === epoch && current()
-            && !!this.db.prepare("SELECT 1 FROM conversations WHERE id = ? AND kind = 'normal'").get(input.conversationId),
-        },
-        accept: (assignment, context) => this.#run(entry, async () => {
-          const root = await entry.harness.root(context);
-          return entry.harness.commit(tx => acceptRoomAssignment(tx, root.id, {
-            ...assignment, from: conversation.id,
-          }), context);
-        }),
-        claim: (key, content, context) => this.#run(entry,
-          async () => {
-            const proof = await entry.harness.commit(tx => claimRoomAssignmentWithProof(tx, conversation, key, current, content), context);
-            return { submissionId: proof.attempt.submissionId, fresh: proof.fresh };
-          }),
-        settle: (key, projection, context) => this.#run(entry, async () => {
-          const root = await entry.harness.root(context);
-          return entry.harness.commit(tx => settleRoomAssignment(tx, root.id, key, current, projection), context);
-        }),
-        progress: (key, text, context) => this.#run(entry, async () => {
-          const root = await entry.harness.root(context);
-          await entry.harness.commit(tx => recordRoomProgress(tx, root.id, key, text, current), context);
+        appConversationId: input.conversationId,
+        isCurrent: () => !released && !entry.closing && sameRoute() && current(),
+        steerUser: (text, owns, context) => this.#run(entry, () => entry.harness.commit(async tx => {
+          const eligible = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch && current() && owns();
+          if (!eligible()) return;
+          const accepted = await conversation.admit(tx, { type: "input", content: text, whenBusy: "steer", whenIdle: "reject" });
+          // Roll back the SDK write if the holder changed across its async admission.
+          if (!eligible()) throw ROOM_STEER_STALE;
+          return accepted;
+        }, context)).catch((error: unknown) => {
+          if (error === ROOM_STEER_STALE) return undefined;
+          throw error;
         }),
         release: () => { released = true; return this.#release(file, entry); },
       };
     } catch (error) {
       await this.#release(file, entry);
       throw error;
+    }
+  }
+
+  /** 本驻留期首见的「獭:世代」补扫一次墓碑化；失败不记账，下次 attach 重试（成败均留日志）。 */
+  async #sweepStaleOnNewAttachment(entry: RuntimeEntry, input: { otterId: string; generation: string; context: Context }): Promise<void> {
+    if (!entry.cleanOpen) return;
+    const seen = (entry.sweptAttachments ??= new Set<string>());
+    const attachmentKey = `${input.otterId}:${input.generation}`;
+    if (seen.has(attachmentKey)) return;
+    try {
+      const root = await entry.harness.root(input.context);
+      const tombstoned = await this.#tombstoneStaleBindings(entry.harness, root.id, input.context);
+      seen.add(attachmentKey);
+      if (tombstoned.length > 0) {
+        this.logger.info("Room attachment sweep tombstoned stale-generation assignments", { otterId: input.otterId, keys: tombstoned });
+      }
+    } catch (error) {
+      this.logger.warn("Room attachment sweep failed; will retry on next attach", { otterId: input.otterId, error: String(error) });
     }
   }
 
@@ -178,13 +180,22 @@ export class RoomRuntimeManager {
       harness = await Harness.open(storage, {
         models: this.models, ...input.harness, registry, readOnly: false,
       }, input.context);
-      await harness.root(input.context, { agent: input.agent });
+      const root = await harness.root(input.context, { agent: input.agent });
       for (const finding of unknown) await markColdTask(harness, finding, input.context);
-      if ((await harness.inspect(input.context)).scheduling !== "paused") {
+      const tombstoned = await this.#tombstoneStaleBindings(harness, root.id, input.context);
+      if (tombstoned.length) {
+        this.logger.info("Room cold-open tombstoned stale-generation assignments", { file: canonical, keys: tombstoned });
+      }
+      const inventory = await harness.inspect(input.context);
+      if (inventory.scheduling !== "paused") {
         throw new Error("Room scheduler started before cold-open verification finished");
       }
       this.logger.info("Room harness opened", { file: canonical, coldFindings: unknown.length });
-      return { harness, registry, refs: 0 };
+      // Before sharing the writer, certify that no legacy input lacks its SDK run/inbox mapping.
+      // A cold mark is not cleanup; even an already-aborted finding disqualifies this writer.
+      const cleanOpen = unknown.length === 0 && inventory.submissions.length === 0 &&
+        inventory.tasks.every(({ record }) => isRootWorkflowTask(record, root.id) && !("abort" in record));
+      return { harness, registry, refs: 0, cleanOpen };
     } catch (error) {
       if (harness) await harness.close(BACKGROUND_CONTEXT);
       else await storage.close(BACKGROUND_CONTEXT);
@@ -213,68 +224,64 @@ export class RoomRuntimeManager {
     this.#entries.clear();
   }
 
-  /** Read-only discovery never opens a writer and never resumes a room. */
-  async recoverableAssignments(): Promise<Array<RecoverableRoomAssignment & { conversationId: string }>> {
-    const routes = this.db.prepare(
-      "SELECT conversation_id FROM conversation_runtime_routes WHERE mode = 'room' ORDER BY conversation_id",
-    ).all() as Array<{ conversation_id: string }>;
-    const out: Array<RecoverableRoomAssignment & { conversationId: string }> = [];
-    for (const route of routes) {
-      const file = this.roomFile(route.conversation_id);
-      const assignments = await readRecoverableAssignments(file, this.models).catch(error => {
-        this.logger.warn("Room recovery scan failed; retaining it for a later restart", {
-          conversationId: route.conversation_id, error: error instanceof Error ? error.message : String(error),
-        });
-        return [];
-      });
-      out.push(...assignments.map(assignment => ({ ...assignment, conversationId: route.conversation_id })));
+  #activeGeneration(otterId: string): string | undefined {
+    const row = this.db.prepare("SELECT id FROM otter_sessions WHERE otter_id = ? AND status = 'active'").get(otterId) as { id?: string } | undefined;
+    return row?.id;
+  }
+
+  /**
+   * Tombstone assignments whose accepted binding belongs to a pre-restart generation.
+   * Leave a retirement audit entry for old assignments without dispatching them.
+   */
+  async #tombstoneStaleBindings(harness: OpenHarness, rootId: ConversationId, context: Context): Promise<string[]> {
+    const keys = await assignmentKeys(harness, context);
+    const tombstoned: string[] = [];
+    for (const key of keys) {
+      if (await this.#tombstoneIfStale(harness, rootId, key, context)) tombstoned.push(key);
     }
-    return out;
+    return tombstoned;
+  }
+
+  async #tombstoneIfStale(harness: OpenHarness, rootId: ConversationId, key: string, context: Context): Promise<boolean> {
+    const state = await harness.snapshot(RoomWorkflows, key, context);
+    if (!state?.accepted || state.result || state.hold) return false;
+    const assigneeOtterId = state.accepted.assigneeOtterId;
+    if (!assigneeOtterId) return false;
+    const generation = this.#activeGeneration(assigneeOtterId);
+    const binding = generation
+      ? await readRoomActorBinding(harness, { otterId: assigneeOtterId, generation }, context)
+      : undefined;
+    // 当前世代的历史记录保持原样；仅标记已经失去原会话绑定的历史记录。
+    if (binding === state.accepted.assignee) return false;
+    const staleAssignee = state.accepted.assignee;
+    const orphanedSubmission = state.attempt?.submissionId ?? null;
+    await harness.commit(async tx => {
+      const current = await tx.doc(RoomWorkflows, key, null);
+      if (!current.accepted || current.result || current.hold) return;
+      if (current.accepted.assignee !== staleAssignee) return;
+      current.hold = "stale_generation";
+      await tx.appendEntry(rootId, {
+        kind: "otter.assignment-retired",
+        data: { key, reason: "stale_generation", assigneeOtterId, assignee: staleAssignee, currentBinding: binding ?? null,
+          orphanedSubmission },
+      });
+    }, context);
+    return true;
   }
 }
 
-async function readRecoverableAssignments(file: string, models: Models): Promise<RecoverableRoomAssignment[]> {
-  const storage = await openExistingDurableStorageReadOnly(file).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return undefined;
-    throw error;
-  });
-  if (!storage) return [];
-  const reader = await Harness.open(storage, { models, registry: createRegistry(), readOnly: true }, BACKGROUND_CONTEXT);
-  try {
-    const root = await reader.root(BACKGROUND_CONTEXT);
-    const found: RecoverableRoomAssignment[] = [];
-    let cursor: Parameters<typeof root.entries>[2];
-    do {
-      const page = await root.entries({}, 64, cursor, BACKGROUND_CONTEXT);
-      for (const entry of page.items) {
-        const assignment = await recoverableFromEntry(reader, entry);
-        if (assignment) found.push(assignment);
-      }
-      cursor = page.next;
-    } while (cursor);
-    return found;
-  } finally {
-    await reader.close(BACKGROUND_CONTEXT);
-  }
-}
-
-async function recoverableFromEntry(
-  reader: OpenHarness,
-  entry: { kind: string; data?: unknown },
-): Promise<RecoverableRoomAssignment | undefined> {
-  if (entry.kind !== "otter.assignment" || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) return;
-  const candidate = entry.data as unknown as RecoverableRoomAssignment;
-  if (typeof candidate.key !== "string") return;
-  const state = await reader.snapshot(RoomWorkflows, candidate.key, BACKGROUND_CONTEXT);
-  if (!recoverableState(state)) return;
-  return { ...state!.accepted!, key: candidate.key };
-}
-
-function recoverableState(state: {
-  accepted?: RecoverableRoomAssignment | null;
-  attempt?: unknown;
-  result?: unknown;
-  hold?: unknown;
-} | null | undefined): boolean {
-  return Boolean(state?.accepted && !state.attempt && !state.result && !state.hold);
+async function assignmentKeys(harness: OpenHarness, context: Context): Promise<string[]> {
+  const root = await harness.root(context);
+  const keys: string[] = [];
+  let cursor: Parameters<typeof root.entries>[2];
+  do {
+    const page = await root.entries({}, 64, cursor, context);
+    for (const entry of page.items) {
+      if (entry.kind !== "otter.assignment" || !entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) continue;
+      const key = (entry.data as { key?: unknown }).key;
+      if (typeof key === "string") keys.push(key);
+    }
+    cursor = page.next;
+  } while (cursor);
+  return keys;
 }

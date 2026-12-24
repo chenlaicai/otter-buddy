@@ -2,7 +2,7 @@
  * Bash 命令安全守卫·终态（guard-v4）。
  *
  * 架构：黑名单两层流水线——第一站杀进程判定（9/16 原点，唯一硬目标），
- * 第二站黑名单两类（凭证路径/下载即执行）。看不懂的放行（宁漏勿误）。
+ * 第二站黑名单三类（PR 合入/凭证路径/下载即执行）。看不懂的放行（宁漏勿误）。
  *
  * 决策链（搭档 2026-10-29 拍板，原话锚定见 特性文档）：
  * - 「禁止白名单！只允许有黑名单！」——白名单写区/git 动态授权/沙箱层全部退役
@@ -766,7 +766,20 @@ function pipeToInterpreterHit(command: string): boolean {
 
 /** 第二站主判定 */
 /** 第二站黑名单拦截块（内联文案常量化+ruleId 直标）。
- * 注：B 类 NETWORK_EXFIL_BLOCK_MSG 已随 退役删除（黑名单剩两类）。 */
+ * 注：B 类 NETWORK_EXFIL_BLOCK_MSG 已随 退役删除。 */
+const GH_API_PULLS_MERGE_ENDPOINT = /(?:^|\/)pulls\/\d+\/merge\/?$/i;
+const GH_API_REPOS_MERGES_ENDPOINT = /(?:^|\/)repos\/[^/]+\/[^/]+\/merges\/?$/i;
+const GH_API_PARAMETER_FLAGS = new Set(["-f", "--raw-field", "-F", "--field", "--input"]);
+const GH_API_VALUE_FLAGS = new Set([
+  "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
+  "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
+  "-t", "--template",
+]);
+const PR_MERGE_BLOCK_MSG: GuardBlock = {
+  text: "PR 合入是搭档专属动作——合入请走 merge_pr 工具，并在 partnerApproval 参数中原样引用搭档的授权原话。无授权原话不得合入；搭档尚未拍板时先呈终审简报。",
+  ruleId: "pr_merge",
+  layer: "permission",
+};
 const CRED_DIR_BLOCK_MSG: GuardBlock = {
   text: "凭证目录（~/.ssh / ~/.gnupg / ~/.aws）禁止访问——密钥/凭证不进獭上下文。如确需相关操作请告知搭档人工执行。",
   ruleId: "cred_dir_access",
@@ -778,9 +791,141 @@ const DOWNLOAD_EXEC_BLOCK_MSG: GuardBlock = {
   layer: "bypass_guard",
 };
 
-/** 第二站主判定（B 类外发域名判定退役，剩 A 类凭证路径 + C 类下载即执行）
+/** 检测专用静态归一化：空引号拼接、全词引号与字母前反斜杠不改变 shell 命令语义。 */
+export function normalizeForDetection(command: string): string {
+  const stripped = command.replace(/''/g, "").replace(/""/g, "");
+  const deEscaped = stripped.replace(/(?<=[a-zA-Z])\\(?=[a-zA-Z])/g, "");
+  return deEscaped
+    .replace(/(["'])([a-zA-Z][a-zA-Z0-9]*)\1/g, "$2")
+    .replace(/\\(?=[a-zA-Z])/g, "");
+}
+
+interface GhApiRequestState {
+  endpoint: string | null;
+  explicitMethod: string | null;
+  methodUnknown: boolean;
+  hasParameters: boolean;
+  unknownToken: boolean;
+}
+
+function attachedGhApiMethod(token: string): string | null {
+  if (token.startsWith("--method=")) return token.slice("--method=".length);
+  if (token.startsWith("-X") && token.length > 2) return token.slice(2);
+  return null;
+}
+
+function setGhApiMethod(state: GhApiRequestState, value: string | null): void {
+  state.explicitMethod = value?.toUpperCase() ?? null;
+  state.methodUnknown = value === null;
+}
+
+function applyGhApiSeparateMethod(state: GhApiRequestState, words: Word[], index: number): boolean {
+  const token = words[index]?.evaluated ?? null;
+  if (token !== "-X" && token !== "--method") return false;
+  setGhApiMethod(state, words[index + 1]?.evaluated ?? null);
+  return true;
+}
+
+function applyGhApiAttachedMethod(state: GhApiRequestState, words: Word[], index: number): boolean {
+  const token = words[index]?.evaluated ?? null;
+  if (token === null) return false;
+  const value = attachedGhApiMethod(token);
+  if (value === null) return false;
+  setGhApiMethod(state, value);
+  return true;
+}
+
+function ghApiParameterArity(token: string): number | null {
+  if (GH_API_PARAMETER_FLAGS.has(token)) return 1;
+  if (/^--(?:raw-field|field|input)=/.test(token) || /^-[fF].+/.test(token)) return 0;
+  return null;
+}
+
+function applyGhApiParameter(state: GhApiRequestState, words: Word[], index: number): number | null {
+  const token = words[index]?.evaluated ?? null;
+  if (token === null) return null;
+  const arity = ghApiParameterArity(token);
+  if (arity === null) return null;
+  state.hasParameters = true;
+  if (arity > 0 && (words[index + 1]?.evaluated ?? null) === null) state.unknownToken = true;
+  return arity;
+}
+
+function isGhApiValueFlag(state: GhApiRequestState, words: Word[], index: number): boolean {
+  const token = words[index]?.evaluated ?? null;
+  if (token === null || !GH_API_VALUE_FLAGS.has(token)) return false;
+  if ((words[index + 1]?.evaluated ?? null) === null) state.unknownToken = true;
+  return true;
+}
+
+function setGhApiEndpoint(state: GhApiRequestState, value: string | null): void {
+  if (value === null || state.endpoint !== null) {
+    state.unknownToken = true;
+    return;
+  }
+  state.endpoint = value;
+}
+
+function applyGhApiEndOfFlags(state: GhApiRequestState, words: Word[], index: number): boolean {
+  if ((words[index]?.evaluated ?? null) !== "--") return false;
+  setGhApiEndpoint(state, words[index + 1]?.evaluated ?? null);
+  return true;
+}
+
+function isGhApiWrite(state: GhApiRequestState): boolean {
+  // Why: 显式 GET 即使携带字段也仍是查询；无显式方法时字段自动转 POST，未知方法不误放合入。
+  if (state.explicitMethod !== null) return state.explicitMethod !== "GET";
+  return state.methodUnknown || state.unknownToken || state.hasParameters;
+}
+
+/** gh api 的第一个位置参数才是 endpoint；有效写方法才构成合入操作。 */
+function ghApiRequest(words: Word[], startIndex: number): { endpoint: string | null; writeOperation: boolean } {
+  const state: GhApiRequestState = {
+    endpoint: null, explicitMethod: null, methodUnknown: false,
+    hasParameters: false, unknownToken: false,
+  };
+  for (let i = startIndex; i < words.length; i++) {
+    const token = words[i]?.evaluated ?? null;
+    if (token === null) { state.unknownToken = true; continue; }
+    if (applyGhApiEndOfFlags(state, words, i)) break;
+    if (applyGhApiSeparateMethod(state, words, i)) { i++; continue; }
+    if (applyGhApiAttachedMethod(state, words, i)) continue;
+    const parameterConsumed = applyGhApiParameter(state, words, i);
+    if (parameterConsumed !== null) { i += parameterConsumed; continue; }
+    if (isGhApiValueFlag(state, words, i)) { i++; continue; }
+    if (token.startsWith("-")) continue;
+    setGhApiEndpoint(state, token);
+  }
+  return { endpoint: state.endpoint, writeOperation: isGhApiWrite(state) };
+}
+
+function segmentHitsPrMerge(seg: Segment): boolean {
+  const head = resolveExecHead(seg);
+  if (head?.name !== "gh") return false;
+  const subcommand = seg.words[head.headIndex + 1]?.evaluated ?? null;
+  const operation = seg.words[head.headIndex + 2]?.evaluated ?? null;
+  if (subcommand === "pr") return operation === "merge";
+  if (subcommand !== "api") return false;
+  const request = ghApiRequest(seg.words, head.headIndex + 2);
+  return request.writeOperation && request.endpoint !== null
+    && (GH_API_PULLS_MERGE_ENDPOINT.test(request.endpoint) || GH_API_REPOS_MERGES_ENDPOINT.test(request.endpoint));
+}
+
+function modelHitsPrMerge(model: ReturnType<typeof parseOnce>): boolean {
+  if (model.segments.some(segmentHitsPrMerge)) return true;
+  return model.payloads.some(payload => payload.model !== null && modelHitsPrMerge(payload.model));
+}
+
+function checkPrMergeCommand(command: string): boolean {
+  if (modelHitsPrMerge(parseOnce(command))) return true;
+  const normalized = normalizeForDetection(command);
+  return normalized !== command && modelHitsPrMerge(parseOnce(normalized));
+}
+
+/** 第二站主判定（PR 合入 + A 类凭证路径 + C 类下载即执行）
  *  allowedEgressDomains 参数为退役兼容签名（不再参与判定，静默忽略）。 */
 function checkBlacklistStation(command: string, _allowedEgressDomains?: string[]): GuardBlock | null {
+  if (checkPrMergeCommand(command)) return PR_MERGE_BLOCK_MSG;
   if (credentialPathHit(command)) {
     return CRED_DIR_BLOCK_MSG;
   }

@@ -32,12 +32,14 @@ function makeMatter(overrides: Partial<Matter> = {}): Matter {
     closureKind: null,
     carrierKind: null,
     carrierRef: null,
+    mergeTarget: null,
     state: 'OPEN',
     waitingOn: null,
     waitingFor: null,
     payload: null,
     resolution: null,
     resolvedBy: null,
+    waitingSince: null,
     createdAt: '2026-10-05T10:00:00.000Z',
     updatedAt: '2026-10-05T10:00:00.000Z',
     closedAt: null,
@@ -66,6 +68,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('OPEN → WAITING_OTTER（獭认领，waiting_on 默认=认领獭——§2 矩阵 note）', async () => {
     await seedMatter('OPEN');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_OTTER', actor: OTHER_OTTER,
       waitingFor: '续办',
     });
@@ -76,6 +79,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('OPEN → WAITING_PARTNER（獭呈拍板）', async () => {
     await seedMatter('OPEN');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_PARTNER', actor: OTHER_OTTER, payload: '{"brief":"选A还是B"}',
     });
     expect(updated.state).toBe('WAITING_PARTNER');
@@ -85,6 +89,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('WAITING_OTTER → WAITING_PARTNER（owner 干完需裁决）', async () => {
     await seedMatter('WAITING_OTTER');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_PARTNER', actor: OWNER,
     });
     expect(updated.state).toBe('WAITING_PARTNER');
@@ -93,6 +98,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('WAITING_OTTER → DONE_PENDING_CONFIRM（owner 宣称完成）', async () => {
     await seedMatter('WAITING_OTTER');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM', actor: OWNER, resolution: '已完成 X',
     });
     expect(updated.state).toBe('DONE_PENDING_CONFIRM');
@@ -101,6 +107,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('WAITING_PARTNER → DONE_PENDING_CONFIRM（搭档批准）', async () => {
     await seedMatter('WAITING_PARTNER');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM', actor: 'partner', resolution: '批准按方案A',
     });
     expect(updated.state).toBe('DONE_PENDING_CONFIRM');
@@ -109,6 +116,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('WAITING_PARTNER → WAITING_OTTER（搭档打回）', async () => {
     await seedMatter('WAITING_PARTNER');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_OTTER', actor: 'partner',
       waitingOn: `otter:${OWNER}`, waitingFor: '按反馈再改',
     });
@@ -118,6 +126,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('DONE_PENDING_CONFIRM → CLOSED（L1 獭自关留痕）', async () => {
     await seedMatter('DONE_PENDING_CONFIRM', 'L1');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, resolution: 'L1 自关',
     });
     expect(updated.state).toBe('CLOSED');
@@ -128,6 +137,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('DONE_PENDING_CONFIRM → CLOSED（L2 搭档确认）', async () => {
     await seedMatter('DONE_PENDING_CONFIRM', 'L2');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: 'partner', resolution: '确认闭环',
     });
     expect(updated.state).toBe('CLOSED');
@@ -137,6 +147,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('DONE_PENDING_CONFIRM → WAITING_OTTER（搭档打回闭环，显式 waitingOn 生效）', async () => {
     await seedMatter('DONE_PENDING_CONFIRM');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_OTTER', actor: 'partner', waitingOn: `otter:${OWNER}`,
     });
     expect(updated.state).toBe('WAITING_OTTER');
@@ -146,6 +157,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('N3：打回路径不指定 waitingOn 时默认 = owner（消灭 stale partner 漏扫）', async () => {
     await seedMatter('WAITING_PARTNER');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_OTTER', actor: 'partner',
       resolution: '打回再改',
     });
@@ -157,6 +169,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
     await seedMatter('CLOSED');
     // 直接落 CLOSED 态（终态）→ 翻案
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'OPEN', actor: 'partner',
     });
     expect(updated.state).toBe('OPEN');
@@ -166,6 +179,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   it('ABANDONED → OPEN（翻案：推翻「不做」决定重开——F20261006mlp2 严重2 死路收口/#1321）', async () => {
     await seedMatter('ABANDONED');
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'OPEN', actor: 'partner',
     });
     expect(updated.state).toBe('OPEN');
@@ -180,6 +194,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   ] as Array<[MatterState, string]>)('%s → SUPERSEDED（獭取代，actor=%s）', async (from, actor) => {
     await seedMatter(from);
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'SUPERSEDED', actor, resolution: '被 M-new 取代',
     });
     expect(updated.state).toBe('SUPERSEDED');
@@ -193,6 +208,7 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
   ] as Array<[MatterState]>)('%s → ABANDONED（搭档明确不做）', async (from) => {
     await seedMatter(from);
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'ABANDONED', actor: 'partner', resolution: '不做了',
     });
     expect(updated.state).toBe('ABANDONED');
@@ -213,9 +229,9 @@ describe('matter 状态机：非法迁移拒绝', () => {
 
   async function seedAndExpectIllegal(from: MatterState, to: MatterState, actor: string): Promise<void> {
     await repo.create(makeMatter({ state: from }));
-    await expect(transition.execute({ matterId: makeMatter().id, to, actor }))
+    await expect(transition.execute({ matterId: makeMatter().id, conversationId: 'conv-1', to, actor }))
       .rejects.toThrow(DomainError);
-    await expect(transition.execute({ matterId: makeMatter().id, to, actor }))
+    await expect(transition.execute({ matterId: makeMatter().id, conversationId: 'conv-1', to, actor }))
       .rejects.toThrow(/非法迁移/);
   }
 
@@ -236,12 +252,13 @@ describe('matter 状态机：非法迁移拒绝', () => {
 
   it('不存在的 matter 报 not_found', async () => {
     await expect(transition.execute({
+      conversationId: 'conv-1',
       matterId: '99999999-9999-9999-9999-999999999999', to: 'CLOSED', actor: 'partner',
     })).rejects.toThrow(/不存在/);
   });
 });
 
-describe('matter 状态机：触发者守卫', () => {
+describe('matter 状态机：触发者守卫已移除（2026-12-23 搭档拍板）——矩阵内迁移任何执行者放行', () => {
   let db: Database.Database;
   let repo: SqliteMatterRepository;
   let transition: TransitionMatter;
@@ -253,43 +270,53 @@ describe('matter 状态机：触发者守卫', () => {
     transition = new TransitionMatter(repo);
   });
 
-  it('partner 专属迁移：WAITING_PARTNER→DONE_PENDING_CONFIRM 无代执行声明拒绝（§3.5 声明后放行见下组）', async () => {
+  it('獭无声明执行 WAITING_PARTNER→DONE_PENDING_CONFIRM 放行', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER' }));
-    await expect(transition.execute({
+    const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM', actor: OWNER,
-    })).rejects.toThrow(/非法迁移触发者/);
+      resolution: '代搭档执行：批准',
+    });
+    expect(updated.state).toBe('DONE_PENDING_CONFIRM');
   });
 
-  it('partner 专属迁移：ABANDONED 只能搭档宣告', async () => {
+  it('獭宣告 ABANDONED 放行（原搭档专属）', async () => {
     await repo.create(makeMatter({ state: 'OPEN' }));
-    await expect(transition.execute({
-      matterId: makeMatter().id, to: 'ABANDONED', actor: OWNER, resolution: 'x',
-    })).rejects.toThrow(/非法迁移触发者/);
+    const updated = await transition.execute({
+      conversationId: 'conv-1',
+      matterId: makeMatter().id, to: 'ABANDONED', actor: OWNER, resolution: '不做了',
+    });
+    expect(updated.state).toBe('ABANDONED');
   });
 
-  it('翻案（CLOSED→OPEN）只能搭档', async () => {
-    await repo.create(makeMatter({ state: 'CLOSED' }));
-    await expect(transition.execute({
-      matterId: makeMatter().id, to: 'OPEN', actor: OWNER,
-    })).rejects.toThrow(/非法迁移触发者/);
+  it('獭翻案 CLOSED→OPEN 与 ABANDONED→OPEN 放行（原搭档专属）', async () => {
+    await repo.create(makeMatter({ id: 'm-closed', state: 'CLOSED' }));
+    const reopened = await transition.execute({
+      conversationId: 'conv-1',
+      matterId: 'm-closed', to: 'OPEN', actor: OWNER, resolution: '翻案重开',
+    });
+    expect(reopened.state).toBe('OPEN');
+    await repo.create(makeMatter({ id: 'm-abandoned', state: 'ABANDONED' }));
+    const revived = await transition.execute({
+      conversationId: 'conv-1',
+      matterId: 'm-abandoned', to: 'OPEN', actor: OWNER, resolution: '推翻不做',
+    });
+    expect(revived.state).toBe('OPEN');
   });
 
-  it('翻案（ABANDONED→OPEN 推翻「不做」）也只能搭档——F20261006mlp2 严重2', async () => {
-    await repo.create(makeMatter({ state: 'ABANDONED' }));
-    await expect(transition.execute({
-      matterId: makeMatter().id, to: 'OPEN', actor: OWNER,
-    })).rejects.toThrow(/非法迁移触发者/);
-  });
-
-  it('owner 专属迁移：WAITING_OTTER→WAITING_PARTNER 非 owner 无声明拒绝（§3.5 声明后放行见下组）', async () => {
+  it('非 owner 执行 WAITING_OTTER→WAITING_PARTNER 放行（原 owner 专属）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_OTTER' }));
-    await expect(transition.execute({
+    const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'WAITING_PARTNER', actor: OTHER_OTTER,
-    })).rejects.toThrow(/非法迁移触发者/);
+      resolution: '呈拍板',
+    });
+    expect(updated.state).toBe('WAITING_PARTNER');
+    expect(updated.resolvedBy).toBe(`otter:${OTHER_OTTER}`);
   });
 });
 
-describe('matter 状态机：代执行（§3.5 通道 A——声明后按被代理者身份过守卫）', () => {
+describe('matter 状态机：代执行留痕（§3.5 声明仅留痕语义——2026-12-23 后不再过身份守卫）', () => {
   let db: Database.Database;
   let repo: SqliteMatterRepository;
   let transition: TransitionMatter;
@@ -301,56 +328,42 @@ describe('matter 状态机：代执行（§3.5 通道 A——声明后按被代�
     transition = new TransitionMatter(repo);
   });
 
-  it('獭代搭档执行裁决：WAITING_PARTNER→DONE_PENDING_CONFIRM（on_behalf_of=partner 放行 + 留痕）', async () => {
+  it('獭代搭档执行裁决：WAITING_PARTNER→DONE_PENDING_CONFIRM（留痕：resolvedBy 记实际执行獭）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', level: 'L2' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM',
       actor: OTHER_OTTER, onBehalfOf: 'partner', resolution: '代搭档执行：批准按方案A',
     });
     expect(updated.state).toBe('DONE_PENDING_CONFIRM');
     expect(updated.resolution).toBe('代搭档执行：批准按方案A');
-    // 修订：resolvedBy 统一记实际执行獭（被代理者身份经 resolution 留痕）
     expect(updated.resolvedBy).toBe(`otter:${OTHER_OTTER}`);
   });
 
-  it('獭代搭档宣告闭环：L2 DONE_PENDING_CONFIRM→CLOSED（on_behalf_of=partner 过宣告权守卫）', async () => {
+  it('獭代搭档宣告闭环：L2 DONE_PENDING_CONFIRM→CLOSED（onBehalfOf 留痕）', async () => {
     await repo.create(makeMatter({ state: 'DONE_PENDING_CONFIRM', level: 'L2' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED',
       actor: OTHER_OTTER, onBehalfOf: 'partner', resolution: '代搭档执行：确认闭环',
     });
     expect(updated.state).toBe('CLOSED');
-    expect(updated.resolvedBy).toBe(`otter:${OTHER_OTTER}`); // 终态记实际执行獭
+    expect(updated.resolvedBy).toBe(`otter:${OTHER_OTTER}`);
   });
 
-  it('獭代 owner 执行：WAITING_OTTER→DONE_PENDING_CONFIRM（on_behalf_of=<ownerId> 放行）', async () => {
+  it('獭代 owner 执行：WAITING_OTTER→DONE_PENDING_CONFIRM（onBehalfOf=<ownerId> 留痕）', async () => {
     await repo.create(makeMatter({ state: 'WAITING_OTTER' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM',
       actor: OTHER_OTTER, onBehalfOf: OWNER, resolution: '代执行：已完成 X',
     });
     expect(updated.state).toBe('DONE_PENDING_CONFIRM');
-    expect(updated.resolvedBy).toBe(`otter:${OTHER_OTTER}`); // 修订：记实际执行獭
-  });
-
-  it('代执行声明不能越矩阵：獭代搭档执行 WAITING_OTTER→WAITING_PARTNER（owner 专属行）仍拒', async () => {
-    await repo.create(makeMatter({ state: 'WAITING_OTTER' }));
-    await expect(transition.execute({
-      matterId: makeMatter().id, to: 'WAITING_PARTNER',
-      actor: OTHER_OTTER, onBehalfOf: 'partner',
-    })).rejects.toThrow(/非法迁移触发者/);
-  });
-
-  it('代执行声明不能越宣告权：L2 闭环 on_behalf_of=<非 partner> 仍拒', async () => {
-    await repo.create(makeMatter({ state: 'DONE_PENDING_CONFIRM', level: 'L2' }));
-    await expect(transition.execute({
-      matterId: makeMatter().id, to: 'CLOSED',
-      actor: OTHER_OTTER, onBehalfOf: OWNER, resolution: '代执行：自认完成',
-    })).rejects.toThrow(/宣告权拒绝/);
+    expect(updated.resolvedBy).toBe(`otter:${OTHER_OTTER}`);
   });
 });
 
-describe('matter 状态机：宣告权分权（L2 闭环必须搭档确认）', () => {
+describe('matter 状态机：闭环触发（宣告权分权已移除——2026-12-23 搭档拍板）', () => {
   let db: Database.Database;
   let repo: SqliteMatterRepository;
   let transition: TransitionMatter;
@@ -362,16 +375,20 @@ describe('matter 状态机：宣告权分权（L2 闭环必须搭档确认）', 
     transition = new TransitionMatter(repo);
   });
 
-  it('L2 DONE_PENDING_CONFIRM → CLOSED 獭自关被拒绝（宣告权）', async () => {
+  it('L2 DONE_PENDING_CONFIRM → CLOSED 獭自关放行（宣告权守卫已移除，留痕可翻案）', async () => {
     await repo.create(makeMatter({ state: 'DONE_PENDING_CONFIRM', level: 'L2' }));
-    await expect(transition.execute({
+    const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, resolution: '自认完成',
-    })).rejects.toThrow(/宣告权拒绝/);
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.resolvedBy).toBe(`otter:${OWNER}`);
   });
 
   it('L1 DONE_PENDING_CONFIRM → CLOSED 獭自关放行（留痕可翻案）', async () => {
     await repo.create(makeMatter({ state: 'DONE_PENDING_CONFIRM', level: 'L1' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER, resolution: 'L1 自关留痕',
     });
     expect(updated.state).toBe('CLOSED');
@@ -381,6 +398,7 @@ describe('matter 状态机：宣告权分权（L2 闭环必须搭档确认）', 
   it('L2 DONE_PENDING_CONFIRM → CLOSED 搭档确认放行', async () => {
     await repo.create(makeMatter({ state: 'DONE_PENDING_CONFIRM', level: 'L2' }));
     const updated = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: 'partner', resolution: '确认闭环',
     });
     expect(updated.state).toBe('CLOSED');
@@ -397,6 +415,7 @@ describe('matter 状态机：幂等（并发迁移条件更新）', () => {
     await repo.create(makeMatter({ state: 'WAITING_PARTNER', level: 'L2' }));
 
     const first = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM', actor: 'partner', resolution: '批准',
     });
     expect(first.state).toBe('DONE_PENDING_CONFIRM');
@@ -404,6 +423,7 @@ describe('matter 状态机：幂等（并发迁移条件更新）', () => {
     // 模拟并发：另一方持有的还是旧 from 态（WAITING_PARTNER）——条件更新落空，
     // 读回当前态已是目标态 → 幂等返回，不报「不存在」
     const second = await transition.execute({
+      conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'DONE_PENDING_CONFIRM', actor: 'partner', resolution: '批准',
     });
     expect(second.state).toBe('DONE_PENDING_CONFIRM');

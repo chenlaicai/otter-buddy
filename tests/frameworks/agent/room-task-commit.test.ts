@@ -1,3 +1,4 @@
+import { acceptRoomAssignment, claimRoomAssignment } from "../../helpers/legacy-room-ledger";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { Harness, createRegistry, defineExtension, defineTool } from "@earendil-
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { afterEach, expect, it, vi } from "vitest";
 import { bindRoomSession } from "../../../src/frameworks/agent/room-session-binding";
-import { acceptRoomAssignment, claimRoomAssignment, RoomFormalSlot, RoomWorkflowTask } from "../../../src/frameworks/agent/room-task-commit";
+import { RoomFormalSlot, RoomWorkflowTask } from "../../../src/frameworks/agent/room-task-commit";
 
 vi.setConfig({ testTimeout: 20_000 });
 const dirs = new Set<string>();
@@ -78,14 +79,14 @@ it("rolls back the assignment and the formal claim separately, then reopens the 
     await claimRoomAssignment(tx, target, assignment.key);
     throw new Error("before claim commit");
   }, ctx)).rejects.toThrow("before claim commit");
-  expect((await harness.snapshot(RoomFormalSlot, target.id, ctx))?.key ?? null).toBeNull();
+  expect((await harness.snapshot(RoomFormalSlot, target.id, ctx))?.keys ?? []).toEqual([]);
   expect(await harness.commit(tx => tx.submissionByRequest(target.id, "otter.formal:dispatch-1"), ctx)).toBeUndefined();
   expect(targetModel.state.callCount).toBe(0);
 
   targetModel.setResponses([fauxAssistantMessage("done")]);
   const [claim, duplicate] = await Promise.all([1, 2].map(() => harness.commit(tx => claimRoomAssignment(tx, target, assignment.key), ctx)));
   expect(duplicate).toEqual(claim);
-  expect((await harness.snapshot(RoomFormalSlot, target.id, ctx))?.key).toBe(assignment.key);
+  expect((await harness.snapshot(RoomFormalSlot, target.id, ctx))?.keys).toEqual([assignment.key]);
   await (await harness.submission(claim.submissionId, ctx))!.wait(ctx);
   await harness.close(ctx);
   sessions.delete(harness);

@@ -1,0 +1,28 @@
+# Optional Pixso profile for the Docker Hub. It does not alter the default deployment.
+# Executor gets neither Hub data/config nor the dedicated credentials volume.
+services:
+  hub:
+    environment:
+      OTTER_HUB_CONNECTOR_MODE: external
+      OTTER_MCP_OAUTH_ISOLATED: '1'
+    volumes:
+      - pixso-private:/mcp-private
+
+  executor:
+    image: otter-dclab-hub:lab
+    init: true
+    read_only: true
+    user: '1000:1000'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      HOME: /home/node
+    volumes:
+      - pixso-executor:/home/node
+    tmpfs: [/tmp]
+    command: [node, dist/src/connector/main.js, --hub, 'http://hub:3000']
+    restart: unless-stopped
+
+volumes:
+  pixso-private:
+  pixso-executor:

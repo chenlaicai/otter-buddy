@@ -164,6 +164,14 @@ export function sendMessage(conversationId: string, body: SendMessageRequestDTO)
   })
 }
 
+export function confirmMergeCard(conversationId: string, confirmation: { cardId: string; pr: number }): Promise<Response> {
+  return fetch(`${BASE}/conversations/${conversationId}/card-confirmations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(confirmation),
+  })
+}
+
 /** 多模态：附件上传（multipart）——后端返回 { attachments: AttachmentDTO[] }（含服务端分配的 id）。
  *  用原生 fetch 不走 request()：multipart 禁止手动设 Content-Type（boundary 由浏览器生成） */
 export function uploadAttachments(conversationId: string, files: File[], uploaderId = 'user'): Promise<UploadAttachmentResponseDTO> {
@@ -471,12 +479,16 @@ export interface MatterDTO {
   /** 载体声明——「这件事靠谁/什么触发」一眼可见；null=无载体祖父债 */
   carrierKind: 'scheduled_task' | 'issue' | 'partner_board' | null
   carrierRef: string | null
+  /** 合入对账只读证据关联；不代表事项已经具备闭环裁决 */
+  mergeTarget: { host: string; repository: string; number: number; sourceRef: string } | null
   state: string
   waitingOn: string | null
   waitingFor: string | null
   payload: string | null
   resolution: string | null
   resolvedBy: string | null
+  /** 本轮等待起点（NULL=存量行，面板回退 createdAt） */
+  waitingSince: string | null
   createdAt: string
   updatedAt: string
   closedAt: string | null

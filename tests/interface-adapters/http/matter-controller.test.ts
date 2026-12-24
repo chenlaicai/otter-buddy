@@ -20,12 +20,14 @@ const OPEN: Matter = {
   closureKind: null,
   carrierKind: null,
   carrierRef: null,
+    mergeTarget: null,
   state: "WAITING_PARTNER",
   waitingOn: "partner",
   waitingFor: "拍板",
   payload: null,
   resolution: null,
   resolvedBy: null,
+  waitingSince: null,
   createdAt: "2026-10-06T00:00:00Z",
   updatedAt: "2026-10-06T00:00:00Z",
   closedAt: null,
@@ -44,6 +46,10 @@ function makeRepo(all: Matter[]): MatterRepository {
   return {
     create: async () => {},
     findById: async () => null,
+    findEntryEvidence: async () => null,
+    findByMergeTarget: async () => [],
+    findWaitingOnPartner: async () => [],
+    waitingPartnerPage: async () => ({ rows: [], hasMore: false, nextCursor: null }),
     findByConversation: async (_c: string, filter?: import('@entities/matter/matter').MatterQueryFilter) => {
       const rows = filter?.openOnly ? all.filter((m) => m.state !== "CLOSED" && m.state !== "SUPERSEDED" && m.state !== "ABANDONED") : all;
       return rows;

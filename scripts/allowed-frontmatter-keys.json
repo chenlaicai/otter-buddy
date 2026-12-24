@@ -60,6 +60,33 @@
     "allowed": []
   },
   {
+    "glob": ".github/pull_request_template.md",
+    "allowed": []
+  },
+  {
+    "glob": "docs/README.md",
+    "allowed": []
+  },
+  {
+    "glob": "docs/designs/bash-guard-constitution.md",
+    "allowed": []
+  },
+  {
+    "glob": "deploy/ecs/README.md",
+    "allowed": [],
+    "operation": "M"
+  },
+  {
+    "glob": "extensions/colink-agent-app/README.md",
+    "allowed": [],
+    "operation": "D"
+  },
+  {
+    "glob": "extensions/colink-agent-app/vendor/app-sdk/README.md",
+    "allowed": [],
+    "operation": "D"
+  },
+  {
     "glob": "prompts/identity/SMALL_OTTER.md",
     "allowed": [
       "name",
@@ -77,6 +104,12 @@
     "allowed": [
       "task_name",
       "budget_bytes"
+    ]
+  },
+  {
+    "glob": "prompts/scheduled/docker-hygiene.md",
+    "allowed": [
+      "task_name"
     ]
   },
   {

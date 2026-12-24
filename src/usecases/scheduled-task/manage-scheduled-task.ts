@@ -119,6 +119,9 @@ export interface CreateScheduledTaskInput {
   executorType?: 'agent' | 'function';
   /** PR4: function executor 时注册的函数名 */
   functionName?: string;
+  /** 目标执行机绑定。null/缺省=不绑定。
+   *  仅 agent 任务可绑定；离线机允许绑定（触发期由闸 fail-closed 裁决）。 */
+  targetMachineId?: string | null;
 }
 
 export interface UpdateScheduledTaskInput {
@@ -141,6 +144,8 @@ export interface UpdateScheduledTaskInput {
   executorType?: 'agent' | 'function';
   /** PR4: function executor 时注册的函数名 */
   functionName?: string;
+  /** 目标执行机绑定。传 null 清除绑定。 */
+  targetMachineId?: string | null;
   /** watchlist-only patch——服务端读旧 body JSON、只替换 watchlist 字段。
    *  调用方不再携带 prompt 全文（旧通道丢一字即损坏）。与 body 字段互斥。 */
   watchlist?: string[];
@@ -148,10 +153,36 @@ export interface UpdateScheduledTaskInput {
 
 export type TaskChangeCallback = (taskId: string, action: 'created' | 'updated' | 'deleted') => void;
 
+/** 机器目录端口：target_machine_id 存在性/在线状态查询。
+ *  数据源为 devices 配对台账（含离线设备）；未配对返回 null。 */
+export interface MachineDirectory {
+  getOnlineStatus(machineId: string): Promise<{ name: string; online: boolean } | null>;
+}
+
+/** target_machine_id 组合校验（create/update 共用，纯静态部分）。
+ *  function 任务禁止绑定（function 执行在中枢本地，绑定无意义且会造成离线假象）。 */
+export function validateTargetMachineCombination(
+  executorType: 'agent' | 'function',
+  targetMachineId: string | null | undefined,
+): string | null {
+  if (executorType === 'function' && targetMachineId) {
+    return 'function executor 不支持 targetMachineId 绑定（function 在中枢本地执行）';
+  }
+  return null;
+}
+
 export class ManageScheduledTask {
   private onChangeCallbacks: TaskChangeCallback[] = [];
 
-  constructor(readonly repo: ScheduledTaskRepository) {}
+  constructor(
+    readonly repo: ScheduledTaskRepository,
+    private machineDirectory?: MachineDirectory,
+  ) {}
+
+  /** 装配顺序注入点（connectorRepo 晚于 usecases 诞生，同 SchedulerService.attachSignalRouter 先例）。 */
+  attachMachineDirectory(directory: MachineDirectory): void {
+    this.machineDirectory = directory;
+  }
 
   /** 注册任务变更回调（用于通知 SchedulerService 清理 timer） */
   onChange(callback: TaskChangeCallback): void {
@@ -164,11 +195,44 @@ export class ManageScheduledTask {
     }
   }
 
+  /** 目标机器在线状态查询（离线机显式提示的数据源；未绑定/未配对返回 null）。 */
+  async getTargetMachineStatus(
+    targetMachineId: string | null,
+  ): Promise<{ name: string; online: boolean } | null> {
+    if (!targetMachineId || !this.machineDirectory) return null;
+    return this.machineDirectory.getOnlineStatus(targetMachineId);
+  }
+
+  /** 绑定机存在性校验（fail-closed）：未配对机器拒绝绑定；离线机放行（提示由调用方拼接）。 */
+  private async assertTargetMachineExists(targetMachineId: string | null | undefined): Promise<void> {
+    if (!targetMachineId || !this.machineDirectory) return;
+    const status = await this.machineDirectory.getOnlineStatus(targetMachineId);
+    if (!status) {
+      throw new DomainError(`targetMachineId 不存在或未配对: ${targetMachineId}`, 'validation');
+    }
+  }
+
+  /** 组合+存在性联合校验（create/update 共用，自两处拆出控复杂度）。 */
+  private async assertTargetMachineValid(
+    executorType: 'agent' | 'function',
+    targetMachineId: string | null | undefined,
+    checkExists = true,
+  ): Promise<void> {
+    const combinationError = validateTargetMachineCombination(executorType, targetMachineId);
+    if (combinationError) {
+      throw new DomainError(combinationError, 'validation');
+    }
+    if (checkExists) {
+      await this.assertTargetMachineExists(targetMachineId);
+    }
+  }
+
   async create(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
     const validationError = validateCreateInput(input);
     if (validationError) {
       throw new DomainError(validationError, 'validation');
     }
+    await this.assertTargetMachineValid(input.executorType ?? 'agent', input.targetMachineId);
 
     const now = new Date().toISOString();
     const task: ScheduledTask = {
@@ -192,6 +256,7 @@ export class ManageScheduledTask {
       timeoutMinutes: input.timeoutMinutes ?? null,
       executorType: input.executorType ?? 'agent',
       functionName: input.functionName,
+      targetMachineId: input.targetMachineId ?? null,
       createdAt: now,
       updatedAt: now,
     };
@@ -217,6 +282,12 @@ export class ManageScheduledTask {
     }
 
     this.validateUpdateInput(task, input);
+    // update 不变量：组合校验按生效后的终态判定（executorType 改 function 时已有绑定 → 拒；
+    // 设置绑定时现有 executorType=function → 拒）；存在性校验 fail-closed。
+    const effectiveExecutorType = input.executorType ?? task.executorType;
+    const effectiveTargetMachineId =
+      input.targetMachineId !== undefined ? input.targetMachineId : task.targetMachineId;
+    await this.assertTargetMachineValid(effectiveExecutorType, effectiveTargetMachineId, !!input.targetMachineId);
 
     // watchlist patch——与 body 显式互斥，双传说明调用方语义混乱，拒之。
     let effectiveBody = input.body ?? task.body;
@@ -257,6 +328,7 @@ export class ManageScheduledTask {
       timeoutMinutes: input.timeoutMinutes !== undefined ? input.timeoutMinutes : task.timeoutMinutes,
       executorType: input.executorType ?? task.executorType,
       functionName: input.functionName ?? task.functionName,
+      targetMachineId: input.targetMachineId !== undefined ? input.targetMachineId : task.targetMachineId,
       updatedAt: now,
     };
 

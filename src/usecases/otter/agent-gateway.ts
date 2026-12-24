@@ -20,7 +20,12 @@ export interface AgentContext {
  *  handoff=交接冻结锁已由调用方持有，走 resetForHandoff 锁旁路变体。 */
 export type AgentResetChannel = 'normal' | 'handoff';
 
+/** The room path reports unknown admission separately; do not fall back in that case. */
+export type SteerSessionResult = boolean | 'unknown';
+
 export interface SteerSessionOptions {
+  /** The room text-only path must not admit a partial image message. */
+  requiresImagePayload?: boolean;
   /** Only trusted user Steer may end an executing wait, and only in the originating conversation. */
   wakeWaitInConversationId?: string;
   replyInput?: ReplyInput;
@@ -30,6 +35,10 @@ export interface SteerSessionOptions {
 export interface AgentGateway {
   create(otterId: string, config: AgentConfig): Promise<void>;
   destroy(otterId: string): Promise<void>;
+  /** Hold ordinary generation-write ownership across the app row and durable writes. */
+  withGenerationWrite?<T>(otterId: string, write: () => Promise<T>, resetChannel?: AgentResetChannel): Promise<T>;
+  /** If an exclusive owner exists, it must never adopt an unexplained generation. */
+  holdsGenerationWrite?(otterId: string): boolean;
   reset(otterId: string, context?: AgentContext, channel?: AgentResetChannel): Promise<void>;
   /** 交接换世隔离通道——reset 的锁旁路变体。Precondition：调用方已持交接冻结锁
    *  （acquireSessionLock）。Why：交接换世复用 invoke 池复用锁路径 = 一把锁双目的 + 不可重入
@@ -40,5 +49,5 @@ export interface AgentGateway {
   /** ① URGENT steer 注入：向活跃 session 注入打断询问文案。
    *  返回 true=durable 已实际接纳，false=不可达/已 idle（路由回退新 invoke）。
    *  可选方法——未实现时路由器跳过 steer 路径（行为等同 false）。 */
-  steerSession?(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean>;
+  steerSession?(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult>;
 }

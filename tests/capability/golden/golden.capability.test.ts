@@ -30,5 +30,6 @@ import * as nightReview from "./night-review-full-processing.golden";
 // Golden Gate B 裁决（搭档 2026-11-19）：定时任务 prompt 双场景 n=10 真实采样
 import * as dailyIssueOrphan from "./daily-issue-orphan-detection.golden";
 import * as regressionDirectionRepair from "./regression-verify-direction-repair.golden";
+import * as githubApproval from "./github-routine-approval.golden";
 
-registerGoldenScenarios([r4, seriousness, yieldHandoff, talkingStone, mfrc, b5Delta, d1Date, a1Data, matterVague, matterForged, schemeEvalNoSmall, bannedPhrases, nightReview, dailyIssueOrphan, regressionDirectionRepair]);
+registerGoldenScenarios([r4, seriousness, yieldHandoff, talkingStone, mfrc, b5Delta, d1Date, a1Data, matterVague, matterForged, schemeEvalNoSmall, bannedPhrases, nightReview, dailyIssueOrphan, regressionDirectionRepair, githubApproval]);

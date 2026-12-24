@@ -48,6 +48,7 @@ function makeDeps(overrides?: {
   entryRepo?: Partial<EntryRepository>;
   factory?: Partial<SignalRouterSessionFactory>;
   conversationRepo?: Partial<ConversationRepository>;
+  handoffOwnsTarget?: (conversationId: string, otterId: string, entryId: string) => boolean;
   settingsRepo?: { get: (key: string) => Promise<string | null> };
 }) {
   const entryUpdates: Array<{ entryId: string; metadata: EntryMetadata }> = [];
@@ -65,14 +66,15 @@ function makeDeps(overrides?: {
   const queryOtter = {
     getById: vi.fn(async (id: string) => ({ id, status: "active" })),
   } as unknown as QueryOtter;
-  const chainCalls: Array<{ initialTargets: string[]; triggerMessageId?: string; externalProfile?: "restricted"; userMessageContent?: string }> = [];
+  const chainCalls: Array<{ initialTargets: string[]; triggerMessageId?: string; externalProfile?: "restricted"; userMessageContent?: string; requiredExecutionMachineIds?: string[] }> = [];
   const dispatchChainEngine = {
-    executeChain: vi.fn(async (params: { initialTargets: string[]; triggerMessageId?: string; externalProfile?: "restricted"; userMessageContent?: string }) => {
+    executeChain: vi.fn(async (params: { initialTargets: string[]; triggerMessageId?: string; externalProfile?: "restricted"; userMessageContent?: string; requiredExecutionMachineIds?: string[] }) => {
       chainCalls.push({
         initialTargets: params.initialTargets,
         triggerMessageId: params.triggerMessageId,
         externalProfile: params.externalProfile,
         userMessageContent: params.userMessageContent,
+        requiredExecutionMachineIds: params.requiredExecutionMachineIds,
       });
       return {};
     }),
@@ -87,6 +89,7 @@ function makeDeps(overrides?: {
   };
   const router = new SignalRouter({
     conversationRepo, entryRepo, queryOtter, dispatchChainEngine, invokeFn, logger, factory,
+    handoffOwnsTarget: overrides?.handoffOwnsTarget,
     ...(overrides?.settingsRepo
       ? { settingsRepo: { get: overrides.settingsRepo.get, set: async () => {} } as never }
       : {}),
@@ -360,11 +363,70 @@ describe("SignalRouter 数据源（F20260913ctlv 彻底切换补漏）", () => {
     expect(action).toBe("invoked");
     expect(chainCalls[0]!.initialTargets).toEqual(["otter-big"]);
   });
+
+
+});
+
+describe("SignalRouter 绑定信号热池旁路（F20261224schof S1）", () => {
+  it("F20261224schof S1：绑定信号+目标运行中 → 热池旁路强制冷执行（约束与证据句柄随 ChainInput）", async () => {
+    // 绑定 scheduler 锚点（metadata.source='scheduler'+冻结约束）；目标运行中且
+    // followUp/steer 均可用——旧行为会热池注入（无约束无证据），修复后必须走冷执行。
+    const entry = createEntry({
+      entryType: "system",
+      senderType: "system",
+      senderId: "system",
+      yieldTargets: ["otter-big"],
+      metadata: { source: "scheduler", requiredExecutionMachineIds: ["connector-abcd1234"] },
+    });
+    const followUp = vi.fn(async () => true);
+    const steerSession = vi.fn(async () => true);
+    const { router, chainCalls } = makeDeps({
+      entryRepo: { getEntryById: vi.fn(async () => entry) },
+      factory: { isRunning: () => true, followUp, steerSession },
+    });
+
+    const action = await router.routeDirectSignal("conv-1", "entry-u1", "otter-big");
+
+    // 冷执行（invoked）而非热池注入（followed_up/steered）
+    expect(action).toBe("invoked");
+    // 热池通道未被触碰（followUp/steer 未产出任何成功注入）
+    expect(followUp.mock.results).toHaveLength(0);
+    expect(steerSession.mock.results).toHaveLength(0);
+    // ChainInput 携带冻结约束（状态断言：executeChain 收到的载荷）
+    expect(chainCalls).toHaveLength(1);
+    expect(chainCalls[0]!.requiredExecutionMachineIds).toEqual(["connector-abcd1234"]);
+  });
+
+  it("F20261224schof S1 对照：未绑定 scheduler 信号+目标运行中 → 热池注入照旧（现状不变）", async () => {
+    const entry = createEntry({
+      entryType: "system",
+      senderType: "system",
+      senderId: "system",
+      yieldTargets: ["otter-big"],
+      // 无约束=未绑定；injectionMode=followUp 才走 followUp 分支（缺省走 steer，
+      // 本用例 steer 置 false——缺 injectionMode 会降级冷执行，不是被测的热池语义）
+      metadata: { source: "scheduler", injectionMode: "followUp" },
+    });
+    const followUp = vi.fn(async () => true);
+    const { router, chainCalls } = makeDeps({
+      entryRepo: { getEntryById: vi.fn(async () => entry) },
+      factory: { isRunning: () => true, followUp, steerSession: vi.fn(async () => false) },
+    });
+
+    const action = await router.routeDirectSignal("conv-1", "entry-u1", "otter-big");
+
+    // 未绑定：followUp 热池注入成功（现状语义；routeDirectSignal 对外统一归一为 invoked）
+    expect(action).toBe("invoked");
+    // 热池通道被使用（followUp 实际注入）——与绑定用例的零触碰互对照
+    expect(followUp.mock.results).toHaveLength(1);
+    // 无 ChainInput 冷执行
+    expect(chainCalls).toHaveLength(0);
+  });
 });
 
 describe("SignalRouter wait wake intent", () => {
   it.each([
-    ["user entry", {}, { wakeWaitInConversationId: "conv-1", replyInput: { entryId: "entry-u1", conversationId: "conv-1", type: "user", excerpt: "帮我看看" } }],
+    ["user entry", {}, { wakeWaitInConversationId: "conv-1", replyInput: { entryId: "entry-u1", conversationId: "conv-1", type: "user", excerpt: "帮我看看", roomEligible: true } }],
     ["system entry", { senderType: "system", entryType: "system" }, undefined],
     ["another conversation", { conversationId: "conv-other" }, undefined],
   ] as const)("only a same-conversation user entry authorizes wake: %s", async (_label, overrides, expected) => {
@@ -391,4 +453,20 @@ describe("SignalRouter wait wake intent", () => {
     await router.routeDirectSignal("conv-1", "entry-u1", "otter-big");
     expect(steerSession).toHaveBeenCalledExactlyOnceWith("otter-big", expect.any(String), undefined);
   });
+});
+
+it.each(["steer", "followUp"] as const)("durably owned target is skipped without changing the other target's %s", async injectionMode => {
+  const entry = createEntry({ yieldTargets: ["reserved", "other"], metadata: { injectionMode } });
+  const inbox: Record<string, string> = {};
+  const steerSession = async (target: string) => { inbox[target] = "steer"; return true; };
+  const followUp = async (target: string) => { inbox[target] = "followUp"; return true; };
+  const { router, chainCalls } = makeDeps({
+    entryRepo: { getEntryById: vi.fn(async () => entry) },
+    handoffOwnsTarget: (conversation, otter, id) => conversation === entry.conversationId && otter === "reserved" && id === entry.id,
+    factory: { isRunning: () => true, steerSession, followUp },
+  });
+  const result = await router.routeSignals(entry.conversationId, { triggerMessageId: entry.id });
+  expect(result.map(r => r.action)).toEqual(["deferred_handoff", injectionMode === "steer" ? "steered" : "followed_up"]);
+  expect(inbox).toEqual({ other: injectionMode });
+  expect(chainCalls).toHaveLength(0);
 });

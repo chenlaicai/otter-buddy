@@ -36,19 +36,24 @@ function anchorInChat(root: HTMLElement | null, id: string) {
 }
 
 /** Keyed by conversation; all read state is local and never mutates the timeline. */
-export function ReplyReader({ conversationId, messages, chatRoot, pinRef, children }: {
+export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensureLoaded, children }: {
   conversationId: string
   messages: readonly LocalMessage[]
   chatRoot: RefObject<HTMLElement | null>
   pinRef: RefObject<boolean>
+  ensureLoaded?: (id: string, maxBatches?: number) => Promise<boolean>
   children: ReactNode
 }) {
   const [views, setViews] = useState<View[]>([])
   const view = views.at(-1)
   const [previews, setPreviews] = useState<Record<string, ReplyReaderEntryDTO>>({})
   const [jump, setJump] = useState<{ node: HTMLElement; list: HTMLElement; top: number }>()
+  const [locating, setLocating] = useState(false)
   const from = useRef<HTMLButtonElement>(null)
-  const focusPosition = useRef<{ list: HTMLElement; top: number } | undefined>(undefined)
+  const focusPosition = useRef<{ list: HTMLElement; id: string; offset: number } | undefined>(undefined)
+  const alive = useRef(true)
+  const locateToken = useRef(0)
+  useEffect(() => () => { alive.current = false }, [])
   const previewIds = [...new Set(messages.flatMap(message => message.replyOrigin ? [message.replyOrigin.entryId] : []))].slice(-40).join(',')
   useEffect(() => {
     if (!conversationId || !previewIds) return
@@ -66,7 +71,9 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, childr
   function holdChat() {
     const list = chatRoot.current?.querySelector<HTMLElement>('[data-reply-reader-scroll]')
     if (!list || jump) return
-    focusPosition.current = { list, top: list.scrollTop }
+    const listTop = list.getBoundingClientRect().top
+    const first = [...list.querySelectorAll<HTMLElement>('[data-message-id]')].find(el => el.getBoundingClientRect().bottom > listTop + 1)
+    focusPosition.current = first ? { list, id: first.dataset.messageId!, offset: first.getBoundingClientRect().top - listTop } : undefined
     pinRef.current = false
   }
 
@@ -77,43 +84,68 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, childr
       jump.node.classList.remove('highlight-message')
       setJump(undefined)
     }
-    if (focusPosition.current) {
-      focusPosition.current.list.scrollTop = focusPosition.current.top
-      focusPosition.current = undefined
-    }
+    const pos = focusPosition.current
+    focusPosition.current = undefined
+    if (pos) requestAnimationFrame(() => {
+      const node = anchorInChat(pos.list, pos.id) ?? pos.list.querySelector<HTMLElement>('[data-message-id]')
+      if (node) pos.list.scrollTop += (node.getBoundingClientRect().top - pos.list.getBoundingClientRect().top) - pos.offset
+    })
     requestAnimationFrame(() => from.current?.focus({ preventScroll: true }))
+  }
+  function scrollToNode(id: string): boolean {
+    const node = anchorInChat(chatRoot.current, id)
+    const list = node?.closest<HTMLElement>('[data-reply-reader-scroll]')
+    if (!node || !list) return false
+    jump?.node.classList.remove('highlight-message')
+    const top = jump?.list === list ? jump.top : list.scrollTop
+    pinRef.current = false
+    node.classList.add('highlight-message')
+    list.scrollTop += node.getBoundingClientRect().top - list.getBoundingClientRect().top - list.clientHeight / 4
+    setViews([])
+    setJump({ node, list, top })
+    return true
+  }
+  async function locateInTimeline(id: string, maxBatches: number): Promise<boolean> {
+    if (!ensureLoaded) return false
+    if (scrollToNode(id)) return true
+    if (!focusPosition.current) holdChat()
+    setLocating(true)
+    try {
+      const ok = await ensureLoaded(id, maxBatches).catch(() => false)
+      return alive.current && ok && scrollToNode(id)
+    } finally {
+      if (alive.current) setLocating(false)
+    }
   }
   function show(id: string, button?: HTMLButtonElement) {
     if (button) from.current = button
-    const node = anchorInChat(chatRoot.current, id)
-    const list = node?.closest<HTMLElement>('[data-reply-reader-scroll]')
-    if (node && list) {
-      jump?.node.classList.remove('highlight-message')
-      const top = jump?.list === list ? jump.top : list.scrollTop
-      pinRef.current = false
-      node.classList.add('highlight-message')
-      list.scrollTop += node.getBoundingClientRect().top - list.getBoundingClientRect().top - list.clientHeight / 4
-      setViews([])
-      setJump({ node, list, top })
-    } else {
+    if (scrollToNode(id)) return
+    if (!ensureLoaded) {
       holdChat()
       setViews([{ mode: 'window', entryId: id }])
+      return
     }
+    const token = ++locateToken.current
+    void locateInTimeline(id, 5).then(ok => {
+      if (!ok && alive.current && token === locateToken.current) setViews([{ mode: 'window', entryId: id }])
+    })
   }
   return <Reader.Provider value={{ previews, show, mine: button => { from.current = button; holdChat(); setViews([{ mode: 'mine' }]) } }}>
     {children}
+    {locating && <div role="status" className="absolute left-1/2 top-14 z-20 -translate-x-1/2 rounded-xl bg-white px-3 py-1.5 text-xs text-stone-700 shadow">正在定位原话…</div>}
     {jump && <button type="button" className="absolute right-4 top-14 z-10 rounded-xl bg-white px-3 py-1.5 text-xs shadow" onClick={backToChat}>回到刚才</button>}
     {view && <ReaderDialog view={view} conversationId={conversationId}
       close={backToChat} back={views.length > 1 ? () => setViews(current => current.slice(0, -1)) : undefined}
+      locateInChat={ensureLoaded ? id => { void locateInTimeline(id, 40) } : undefined}
       open={next => {
-        if (next.mode === 'window' && anchorInChat(chatRoot.current, next.entryId)) show(next.entryId)
+        if (next.mode === 'window') show(next.entryId)
         else setViews(current => [...current, next])
       }} />}
   </Reader.Provider>
 }
 
-function ReaderDialog({ view, conversationId, close, back, open }: {
-  view: View; conversationId: string; close(): void; back?: () => void; open(view: View): void
+function ReaderDialog({ view, conversationId, close, back, open, locateInChat }: {
+  view: View; conversationId: string; close(): void; back?: () => void; open(view: View): void; locateInChat?: (id: string) => void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => { dialog.current?.showModal() }, [])
@@ -123,6 +155,7 @@ function ReaderDialog({ view, conversationId, close, back, open }: {
     <header className="sticky top-0 mb-4 flex items-center gap-2 bg-white py-2">
       {back && <button type="button" className={actionStyle} onClick={back}>返回</button>}
       <h2 id="reply-reader-title" className="flex-1 font-semibold">{view.mode === 'mine' ? '我的发言' : view.mode === 'related' ? '已关联的后续' : '原话与附近消息'}</h2>
+      {locateInChat && view.mode !== 'mine' && <button type="button" className={actionStyle} onClick={() => locateInChat(view.entryId)}>在时间线定位</button>}
       <button type="button" autoFocus className={actionStyle} onClick={close}>关闭回看</button>
     </header>
     <ReaderContent key={`${view.mode}:${entryId ?? ''}`} view={view} conversationId={conversationId} open={open} />

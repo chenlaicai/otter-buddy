@@ -5,6 +5,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { buildOtterToolClient, capSyncErrorDetails, SYNC_ERROR_DETAILS_LIMIT } from "../../src/bootstrap/clients";
 import type { UseCases } from "../../src/bootstrap/types";
+import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
 
 /** 最小 UseCases mock——本测试只触达 docs.sync，其余方法不调用 */
 function minimalUseCases(): UseCases {
@@ -23,6 +24,26 @@ describe("buildOtterToolClient syncDocs 接线（F20260813mren 审视三轮 #11�
     const client = buildOtterToolClient(minimalUseCases(), { syncDocs });
     const result = await client.docs.sync("/some/root");
     expect(result.synced).toBe(1);
+  });
+
+  it("sync_docs 可按单篇请求，非字符串输入直接报错，旧调用仍全量", async () => {
+    const target = "docs/features/2026/08/03/F20260803tst1-target.md";
+    const syncDocs = async (rootDir?: string, filePath?: string) => ({
+      synced: rootDir === "/some/root" ? (filePath === target ? 1 : 2) : 0,
+      updated: 0, skipped: 0, archived: 0, errors: 0, errorDetails: [],
+    });
+    const client = buildOtterToolClient(minimalUseCases(), { syncDocs });
+    const tool = createTools({ client, otterId: "otter", conversationId: "conv", currentMessageId: "msg" })
+      .find(candidate => candidate.name === "sync_docs")!;
+
+    const selected = await tool.execute("selected", { root_dir: "/some/root", file_path: target });
+    expect(selected.isError).toBeFalsy();
+    expect(JSON.parse(selected.content[0].text)).toMatchObject({ synced: 1 });
+    const full = await tool.execute("full", { root_dir: "/some/root" });
+    expect(JSON.parse(full.content[0].text)).toMatchObject({ synced: 2 });
+    const invalid = await tool.execute("invalid", { root_dir: "/some/root", file_path: 4 });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.content[0].text).toContain("file_path");
   });
 
   it("无 deps 时抛明确错误（而非 undefined is not a function）", async () => {

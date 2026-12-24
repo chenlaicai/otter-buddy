@@ -1,5 +1,6 @@
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { HarnessOptions, Registry } from "@earendil-works/pi-durable";
+import { synthesisFullBudgetChars } from "./narrative-synthesis-engine";
 import { createPlaceholderExecutionEnv } from "./placeholder-execution-env";
 
 export function buildDurableHarnessOptions(input: {
@@ -22,6 +23,8 @@ export function buildDurableHarnessOptions(input: {
       stream: { timeoutMs: 600000, maxRetries: 0 },
       compaction: input.model.contextWindow ? {
         enabled: true,
+        // Reuse the handoff model tiers as a conservative wire-byte ceiling, not a tokenizer.
+        summaryRequestMaxBytes: synthesisFullBudgetChars(input.model.contextWindow),
         reserveTokens: Math.min(16384, Math.floor(input.model.contextWindow * 0.1)),
         keepRecentTokens: Math.min(20000, Math.floor(input.model.contextWindow * 0.2)),
         backgroundTokens: 0,

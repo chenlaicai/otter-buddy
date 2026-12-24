@@ -40,7 +40,6 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import {
-  CONNECTOR_HEARTBEAT_INTERVAL_MS,
   CONNECTOR_PROTOCOL_VERSION,
   CONNECTOR_WS_SUBPROTOCOLS,
   HELLO_SUPPORTED_VERSIONS,
@@ -56,6 +55,7 @@ import { acquireInstanceLock, releaseInstanceLock } from "./instance-lock";
 import { askHubUrl, isInteractive, runFirstRunWizard, type DeviceIdentity } from "./first-run-wizard";
 import { ConnectorLogger, connectorLogFilePath } from "./logger";
 import { startOrphanWatchInterval } from "./orphan-watch";
+import { handleHeartbeatAck, startHeartbeatLoops, type HeartbeatLoopState } from "./heartbeat-loops";
 
 interface Args {
   hub?: string;
@@ -66,10 +66,10 @@ interface Args {
   /** 工作区根覆写（绝对路径；中枢 supervisor 同机场景指向中枢 dataDir，
    *  让 workspace.* 落点与中枢原内置执行机同路径，存量对话工作区零迁移） */
   workspaceRoot?: string;
+  unixSocket?: string;
 }
 
-/** 心跳半开判死：3 个间隔无 ack 即认为通道死（hub 侧 90s 判死，客户端侧更早自愈） */
-const HEARTBEAT_ACK_TIMEOUT_MS = CONNECTOR_HEARTBEAT_INTERVAL_MS * 3;
+/** 心跳半开判死常量随双循环接线迁至 heartbeat-loops（hub 侧 90s 判死，客户端侧更早自愈） */
 /** 重连退避：1s 起，指数翻倍，上限 30s */
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
@@ -91,6 +91,7 @@ function parseArgs(argv: string[]): Args {
     if (key === "hub") args.hub = value;
     if (key === "pair") args.pair = value;
     if (key === "name") args.name = value;
+    if (key === "unix-socket") args.unixSocket = value;
     if (key === "workspace-root") args.workspaceRoot = value;
     i += 2;
   }
@@ -152,31 +153,31 @@ function log(message: string, meta?: Record<string, unknown>): void {
 
 let seq = 0;
 
-/** 单次连接的共享状态（处理器拆分后经对象传递） */
-interface ConnState {
-  sessionId: string | null;
+/** 单次连接的共享状态（处理器拆分后经对象传递）；心跳观测字段契约见 heartbeat-loops */
+interface ConnState extends HeartbeatLoopState {
   /** hello.ack 协商出的协议版本——此后所有上行帧 v 字段用它（v1 会话发 v1 帧） */
   version: number;
   heartbeat: NodeJS.Timeout | null;
   ackWatch: NodeJS.Timeout | null;
-  lastAckAt: number;
   settled: boolean;
 }
 
-/** 心跳双循环：发送间隔 + ack 判死（3 间隔无 ack 主动断开重连——不等 TCP 超时） */
-function startHeartbeatLoops(ws: WebSocket, state: ConnState): void {
-  state.heartbeat = setInterval(() => {
-    if (ws.readyState === WebSocket.OPEN && state.sessionId) {
+/** 心跳双循环接线收敛在 heartbeat-loops（可独立测试）；此处只注入 wire 序号、版本盖章与 socket 生命周期 */
+function attachHeartbeatLoops(ws: WebSocket, state: ConnState): void {
+  const loops = startHeartbeatLoops(state, {
+    log,
+    nextSeq: () => {
       seq += 1;
-      ws.send(JSON.stringify({ v: state.version, type: "heartbeat", seq, sid: state.sessionId, data: {} }));
-    }
-  }, CONNECTOR_HEARTBEAT_INTERVAL_MS);
-  state.ackWatch = setInterval(() => {
-    if (Date.now() - state.lastAckAt > HEARTBEAT_ACK_TIMEOUT_MS) {
-      log("heartbeat ack timeout, reconnecting", { sessionId: state.sessionId });
-      ws.terminate();
-    }
-  }, CONNECTOR_HEARTBEAT_INTERVAL_MS);
+      return seq;
+    },
+    send: (frameSeq, sessionId) => {
+      ws.send(JSON.stringify({ v: state.version, type: "heartbeat", seq: frameSeq, sid: sessionId, data: {} }));
+    },
+    canSend: () => ws.readyState === WebSocket.OPEN,
+    terminate: () => ws.terminate(),
+  });
+  state.heartbeat = loops.heartbeat;
+  state.ackWatch = loops.ackWatch;
 }
 
 function attachMessageHandler(ws: WebSocket, identity: DeviceIdentity, state: ConnState, runtime: ConnectorRuntime, settle: (o: "closed" | "fatal") => void): void {
@@ -191,9 +192,9 @@ function attachMessageHandler(ws: WebSocket, identity: DeviceIdentity, state: Co
       log("online", { deviceId: identity.deviceId, sessionId: frame.sid, version: frame.data.version });
       // 会话更替：读器句柄是进程内资源，旧会话代际已死——全量关闭防泄漏
       void runtime.fileExecutor.closeAllResources("session replaced");
-      startHeartbeatLoops(ws, state);
+      attachHeartbeatLoops(ws, state);
     } else if (frame.type === "heartbeat.ack") {
-      state.lastAckAt = Date.now();
+      handleHeartbeatAck(state, frame.seq, { log });
     } else if (frame.type === "action.request") {
       // 动作执行：fire-and-forget（回执经 sendResultFrame 读当前连接——执行期间重连
       // 则带新 sid 被 hub 旧 sid 校验丢弃，语义正确：旧会话动作对新会话回答无意义）
@@ -335,18 +336,33 @@ async function buildRuntime(identity: DeviceIdentity, workspaceRoot?: string): P
 }
 
 /** 单次连接生命周期。resolve "fatal" = 协议不兼容（重连无意义）；"closed" = 可重连。 */
-function connectOnce(hub: string, identity: DeviceIdentity, runtime: ConnectorRuntime): Promise<"closed" | "fatal"> {
+function connectOnce(hub: string, identity: DeviceIdentity, runtime: ConnectorRuntime, unixSocket?: string): Promise<"closed" | "fatal"> {
   return new Promise(resolve => {
-    const wsUrl = new URL("/connector-ws", hub.replace(/^http/, "ws"));
+    const wsUrl = unixSocket ? `ws+unix://${unixSocket}:/connector-ws` : new URL("/connector-ws", hub.replace(/^http/, "ws"));
     // 子协议 pin 声明（hub 升级层校验；缺声明的旧版客户端会被 hub 拒——升级
     // connector 包即可，配对身份/协议状态机不变）
     const ws = new WebSocket(wsUrl, [...CONNECTOR_WS_SUBPROTOCOLS], { headers: { authorization: `Bearer ${identity.pairToken}` } });
-    const state: ConnState = { sessionId: null, version: CONNECTOR_PROTOCOL_VERSION, heartbeat: null, ackWatch: null, lastAckAt: 0, settled: false };
+    const state: ConnState = {
+      sessionId: null,
+      version: CONNECTOR_PROTOCOL_VERSION,
+      heartbeat: null,
+      ackWatch: null,
+      lastAckAt: 0,
+      lastHeartbeatTickAt: null,
+      heartbeatSends: new Map(),
+      heartbeatCount: 0,
+      lastHeartbeatSeq: null,
+      lastHeartbeatSentAt: null,
+      lastHeartbeatRttMs: null,
+      lastHeartbeatAckSeq: null,
+      settled: false,
+    };
     const settle = (outcome: "closed" | "fatal"): void => {
       if (state.settled) return;
       state.settled = true;
       if (state.heartbeat) clearInterval(state.heartbeat);
       if (state.ackWatch) clearInterval(state.ackWatch);
+      state.heartbeatSends.clear();
       resolve(outcome);
     };
     ws.on("open", () => {
@@ -454,7 +470,7 @@ async function main(): Promise<void> {
   }
   let backoff = RECONNECT_BASE_MS;
   for (;;) {
-    const outcome = await connectOnce(hub, identity, runtime);
+    const outcome = await connectOnce(hub, identity, runtime, args.unixSocket);
     if (outcome === "fatal") {
       process.stderr.write("protocol version incompatible with hub — upgrade connector (reconnect pointless)\n");
       process.exit(3);

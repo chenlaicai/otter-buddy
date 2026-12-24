@@ -1,3 +1,4 @@
+import { shouldGenerateMemoryVector } from "./memory-vector-policy";
 /* eslint-disable max-lines -- 加 anchor/context-expand 后超 450 行 */
 import type {
   MemoryEntry,
@@ -20,6 +21,14 @@ import type { MemoryReader } from "./memory-reader";
 import type { MemoryWriter } from "./memory-writer";
 import type { TerminologyRepository } from "./terminology-repository";
 import type { EmbeddingGateway } from "./embedding-gateway";
+import {
+  EmbedBackpressureError,
+  EmbedQueryError,
+  EmbedSlotTimeoutError,
+  EmbedTimeoutError,
+  EmbedTransientError,
+} from "./embedding-gateway";
+import type { EmbeddingQueryFailureReason } from "./embedding-query-observability";
 import type { SearchEngine, RrfHit, ScoredHit } from "./search-engine";
 import { DOCUMENT_CONTENT_TYPES, DEFAULT_VEC_CANDIDATE_LIMIT } from "./search-engine";
 import type { Logger } from "@usecases/ports/logger";
@@ -123,7 +132,7 @@ export interface RetrievalResultEntry extends MemoryEntry {
 
 /**
  * vec 路径覆盖率（默认返回）。
- * ratio<1.0 说明有暗化条目（fire-and-forget 失败导致无 vec）。
+ * ratio 以需要向量的条目与已存在向量的历史条目为分母，排除按策略无向量的 message。
  *
  * 审视 加 vecDisabled 字段，消除 ratio=0 歧义
  * （空结果 vs vec 路径不可用）。
@@ -131,6 +140,8 @@ export interface RetrievalResultEntry extends MemoryEntry {
 export interface VecCoverage {
   total: number;
   withVec: number;
+  /** topK 中按策略无向量的条目数；无此类命中时省略。 */
+  policyExcluded?: number;
   ratio: number;
   /** vec 路径运行时禁用（disableVec 清表后），消费方区分"无结果"vs"vec 不可用" */
   vecDisabled?: boolean;
@@ -143,6 +154,8 @@ export interface RetrievalResult {
   vecCoverage: VecCoverage;
   /** 本次 vec 调用的执行结果，不能用 topK ratio 反推。 */
   vecState: VecState;
+  /** 按条目查相似：区分源条目无向量与成功查询但没有近邻。 */
+  similarityUnavailable?: "source_vector_missing";
   /** 持久队列独立健康快照；旧 Reader 未提供读口时省略。 */
   queueHealth?: EmbeddingQueueHealth;
   /**
@@ -541,7 +554,10 @@ export class SearchMemory {
       return this.finalizeResult({ entries: [], total: 0, vecCoverage: this.buildVecCoverage(0, 0) }, "query_failed");
     }
     if (!embedding) {
-      return this.finalizeResult({ entries: [], total: 0, vecCoverage: this.buildVecCoverage(0, 0) }, "ok");
+      return this.finalizeResult({
+        entries: [], total: 0, vecCoverage: this.buildVecCoverage(0, 0),
+        similarityUnavailable: "source_vector_missing",
+      }, "ok");
     }
 
     let vecHits: VecHit[];
@@ -567,8 +583,11 @@ export class SearchMemory {
     if (!this.reader.hasVecTable() || !this.reader.isVecEnabled()) return { hits: [], state: "disabled" };
     let queryEmbedding: Float32Array;
     try {
-      queryEmbedding = await this.embeddingGateway.embed(query);
+      queryEmbedding = await this.embeddingGateway.embed(query, { requestKind: "query", queryWait: true });
     } catch (err) {
+      this.embeddingGateway.queryObservability?.recordEmbedFailed(this.classifyEmbedFailure(err), {
+        circuitOpen: this.embeddingGateway.stats?.circuitBroken === true,
+      });
       this.logger.warn(`Embedding generation failed, falling back to FTS5 only: ${err}`);
       return { hits: [], state: "embed_failed" };
     }
@@ -578,6 +597,15 @@ export class SearchMemory {
       this.logger.warn(`Vector query failed, falling back to FTS5 only: ${err}`);
       return { hits: [], state: "query_failed" };
     }
+  }
+
+  private classifyEmbedFailure(error: unknown): EmbeddingQueryFailureReason {
+    if (error instanceof EmbedQueryError) return error.reason;
+    if (error instanceof EmbedBackpressureError) return "queue_full";
+    if (error instanceof EmbedSlotTimeoutError) return "wait_timeout";
+    if (error instanceof EmbedTimeoutError) return "send_timeout";
+    if (error instanceof EmbedTransientError) return "model_ipc";
+    return "unknown";
   }
 
   /**
@@ -626,8 +654,11 @@ export class SearchMemory {
     /** 计算 vecCoverage（默认返回） */
     const topIds = top.map(h => h.entryId);
     const hasVecMap = await this.reader.hasEmbeddings(topIds);
-    const withVecCount = Array.from(hasVecMap.values()).filter(Boolean).length;
-    const vecCoverage: VecCoverage = this.buildVecCoverage(top.length, withVecCount);
+    const withVecCount = top.filter(h => hasVecMap.get(h.entryId)).length;
+    const policyExcluded = top.filter(h =>
+      !hasVecMap.get(h.entryId) && !shouldGenerateMemoryVector(h.entry.contentType),
+    ).length;
+    const vecCoverage = this.buildVecCoverage(top.length, withVecCount, policyExcluded);
 
     return this.finalizeResult({
       // eslint-disable-next-line complexity -- debug/drillDown 注入增加分支
@@ -834,11 +865,13 @@ export class SearchMemory {
    * （审视）：统一构造 VecCoverage，自动填充 vecDisabled。
    * vecDisabled 让消费方区分"无结果"vs"vec 路径运行时禁用"。
    */
-  private buildVecCoverage(total: number, withVec: number): VecCoverage {
+  private buildVecCoverage(total: number, withVec: number, policyExcluded = 0): VecCoverage {
+    const expected = total - policyExcluded;
     return {
       total,
       withVec,
-      ratio: total > 0 ? withVec / total : 0,
+      ...(policyExcluded > 0 ? { policyExcluded } : {}),
+      ratio: expected > 0 ? withVec / expected : total > 0 ? 1 : 0,
       vecDisabled: !this.reader.isVecEnabled(),
     };
   }

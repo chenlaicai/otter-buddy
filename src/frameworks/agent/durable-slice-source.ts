@@ -3,14 +3,16 @@
  *
  * 边界规则：世代边界与可见范围由 pi-durable 的公开 Storage 契约持有
  * （findLatestHeadMarker + scanEntries），消费者不再认识 entries/head/record
- * 等 SQLite 表结构。打开 Storage 只用于既有库的只读查询，不开 Harness，
- * 因而不会触发 recoverAfterReopen 误 abort 正常 invoke。
+ * 等 SQLite 表结构。打开 Storage 只用于既有库的只读查询：先备份到临时副本，
+ * SDK schema 迁移只发生在副本上，原库不会被冷开隐式升级。
  *
  * undefined=读失败/无档案；[]=真空 session。调用方据此区分降级原因。
  * 投影形状对齐 coding-agent SessionEntry；durable EntryRecord 无 timestamp，
  * 合成单调时间戳仅用于骨架/序列化展示，不驱动行为。
  */
 import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -31,27 +33,12 @@ interface SessionEntryShape {
   [key: string]: unknown;
 }
 
-/**
- * better-sqlite3 readonly → chord SqliteDatabase 的最小异步适配。
- * SqliteStorage.open 会检查既有 schema；事务回调只承载该检查的幂等 DDL，
- * 真正写迁移会被 readonly 连接拒绝，不把只读读取器变成隐式升级器。
- */
-class ReadonlySqliteDatabase implements SqliteDatabase, SqliteExecutor {
-  constructor(private readonly db: Database.Database) {}
+/** 临时副本上的 chord 适配；close 同时回收副本，不让迁移写入原库。 */
+class EphemeralSqliteDatabase implements SqliteDatabase, SqliteExecutor {
+  constructor(private readonly db: Database.Database, private readonly directory: string) {}
 
   async exec(sql: string): Promise<void> { this.db.exec(sql); }
-  async run(sql: string, ...params: SqliteValue[]): Promise<void> {
-    // SqliteStorage.open 的幂等 schema 标记即使记录已存在，SQLite 仍按写操作
-    // 拒绝 readonly 连接。只在目标标记确实存在时吞掉该 no-op；缺标记或真迁移
-    // 继续响亮失败，绝不把只读入口变成隐式升级器。
-    const bootstrap = sql.match(/^INSERT OR IGNORE INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s+\(singleton,/i);
-    if (bootstrap) {
-      const present = this.db.prepare(`SELECT 1 AS present FROM ${bootstrap[1]} WHERE singleton = 1`).get();
-      if (present) return;
-      throw new Error(`Durable readonly open requires initialized schema marker: ${bootstrap[1]}`);
-    }
-    this.db.prepare(sql).run(...params);
-  }
+  async run(sql: string, ...params: SqliteValue[]): Promise<void> { this.db.prepare(sql).run(...params); }
   async runCounted(sql: string, ...params: SqliteValue[]): Promise<number> {
     return Number(this.db.prepare(sql).run(...params).changes);
   }
@@ -64,7 +51,10 @@ class ReadonlySqliteDatabase implements SqliteDatabase, SqliteExecutor {
   async transaction<T>(callback: (transaction: SqliteExecutor) => Promise<T>): Promise<T> {
     return callback(this);
   }
-  async close(): Promise<void> { this.db.close(); }
+  async close(): Promise<void> {
+    this.db.close();
+    await rm(this.directory, { recursive: true, force: true });
+  }
 }
 
 const ENTRY_PAGE_SIZE = 500;
@@ -138,13 +128,28 @@ export function projectDurableSessionEntries(entries: readonly EntryRecord[]): S
   return out;
 }
 
-/** File-level readonly open: missing files and migrations never become implicit writes. */
+/**
+ * File-level readonly open：SQLite backup 保证源库与 WAL 的一致性；后续 schema 迁移
+ * 仅作用于临时副本。原库缺失、不可读或迁移失败都响亮抛错，由调用方决定降级。
+ */
 export async function openExistingDurableStorageReadOnly(file: string): Promise<Storage> {
-  const database = new ReadonlySqliteDatabase(new Database(path.resolve(file), { readonly: true, fileMustExist: true }));
+  const directory = await mkdtemp(path.join(tmpdir(), "otter-durable-readonly-"));
   try {
-    return await SqliteStorage.open(database);
+    const source = new Database(path.resolve(file), { readonly: true, fileMustExist: true });
+    try {
+      await source.backup(path.join(directory, "store.sqlite"));
+    } finally {
+      source.close();
+    }
+    const database = new EphemeralSqliteDatabase(new Database(path.join(directory, "store.sqlite")), directory);
+    try {
+      return await SqliteStorage.open(database);
+    } catch (error) {
+      await database.close();
+      throw error;
+    }
   } catch (error) {
-    await database.close();
+    await rm(directory, { recursive: true, force: true });
     throw error;
   }
 }

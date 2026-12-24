@@ -21,7 +21,7 @@ vi.mock("@earendil-works/pi-ai", () => ({
 }));
 
 vi.mock("@earendil-works/pi-ai/providers/openai.models", () => ({
-  OPENAI_MODELS: [{ id: "gpt-4o", api: "openai-responses" }],
+  OPENAI_MODELS: [{ id: "gpt-4o", api: "openai-responses", provider: "openai" }],
 }));
 vi.mock("@earendil-works/pi-ai/api/openai-responses.lazy", () => ({
   openAIResponsesApi: () => ({ id: "openai-responses" }),
@@ -30,7 +30,7 @@ vi.mock("@earendil-works/pi-ai/api/openai-completions.lazy", () => ({
   openAICompletionsApi: () => ({ id: "openai-completions" }),
 }));
 vi.mock("@earendil-works/pi-ai/providers/anthropic.models", () => ({
-  ANTHROPIC_MODELS: [{ id: "claude-sonnet-4-20250514", api: "anthropic-messages" }],
+  ANTHROPIC_MODELS: [{ id: "claude-sonnet-4-20250514", api: "anthropic-messages", provider: "anthropic" }],
 }));
 vi.mock("@earendil-works/pi-ai/api/anthropic-messages.lazy", () => ({
   anthropicMessagesApi: () => ({ id: "anthropic-messages" }),
@@ -128,6 +128,27 @@ describe("initModels — custom provider routing", () => {
     const providerInput = mockCreateProvider.mock.calls[0][0];
     const dictionaryModel = providerInput.models.find((m: Record<string, unknown>) => m.id === "gpt-4o");
     expect(dictionaryModel?.api).toBe("openai-completions");
+  });
+
+  // 回归：字典命中的模型 provider 必须改写为 alias，否则 durable Harness
+  // 按 modelRef(model).provider 重取时查无 provider → no_model（XIAO-GPT/gpt-6.2-sol 首哑实证）
+  it("rewrites dictionary model provider to alias so durable getModel(alias, id) resolves", async () => {
+    await initModels(makeLlm({ alias: "XIAO-GPT", model: "gpt-4o", apiKey: "sk-test" }));
+
+    const providerInput = mockCreateProvider.mock.calls[0][0];
+    const dictionaryModel = providerInput.models.find((m: Record<string, unknown>) => m.id === "gpt-4o");
+    expect(dictionaryModel?.provider).toBe("XIAO-GPT");
+  });
+
+  it("rewrites dictionary model provider to alias for anthropic custom provider too", async () => {
+    mockCreateProvider.mockReturnValue(CUSTOM_ANTHROPIC_PROVIDER);
+    mockGetModel.mockReturnValue({ id: "claude-sonnet-4-20250514" });
+
+    await initModels(makeLlm({ alias: "ant", provider: "anthropic", model: "claude-sonnet-4-20250514", apiKey: "sk-ant" }));
+
+    const providerInput = mockCreateProvider.mock.calls[0][0];
+    const dictionaryModel = providerInput.models.find((m: Record<string, unknown>) => m.id === "claude-sonnet-4-20250514");
+    expect(dictionaryModel?.provider).toBe("ant");
   });
 
   it("loads anthropic custom provider for anthropic config", async () => {

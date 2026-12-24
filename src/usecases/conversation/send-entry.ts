@@ -1,3 +1,6 @@
+import type { RoomUserAttempt } from "./entry-repository";
+import { makeInvokeEndEntry } from "./invoke-end-entry";
+import { createYieldEntry as commitYieldEntry } from "./yield-entry-commit";
 /**
  * SendEntry - 条目发送与 invoke 生命周期管理（彻底切换）
  *
@@ -21,10 +24,8 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository, RoomYieldFence, RoomYieldReceipt, SuccessfulInvokeEnd } from "./entry-repository";
-import { isRoomInvoke, roomYieldKey } from "@entities/conversation/execution-mode";
-import { assertExternalYieldAllowed } from "./yield-assignment";
-import type { InvokeRepository } from "./invoke-repository";
+import type { EntryRepository } from "./entry-repository";
+import type { ExactInvokeOwnership, InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
 import type { ConversationRepository } from "./conversation-repository";
 import type { Logger } from "@usecases/ports/logger";
@@ -35,6 +36,8 @@ import { triggerUnfurlPrefetch } from "./send-entry-unfurl-scan";
 /** 用户发送条目输入 */
 export interface SendUserEntryInput {
   authoredByUserId?: string;
+  /** Server-generated idempotency key for a verified card confirmation. */
+  entryId?: string;
   conversationId: string;
   senderId: string;
   body: string;
@@ -55,6 +58,8 @@ export interface CreateInvokeInput {
   conversationId: string;
   otterId: string;
   triggerEntryId?: string;
+  exactOwnership?: ExactInvokeOwnership;
+  onExactStartFailed?: () => void;
   /** 创建即携带的 metadata（traceId/trigger 证据——工作账本归属的数据底座）。
    *  可选：旧调用点不传时行为不变（metadata=null，与现状等价）。 */
   metadata?: Record<string, unknown> | null;
@@ -77,8 +82,11 @@ export interface CreateYieldEntryInput {
   conversationId: string;
   invokeId: string;
   otterId: string;
-  speakEntryId: string;
+  /** 可选：交棒时顺带记录的最近 speak 参考 ID（仅写入 metadata，不作准入条件） */
+  speakEntryId?: string;
   yieldTargets: string[];
+  replyToYield?: string;
+  terminate?: true;
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
   yieldMode?: "interrupt"; // 投递方式：interrupt=标急打断（缺省 queue 排队），随 entry metadata 传给链引擎
   yieldReason?: string; // interrupt 时的打断理由（链引擎 steer 注入文本用）
@@ -101,6 +109,9 @@ export interface CreateSystemEntryInput {
    *  仅 scheduler 生产者使用；无目标的居中系统条目不传 */
   yieldTargets?: string[];
   senderName?: string;
+  /** 创建即携带的 metadata（scheduler 触发锚点写 source:'scheduler'
+   *  + 冻结的 requiredExecutionMachineIds——服务端可信根标记，约束快照源）。 */
+  metadata?: Record<string, unknown> | null;
 }
 
 /** invoke 结果 */
@@ -117,26 +128,10 @@ export interface SpeakEntryResult {
 /** yield 条目结果 */
 export interface YieldEntryResult {
   yieldEntry: Entry;
-  invokeEndEntry: Entry;
+  invokeEndEntry?: Entry;
   invoke: Invoke;
   /** 房间执行权已随本次交棒移交——yield 须保持终结语义（让出发言权的獭不得继续生成） */
   roomHandover: boolean;
-}
-
-function makeInvokeEndEntry(input: CreateInvokeEndEntryInput, otterName: string, now: string): Entry {
-  const { conversationId, invokeId, status } = input;
-  const verb = status === "failed" ? "行动失败" : status === "aborted" ? "被中断" : "先休息一下～";
-  // entries.status 不是 invoke 终态；从 metadata 恢复失败/中断条目的重试按钮。
-  const metadata: Record<string, unknown> = {
-    ...(status !== "completed" && { invokeStatus: status }),
-  };
-  return {
-    id: crypto.randomUUID(), conversationId, sequenceNum: 0, entryType: "invoke_end",
-    senderType: null, senderId: null, body: input.body || `🦦 ${otterName}${verb}`, invokeId,
-    yieldTargets: null, status: "completed", source: null,
-    metadata: Object.keys(metadata).length ? metadata : null,
-    senderName: otterName, contextTokens: null, contextTokensMax: null, createdAt: now, completedAt: now,
-  };
 }
 
 export class SendEntry {
@@ -152,8 +147,6 @@ export class SendEntry {
      *  两个钩子均为非阻断语义：失败仅 warn，持久 pending 由启动与巡检兜底。 */
     private readonly aux: {
       logger: Logger;
-      acceptRoomYield?: (fence: RoomYieldFence) => Promise<RoomYieldReceipt>;
-      recordRoomProgress?: (input: { invokeId: string; entryId: string; text: string }) => Promise<void>;
       resolveDeps?: ResolveTargetsDeps;
       onEntryProjectionEnqueued?: (entryId: string) => void;
       unfurlPrefetch?: (urls: string[]) => void;
@@ -183,13 +176,13 @@ export class SendEntry {
    * 彻底切换：user 消息唯一落点（messages 表不再写入）。
    * 未预解析目标时在此解析（默认派发 / @提及），路由点火方消费返回的 talkingStonePassedTo。
    */
-  async sendUserEntry(input: SendUserEntryInput): Promise<{ entry: Entry; talkingStonePassedTo: string[]; mentionFeedback?: string }> {
+  async sendUserEntry(input: SendUserEntryInput): Promise<{ entry: Entry; talkingStonePassedTo: string[]; mentionFeedback?: string; created?: boolean }> {
     /** 目标解析：显式目标直用；空则走默认派发链（resolveDeps 未注入时空数组——入口必须预解析） */
     const { talkingStonePassedTo, mentionFeedback } = await resolveTargetsForSend(this.aux, this.logger, input);
 
     const now = new Date().toISOString();
     const entry: Entry = {
-      id: crypto.randomUUID(),
+      id: input.entryId ?? crypto.randomUUID(),
       conversationId: input.conversationId,
       sequenceNum: 0, // 原子分配（createEntryAtomic 忽略入参）
       entryType: "user",
@@ -210,7 +203,11 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const created = await this.createUserEntryWithAttachments(entry, input);
+    const created = await this.createUserEntryWithAttachments(entry, input).catch(async (error: unknown) => {
+      if (input.entryId && await this.entryRepo.getEntryById(input.entryId)) return null;
+      throw error;
+    });
+    if (!created) return { entry, talkingStonePassedTo, mentionFeedback, created: false };
 
     // 预抓取钩子（非阻断——发送路径不等待网络）。URL 扫描规则
     // 与前端 bare-url 插件同一口径：行内（含行首）裸 http/https URL，独占一段
@@ -263,7 +260,6 @@ export class SendEntry {
       ...(input.authoredByUserId && { authoredByUserId: input.authoredByUserId }) };
   }
 
-  /** 创建 invoke 记录 + invoke_start 条目（invoke 生命周期唯一入口） */
   async createInvoke(input: CreateInvokeInput): Promise<InvokeResult> {
     const otter = await this.otterRepo.getById(input.otterId);
     if (!otter) {
@@ -283,13 +279,13 @@ export class SendEntry {
       toolCallCount: 0,
       tokenUsageInput: null, tokenUsageOutput: null, tokenUsageCacheRead: null, tokenUsageCacheWrite: null,
       ctxWindowUsed: null,
-      /** 进程归属标记——重启后非本 pid 的 running 被判孤儿清理 */
       pid: process.pid, metadata,
     };
-
-    await this.invokeRepo.createInvoke(invoke);
-
-    // 创建 invoke_start 条目
+    const exact = input.exactOwnership;
+    if (exact) {
+      if (!this.invokeRepo.createExactRecoveryInvoke || !this.invokeRepo.failExactInvokeStart) throw Error('Exact invoke registration unavailable');
+      await this.invokeRepo.createExactRecoveryInvoke(invoke, exact);
+    } else await this.invokeRepo.createInvoke(invoke);
     const invokeStartEntry: Entry = {
       id: crypto.randomUUID(),
       conversationId: input.conversationId,
@@ -310,13 +306,19 @@ export class SendEntry {
       completedAt: now,
     };
 
-    const createdEntry = await this.entryRepo.createEntryAtomic(invokeStartEntry);
-
-    this.logger.info('Invoke created', {
-      invokeId: invoke.id,
-      otterId: input.otterId,
-      conversationId: input.conversationId,
+    const createdEntry = await this.entryRepo.createEntryAtomic(invokeStartEntry).catch(async (error: unknown) => {
+      if (!exact) throw error;
+      try {
+        await this.invokeRepo.failExactInvokeStart!(invoke.id, exact, new Date().toISOString());
+      } catch (settlementError) {
+        throw new AggregateError([error, settlementError], 'Could not settle an exact invoke whose start entry failed', { cause: settlementError });
+      } finally {
+        input.onExactStartFailed?.();
+      }
+      throw error;
     });
+
+    this.logger.info('Invoke created', { invokeId: invoke.id, otterId: input.otterId, conversationId: input.conversationId });
 
     return { invoke, invokeStartEntry: createdEntry };
   }
@@ -365,93 +367,29 @@ export class SendEntry {
     });
 
     this.triggerEntryProjection(created.id);
-    await this.recordRoomSpeakProgress(sourceInvoke, created.id, input.body);
 
     return { entry: created };
   }
 
-  private async recordRoomSpeakProgress(
-    invoke: Awaited<ReturnType<InvokeRepository["getInvokeById"]>>,
-    entryId: string,
-    text: string,
-  ): Promise<void> {
-    if (!invoke || !isRoomInvoke(invoke) || !this.aux.recordRoomProgress) return;
-    if (typeof invoke.metadata?.roomAssignmentKey !== 'string') return;
-    await this.aux.recordRoomProgress({ invokeId: invoke.id, entryId, text }).catch(error => {
-      this.aux.logger.warn('Room progress commit failed after the speak projection', {
-        invokeId: invoke.id, entryId, error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  }
-
-  /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录（yield 工具调用时）
-   *  彻底切换：yield = invoke 正常完成的唯一信号（成功检测判据） */
+  /** 普通 yield 只交棒；保留受保护房间路径的既有执行权边界。 */
   async createYieldEntry(input: CreateYieldEntryInput, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<YieldEntryResult> {
-    const otter = await this.otterRepo.getById(input.otterId);
-    if (!otter) {
-      throw new DomainError(`createYieldEntry: otterId 不存在: ${input.otterId}`, "not_found");
-    }
-
-    const invoke = await this.invokeRepo.getInvokeById(input.invokeId);
-    if (!invoke) throw new DomainError(`createYieldEntry: invoke 不存在: ${input.invokeId}`, "not_found");
-    assertExternalYieldAllowed(invoke, input.yieldTargets, input.assignmentRole);
-    const now = new Date().toISOString();
-
-    const yieldEntry: Entry = {
-      id: crypto.randomUUID(),
-      conversationId: input.conversationId,
-      sequenceNum: 0,
-      entryType: "yield",
-      senderType: null,
-      senderId: null,
-      body: `→ 交给 ${input.yieldTargets.join(", ")}`,
-      invokeId: input.invokeId,
-      yieldTargets: input.yieldTargets,
-      status: "completed",
-      source: null,
-      metadata: input.assignmentRole || input.yieldMode ? {
-        ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
-        ...(input.yieldMode && { yieldMode: input.yieldMode }),
-        ...(input.yieldReason && { yieldReason: input.yieldReason }),
-      } : null,
-      senderName: otter.name,
-      contextTokens: null,
-      contextTokensMax: null,
-      createdAt: now,
-      completedAt: now,
-    };
-
-    const endEntry = makeInvokeEndEntry({ ...input, status: "completed" }, otter.name, now);
-    const hasRoomTargets = input.yieldTargets.some(target => target !== 'user');
-    // 房间 invoke 的任意交棒（含交回 user）都保持终结语义：执行权随交棒让出，
-    // 让出方不得继续生成（仅房间目标走 reserve/project 事务，交回 user 走普通终态提交）。
-    const roomHandover = isRoomInvoke(invoke);
-    const committed = roomHandover && hasRoomTargets
-      ? await this.commitRoomYield({ ...input, endEntry, yieldEntry }, signal, isHostAborted)
-      : await this.commitSuccessfulEnd({ ...input, endEntry, yieldEntry }, signal, isHostAborted);
-    return { yieldEntry: committed.yieldEntry!, invokeEndEntry: committed.invokeEndEntry, invoke: committed.invoke, roomHandover };
+    return commitYieldEntry({ entryRepo: this.entryRepo, invokeRepo: this.invokeRepo, otterRepo: this.otterRepo }, input, signal, isHostAborted);
   }
 
-  private async commitRoomYield(input: SuccessfulInvokeEnd & { yieldEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
-    const accept = this.aux.acceptRoomYield;
-    if (!accept || !this.entryRepo.reserveRoomYield || !this.entryRepo.projectRoomYield) {
-      throw new DomainError('房间没有可用的执行所有者；不转回旧派工。', 'validation');
-    }
-    if (signal?.aborted || isHostAborted?.()) throw new DomainError('本轮已中断，未授权派工。', 'validation');
-    const fence = await this.entryRepo.reserveRoomYield({
-      ...input, key: roomYieldKey(input.endEntry.conversationId, input.endEntry.invokeId!, input.speakEntryId),
-    });
-    if (!fence) throw new DomainError('本轮不能派工：来源发言已更新/终结，或成员/角色不允许。', 'validation');
-    const receipt = await accept(fence);
-    return this.entryRepo.projectRoomYield(fence, receipt);
+  markRoomUserEndUnconfirmed(input: Pick<CreateInvokeEndEntryInput,'invokeId'|'otterId'|'conversationId'>, body: string) {
+    const notice: Entry = {...makeInvokeEndEntry({...input,status:'failed',body},'system',new Date().toISOString()),
+      entryType:'system',senderType:'system',senderId:'system',metadata:{roomUserEndUnconfirmed:true}};
+    return this.entryRepo.markRoomUserEndUnconfirmed?.(notice,input.otterId) ? notice : null;
   }
 
-  private async commitSuccessfulEnd(input: SuccessfulInvokeEnd, signal?: AbortSignal, isHostAborted?: () => boolean) {
-    // 宿主可先收到取消而 SDK 尚未同步。最后一次查阅已结束；检查后同步进入事务。
-    if (signal?.aborted || isHostAborted?.()) throw new DomainError("本轮已中断，未提交本次终结。", "validation");
-    const committed = await this.entryRepo.completeInvokeAtomic(input);
-    if (!committed) throw new DomainError("当前回合不能终结：发言不属于本轮、已更新/结束/中断，或角色不允许。", "validation");
-    return committed;
+  completeRoomUserInvoke(input: Pick<CreateInvokeEndEntryInput, 'conversationId' | 'invokeId' | 'otterId'>, name: string, attempt: RoomUserAttempt) {
+    const end=makeInvokeEndEntry({...input,status:'completed'},name,new Date().toISOString());
+    return this.entryRepo.completeRoomUserAttempt?.(end,input.otterId,attempt) ? end : null;
+  }
+
+  completeYieldedInvoke(input: Pick<CreateInvokeEndEntryInput, "conversationId" | "invokeId" | "otterId">, otterName: string, roomTeamAttempt?: string) {
+    const end = makeInvokeEndEntry({ ...input, status: "completed" }, otterName, new Date().toISOString());
+    return this.entryRepo.completeYieldedInvokeAtomic(end, input.otterId, roomTeamAttempt);
   }
 
   hasOpenCompletedContinuation(invokeId: string): boolean {
@@ -482,7 +420,7 @@ export class SendEntry {
       yieldTargets: input.yieldTargets ?? null,
       status: "completed",
       source: null,
-      metadata: null,
+      metadata: (input.metadata ?? null) as Entry["metadata"],
       senderName: input.senderName ?? "system",
       contextTokens: null,
       contextTokensMax: null,

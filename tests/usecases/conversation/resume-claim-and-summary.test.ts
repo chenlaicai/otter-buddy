@@ -12,6 +12,10 @@ import { createTestLogger } from "../../helpers/logger";
 // 验证 ALTER 补列幂等（被测对象就是「旧 schema → 新 schema」迁移本身，与 migration 测试同类）
 
 function seedPending(db: Database.Database, invokeId = "inv-1", attempts = 0): void {
+  db.prepare("INSERT OR IGNORE INTO conversations(id,title,status,created_at,updated_at) VALUES ('conv-1','claim','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')").run();
+  db.prepare("INSERT OR IGNORE INTO otters(id,name,type,status,created_at) VALUES ('otter-1','Claim','big','active','2026-01-01T00:00:00Z')").run();
+  // A pending recovery needs a matching source invoke; a missing source is held, never claimed.
+  db.prepare("INSERT INTO invokes(id,conversation_id,otter_id,status,started_at,metadata) VALUES (?,'conv-1','otter-1','failed','2026-01-01T00:00:00Z','{}')").run(invokeId);
   db.prepare(
     "INSERT INTO restart_pending_resumes (invoke_id, conversation_id, otter_id, trigger_entry_id, status, attempts, created_at) VALUES (?, 'conv-1', 'otter-1', NULL, 'pending', ?, '2026-01-01T00:00:00Z')",
   ).run(invokeId, attempts);
@@ -73,7 +77,7 @@ describe("claim 认领绑定（token + boot epoch + pid）", () => {
     expect((await repo.getByInvokeId("inv-1"))?.recoveryInvokeId).toBe("recovery-inv-1,recovery-inv-2"); // 追加不覆盖
   });
 
-  it("持有校验 settle：持有者可收口、他人不覆盖、无主行可兜底（S1）", async () => {
+  it("持有校验 settle：持有者可收口、他人不覆盖、无主行不得兜底（兼容路径已退役）", async () => {
     const db = createTestDb();
     seedPending(db);
     const repo = new SqliteResumePendingRepository(db);
@@ -84,10 +88,10 @@ describe("claim 认领绑定（token + boot epoch + pid）", () => {
     // 持有者收口成功
     expect(await repo.settleResumeHeld("inv-1", "tok-a", "done", "2026-01-02T00:00:00Z")).toBe(true);
     expect((await repo.getByInvokeId("inv-1"))?.status).toBe("done");
-    // 无主行（从未认领）可被兜底 settle（存量库迁移行兼容）
+    // 无主行（从未认领）不得兜底 settle——无 token 兼容路径退役：未持有认领 token 不得结算
     seedPending(db, "inv-orphan");
-    expect(await repo.settleResumeHeld("inv-orphan", "any-token", "exhausted", "2026-01-02T00:00:00Z")).toBe(true);
-    expect((await repo.getByInvokeId("inv-orphan"))?.status).toBe("exhausted");
+    expect(await repo.settleResumeHeld("inv-orphan", "any-token", "exhausted", "2026-01-02T00:00:00Z")).toBe(false);
+    expect((await repo.getByInvokeId("inv-orphan"))?.status).toBe("pending");
   });
 });
 

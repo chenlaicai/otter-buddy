@@ -27,8 +27,6 @@ export interface AttachGuardsParams {
   activeSessions: Map<string, { abort: () => Promise<void>; toolCallCount: number; guardAbortReason?: string }>;
   circuitBreakerConfig: CircuitBreakerConfig;
   logger: Logger;
-  /** 编排守卫检查函数（可选） */
-  orchestrationCheck?: (toolName: string, args?: unknown) => string | null;
   /** （guard-v4）：原守卫传参族（projectRoot/sessionCwd/sandboxGuarded/
    *  onGuardIntercept/guardGateActive）已退役——bash 守卫唯一执行点迁 tool_call 门
    *  （model-runtime-registry bashGuardGate 直读 store），本链不再涉守卫。 */
@@ -64,7 +62,7 @@ export function attachGuards(params: AttachGuardsParams): AttachGuardsResult {
       logger.warn(`[halt] abort 调用失败 otter=${otterId}: ${err instanceof Error ? err.message : String(err)}`);
     });
   };
-  const { circuitBreaker, unregisterToolCall, clearEventTimer } = attachCircuitBreaker(session, otterId, circuitBreakerConfig, logger, { abortOverride: wrappedAbort, orchestrationCheck: params.orchestrationCheck, loopBlockedTools: params.loopBlockedTools });
+  const { circuitBreaker, unregisterToolCall, clearEventTimer } = attachCircuitBreaker(session, otterId, circuitBreakerConfig, logger, { abortOverride: wrappedAbort, loopBlockedTools: params.loopBlockedTools });
   timerRef.clear = clearEventTimer;
   /** outputGuard 配置含 detector 参数与首字节超时；显式过滤 undefined 防覆盖默认值 */
   const cb = getConfig().circuitBreaker;
@@ -239,7 +237,7 @@ export function attachCircuitBreaker(
   otterId: string,
   circuitBreakerConfig: CircuitBreakerConfig,
   logger: Logger,
-  options?: { abortOverride?: (reason?: string) => void; orchestrationCheck?: (toolName: string, args?: unknown) => string | null; loopBlockedTools?: Map<string, string> },
+  options?: { abortOverride?: (reason?: string) => void; loopBlockedTools?: Map<string, string> },
 ): { circuitBreaker: ToolCallCircuitBreaker; unregisterToolCall: (() => void) | undefined; clearEventTimer: (toolCallId?: string) => void } {
   const circuitBreaker = new ToolCallCircuitBreaker(circuitBreakerConfig, otterId, logger);
   const doAbort = options?.abortOverride ?? (() => { session.abort(); });
@@ -304,15 +302,6 @@ export function attachCircuitBreaker(
       if (result.action === "steer") {
         if (toolName !== "speak") steerGuardHint(session, result.reason ?? "Stop calling tools. Call speak now.", "circuit-breaker", otterId, logger); // speak 是回合出口，对其 steer 有害无益
         return;
-      }
-
-      // 编排对话软守卫——熔断器检查通过后，检查编排守卫条件
-      if (options?.orchestrationCheck && toolName !== "speak") {
-        const orchestrationWarning = options.orchestrationCheck(toolName, e.args);
-        if (orchestrationWarning) {
-          steerGuardHint(session, orchestrationWarning, "orchestration", otterId, logger);
-          return;
-        }
       }
     }
     if (e.type === "tool_execution_end") {

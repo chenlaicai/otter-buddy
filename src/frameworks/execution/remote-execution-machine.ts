@@ -13,6 +13,7 @@ import type { ConnectorActionChannel } from "./connector-ws-gateway";
 import type { RemoteActionRegistry } from "@usecases/ports/remote-action-registry";
 import type { ConnectorRegistryRepository } from "@usecases/ports/connector-registry-repository";
 import { RemoteExecutionEnv } from "./remote-execution-env";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /** 远程动作失败保留机器可读分类与部分结果，供 ExecutionEnv 还原 SDK 错误面。 */
 export class RemoteActionError extends Error {
@@ -29,6 +30,11 @@ interface PendingWaiter {
   onOutput?: (text: string, info: ShellOutputInfo) => void;
   abortSignal?: AbortSignal;
   abortHandler?: () => void;
+  /** 创建时的通道会话 id——session-down 只结算属于该会话的 waiter（修全量误伤）。 */
+  sessionId: string;
+  /** 定时任务证据句柄（invoke 上下文注入）——waiter 闭包捕获，
+   *  证据归属 executionId 不串账；终态呈现前先落证据（持久化先于 reject）。 */
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
 }
 
 /**
@@ -92,14 +98,22 @@ export class RemoteExecutionMachine implements ExecutionMachine {
     });
     this.deps.channel.onSessionDown((sessionId, deviceId, reason) => {
       if (deviceId !== this.id) return;
+      // 通用 verdict 合约不变：device-offline（优雅下线）=interrupted（可安全重做），
+      // 其余=unknown。scheduler 证据语义独立——waiter 句柄路径恒落 action_result_unknown
+      // （绑定定时任务对「可能已产生效果」保守标未知，不改通用协议）。
       const verdict = reason === "device-offline" ? "interrupted" : "unknown";
       const batchError = verdict === "interrupted" ? "device offline before result (graceful: interrupted)" : "device offline before result";
       void this.deps.remoteActions.markSessionRequests(sessionId, verdict, this.isoNow(), batchError).catch(err => {
         this.deps.warn?.("remote action session-down settle failed (rows stay requested)", { sessionId, verdict, error: String(err) });
       });
       for (const [actionId, waiter] of [...this.pending.entries()]) {
+        // 只结算属于 down 会话的 waiter（修全量误伤：同设备新会话的在途动作不陪葬）
+        if (waiter.sessionId !== sessionId) continue;
         this.clearPending(actionId, waiter);
-        waiter.reject(new Error(`device session down before result (${verdict}): ${sessionId}`));
+        // 证据持久化先于终态呈现（方案：先落证据再 reject）
+        void this.recordWaiterUnknown(waiter).finally(() => {
+          waiter.reject(new Error(`device session down before result (${verdict}): ${sessionId}`));
+        });
       }
     });
   }
@@ -200,6 +214,8 @@ export class RemoteExecutionMachine implements ExecutionMachine {
       const waiter: PendingWaiter = {
         resolve: result => resolve(result as ExecutionActionResult<K>), reject,
         onOutput: options?.onOutput, abortSignal: options?.abortSignal,
+        sessionId,
+        scheduledEvidence: otterInvokeStorage.getStore()?.scheduledEvidence,
         timer: setTimeout(() => this.timeoutWaiter(actionId, sessionId, actionType, options?.timeoutMs ?? this.timeout, reject), options?.timeoutMs ?? this.timeout),
       };
       waiter.abortHandler = () => this.deps.channel.sendToDevice(this.id, {
@@ -225,14 +241,30 @@ export class RemoteExecutionMachine implements ExecutionMachine {
     const current = this.pending.get(actionId);
     if (current) this.clearPending(actionId, current);
     void this.deps.remoteActions.settleRequest(actionId, "unknown", this.isoNow(), undefined, `timeout after ${String(timeoutMs)}ms`);
-    reject(new Error(`remote action timeout: ${actionId}`));
+    void this.recordWaiterUnknown(current).finally(() => {
+      reject(new Error(`remote action timeout: ${actionId}`));
+    });
   }
 
   private async failSend(actionId: string): Promise<never> {
     const waiter = this.pending.get(actionId);
     if (waiter) this.clearPending(actionId, waiter);
     await this.deps.remoteActions.settleRequest(actionId, "unknown", this.isoNow(), undefined, "channel closed before send");
+    await this.recordWaiterUnknown(waiter);
     throw new Error(`connector channel unavailable: ${this.id}`);
+  }
+
+  /** 结果不可证证据落账：session-down/超时/发送不可证统一 action_result_unknown。
+   *  写失败仅 warn——终态呈现不因此阻塞（守卫先验读失败时 fail-closed 禁跑，语义闭环）。 */
+  private async recordWaiterUnknown(waiter: PendingWaiter | undefined): Promise<void> {
+    if (!waiter?.scheduledEvidence) return;
+    try {
+      await waiter.scheduledEvidence.record('action_result_unknown', this.id);
+    } catch (err) {
+      this.deps.warn?.('scheduled evidence record failed (action_result_unknown)', {
+        deviceId: this.id, error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private clearPending(actionId: string, waiter: PendingWaiter): void {

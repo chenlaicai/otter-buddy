@@ -53,7 +53,7 @@ describe("F20261118belif: belief 状态机迁移矩阵", () => {
   });
 });
 
-describe("F20261118belif: belief-guard 四维出处校验", () => {
+describe("F20261118belif: belief-guard 出处校验（2026-12-23 拍板降级为警告）", () => {
   it("新条目 status 非 recorded 拒收", async () => {
     const guard = makeGuard({}, {});
     const r = await guard.validate({
@@ -63,26 +63,26 @@ describe("F20261118belif: belief-guard 四维出处校验", () => {
     if (!r.ok) expect(r.errors.some((e) => e.dimension === "transition")).toBe(true);
   });
 
-  it("preference 锚点不存在拒收（anchor_existence）", async () => {
+  it("preference 锚点不存在：放行但记警告（anchor_existence）", async () => {
     const guard = makeGuard({}, {});
     const r = await guard.validate({
       kind: "preference", status: "recorded", content: "测试内容", anchors: ["ghost"], conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "anchor_existence")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "anchor_existence")).toBe(true);
   });
 
-  it("空 anchors 拒收（空出处 = 拒收，v4 硬约束 2）", async () => {
+  it("空 anchors：放行但记警告（anchor_existence）", async () => {
     const guard = makeGuard({}, {});
     const r = await guard.validate({
       kind: "state", status: "recorded", content: "测试内容", anchors: [], inferredFrom: ["m1"],
       conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "anchor_existence")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "anchor_existence")).toBe(true);
   });
 
-  it("belief 内容超长拒收（content_length）", async () => {
+  it("belief 内容超长拒收（content_length——长度上限仍是硬约束）", async () => {
     const guard = makeGuard({}, {});
     const r = await guard.validate({
       kind: "state", status: "recorded", content: "长".repeat(501), anchors: ["m1"], inferredFrom: ["m1"],
@@ -92,57 +92,57 @@ describe("F20261118belif: belief-guard 四维出处校验", () => {
     if (!r.ok) expect(r.errors.some((e) => e.dimension === "content_length")).toBe(true);
   });
 
-  it("preference 锚点非 user 拒收（anchor_identity）", async () => {
+  it("preference 锚点非 user：放行但记警告（anchor_identity）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1 }, { m1: { senderType: "otter", senderId: "otter-x" } });
     const r = await guard.validate({
       kind: "preference", status: "recorded", content: "测试内容", anchors: ["m1"], conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "anchor_identity")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "anchor_identity")).toBe(true);
   });
 
-  it("preference 锚点 senderId 非本对话搭档拒收（anchor_identity）", async () => {
+  it("preference 锚点 senderId 非本对话搭档：放行但记警告（anchor_identity）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1 }, { m1: { senderType: "user", senderId: "another-user" } });
     const r = await guard.validate({
       kind: "preference", status: "recorded", content: "测试内容", anchors: ["m1"], conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "anchor_identity")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "anchor_identity")).toBe(true);
   });
 
-  it("preference 搭档原话锚点合法通过", async () => {
+  it("preference 搭档原话锚点合法通过（零警告）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1 }, { m1: { senderType: "user", senderId: partner } });
     const r = await guard.validate({
       kind: "preference", status: "recorded", content: "测试内容", anchors: ["m1"], conversationId: conv, partnerUserId: partner,
     });
-    expect(r).toEqual({ ok: true });
+    expect(r).toEqual({ ok: true, warnings: [] });
   });
 
-  it("state 无推断依据拒收（inference_basis）", async () => {
+  it("state 无推断依据：放行但记警告（inference_basis）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1 }, {});
     const r = await guard.validate({
       kind: "state", status: "recorded", content: "测试内容", anchors: ["m1"], conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "inference_basis")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "inference_basis")).toBe(true);
   });
 
-  it("state 推断依据条目不存在拒收", async () => {
+  it("state 推断依据条目不存在：放行但记警告", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1 }, {});
     const r = await guard.validate({
       kind: "state", status: "recorded", content: "测试内容", anchors: ["m1"], inferredFrom: ["ghost-basis"],
       conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "inference_basis")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "inference_basis")).toBe(true);
   });
 
-  it("state 合法（消息锚点 + 推断依据存在）通过", async () => {
+  it("state 合法（消息锚点 + 推断依据存在）通过（零警告）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: conv });
     const m2 = makeEntry({ id: "m2", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1, m2 }, {});
@@ -150,10 +150,10 @@ describe("F20261118belif: belief-guard 四维出处校验", () => {
       kind: "state", status: "recorded", content: "测试内容", anchors: ["m1"], inferredFrom: ["m2"],
       conversationId: conv, partnerUserId: partner,
     });
-    expect(r).toEqual({ ok: true });
+    expect(r).toEqual({ ok: true, warnings: [] });
   });
 
-  it("state 锚点 message 属于其他对话拒收（anchor_scope）", async () => {
+  it("state 锚点 message 属于其他对话：放行但记警告（anchor_scope）", async () => {
     const m1 = makeEntry({ id: "m1", contentType: "message", conversationId: "other-conv" });
     const m2 = makeEntry({ id: "m2", contentType: "message", conversationId: conv });
     const guard = makeGuard({ m1, m2 }, {});
@@ -161,8 +161,8 @@ describe("F20261118belif: belief-guard 四维出处校验", () => {
       kind: "state", status: "recorded", content: "测试内容", anchors: ["m1"], inferredFrom: ["m2"],
       conversationId: conv, partnerUserId: partner,
     });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.errors.some((e) => e.dimension === "anchor_scope")).toBe(true);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.warnings.some((e) => e.dimension === "anchor_scope")).toBe(true);
   });
 });
 
@@ -216,6 +216,6 @@ describe("F20261118belif: belief-guard 防环", () => {
       kind: "state", status: "recorded", content: "测试内容", anchors: ["m1"], inferredFrom: ["m1"], supersedes: "b-old",
       conversationId: conv, partnerUserId: partner, nowMs: Date.parse("2026-11-18T00:00:00Z"),
     });
-    expect(r).toEqual({ ok: true });
+    expect(r).toEqual({ ok: true, warnings: [] });
   });
 });

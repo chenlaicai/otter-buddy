@@ -21,7 +21,7 @@ import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { Entry, SenderType } from "@entities/conversation/entry";
 import type { EntryRepository } from "./entry-repository";
 import type { ConversationRepository } from "./conversation-repository";
-import type { SteerSessionOptions } from "@usecases/otter/agent-gateway";
+import type { SteerSessionOptions, SteerSessionResult } from "@usecases/otter/agent-gateway";
 import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { DispatchChainEngine, InvokeFn } from "./dispatch-chain-engine";
 import type { AttachmentInjectionService, InjectionPayload } from "./attachment-injection-service";
@@ -34,6 +34,7 @@ import {
   isExternalSenderId,
 } from "./external-identity";
 import type { HealingErrorType, HealingEventStatus, HealingEvent, HealingSeverity } from "@entities/healing/healing-event";
+import type { ScheduledEvidenceRegistry } from '@entities/execution/scheduled-evidence';
 
 /**
  * 发送者显示名回退链（导出纯函数供直测）——快照名 → 配置显示名 → senderId。
@@ -51,6 +52,19 @@ export function resolveSignalSenderLabel(
 ): string {
   if (isExternalSenderId(senderId)) return externalSenderLabel(senderId, senderName);
   return senderName?.trim() || partnerLabel?.trim() || senderId;
+}
+
+function hasInjectionImages(injection?: InjectionPayload): boolean {
+  return !!injection?.images?.length;
+}
+
+/** scheduler 锚点绑定约束投影：仅服务端 source==='scheduler' 标记可信；
+ *  值必须是全 string 数组，否则按无约束降级（畸形 metadata 不放大为崩溃）。 */
+function schedulerBoundMachineIdsOf(entry: Entry): string[] | undefined {
+  if (entry.metadata?.source !== 'scheduler') return undefined;
+  const raw = entry.metadata.requiredExecutionMachineIds;
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  return raw.every((v): v is string => typeof v === 'string' && v.length > 0) ? raw : undefined;
 }
 
 /** entry.attachments → 附件 ID 列表投影（空集返回 undefined；自 entryToSignalView 拆出控复杂度） */
@@ -115,6 +129,9 @@ export interface SignalView {
   markConsumed: (action: "followed_up" | "steered") => Promise<void>;
   /** 附件 ID 持久投影（user entry.attachments → id 列表）——附件注入载荷重建数据源。 */
   attachmentIds?: string[];
+  /** scheduler 触发锚点冻结的绑定约束：仅 entry.metadata.source==='scheduler'
+   *  时投影（服务端可信根标记——LLM/外部不可伪造此 source）；缺省=无约束（现状）。 */
+  schedulerBoundMachineIds?: string[];
 }
 
 export type RouteAction =
@@ -123,10 +140,13 @@ export type RouteAction =
   | "steered"
   | "skipped_no_target"
   | "skipped_inactive"
+  | "skipped_steer_unconfirmed"
+  | "deferred_handoff"
   | "retry_invoked";
 
 /** PiSessionFactory 窄接口（信号路由只需要这三个方法） */
 export interface SignalRouterSessionFactory {
+  isRoomConversation?(conversationId: string): boolean;
   /** otter 是否在热池且正在运行 */
   isRunning(otterId: string): boolean;
   /** 向运行中的 session 队列追加 followUp 消息 */
@@ -134,7 +154,7 @@ export interface SignalRouterSessionFactory {
   /** 向运行中的 session 队列追加 steer（急讯）消息。
    *  方法名 steerSession（对齐 pi-session-factory 实现——原名 steer 与实现不一致，
    *  test14 实测 factory.steer is not a function 崩进程） */
-  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean>;
+  steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult>;
 }
 
 /** routeDirectSignal 无法进行执行时抛出——携带不可路由原因 */
@@ -162,6 +182,7 @@ export class SignalRouter {
       factory: SignalRouterSessionFactory;
       /** 附件注入载荷重建（可选——未装配时带附件信号降级纯文本，与装配前行为等价） */
       attachmentInjection?: AttachmentInjectionService;
+      handoffOwnsTarget?: (conversationId: string, otterId: string, entryId: string) => boolean;
     },
   ) {}
 
@@ -237,7 +258,8 @@ export class SignalRouter {
     const wake = msg.userConversationId === conversationId ? { wakeWaitInConversationId: conversationId } : undefined;
     for (const targetId of targets) {
       if (otterIdFilter && targetId !== otterIdFilter) continue;
-      results.push({ signal: msg, action: await this.routeSignalForTarget(conversationId, targetId, msg, wake) });
+      const action = await this.routeSignalForTarget(conversationId, targetId, msg, wake);
+      results.push({ signal: msg, action });
     }
     // 销账：注入成功（followed_up/steered）的信号打 consumed 标记，防重燃
     for (const r of results) {
@@ -278,14 +300,30 @@ export class SignalRouter {
     // 附件注入载荷重建（每目标一次——消费点各异：热池注入只取文档块，invoke 取图+块）。
     const injection = await this.rebuildInjection(signal);
 
+    if (this.handoffOwnsSignalTarget(conversationId, targetId, signal)) return "deferred_handoff";
+
     // 2. 目标是否在热池且运行中
     if (!externalProfile && this.deps.factory.isRunning(targetId)) {
-      const hotAction = await this.tryHotPoolInjection(signal, { conversationId, targetId, externalLabel, injection, steerOptions });
-      if (hotAction) return hotAction;
+      // 绑定信号强制冷 invoke——运行中 invoke 的 ALS 上下文无约束、
+      // 无证据句柄，steer/followUp 注入 = 热池直投绕过绑定与证据（方案「带约束信号强制冷」）。
+      // 跳过热池分支走 invokeTarget，由单写者 admission 延后到空闲后冷执行。
+      if (!signal.schedulerBoundMachineIds?.length) {
+        const hotAction = await this.tryHotPoolInjection(signal, { conversationId, targetId, externalLabel, injection, steerOptions });
+        if (hotAction) return hotAction;
+      } else {
+        this.deps.logger.info("[signal-router] 绑定信号强制冷 invoke（热池旁路，等空闲 admission）", {
+          conversationId, messageId: signal.id, targetId, boundMachines: signal.schedulerBoundMachineIds,
+        });
+      }
     }
 
+    if (this.handoffOwnsSignalTarget(conversationId, targetId, signal)) return "deferred_handoff";
     // 3. 空闲/不在池 → invokeFn 点火
     return this.invokeTarget(conversationId, targetId, signal, externalProfile, injection);
+  }
+
+  private handoffOwnsSignalTarget(conversationId: string, otterId: string, signal: SignalView): boolean {
+    return signal.userConversationId === conversationId && !!this.deps.handoffOwnsTarget?.(conversationId, otterId, signal.id);
   }
 
   /**
@@ -303,15 +341,11 @@ export class SignalRouter {
       injection: InjectionPayload | undefined;
       steerOptions?: SteerSessionOptions;
     },
-  ): Promise<"followed_up" | "steered" | null> {
+  ): Promise<"followed_up" | "steered" | "skipped_steer_unconfirmed" | null> {
     const { conversationId, targetId, externalLabel, injection, steerOptions } = opts;
-    // 图片降级告警：热池 steer/followUp 只接受文本（SDK 接口限制）——图片不达模型，warn 留痕防静默丢图。
-    if (injection?.images && injection.images.length > 0) {
-      this.deps.logger.warn("[signal-router] 热池注入仅文本，图片附件降级丢失", {
-        conversationId, messageId: signal.id, targetId, imageCount: injection.images.length,
-      });
-    }
-
+    const hasImages = hasInjectionImages(injection);
+    if (hasImages && this.deps.factory.isRoomConversation?.(conversationId)) return null;
+    if (hasImages) this.warnHotImages(conversationId, targetId, signal.id, injection);
     /** （test13 拍板 + followUp 按钮）：默认 steer（插话即时生效，打断
      *  当前生成）；用户显式选 followUp（副按钮「排队」）时排队等当前轮说完再接。
      *  mode 来自 entry.metadata.injectionMode（sendMessage 请求体透传落库） */
@@ -325,7 +359,9 @@ export class SignalRouter {
       this.deps.logger.info("[signal-router] followUp 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
       return null;
     }
-    const steered = await this.deps.factory.steerSession(targetId, this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock), replyInput ? { ...steerOptions, replyInput } : steerOptions);
+    const text = this.withDocumentBlock(await this.buildSteerText(signal, externalLabel), injection?.documentBlock);
+    const steered = await this.steerWithImageFence(targetId, text, hasImages, withSignalReplyOptions(steerOptions, replyInput));
+    if (steered === "unknown") return "skipped_steer_unconfirmed";
     if (steered) {
       this.deps.logger.info("[signal-router] steer 注入成功", { conversationId, messageId: signal.id, targetId });
       return "steered";
@@ -333,6 +369,16 @@ export class SignalRouter {
     // steer 返回 false = 未在池/已停流，降级 invokeFn
     this.deps.logger.info("[signal-router] steer 不可达，降级 invoke", { conversationId, messageId: signal.id, targetId });
     return null;
+  }
+
+  private warnHotImages(conversationId: string, targetId: string, messageId: string, injection?: InjectionPayload): void {
+    this.deps.logger.warn("[signal-router] 热池注入仅文本，图片附件降级丢失", {
+      conversationId, targetId, messageId, imageCount: injection?.images?.length,
+    });
+  }
+
+  private steerWithImageFence(targetId: string, text: string, hasImages: boolean, options?: SteerSessionOptions) {
+    return this.deps.factory.steerSession(targetId, text, hasImages && options ? { ...options, requiresImagePayload: true } : options);
   }
 
   /**
@@ -377,6 +423,7 @@ export class SignalRouter {
       externalProfile: entry.source === "external" ? "restricted" : undefined,
       sequenceNum: entry.sequenceNum,
       injectionMode: entry.metadata?.injectionMode,
+      schedulerBoundMachineIds: schedulerBoundMachineIdsOf(entry),
       markConsumed: async (action) => this.markEntrySignalConsumed(entry, action),
       // 附件 ID 投影——注入载荷重建数据源（持久化真相源，替代入口内存载荷）
       attachmentIds: attachmentIdsOf(entry),
@@ -472,6 +519,18 @@ export class SignalRouter {
     return documentBlock ? `${text}\n\n${documentBlock}` : text;
   }
 
+  /** Only the existing recovery consumer may dispatch an already-accepted target. */
+  async dispatchHandoffSignal(conversationId: string, otterId: string, id: string, invoke: InvokeFn): Promise<void> {
+    const signal = await this.loadSignalView(id);
+    if (!signal || signal.userConversationId !== conversationId || signal.status !== "completed"
+      || !signal.talkingStonePassedTo?.includes(otterId)) throw Error("Invalid persisted handoff signal target");
+    const profile = signal.externalProfile
+      ?? await resolveExternalConversationProfile(this.deps.conversationRepo, conversationId, this.deps.logger);
+    const injection = await this.rebuildInjection(signal);
+    const input = await this.buildTargetInput(conversationId, otterId, signal, { profile, injection, invoke, serial: true });
+    await this.deps.dispatchChainEngine.executeChain(input);
+  }
+
   /**
    * 点火一次 invoke（链引擎承载）。
    * fire-and-forget：入口不被 invoke 时长阻塞。
@@ -483,29 +542,11 @@ export class SignalRouter {
     externalProfile: "restricted" | undefined = signal.externalProfile,
     injection?: InjectionPayload,
   ): Promise<"invoked"> {
-    const userMessageContent = this.withDocumentBlock(
-      await this.buildSignalText(signal, externalProfile === "restricted"),
-      injection?.documentBlock,
-    );
+    const input = await this.buildTargetInput(conversationId, otterId, signal, { profile: externalProfile, injection, invoke: this.deps.invokeFn });
     // fire-and-forget
     void (async () => {
       try {
-        await this.deps.dispatchChainEngine.executeChain({
-          conversationId,
-          userMessageContent,
-          senderId: signal.senderId,
-          ...(externalProfile && { externalProfile }),
-          ...(injection?.images && injection.images.length > 0 ? { images: injection.images } : {}),
-          initialTargets: [otterId],
-          invokeFn: (params) => this.deps.invokeFn(params),
-          triggerMessageId: signal.id,
-          // 信号触发消息来源透传——安全词扫描闸只放行 user 信号，
-          // system 合成消息/scheduler 锚点不进扫描。注意 11:57 二次复现实际走的是 dispatch()
-          // 直连链（首哑告警，见 agent-invoker），非本路径——两条路径均已按来源封闸。
-          triggerSenderType: signal.senderType as SenderType,
-          triggerSequenceNum: signal.sequenceNum,
-          triggerSenderName: signal.senderName,
-        });
+        await this.deps.dispatchChainEngine.executeChain(input);
       } catch (err) {
         this.deps.logger.error("SignalRouter invoke 失败", err instanceof Error ? err : new Error(String(err)), {
           conversationId, otterId,
@@ -518,6 +559,43 @@ export class SignalRouter {
       }
     })();
     return "invoked";
+  }
+
+  private async buildTargetInput(conversationId: string, otterId: string, signal: SignalView, options: {
+    profile?: "restricted"; injection?: InjectionPayload; invoke: InvokeFn; serial?: boolean;
+  }): Promise<Parameters<DispatchChainEngine["executeChain"]>[0]> {
+    const { profile, injection, invoke, serial } = options;
+    const userMessageContent = this.withDocumentBlock(await this.buildSignalText(signal, profile === "restricted"), injection?.documentBlock);
+    return {
+      conversationId,
+      userMessageContent,
+      senderId: signal.senderId,
+      ...(profile && { externalProfile: profile }),
+      ...(injection?.images && injection.images.length > 0 ? { images: injection.images } : {}),
+      initialTargets: [otterId],
+      invokeFn: invoke,
+      initialSerialYield: serial,
+      triggerMessageId: signal.id,
+      // 信号触发消息来源透传——安全词扫描闸只放行 user 信号，
+      // system 合成消息/scheduler 锚点不进扫描。注意 11:57 二次复现实际走的是 dispatch()
+      // 直连链（首哑告警，见 agent-invoker），非本路径——两条路径均已按来源封闸。
+      triggerSenderType: signal.senderType as SenderType,
+      triggerSequenceNum: signal.sequenceNum,
+      triggerSenderName: signal.senderName,
+      // 绑定约束端到端流转（强制冷 invoke/热池旁路由 ChainInput 消费）；
+      // 证据句柄按触发锚点 id 从登记表取回（scheduler 触发时登记，fire-and-forget 路径的桥）。
+      requiredExecutionMachineIds: signal.schedulerBoundMachineIds,
+      scheduledEvidence: this.scheduledEvidenceRegistry?.get(signal.id),
+    };
+  }
+
+  /** scheduler 证据句柄登记表（attachSignalRouter 时由 SchedulerService 同步挂载）。 */
+  private scheduledEvidenceRegistry?: ScheduledEvidenceRegistry;
+
+  attachScheduledEvidenceRegistry(
+    registry: ScheduledEvidenceRegistry,
+  ): void {
+    this.scheduledEvidenceRegistry = registry;
   }
 
   private async recordHealing(input: {
@@ -550,8 +628,12 @@ export class SignalRouter {
   }
 }
 
+function withSignalReplyOptions(steerOptions: SteerSessionOptions | undefined, replyInput: ReplyInput | undefined): SteerSessionOptions | undefined {
+  return replyInput ? { ...steerOptions, replyInput } : steerOptions;
+}
+
 function resolveSignalReplyInput(signal: SignalView, conversationId: string, externalLabel: boolean): ReplyInput | undefined {
   if (!externalLabel && signal.userConversationId === conversationId) {
-    return { entryId: signal.id, type: "user", conversationId, excerpt: signal.body.slice(0, 96) };
+    return { entryId: signal.id, type: "user", conversationId, excerpt: signal.body.slice(0, 96), roomEligible: true };
   }
 }

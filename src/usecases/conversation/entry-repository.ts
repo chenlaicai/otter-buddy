@@ -8,18 +8,25 @@ import type {
 } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
 
-export interface SuccessfulInvokeEnd {
-  endEntry: Entry;
-  otterId: string;
-  speakEntryId: string;
-  yieldEntry?: Entry;
+/** Host-only identity; never supplied by a tool argument or public RPC. */
+export interface RoomUserAttempt {
+  token: string;
+  sdkActor: string;
+  submission: string;
+  run: string;
 }
 
-export type RoomYieldReservation = SuccessfulInvokeEnd & { key: string; yieldEntry: Entry };
-export type RoomYieldFence = RoomYieldReservation & { instruction: string };
-export type RoomAssignmentReceipt = { key: string; taskId: string; entryId: string; target: string };
-export type RoomYieldReceipt = { key: string; assignments: RoomAssignmentReceipt[] };
-export type RoomYieldProjection = { invoke: Invoke; invokeEndEntry: Entry; yieldEntry: Entry };
+export interface YieldCommit {
+  roomTeamAttempt?: string;
+  roomUserAttempt?: RoomUserAttempt;
+  previousRoomUserAttempt?: RoomUserAttempt | null;
+  /** 仅房间交棒同时终结。 */
+  endEntry?: Entry;
+  otterId: string;
+  speakEntryId?: string;
+  yieldEntry: Entry;
+}
+
 
 export interface GetEntriesOptions {
   limit?: number;
@@ -39,6 +46,7 @@ export interface CreateEntryOptions {
 }
 
 export interface EntryRepository {
+  attachHandoffSignalAdmission?(admit: (entry: Entry) => void): void;
   // Entry 生命周期
   createEntry(entry: Entry, options?: CreateEntryOptions): Promise<void>;
   createEntries(entries: Entry[]): Promise<void>;
@@ -50,10 +58,12 @@ export interface EntryRepository {
   createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry>;
   /** 原子序号批量插入（事务内逐条 MAX+1，天然连续递增）；返回携带真实序号的 Entry 列表 */
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
-  reserveRoomYield?(input: RoomYieldReservation): Promise<RoomYieldFence | null>;
-  projectRoomYield?(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection>;
-  /** 正常终态唯一事务；已复核的发言仍开放时，原子写 invoke 与该次终结条目。 */
-  completeInvokeAtomic(input: SuccessfulInvokeEnd): Promise<{ invoke: Invoke; invokeEndEntry: Entry; yieldEntry?: Entry } | null>;
+  /** 交棒与目标原子提交；仅房间同时写结束条目。 */
+  commitYieldAtomic(input: YieldCommit): Promise<{ invoke: Invoke; invokeEndEntry?: Entry; yieldEntry: Entry } | null>;
+  /** 普通回合自然退出：在同一事务中查交棒、更新 running 并写结束条目。 */
+  markRoomUserEndUnconfirmed?(notice: Entry, otterId: string): boolean;
+  completeRoomUserAttempt?(end: Entry, actorId: string, verified: RoomUserAttempt): boolean;
+  completeYieldedInvokeAtomic(end: Entry, otterId: string, roomTeamAttempt?: string): Promise<Entry | null>;
   /** 异常与成功共享终态边界；已终结且无新发言则不写。 */
   endInvokeAbnormallyAtomic(endEntry: Entry, otterId: string, status: "aborted" | "failed", returnTargets?: string[]): Promise<Entry | null>;
   /** 停止入口最后一次查证；调用者必须同步接着记录取消，不能跨 await。 */
@@ -71,6 +81,7 @@ export interface EntryRepository {
   // Entry 查询
   getReplyReaderPage?(conversationId: string, filter: { owner: string } | { target: string }, cursor: number | undefined, limit: number): Promise<Entry[]>;
   getReplyReaderTargets?(conversationId: string, ids: string[]): Promise<Entry[]>;
+  getCommittedYieldIds?(conversationId: string, invokeId: string): Promise<string[]>;
   getEntryById(id: string): Promise<Entry | null>;
   /** 仅在指定对话内解析前缀；歧义时不返回任何条目。 */
   getEntryByShortAnchor(conversationId: string, prefix: string): Promise<Entry | "ambiguous" | null>;

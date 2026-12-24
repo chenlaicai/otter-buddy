@@ -77,14 +77,16 @@ export interface OtterToolClient {
         otterId: string;
         body: string;
         metadata?: Record<string, unknown>;
-      }): Promise<{ id: string; entryType: string; body: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin } >;
-      /** 创建 yield 条目 + invoke_end 条目 + 更新 invoke 记录 */
+      }): Promise<{ id: string; entryType: string; body: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin }>;
+      /** 提交 yield 与目标；仅房间移交附带 invoke_end */
       createYieldEntry(params: {
         conversationId: string;
         invokeId: string;
         otterId: string;
-        speakEntryId: string;
+        speakEntryId?: string;
         yieldTargets: string[];
+        replyToYield?: string;
+        terminate?: true;
         assignmentRole?: "reviewer";
         /** 投递方式：interrupt=标急打断（随 entry metadata 传给链引擎）；缺省 queue 排队 */
         yieldMode?: "interrupt";
@@ -92,13 +94,13 @@ export interface OtterToolClient {
         yieldReason?: string;
       }, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<{
         yieldEntry: { id: string; entryType: string; yieldTargets: string[] };
-        invokeEndEntry: { id: string; entryType: string };
+        invokeEndEntry?: { id: string; entryType: string };
         invoke: { id: string; status: string; endedAt: string | null; toolCallCount: number; tokenUsageInput: number | null; tokenUsageOutput: number | null; tokenUsageCacheRead: number | null; tokenUsageCacheWrite: number | null; metadata: Record<string, unknown> | null };
         /** 房间执行权随本次交棒移交——工具层据此保持终结语义（让出发言权的獭不得继续生成） */
         roomHandover: boolean;
       }>;
       /** 查询条目列表（批3：返回 createdAt/senderId——自重启用户介入检测等只读消费；补 sequenceNum：实现层 Entry 全量含此字段，merge_pr 原话校验需它做命中锚点） */
-      getEntries(conversationId: string, opts?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; body: string | null; senderId: string | null; senderType: string | null; sequenceNum: number; createdAt: string }>>;
+      getEntries(conversationId: string, opts?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; body: string | null; senderId: string | null; senderType: string | null; sequenceNum: number; createdAt: string; metadata?: Record<string, unknown> | null }>>;
       /** 批3：全文搜索（entries_fts，时间线唯一真相源） */
       searchEntries(conversationId: string, query: string, limit?: number): Promise<Array<{ id: string; entryType: string; senderId: string | null; senderType: string | null; body: string | null; sequenceNum: number; createdAt: string }>>;
       /** 批4a：按 ID 取条目（get_message 工具——卡片全文回看源） */
@@ -178,7 +180,7 @@ export interface OtterToolClient {
   };
   otter: {
     create(params: CreateOtterInput): Promise<Otter>;
-    dissolve(otterId: string): Promise<void>;
+    dissolve(otterId: string, scope: { callerOtterId: string; conversationId: string }): Promise<string[] | void>;
     getById(id: string): Promise<Otter | null>;
     /** 获取当前 active session（自重启循环防护 tool 层拦截用） */
     getActiveSession(otterId: string): Promise<OtterSession | null>;
@@ -214,7 +216,7 @@ export interface OtterToolClient {
    * 海獭应传 worktree 绝对路径，否则默认扫主仓根扫不到刚写的文档。
    */
   docs: {
-    sync(rootDir?: string): Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number; errorDetails: Array<{ file: string; error: string }> }>;
+    sync(rootDir?: string, filePath?: string): Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number; errorDetails: Array<{ file: string; error: string }> }>;
   };
   /**
    * 派工台账工具（数据源切 dispatch_records 正式表）。

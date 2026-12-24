@@ -322,7 +322,9 @@ export function identityMiddleware(verifySession?: SessionVerifier, verifyServic
       await next();
       return;
     }
-    const identity = parseIdentity(c, verifySession, verifyServiceToken);
+    const webIdentity = identityFromSession(c, verifySession);
+    const identity = webIdentity ?? parseIdentity(c, undefined, verifyServiceToken);
+    if (webIdentity) c.set("verifiedWebIdentity" as never, webIdentity);
     if (!identity) return deny(c, 401, "Authentication required", "unauthorized");
     // 下游控制器可读身份（接缝已就位；当前无消费方——session 工程的挂点）
     c.set("identity" as never, identity);

@@ -119,8 +119,9 @@ export function stripToolCallSerializationLeak(body: string): { body: string; le
 
 /**
  * speak body 校验：返回错误文案（null 表示通过）。
- * 除空 body 外，还检测"卡片写在 speak 外"——assistant 文本不持久化，
- * 写在里面的 html-card 搭档根本看不到，必须拒绝并指导模型把围栏移入 body 重试。
+ * 只拦空 body / 卡数超限 / 单卡超体积 / base64 内嵌资源。
+ * 「卡片写在 speak 外」不再硬拒（避免反复误拒把模型卡在无法交棒的死循环），
+ * 由 hasCardOutsideSpeak 在成功回执里附非阻断提醒。
  */
 export function validateSpeakBody(turnAssistantText: string | undefined, cleanBody: string): string | null {
   if (!cleanBody || cleanBody.trim().length === 0) return "[错误] body 不能为空。请提供你的最终答复内容，然后重新调用 speak。";
@@ -129,9 +130,9 @@ export function validateSpeakBody(turnAssistantText: string | undefined, cleanBo
   const cardNodes = collectCardFenceNodes(cleanBody);
   const cardCount = cardNodes.length;
 
-  /** 检测卡片数量（第 3 张起用户看到降级的源码块，不可读） */
+  /** 检测卡片数量（超预算用户看到降级的源码块，不可读） */
   if (cardCount > CARD_MAX_PER_MESSAGE) {
-    return `[错误] 检测到 ${cardCount} 张 html-card 卡片，但单消息最多支持 ${CARD_MAX_PER_MESSAGE} 张（第 3 张起用户会看到降级的源码块，不可读）。请将内容合并为 ${CARD_MAX_PER_MESSAGE} 张卡片，或分多次 speak 输出。`;
+    return `[错误] 检测到 ${cardCount} 张 html-card 卡片，但单消息最多支持 ${CARD_MAX_PER_MESSAGE} 张（第 ${CARD_MAX_PER_MESSAGE + 1} 张起用户会看到降级的源码块，不可读）。请将内容合并为 ${CARD_MAX_PER_MESSAGE} 张卡片，或分多次 speak 输出。`;
   }
 
   /** 校验单卡体积（只量围栏内 HTML，不量正文散文） */
@@ -154,12 +155,16 @@ export function validateSpeakBody(turnAssistantText: string | undefined, cleanBo
     }
   }
 
-  /** + 「卡片写在 speak 外」检测改 hasCardFences（remark 口径），
-   *  与计数/体积同源；body 侧复用 cardCount === 0，避免对 cleanBody 二次解析。 */
-  if (turnAssistantText !== undefined && hasCardFences(turnAssistantText) && cardCount === 0) {
-    return "[错误] 检测到你把 ```html-card 卡片写在了 speak 之外的文本里——那段文本不会进入消息，搭档根本看不到卡片。请把完整的 ```html-card 围栏（含全部 HTML）原样移入本次 speak 的 body 参数，重新调用 speak。";
-  }
+  void turnAssistantText;
   return null;
+}
+
+/** 是否疑似「卡片写在 speak 外」（仅作 speak 回执的非阻断提醒，不硬拒发言）。
+ *  保留 remark 口径：散文/行内代码里提到 html-card 字样不算真卡围栏。 */
+export function hasCardOutsideSpeak(turnAssistantText: string | undefined, cleanBody: string): boolean {
+  if (!turnAssistantText) return false;
+  if (collectCardFenceNodes(cleanBody).length > 0) return false;
+  return hasCardFences(turnAssistantText);
 }
 
 /** body 中是否含 html-card 围栏（用于 speak 入库时写入 cardSchemaVersion metadata） */

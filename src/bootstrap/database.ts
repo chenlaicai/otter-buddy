@@ -135,6 +135,26 @@ export function initRepositoriesWithDb(db: Database.Database, logger?: Logger): 
  * 指向 system entry——定时任务有自己的重触发语义，误恢复会重复产出）。
  * 失败仅日志不阻断启动（对齐既有 non-fatal 纪律）。
  */
+type ReconciledInvoke = Awaited<ReturnType<Repositories["invoke"]["failRunningInvokes"]>>[number];
+
+function isRetiredRoomAssignment(metadata: ReconciledInvoke["metadata"]): boolean {
+  return metadata?.roomYieldFence !== undefined || metadata?.roomAssignmentKey !== undefined;
+}
+
+function interruptedInvokeSkip(invoke: ReconciledInvoke): "exact" | "room-user" | "room-team" | "restricted" | "committed-yield" | undefined {
+  if (invoke.exactRecovery) return "exact";
+  if (invoke.committedYield) return "committed-yield";
+  // A committed room→user route was terminal before the hot continuation change. Never enqueue it for replay.
+  if (invoke.metadata?.roomUserYieldCommitted === 1) return "room-user";
+  if (isRetiredRoomAssignment(invoke.metadata) || typeof invoke.metadata?.roomTeamAttempt === "string") return "room-team";
+  // 受限外部 invoke 没有新事件对应的在线 bearer/授权，重启后只允许保持失败终态。
+  if (invoke.metadata?.externalProfile === "restricted") return "restricted";
+}
+
+function isCommittedRoutingSkip(skip: ReturnType<typeof interruptedInvokeSkip>): boolean {
+  return skip === "room-user" || skip === "room-team" || skip === "committed-yield";
+}
+
 export async function reconcileRunningInvokes(db: Database.Database, repos: Repositories, logger: Logger, guard?: FailRunningInvokesGuard): Promise<void> {
   let failedInvokes: Awaited<ReturnType<typeof repos.invoke.failRunningInvokes>>;
   try {
@@ -148,8 +168,13 @@ export async function reconcileRunningInvokes(db: Database.Database, repos: Repo
   let queued = 0;
   let restrictedSkipped = 0;
   for (const invoke of failedInvokes) {
-    // 受限外部 invoke 没有新事件对应的在线 bearer/授权，重启后只允许保持失败终态。
-    if (invoke.metadata?.externalProfile === 'restricted') {
+    const skip = interruptedInvokeSkip(invoke);
+    if (skip === "exact") {
+      logger.info("Reconciled registered exact turn before SDK entry", { invokeId: invoke.id, outcome: invoke.exactRecovery });
+      continue;
+    }
+    if (isCommittedRoutingSkip(skip)) continue;
+    if (skip === "restricted") {
       restrictedSkipped++;
       continue;
     }

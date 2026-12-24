@@ -85,6 +85,7 @@ interface Scenario {
   holdRecipient?: boolean;
   rejectAfterCommit?: boolean;
   atSelfYieldLimit?: boolean;
+  tailSpeak?: boolean;
   closeQueuedTurn?: boolean;
   rejectTerminalInsert?: boolean;
   routedRace?: "host-first" | "aborted-first" | "failed-first" | "rollback" | "duplicate" | "l2-host-first" | "l2-after-commit";
@@ -106,6 +107,7 @@ async function seedSelfYieldHistory(enabled: boolean | undefined, repos: ReturnT
     });
     const { entry } = await sendEntry.createSpeakEntry({ conversationId: "conv", otterId: "a", invokeId: id, body: `self ${n}` });
     await sendEntry.createYieldEntry({ conversationId: "conv", otterId: "a", invokeId: id, yieldTargets: ["a"], speakEntryId: entry.id });
+    await sendEntry.completeYieldedInvoke({ conversationId: "conv", otterId: "a", invokeId: id }, "A");
   }
 }
 
@@ -118,6 +120,7 @@ async function seedOtherInvoke(repos: ReturnType<typeof initRepositories>, sendE
   await repos.invoke.createInvoke({ ...other!, id: OTHER_INVOKE_ID, status: "running" });
   const { entry } = await sendEntry.createSpeakEntry({ ...anchor, body: "历史首棒" });
   await sendEntry.createYieldEntry({ ...anchor, yieldTargets: ["c"], speakEntryId: entry.id });
+  await sendEntry.completeYieldedInvoke(anchor, "A");
   await sendEntry.createSpeakEntry({ ...anchor, body: "旧续轮" });
 }
 
@@ -182,8 +185,8 @@ function seedParticipants(db: ReturnType<typeof createTestDb>, scenario: Scenari
   }
   if (scenario.routedRace === "rollback") {
     db.exec(`CREATE TRIGGER reject_routed_end BEFORE INSERT ON entries
-      WHEN NEW.entry_type = 'invoke_end' AND EXISTS (SELECT 1 FROM entries WHERE invoke_id = NEW.invoke_id AND entry_type = 'yield')
-      BEGIN SELECT RAISE(ABORT, 'fixture: routed end insert failed'); END`);
+      WHEN NEW.entry_type = 'yield'
+      BEGIN SELECT RAISE(ABORT, 'fixture: yield insert failed'); END`);
   }
   if (scenario.restricted) db.prepare("UPDATE conversations SET kind = 'external' WHERE id = 'conv'").run();
   return { now, otterType };
@@ -244,6 +247,7 @@ function makeSpeakAndYield(id: string, scenario: Scenario, { tools, toolContext,
     const spoke = await speak.execute(`speak-${body}`, { body });
     if (spoke.details?.__isError) throw new Error(JSON.stringify(spoke.content));
     if (target === null && scenario.closeRace === "failure-before-close") throw new Error("fixture queue failure after speak");
+    if (scenario.tailSpeak && id === "a" && target === null) return;
     const anchor = toolContext.lastSpeakMessageId;
     const args = {
       ...(target === null ? { to: ["user"] } : { to: [target] }),
@@ -319,6 +323,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
   let displayFailures = 0;
   let recipientStartDisplayFailures = 0;
   let chainSettled = false;
+  const sourceEvents: Array<{ event: string; data: Record<string, unknown> }> = [];
   const results: Array<{ id: string; error: unknown }> = [], presentedEnds: Array<{ id: string; status: string }> = [];
   const terminalEvents: string[] = [];
   const abortSession = vi.fn(async () => undefined);
@@ -374,7 +379,6 @@ async function runDrainScenario(scenario: Scenario = {}) {
       }
       if (!await factory.followUp(id, "已接纳的旧任务")) throw new Error("followUp 未接纳");
       await speakAndYield(abortAfterYield === "user" ? "请确认是否继续。" : "A 的第一棒", abortAfterYield ?? (scenario.atSelfYieldLimit ? "A" : "C"), reviewer ? "reviewer" : undefined);
-      if (scenario.closeRace === "http-abort-continuation") await stop(invokeId);
       firstYield.resolve();
       await release.promise;
       if (!abortAfterYield) {
@@ -418,6 +422,7 @@ async function runDrainScenario(scenario: Scenario = {}) {
           if (duplicateNotice) params.onYieldCommitted(entryId, invokeId);
         },
         onSSEEvent: (event) => {
+          if (params.otterId === "a") sourceEvents.push(event);
           recordPresentedEnd(event, presentedEnds);
           if (event.event === "invoke.end" || event.event === "entry.failed") terminalEvents.push(event.event);
           if (!displayFailure) return;
@@ -445,7 +450,11 @@ async function runDrainScenario(scenario: Scenario = {}) {
     const committedBeforeRelease = await repos.entry.getEntries("conv", { entryType: "yield" });
     // Give independently dispatched work a turn before opening the old queue gate.
     await new Promise<void>((resolve) => setImmediate(resolve));
+    const sender = committedBeforeRelease.find(e => e.senderName === "A" && !e.invokeId?.startsWith("historical-a-"));
     const snapshot = {
+      sourceEvents, beforeRelease: [...sourceEvents],
+      runningSender: sender?.invokeId ? await repos.invoke.getInvokeById(sender.invokeId) : null,
+      prematureEnds: (await repos.entry.getEntries("conv", { entryType: "invoke_end" })).filter(e => e.invokeId === sender?.invokeId),
       startsBeforeRelease: [...starts],
       targetsBeforeRelease: committedBeforeRelease.map((entry) => entry.yieldTargets),
       oldWorkPending: factory.isRunning("a") && queue.length === 1,
@@ -484,6 +493,10 @@ async function runDrainScenario(scenario: Scenario = {}) {
 describe("已提交交棒与旧队列排空独立", () => {
   it("第一棒已落账且旧任务尚未释放时，C 实际开始", async () => {
     const result = await runDrainScenario();
+    expect(result.runningSender).toMatchObject({ status: "running", endedAt: null, talkingStonePassedTo: ["c"] });
+    expect(result.prematureEnds).toEqual([]);
+    expect(result.beforeRelease.map(e => e.event)).not.toContain("invoke.end");
+    expect(result.beforeRelease.find(e => e.event === "entry.yield")?.data).not.toHaveProperty("invokeEndEntryId");
     expect(result.targetsBeforeRelease).toContainEqual(["c"]);
     expect(result.oldWorkPending).toBe(true);
     expect(result.startsBeforeRelease).toEqual(["a", "c"]);
@@ -498,6 +511,21 @@ describe("已提交交棒与旧队列排空独立", () => {
   });
 });
 
+it("交棒后有尾随发言，停手不再要求第二棒，真实结束只发布一次", async () => {
+  const result = await runDrainScenario({ closeQueuedTurn: true, tailSpeak: true });
+  expect(result.starts).toEqual(["a", "c"]);
+  expect(result.sourceTargets).toEqual([["c"]]);
+  expect(result.speaks).toContain("已接纳的旧任务");
+  expect(result.sourceInvoke).toMatchObject({ status: "completed", endedAt: expect.any(String) });
+  expect(result.sourceEnds).toHaveLength(1);
+  const [end] = result.sourceEnds;
+  expect(result.sourceEvents.filter(e => e.event === "invoke.end").map(e => e.data)).toEqual([
+    expect.objectContaining({ status: "completed", invokeEndEntryId: end!.id, endBody: end!.body }),
+  ]);
+  expect(result.sourceEvents.filter(e => e.event === "turn.complete")).toHaveLength(1);
+  expect(result.sourceEvents.map(e => e.event)).not.toContain("entry.retry");
+});
+
 it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被重复唤醒", async () => {
   const result = await runDrainScenario({ closeQueuedTurn: true });
   expect(result.oldWorkPending).toBe(true);
@@ -509,14 +537,14 @@ it("已接纳旧任务仅收尾：同一 invoke 保存首棒，接棒方不被�
   // 收尾也落一棒：终态只保留最后一个目标，旧首棒不被重复唤醒
   expect(result.sourceInvoke?.talkingStonePassedTo).toHaveLength(1);
   expect(result.speaks).toContain("已接纳的旧任务");
-  expect(result.sourceEnds).toHaveLength(2);
+  expect(result.sourceEnds).toHaveLength(1);
 });
 
 it.each([
   { closeRace: "abort-before-commit", status: "aborted" },
-  { closeRace: "abort-after-commit", status: "completed", httpStatuses: [409] },
+  { closeRace: "abort-after-commit", status: "aborted", httpStatuses: [202] },
   { closeRace: "host-abort-delay", status: "aborted" },
-  { closeRace: "http-abort-continuation", status: "aborted", httpStatuses: [409, 409, 202] },
+  { closeRace: "http-abort-continuation", status: "aborted", httpStatuses: [409, 202] },
   { closeRace: "failure-before-close", status: "failed" },
 ] as const)("复用同一 invoke 的 $closeRace 只记录一个续轮终态", async ({ closeRace, status, httpStatuses = [] }) => {
   const result = await runDrainScenario({ closeQueuedTurn: true, closeRace });
@@ -527,11 +555,11 @@ it.each([
   expect(result.httpStatuses).toEqual(httpStatuses);
   expect(result.sourceInvoke).toMatchObject({ status });
   expect(result.sourceInvoke?.talkingStonePassedTo).toHaveLength(1);
-  expect(result.sourceEnds).toHaveLength(2);
+  expect(result.sourceEnds).toHaveLength(1);
   const terminal = result.sourceEnds[0]!;
   expect(terminal.metadata?.invokeStatus ?? "completed").toBe(status);
   expect(result.presentedEnds.filter(e => e.id === terminal.id)).toEqual([{ id: terminal.id, status }]);
-  expect(result.presentedEnds.filter(e => result.sourceEnds.some(end => end.id === e.id))).toHaveLength(2);
+  expect(result.presentedEnds.filter(e => result.sourceEnds.some(end => end.id === e.id))).toHaveLength(1);
 });
 
 it("真实 HTTP 中断运行中的 invoke，终态与展示同源", async () => {
@@ -541,6 +569,15 @@ it("真实 HTTP 中断运行中的 invoke，终态与展示同源", async () => 
   const [end] = result.sourceEnds;
   expect(result.sourceEnds).toHaveLength(1);
   expect(result.presentedEnds).toEqual([{ id: end!.id, status: "aborted" }]);
+});
+
+it("成功终态写入失败不重派、不发假终态，保留已提交的交棒", async () => {
+  const result = await runDrainScenario({ rejectTerminalInsert: true });
+  expect(result.starts).toEqual(["a", "c", "p4"]);
+  expect(result.sourceTargets).toEqual([["c"], ["p4"]]);
+  expect(result.sourceInvoke).toMatchObject({ status: "running", endedAt: null });
+  expect(result.sourceEnds).toEqual([]);
+  expect(result.terminalEvents).toEqual([]);
 });
 
 it.each([
@@ -570,23 +607,23 @@ it.each([
   expect(result.presentedEnds.every(end => end.status !== "completed")).toBe(true);
 });
 
-it("真实 L2 先交棒、停止迟到：只留一次目标、事项和已完成事件", async () => {
+it("真实 L2 交棒后运行中取消：保留目标和事项，终态仅一次中断", async () => {
   const result = await runDrainScenario({ routedRace: "l2-after-commit" });
   expect(result.starts).toEqual(["a"]);
   expect(result.sourceTargets).toEqual([["user"]]);
   expect(result.matters).toHaveLength(1);
   expect(result.matters[0]).toMatchObject({ state: "WAITING_PARTNER" });
-  expect(result.sourceInvoke?.status).toBe("completed");
+  expect(result.sourceInvoke?.status).toBe("aborted");
   const [end] = result.sourceEnds;
   expect(result.sourceEnds).toHaveLength(1);
-  expect(result.presentedEnds).toEqual([{ id: end!.id, status: "completed" }]);
+  expect(result.presentedEnds).toEqual([{ id: end!.id, status: "aborted" }]);
 });
 
 it("同一发言只提交一棒，新发言可复用同一 invoke 继续派", async () => {
   const result = await runDrainScenario({ routedRace: "duplicate" });
   expect(result.sourceTargets).toEqual([["c"], ["p4"]]);
   expect(result.starts).toEqual(["a", "c", "p4"]);
-  expect(result.sourceEnds).toHaveLength(2);
+  expect(result.sourceEnds).toHaveLength(1);
   expect(result.results.filter(r => r.id === "a").map(r => r.error)).toEqual([false, true, false]);
 });
 
@@ -627,7 +664,7 @@ it.each([
   { abortAfterYield: "user", expected: ["a"] },
 ] as const)("已交给 $abortAfterYield 后取消不再额外唤醒属主", async ({ abortAfterYield, expected }) => {
   const result = await runDrainScenario({ abortAfterYield });
-  expect(result.sourceInvoke?.status).toBe("completed"); // 已成功交棒的原 invoke 保留完成态
+  expect(result.sourceInvoke?.status).toBe("aborted");
   expect(result.sourceTargets).toEqual([[abortAfterYield.toLowerCase()]]);
   expect(result.speaks).not.toContain("已接纳的旧任务");
   expect(result.starts).toEqual(expected);
@@ -719,7 +756,7 @@ function expectLiveYieldAdmissions(scenario: typeof liveYieldScenarios[number], 
     expect(admits.map(a => a.state)).toEqual(["not-accepted", "not-accepted"]);
     return;
   }
-  expect(admits.map(a => a.state)).toEqual([scenario.startsWith("throw-") ? "unknown" : "accepted", "accepted"]);
+  expect(admits.map(a => a.state)).toEqual([scenario === "throw-before-write" ? "unknown" : "accepted", "accepted"]);
   expect(admits.map(a => a.holder)).toEqual([ownerId, ownerId]);
 }
 
@@ -740,10 +777,11 @@ async function verifyActualSteerEntryPoints(factory: PiSessionFactory, input: Pa
     steer.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     await expect(factory.steerSession(input.otterId, "探测外会话权限", { wakeWaitInConversationId: "other-conversation" })).resolves.toBe(true);
     await expect(factory.steerSession(input.otterId, "探测同会话权限", { wakeWaitInConversationId: input.conversationId })).resolves.toBe(true);
-    expect(steer).toHaveBeenNthCalledWith(1, "探测外会话权限", expect.anything(), { wakeWait: false });
-    expect(steer).toHaveBeenNthCalledWith(2, "探测同会话权限", expect.anything(), { wakeWait: true });
+    expect(steer.mock.calls.map(([text, , options]) => ({ text, wakeWait: options?.wakeWait }))).toEqual([
+      { text: "探测外会话权限", wakeWait: false },
+      { text: "探测同会话权限", wakeWait: true },
+    ]);
     const result = await factory.admitCommittedYield(input);
-    expect(steer).toHaveBeenNthCalledWith(3, input.text, expect.anything(), { replyInput: input.replyInput });
     return result;
   } finally {
     steer.mockRestore();
@@ -855,29 +893,33 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     dataDir: dir, identityPromptDir: join(process.cwd(), "prompts", "identity"), promptAssetRoot: process.cwd(),
   }, logger);
   const originalPrompt = DurableSession.prototype.prompt;
-  const originalFollowUp = DurableSession.prototype.followUp;
+  const originalAdmission = DurableSession.prototype.admitLegacyTeamInput;
   let heldIdle = false;
   const admissionExceptions: string[] = [];
   vi.spyOn(DurableSession.prototype, "prompt").mockImplementation(async function (this: DurableSession, ...args) {
-    await originalPrompt.apply(this, args);
+    const result = await originalPrompt.apply(this, args);
     if (scenario === "idle-before-admit" && this.model.provider === owner.getModel().provider && !heldIdle) {
       heldIdle = true;
       idle.resolve();
       await settle.promise;
     }
+    return result;
   });
-  vi.spyOn(DurableSession.prototype, "followUp").mockImplementation(async function (this: DurableSession, ...args) {
-    if (args[0].includes(reports[0]) && scenario === "throw-before-write") throw new Error("fixture: admission outcome unavailable");
-    const result = await originalFollowUp.apply(this, args).catch((error: Error) => {
+  vi.spyOn(DurableSession.prototype, "admitLegacyTeamInput").mockImplementation(async function (this: DurableSession, ...args) {
+    if (args[0].text.includes(reports[0]) && scenario === "throw-before-write") throw new Error("fixture: admission outcome unavailable");
+    const result = await originalAdmission.apply(this, args).catch((error: Error) => {
       admissionExceptions.push(error.name);
       throw error;
     });
-    if (args[0].includes(reports[0]) && scenario === "throw-after-write") throw new Error("fixture: admission outcome unavailable");
+    if (args[0].text.includes(reports[0]) && scenario === "throw-after-write") throw new Error("fixture: admission outcome unavailable");
     return result;
   });
-  const healingSpy = scenario === "bookkeeping"
-    ? vi.spyOn(repos.healingEvent, "create").mockRejectedValue(new Error("fixture: healing write unavailable"))
-    : undefined;
+  const acceptanceLogs: unknown[] = [];
+  logger.info = (message, context) => {
+    if (message !== "Committed yield admitted") return;
+    acceptanceLogs.push(context);
+    if (scenario === "bookkeeping") throw new Error("fixture: admission info logger unavailable");
+  };
   try {
     await factory.warmup();
     for (const [id] of providers) await factory.create(id, { systemPrompt: id, modelAlias: id, context: { otterType: id === "a" ? "big" : "small" } });
@@ -943,15 +985,17 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
     for (const [i, report] of seenReports.entries()) {
       expect(received[i]).toContain(report);
       expect(received[i]).not.toContain(reports.find(candidate => candidate !== report));
+      // 投递文本只带归因与原话引用，不含「speak 结果再 yield 交还」命令——命令式交还把回传当成新派工，形成自续环
+      expect(received[i]).not.toContain("yield 交还");
     }
     if (scenario === "interrupt") expect(received[0]).toContain("打断理由：先看甲的阻塞");
     const ownerYields = yields.filter(row => invokes.some(invoke => row.invokeId === invoke.id) && (expectedOwnerStarts(scenario) === 1 || row.invokeId !== invokes[0].id));
     const speaks = (await repos.entry.getEntries("conv", { entryType: "speak" })).filter(row => invokes.some(invoke => row.invokeId === invoke.id));
     expect(speaks.map(row => row.body)).toEqual(expect.arrayContaining(seenReports.map(report => `已处理 ${report}`)));
+    await checkConsumedReplyOrigins(scenario, repos.entry, reports, speaks, selected);
     expect(ownerYields.map(row => row.yieldTargets)).toEqual(expect.arrayContaining(seenReports.map(report => [report === reports[0] ? "c" : "p4"])));
     expect(ownerYields).toHaveLength(seenReports.length);
-    await checkConsumedReplyOrigins(scenario, repos.entry, reports, speaks, selected);
-    if (scenario.startsWith("throw-")) {
+    if (scenario === "throw-before-write") {
       const sender = db.prepare("SELECT id FROM invokes WHERE otter_id='c' ORDER BY rowid").get() as { id: string };
       const sourceYield = yields.find(row => row.invokeId === sender.id && row.yieldTargets?.includes("a"));
       const notices = await repos.entry.getEntries("conv", { entryType: "system" });
@@ -959,7 +1003,16 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
         expect.stringContaining(`${sourceYield!.id}）接纳状态不明，接收运行：${invokes[0].id}`),
       ]);
     }
-    if (healingSpy) expect(healingSpy.mock.calls.filter(([event]) => event.context?.reason === "chain-delegated")).toHaveLength(2);
+    if (["queue", "interrupt", "bookkeeping"].includes(scenario)) {
+      const returns = yields.filter(row => row.yieldTargets?.includes("a")).sort((a, b) => a.sequenceNum! - b.sequenceNum!);
+      expect(returns).toHaveLength(2);
+      expect(acceptanceLogs).toEqual(returns.map((row, i) => ({
+        conversationId: "conv", otterId: "a", yieldEntryId: row.id, holderInvokeId: invokes[0].id,
+        mode: i === 0 && scenario === "interrupt" ? "interrupt" : "queue",
+      })));
+      const healing = await repos.healingEvent.findByConversation("conv");
+      expect(healing.filter(event => event.otterId === "a" && event.messageId === invokes[0].id)).toEqual([]);
+    }
   } finally {
     release.resolve(); settle.resolve(); p4Entered.resolve();
     vi.restoreAllMocks();

@@ -1,3 +1,4 @@
+import type { RoomUserAttempt } from "../entry-repository";
 /**
  * AgentTurnOrchestrator 类型定义
  *
@@ -23,6 +24,8 @@ export type ErrorWithToolCallCount = Error & {
 
 /** invoke 结果形状 */
 export interface InvokeResultShape {
+  roomUserNaturalEnd?: RoomUserAttempt;
+  roomTeamNaturalEnd?: string;
   text: string;
   /** 锁超时转 SDK 队列，当前 invoke 不执行模型、不重试。 */
   queued?: boolean;
@@ -50,7 +53,7 @@ export interface AttemptResult {
 export interface TurnInput {
   otterId: string;
   conversationId: string;
-  /** invoke ID（状态机主体。yield 工具置 completed = 成功信号） */
+  /** invoke ID（状态机主体。普通回合在自然停手时核实该 ID 的交棒记录） */
   invokeId: string;
   userMessageContent: string;
   /** 用户原始消息。retry 会覆写 userMessageContent 为系统提醒文案，熔断摘要必须取此字段 */
@@ -103,6 +106,7 @@ export interface FirstDumbInfo {
 
 /** 发言轮结果（invokeId 主体，messageId 退役） */
 export interface TurnResult {
+  endUnconfirmed?: { persisted: boolean; message: string };
   failureReturn?: FailureReturn;
   invokeId: string;
   /** 所有 attempt 的已知增量之和；部分缺失时仍返回已知和。 */
@@ -156,8 +160,12 @@ export interface HealingEventInput {
 
 /** TurnCallbacks - orchestrator 回调 adapter 的接口（全部 invoke 化） */
 export interface TurnCallbacks {
-  /** 查询 invoke 状态（成功检测判据：status 离开 running = 已 yield） */
-  getInvokeById(invokeId: string): Promise<{ status: string; toolCallCount: number; talkingStonePassedTo?: string[] | null } | null>;
+  /** 普通回合停手，仅在已交棒时原子落成功终态。 */
+  completeYieldedInvoke(input: Pick<TurnInput, "conversationId" | "invokeId" | "otterId">, otterName: string, roomTeamAttempt?: string): Promise<{ id: string; body: string | null } | null>;
+  markRoomUserEndUnconfirmed?(input: Pick<TurnInput,"conversationId"|"invokeId"|"otterId">, body: string): {id: string;body: string|null}|null;
+  completeRoomUserInvoke?(input: Pick<TurnInput, "conversationId" | "invokeId" | "otterId">, name: string, attempt: RoomUserAttempt): {id: string; body: string | null} | null;
+  /** 查询 invoke 状态 */
+  getInvokeById(invokeId: string): Promise<{ status: string; toolCallCount: number; roomUserYieldCommitted?: boolean; roomTeamYieldCommitted?: boolean; talkingStonePassedTo?: string[] | null } | null>;
   /** 更新 invoke 状态（终态化） */
   updateInvokeStatus(invokeId: string, status: 'completed' | 'failed' | 'aborted'): Promise<void>;
   /** 更新 invoke token 用量（成功路径终态快照） */

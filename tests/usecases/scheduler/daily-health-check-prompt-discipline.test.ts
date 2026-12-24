@@ -90,4 +90,25 @@ describe('每日健康检查模板纪律锁（#791 P1）', () => {
     // 豁免标注：无法写断言的 issue 必须显式声明，不因无断言段而静默漏检
     expect(tpl).toContain('暂不验证');
   });
+
+  it('等你决定段存在且指令完整（F20261223mtred：搭档零操作到达 + >3 天重发决策卡）', () => {
+    const tpl = readTemplate();
+    // 段存在且绑定数据源（防改名换壳）
+    expect(tpl).toContain('等你决定段');
+    expect(tpl).toContain('list_partner_pending_matters');
+    // 渲染指令：事项×天数×动作话术，按已等降序
+    expect(tpl).toContain('已等');
+    expect(tpl).toContain('需要你：');
+    expect(tpl).toMatch(/已等天数降序/);
+    // >3 天重发决策卡：PR 事项经 sourceRef 下钻重放；非 PR 事项据 payload 摘要复述不伪造按钮
+    expect(tpl).toContain('>3 天的 L2 事项额外重发决策卡');
+    expect(tpl).toContain('下钻原 speak 重放按钮与 submit 参数');
+    expect(tpl).toContain('据 payload 摘要复述决策内容，不伪造按钮');
+    // 同一 PR 多条各自独立成行（待办不做 PR 关联机制，搭档 2026-12-23 裁定）
+    expect(tpl).toContain('各自独立成行');
+    // 存量回退口径同算（五轮建议 1）
+    expect(tpl).toContain('waitingSinceFallback=true 行同口径计算天数');
+    // 空态显式（不静默省略段）
+    expect(tpl).toContain('等你决定：无');
+  });
 });

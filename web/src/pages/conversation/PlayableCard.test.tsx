@@ -102,9 +102,9 @@ describe('活类卡（html-card-play，F20261009csp2）', () => {
     expect(c1.textContent).toContain('🎮 活类 · 运行中')
   })
 
-  it('超预算（第 3 张）与普通卡同降级为源码', () => {
-    render('```html-card title="a"\n<p>1</p>\n```\n\n```html-card title="b"\n<p>2</p>\n```\n\n```html-card-play title="c"\n<p>3</p>\n```')
-    const card = cardEl('m1:2')
+  it('超预算（第 5 张）与普通卡同降级为源码', () => {
+    render('```html-card title="a"\n<p>1</p>\n```\n\n```html-card title="b"\n<p>2</p>\n```\n\n```html-card title="c"\n<p>3</p>\n```\n\n```html-card title="d"\n<p>4</p>\n```\n\n```html-card-play title="e"\n<p>5</p>\n```')
+    const card = cardEl('m1:4')
     expect(card).not.toBeNull()
     expect(card!.textContent).toContain('超出单消息卡片上限')
     // 降级块无 iframe（不进沙盒）

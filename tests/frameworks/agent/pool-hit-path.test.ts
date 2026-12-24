@@ -129,8 +129,6 @@ describe("F20260911pspl 池命中路径（_acquirePooled）", () => {
     const meta = internals.poolMeta.get("o1")!;
     meta.register.currentMessageId = "m1";
     meta.register.turnText.text = "上轮残留文本";
-    meta.register.dispatchWarningShown = true;
-    meta.register.pendingDispatches.set("x", "y");
 
     const second = await withEpoch(() => internals._acquirePooled("o1", { messageId: "m2" }));
     expect(second.isPooled).toBe(true);
@@ -140,8 +138,6 @@ describe("F20260911pspl 池命中路径（_acquirePooled）", () => {
     // 寄存器已重置为本轮 messageId，上轮状态清零
     expect(meta.register.currentMessageId).toBe("m2");
     expect(meta.register.turnText.text).toBe("");
-    expect(meta.register.dispatchWarningShown).toBe(false);
-    expect(meta.register.pendingDispatches.size).toBe(0);
     db.close();
   });
 
@@ -290,13 +286,8 @@ describe("InvokeRegister 寄存器（getter 穿透的守护）", () => {
     const reg = createInvokeRegister();
     reg.currentMessageId = "old-msg";
     reg.turnText.text = "残留";
-    reg.pendingDispatches.set("a", "b");
-    reg.dispatchWarningShown = true;
-    reg.orchestrationWarningShown = true;
     reg.pendingRestart = { conversationId: "conv-old", summary: "x" };
     reg.turnPrUrls = { strong: ["https://github.com/a/b/pull/1"], weak: [], registered: ["https://github.com/a/b/pull/2"] };
-    reg.turnYieldPrRemindCount = 1;
-    reg.turnYieldPrGapSnapshot = "m:a/b/pull/1|p:|w:";
     reg.speakBodies = ["残留 speak body"];
 
     resetInvokeRegister(reg, "new-msg");
@@ -304,13 +295,8 @@ describe("InvokeRegister 寄存器（getter 穿透的守护）", () => {
     expect(reg.currentMessageId).toBe("new-msg");
     expect(reg.currentConversationId).toBe("");
     expect(reg.turnText.text).toBe("");
-    expect(reg.pendingDispatches.size).toBe(0);
-    expect(reg.dispatchWarningShown).toBe(false);
-    expect(reg.orchestrationWarningShown).toBe(false);
     expect(reg.pendingRestart).toBeUndefined();
     expect(reg.turnPrUrls).toBeUndefined();
-    expect(reg.turnYieldPrRemindCount).toBe(0);
-    expect(reg.turnYieldPrGapSnapshot).toBeNull();
     expect(reg.speakBodies).toEqual([]);
   });
 

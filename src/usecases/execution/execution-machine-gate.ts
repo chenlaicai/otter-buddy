@@ -1,5 +1,6 @@
 import type { ExecutionMachinePoolEntry, ExecutionMachinePoolSnapshot } from "@usecases/ports/execution-machine";
 import { otterInvokeStorage } from "@entities/execution/otter-invoke-context";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /**
  * 执行机落点校验（动作级选择的 fail-closed 闸）。
@@ -116,8 +117,10 @@ export async function gateExecutionMachine(
     return { ok: false, message: missingMachineMessage(await readPool(pool)) };
   }
   const view = await readPool(pool);
-  const required = otterInvokeStorage.getStore()?.requiredExecutionMachineIds;
+  const store = otterInvokeStorage.getStore();
+  const required = store?.requiredExecutionMachineIds;
   if (required && required.length > 0 && !required.includes(machineId)) {
+    await recordGateEvidence(store, required[0]);
     return { ok: false, message: recoveryMachineMessage(machineId, required, view) };
   }
   if (view.kind === "error") {
@@ -126,7 +129,28 @@ export async function gateExecutionMachine(
   if (view.kind === "snapshot") {
     const entry = view.snapshot.machines.find(m => m.id === machineId);
     if (!entry) return { ok: false, message: unknownMachineMessage(machineId, view) };
-    if (!entry.online) return { ok: false, message: offlineMachineMessage(machineId, entry.name, view) };
+    if (!entry.online) {
+      await recordGateEvidence(store, machineId);
+      return { ok: false, message: offlineMachineMessage(machineId, entry.name, view) };
+    }
   }
   return { ok: true, machineId };
+}
+
+/** 闸 pre-RPC 拒绝落证据：仅绑定运行（invoke 上下文带约束）且
+ *  scheduler 注入证据句柄时落账——普通对话 invoke 无句柄跳过（遗留行为不变）。
+ *  归因恒 target_machine_offline：绑定运行中任何机器类拒绝（换机尝试/约束机离线）
+ *  都是「约束机不可达」的表征；attempt 取约束机（换机尝试）或所调离线机。
+ *  证据写失败不二次放大——闸拒绝本身已 fail-closed；重跑守卫的证据可读性先验兜底。 */
+async function recordGateEvidence(
+  store: { scheduledEvidence?: ScheduledExecutionEvidenceHandle } | undefined,
+  attemptMachineId: string,
+): Promise<void> {
+  const handle = store?.scheduledEvidence;
+  if (!handle) return;
+  try {
+    await handle.record('target_machine_offline', attemptMachineId);
+  } catch {
+    // 落账失败不阻断闸拒绝（守卫先验读失败时 fail-closed 禁跑，语义闭环）
+  }
 }

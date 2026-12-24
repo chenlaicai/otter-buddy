@@ -12,9 +12,11 @@ import type { ReplyInput } from "@usecases/ports/reply-origin";
  * - invoker 负责：SDK 调用、SSE 事件映射、消息生命周期、上下文构建
  */
 
+import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
+import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
 import { MissingYieldPublisherError, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
-import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries } from "@frameworks/agent/session-slicer";
+import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries, KEEP_SPEAK_COUNT } from "@frameworks/agent/session-slicer";
 import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
 import type { SendEntry } from "@usecases/conversation/send-entry";
 import type { QueryMessage } from "@usecases/conversation/query-message";
@@ -31,16 +33,6 @@ import { runWithTrace, getTraceContext, newTraceId } from "@usecases/ports/trace
 /** invoke 创建时的确定性 metadata（traceId + source）。
  *  只取 trace scope 内的稳定字段（不携业务对象）——与 PinoLogger 的 traceLogFields 同源。
  *  工作账本归属链：work_item_traces.trace_id ← invokes.metadata.traceId（JSON_EXTRACT 派生）。 */
-function committedRoomAssignmentKey(receipts: unknown, otterId: string): string | undefined {
-  if (!Array.isArray(receipts)) return undefined;
-  for (const receipt of receipts) {
-    if (typeof receipt !== 'object' || receipt === null) continue;
-    const candidate = receipt as { target?: unknown; key?: unknown };
-    if (candidate.target === otterId && typeof candidate.key === 'string') return candidate.key;
-  }
-  return undefined;
-}
-
 function buildInvokeCreationMetadata(assignmentRole?: "reviewer"): Record<string, unknown> | null {
   const trace = getTraceContext();
   if (trace.traceId === undefined && trace.source === undefined && !assignmentRole) return null;
@@ -179,11 +171,12 @@ import { CircuitBreakSupport } from "./circuit-break-support";
 import type { TurnInput, TurnResult, AttemptDriver, TurnCallbacks, InvokeResultShape, CircuitBreakInfo, FirstDumbInfo, ContentFilterInfo, HealingEventInput } from "@usecases/conversation/agent-turn-orchestrator/types";
 import type { ModelInfo, ModelPoolLike } from "@usecases/ports/model-pool-like";
 import { buildContentFilterRetryMsg, buildContentFilterTerminalMsg } from "@usecases/conversation/agent-turn-orchestrator/content-filter-error";
-import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
+import { ExactWatermarkPermissionDenied, type InvokeRepository } from "@usecases/conversation/invoke-repository";
 import type { AgentTurnPort, AgentTurnResult, InvokeConversationParams } from "@usecases/ports/agent-turn-port";
 import type { AgentDispatchService } from "@usecases/conversation/agent-dispatch-service";
 import { externalTokenBudgetExceeded, shanghaiDayRange } from "@usecases/conversation/external-token-budget";
 import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 export interface ExternalTokenBudgetConfig {
   dailyTokenBudgetPerConversation: number;
@@ -200,9 +193,26 @@ function ordinaryRecoveryValue<T>(externalProfile: 'restricted' | undefined, val
   return externalProfile ? undefined : value;
 }
 
+export interface AcceptedWatermarkHandoff {
+  ownership: { key: string; token: string; generationId: string };
+  triggerEntryId: string;
+  registered: boolean;
+  conversationId: string;
+  otterId: string;
+  register(archive: string): Promise<OtterSession>;
+}
+
+export interface WatermarkHandoffAdmission {
+  admit(input: { conversationId: string; otterId: string; triggerEntryId: string }): Promise<AcceptedWatermarkHandoff | null>;
+  settleUnauthorized?(otterId: string, claim: { key: string; token: string }): Promise<boolean>;
+  restore?(claim: { key: string; token: string }): AcceptedWatermarkHandoff;
+}
+
 export class AgentInvoker implements AgentTurnPort {
   /** Messages explicitly aborted by the user (written only by abort()) */
   private readonly userAbortedMessages = new Set<string>();
+  private shutdownStopIntake: 'normal' | 'draining' | 'closed' = 'normal';
+  private readonly settlingTurns = new Map<string, { done: Promise<unknown>; handingOffRecovery: boolean }>();
   /** SDK auto_retry_start 观测窗——retry backoff 期间 abort 时 err 被 retry 层抹掉
    *  errorMessage（{...rest, stopReason: "aborted"}），exit 分类拿不到底层错误；
    *  但 auto_retry_start 事件带完整 errorMessage，且 retry 会话在成功/耗尽前不结束。
@@ -302,6 +312,26 @@ export class AgentInvoker implements AgentTurnPort {
    *  （同 dispatchChainEngine/entryRepo/agentInvokePort），覆盖无语义差异 */
   attachAgentDispatchService(service: AgentDispatchService): void {
     this.agentDispatchService = service;
+  }
+
+  private onHandoffSignalsReady?: () => void;
+
+  attachHandoffSignalWake(wake: () => void): void { this.onHandoffSignalsReady = wake; }
+
+  private watermarkAdmission?: WatermarkHandoffAdmission;
+
+  /** Assembled with the existing restart consumer and a shared boot epoch. */
+  attachWatermarkHandoffAdmission(admission: WatermarkHandoffAdmission): void {
+    this.watermarkAdmission = admission;
+  }
+
+  private async admitWatermarkHandoff(params: InvokeConversationParams): Promise<AcceptedWatermarkHandoff | null> {
+    const { yieldEntryId, conversationId, otterId } = params;
+    if (!this.watermarkAdmission || !yieldEntryId || this.agentInvoke.getExecutionRoute?.(conversationId)) return null;
+    const entry = await this.sendEntry?.getEntryById(yieldEntryId);
+    if (!entry?.invokeId || typeof entry.metadata?.yieldSpeakEntryId !== 'string') return null;
+    if (!isCommittedSelfYield(entry, await this.invokeRepo?.getInvokeById(entry.invokeId), conversationId, otterId)) return null;
+    return this.watermarkAdmission.admit({ conversationId, otterId, triggerEntryId: yieldEntryId });
   }
 
   /** 入座獺谓词（RoomService.isSeated）延迟挂接——
@@ -469,15 +499,27 @@ export class AgentInvoker implements AgentTurnPort {
      * 轮内工具循环暴涨可能漏检——补偿 = SDK overflow 兜底（reserve=50K 贴溢出点，
      * U1 验证 overflow 判定独立于 reserve）。
      */
-    if (!externalProfile && this.shouldTriggerWatermarkHandoff(otterId)) {
+    let exactHandoff: AcceptedWatermarkHandoff | null = null;
+    const signalClaim = params.exactSignalClaim;
+    if (signalClaim) params = { ...params, exactSignalClaim: undefined, serialYield: true };
+    if (params.exactHandoffClaim) {
+      exactHandoff = await this.prepareClaimedWatermark(params, params.exactHandoffClaim, externalProfile);
+      // The claim belongs to this registration, not to any later explicit restart/retry.
+      params = { ...params, exactHandoffClaim: undefined };
+    } else if (!signalClaim && !externalProfile && this.shouldTriggerWatermarkHandoff(otterId)) {
       this.logger.info('[handoff] watermark exceeded at invoke boundary, starting unified handoff', {
         otterId, conversationId,
         lastCtxTokens: this.handoffState.getLastCtxTokens(otterId),
         threshold: this.ctxWindowProvider?.getOtterHandoffThresholdTokens(otterId),
       });
+      const accepted = await this.admitWatermarkHandoff(params);
       try {
-        await this.unifiedHandoff(otterId, conversationId, { trigger: '水位', synthesizePast: HANDOFF_SYNTHESIZE_PAST_DEFAULT });
+        await this.runWatermarkHandoff(otterId, conversationId, accepted, '水位');
       } catch (err) {
+        if (accepted) {
+          if (!(err instanceof ExactWatermarkPermissionDenied)) await this.watermarkAdmission?.settleUnauthorized?.(otterId, accepted.ownership);
+          throw err;
+        }
         // 水位路径交接失败也计入熔断（锁冲突
         // （SessionLockConflictError——交接窗口内本獭 invoke 撞车，属正常互斥非合成失败）不计入，
         // 否则一次普通并发就会累积熔断计数。语义：锁冲突不该算「交接失败」。
@@ -495,14 +537,16 @@ export class AgentInvoker implements AgentTurnPort {
           lockConflict: isSessionLockConflictError(err),
         });
       }
+      exactHandoff = accepted;
       // 交接完成后继续本 invoke——新世 session 由 restartSession 建立，本消息成为新世首个输入，
       // 起始档案经 dynamicContext（buildDynamicContext 读新 session.summary + 借用式 context）注入
     }
 
+    if (exactHandoff) params = { ...params, serialYield: true };
     this.logger.debug('Building dynamic context', { otterId, externalProfile });
     /** 受限外部会话不能读取/消费普通 Otter 的会话摘要、借用式档案或工作区前情，
      * 也不能因普通会话的熔断/水位状态触发换世。当前事件与受限 durable 是唯一历史来源。 */
-    if (!externalProfile) await this.circuitBreak?.maybeSecondaryCircuitBreak(otterId, conversationId);
+    if (!externalProfile && !exactHandoff) await this.circuitBreak?.maybeSecondaryCircuitBreak(otterId, conversationId);
     const dynamicContext: DynamicContext = externalProfile ? {} : await this.buildDynamicContext(otterId, conversationId);
     // 高危 healing 事件提醒——仅 big 獭消费（编排者处置义务），
     // small 獭 invoke 不取队列（队列滞留，大獭下轮补提醒）。失败不阻断主流程（台账在，提醒可再等）。
@@ -544,20 +588,19 @@ export class AgentInvoker implements AgentTurnPort {
     this.logger.debug('Creating invoke (timeline model)', { otterId, conversationId });
     const otter = invokedOtter;
     const roomRoute = externalProfile ? undefined : this.agentInvoke.getExecutionRoute?.(conversationId);
-    const sourceYield = roomRoute && params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
-    const roomReceipts = sourceYield?.metadata?.roomAssignments;
-    // Why: Pi accept can commit before the application yield projection. Only that
-    // cold-recovery gap may use the key carried from Pi; an existing projection must agree.
-    const assignedRoomKey = roomRoute && params.yieldEntryId
-      ? sourceYield ? committedRoomAssignmentKey(roomReceipts, otterId) : params.roomAssignmentKey
-      : undefined;
-    if (roomRoute && params.roomAssignmentKey && params.roomAssignmentKey !== assignedRoomKey) {
-      throw new DomainError('房间派工恢复键与业务投影 receipt 不一致，拒绝执行。', 'validation');
+    const sourceYield = params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
+    const sourceInvoke = sourceYield?.invokeId ? await this.invokeRepo?.getInvokeById(sourceYield.invokeId) : undefined;
+    const committedSource = sourceYield?.entryType === "yield" && sourceYield.status === "completed" &&
+      sourceYield.conversationId === conversationId && sourceInvoke?.conversationId === conversationId &&
+      !!sourceYield.invokeId && sourceYield.yieldTargets?.includes(otterId);
+    if (roomRoute && params.yieldEntryId && !committedSource) {
+      throw new DomainError('房间交棒缺少与当前接收方匹配的提交条目。', 'validation');
     }
-    if (roomRoute && params.yieldEntryId && !assignedRoomKey) {
-      throw new DomainError('房间派工缺少已提交的 assignment receipt，拒绝走未入账执行。', 'validation');
-    }
-
+    const receivedAssignmentId = committedSource && sourceInvoke.otterId !== otterId && !sourceYield.metadata?.replyToYield &&
+      !externalProfile && !exactHandoff && !signalClaim ? sourceYield.id : undefined;
+    const serialYieldId = roomRoute && params.serialYield && committedSource && sourceInvoke.otterId !== otterId ? sourceYield.id : undefined;
+    const protectedAssignment = !!(sourceYield?.metadata?.assignmentRole || params.assignmentRole || params.requiredExecutionMachineIds?.length);
+    const genuineTeamSource = protectedAssignment ? undefined : receivedAssignmentId;
     // 彻底切换：不再创建 streaming 主 message（messages 表停写 UI 消息）。
     // invoke 开始 = createInvoke + invoke_start entry + invoke.start SSE（唯一路径，失败硬抛）
     // traceId/trigger 证据随创建落 metadata——工作账本归属的确定性数据底座
@@ -565,15 +608,20 @@ export class AgentInvoker implements AgentTurnPort {
     const { invoke, invokeStartEntry } = await this.sendEntry!.createInvoke({
       conversationId,
       otterId,
-      triggerEntryId: triggerMessageId ?? undefined,
+      triggerEntryId: exactHandoff?.triggerEntryId ?? triggerMessageId,
+      exactOwnership: exactHandoff?.ownership ?? signalClaim,
+      onExactStartFailed: exactHandoff ? this.onHandoffSignalsReady : undefined,
       metadata: {
         ...buildInvokeCreationMetadata(params.assignmentRole),
         ...(params.yieldEntryId && { yieldEntryId: params.yieldEntryId }),
+        ...(exactHandoff && triggerMessageId && triggerMessageId !== exactHandoff.triggerEntryId && { chainTriggerEntryId: triggerMessageId }),
         ...(externalProfile ? { externalProfile } : {}),
         ...(params.requiredExecutionMachineIds?.length ? { requiredExecutionMachineIds: params.requiredExecutionMachineIds } : {}),
         ...(roomRoute ? { executionMode: ROOM_EXECUTION_MODE, roomEpoch: roomRoute.epoch } : {}),
-        ...(assignedRoomKey ? { roomAssignmentKey: assignedRoomKey } : {}),
       },
+    }).catch(error => {
+      if (error instanceof ExactWatermarkPermissionDenied) this.onHandoffSignalsReady?.();
+      throw error;
     });
     const currentInvokeId = invoke.id;
     const publish = params.onYieldCommitted;
@@ -584,41 +632,37 @@ export class AgentInvoker implements AgentTurnPort {
     emitEvent({ event: "invoke.start", data: { invokeId: invoke.id, otterId, otterName: resolvedOtterName, conversationId, startedAt: invoke.startedAt, triggerEntryId: invokeStartEntry.id, otterType: otter?.type, otterColor: otter?.color ?? null } });
     this.logger.info('Invoke created', { invokeId: invoke.id, otterId, conversationId });
 
+    const markExactSdkEntry = (exactHandoff || signalClaim) ? () => this.invokeRepo?.markExactSdkEntry?.(currentInvokeId) : undefined;
+
+    const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
+    // Protected execution never registers a team source. Guide this delivery upfront
+    // without changing the original input used by recovery or handling a rejection.
+    if (receivedAssignmentId && protectedAssignment) {
+      turnInput.userMessageContent = `【本次交棒 · ${receivedAssignmentId}】本次不支持关联回执。若这是需要交结果的新派工，先 speak，再只向原派工者发一次普通 yield，不填 replyToYield。\n\n${turnInput.userMessageContent}`;
+    }
+
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
-    return runWithTrace({ messageId: currentInvokeId }, async () => {
-      let previousRestart: Pick<AgentTurnResult, "tokenUsageDelta" | "tokenUsageComplete"> = { tokenUsageComplete: true };
+    const turn = runWithTrace({ messageId: currentInvokeId }, async () => {
       // 用闭包捕获自重启信号（orchestrator 不透传未知字段）
       // 扩展 modelAlias 字段——配额耗尽时应急切模型
       let pendingSelfRestart: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined;
 
       // 创建 AttemptDriver 和 TurnCallbacks
-      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, serialYield: params.serialYield, yieldHolderExcluded, replyInput: params.replyInput, suppressReplyEvidence: params.suppressReplyEvidence,
-        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), roomAssignmentKey: assignedRoomKey,
+      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, scheduledEvidence: params.scheduledEvidence, serialYield: params.serialYield, yieldMode: params.yieldMode, yieldHolderExcluded, replyInput: params.replyInput, suppressReplyEvidence: params.suppressReplyEvidence,
+        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), teamSourceId: genuineTeamSource, serialYieldId,
+        markExactSdkEntry,
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
 
-      const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
-
-      // 委托给 orchestrator 执行（观测窗清理进 finally——classifyExit/
-      // routeByReason 在 executeTurn 的 try 外，DB 抖动上抛时普通清理会被跳过，
-      // 长生命周期单例逐 turn 泄漏）
-      let turnResult: Awaited<ReturnType<typeof this.orchestrator.executeTurn>>;
-      try {
-        turnResult = await this.orchestrator.executeTurn(turnInput, driver, callbacks);
-        this.withAdditionalDelta(turnResult, previousRestart.tokenUsageDelta, previousRestart.tokenUsageComplete !== false);
-        previousRestart = turnResult;
-      } finally {
-        // turn 结束清理 retry 观测窗（归因消费已发生在 executeTurn 内）
-        this.retryContextByInvoke.delete(turnInput.invokeId);
-      }
+      const turnResult = this.withAdditionalDelta(await this.settleTurn(turnInput, driver, callbacks), undefined, true);
 
       /**
        * 一级熔断：orchestrator 上抛熔断信号（executeTurn 循环内不消费）→
        * restart + 写 circuit_break 事件 + 全新 invoke（新入口重新 buildDynamicContext，前情摘要随新 session.summary 注入）。
        */
       // 同 invoke 的 attempts 由 orchestrator 累加真实增量；递归重启的各段在下方合并。
-      const retried = await this.handleAutomaticRecoverySignals(turnResult, params, emitEvent);
+      const retried = await this.recoverTurnResult(turnResult, params, emitEvent);
       if (retried) return this.withAdditionalDelta(retried, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false);
 
       /**
@@ -654,6 +698,34 @@ export class AgentInvoker implements AgentTurnPort {
       // 内层不得提前把 previousRestartDelta 加到返回值，否则每层都会重复计前段。
       return { ...turnResult, messageId: turnResult.invokeId };
     });
+    const wake = exactHandoff && this.onHandoffSignalsReady;
+    return wake ? turn.finally(wake) : turn;
+  }
+
+  private async prepareClaimedWatermark(params: InvokeConversationParams, claim: NonNullable<InvokeConversationParams['exactHandoffClaim']>, profile?: 'restricted'): Promise<AcceptedWatermarkHandoff> {
+    const { conversationId, otterId, triggerMessageId, yieldEntryId } = params;
+    const handoff = this.watermarkAdmission?.restore?.(claim);
+    if (profile || this.agentInvoke.getExecutionRoute?.(conversationId) || !handoff
+      || handoff.conversationId !== conversationId || handoff.otterId !== otterId
+      || handoff.triggerEntryId !== triggerMessageId || handoff.triggerEntryId !== yieldEntryId) {
+      throw new DomainError('Exact recovery does not match the original watermark self-yield', 'conflict');
+    }
+    if (!handoff.registered) {
+      await this.runWatermarkHandoff(otterId, conversationId, handoff, '恢复');
+    }
+    return handoff;
+  }
+
+  private async runWatermarkHandoff(otterId: string, conversationId: string, accepted: AcceptedWatermarkHandoff | null, trigger: '水位' | '恢复') {
+    try {
+      return await this.unifiedHandoff(otterId, conversationId, {
+        accepted, trigger, synthesizePast: trigger === '水位' && HANDOFF_SYNTHESIZE_PAST_DEFAULT,
+      });
+    } catch (error) {
+      // unifiedHandoff has already released the session lock. Do not recheck a later grant.
+      if (error instanceof ExactWatermarkPermissionDenied) this.onHandoffSignalsReady?.();
+      throw error;
+    }
   }
 
   private createPresentationEmitter(conversationId: string, onSSEEvent?: (event: SSEEvent) => void): (event: SSEEvent) => void {
@@ -678,13 +750,33 @@ export class AgentInvoker implements AgentTurnPort {
     return result;
   }
 
+  private async settleTurn(input: TurnInput, driver: AttemptDriver, callbacks: TurnCallbacks): Promise<TurnResult> {
+    const done = this.orchestrator.executeTurn(input, driver, callbacks);
+    this.settlingTurns.set(input.invokeId, { done, handingOffRecovery: false });
+    try {
+      return await done;
+    } finally {
+      this.settlingTurns.delete(input.invokeId);
+      this.retryContextByInvoke.delete(input.invokeId);
+    }
+  }
+
+  private handleSdkAttemptError(invokeId: string, error: unknown): never {
+    if (error instanceof HostShutdownInterruption) {
+      // Fence intake synchronously before the orchestrator adjudicates this result.
+      const turn = this.settlingTurns.get(invokeId);
+      if (turn) turn.handingOffRecovery = true;
+    }
+    throw error;
+  }
+
   /** 创建 AttemptDriver：包装 SdkInvokePort（currentInvokeId 必传） */
   private createAttemptDriver(
     otterId: string,
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; serialYield?: boolean; yieldHolderExcluded?: boolean; replyInput?: ReplyInput; suppressReplyEvidence?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; replyInput?: ReplyInput; suppressReplyEvidence?: boolean; onYieldCommitted?: YieldCommitted; teamSourceId?: string; serialYieldId?: string; markExactSdkEntry?: (() => void) | null },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -702,20 +794,23 @@ export class AgentInvoker implements AgentTurnPort {
           conversationId: input.conversationId,
           messageId: input.invokeId, // SDK 层 messageId 语义 = abort/guard 键控（invokeId 承担）
           currentInvokeId: opts.currentInvokeId,
+          beforeDurableSubmit: opts.markExactSdkEntry ?? undefined,
           externalProfile: opts.externalProfile,
           requiredExecutionMachineIds: opts.requiredExecutionMachineIds,
+          scheduledEvidence: opts.scheduledEvidence,
           serialYield: opts.serialYield,
+          yieldMode: opts.yieldMode,
           yieldHolderExcluded: opts.yieldHolderExcluded,
           replyInput: opts.replyInput,
           suppressReplyEvidence: opts.suppressReplyEvidence,
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
-          roomAssignmentKey: opts.roomAssignmentKey,
+          teamSourceId: opts.teamSourceId, serialYieldId: opts.serialYieldId,
           isHostAborted: () => this.userAbortedMessages.has(input.invokeId),
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,
           onEvent: (e: AgentStreamEvent) => this.handleStreamEvent(e, input, otterId, emitEvent, opts, toolStarts, countBox, onEvent, conversationId),
-        });
+        }).catch((error: unknown) => this.handleSdkAttemptError(input.invokeId, error));
         // 死链修复：invoke 结果 ctxTokens 写盒（水位状态数据源）
         ctxTokensBox.value = result.ctxTokens;
         // SDK 标记了自重启信号时，通知调用方（闭包捕获）
@@ -750,17 +845,25 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   /** 彻底切换：系统消息唯一落点 = entries（system entry），messages 停写 */
+  private async recoverTurnResult(turnResult: TurnResult, params: Parameters<typeof this.handleAutomaticRecoverySignals>[1], emitEvent: (event: SSEEvent) => void) {
+    if (turnResult.endUnconfirmed) return { ...turnResult, messageId: turnResult.invokeId };
+    return this.handleAutomaticRecoverySignals(turnResult, params, emitEvent);
+  }
+
   /** invoke 持久化回调集（createTurnCallbacks 拆分）：直透 send-entry 用例层 */
   private makeInvokePersistenceCallbacks(): Pick<TurnCallbacks,
-    'getInvokeById' | 'updateInvokeStatus'
-    | 'updateInvokeTokenUsage' | 'updateInvokeModel' | 'createInvokeEndEntry'
+    'getInvokeById' | 'updateInvokeStatus' | 'completeYieldedInvoke'
+    | 'updateInvokeTokenUsage' | 'updateInvokeModel' | 'createInvokeEndEntry' | 'completeRoomUserInvoke' | 'markRoomUserEndUnconfirmed'
   > {
     const sendEntry = this.sendEntry!;
     return {
+      completeYieldedInvoke: (input, name, attempt) => sendEntry.completeYieldedInvoke(input, name, attempt),
+      markRoomUserEndUnconfirmed: (input,body) => sendEntry.markRoomUserEndUnconfirmed(input,body),
+      completeRoomUserInvoke: (input,name,attempt) => sendEntry.completeRoomUserInvoke(input,name,attempt),
       getInvokeById: async (invokeId: string) => {
         const invoke = await sendEntry.getInvokeById(invokeId);
         if (!invoke) return null;
-        return { status: invoke.status, toolCallCount: invoke.toolCallCount, talkingStonePassedTo: invoke.talkingStonePassedTo };
+        return { status: invoke.status, toolCallCount: invoke.toolCallCount, roomUserYieldCommitted: invoke.metadata?.roomUserYieldCommitted === 1, roomTeamYieldCommitted: typeof invoke.metadata?.roomTeamAttempt === "string", talkingStonePassedTo: invoke.talkingStonePassedTo };
       },
 
       updateInvokeStatus: async (invokeId: string, status: 'completed' | 'failed' | 'aborted') => {
@@ -1086,9 +1189,26 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   /** 中断 Agent 生成（UA-2: 调用 SdkInvokePort.abort()）；标记按 invokeId 键控 */
-  abort(otterId: string, invokeId: string): void {
+  abort(otterId: string, invokeId: string): boolean {
+    const turn = this.settlingTurns.get(invokeId);
+    if (this.shutdownStopIntake === 'closed' ||
+      (this.shutdownStopIntake === 'draining' && (!turn || turn.handingOffRecovery))) return false;
     this.userAbortedMessages.add(invokeId);
     this.agentInvoke.abort(otterId, invokeId);
+    return true;
+  }
+
+  beginHostShutdown(): void {
+    this.shutdownStopIntake = 'draining';
+  }
+
+  async drainAcceptedStops(): Promise<void> {
+    this.shutdownStopIntake = 'closed';
+    // The SDK closing does not imply the app's aborted terminal transaction completed.
+    // Keep SQLite open for turns with an accepted stop, but not for unrelated work.
+    await Promise.allSettled([...this.settlingTurns]
+      .filter(([invokeId]) => this.userAbortedMessages.has(invokeId))
+      .map(([, turn]) => turn.done));
   }
 
   /** 已有 completed 账的续轮只有同时具备当前 SDK 归属与未结束的续轮发言，才接受停止。 */
@@ -1098,8 +1218,7 @@ export class AgentInvoker implements AgentTurnPort {
       || !this.agentInvoke.isActivePooledInvoke?.(otterId, id)
       || !this.sendEntry?.hasOpenCompletedContinuation(id)) return false;
     // 读 SQLite 与标记取消必须在同一同步段，避免成功已经抢先落账还回 202。
-    this.abort(otterId, id);
-    return true;
+    return this.abort(otterId, id);
   }
 
   /** 目标獭是否有存活执行现场——委托 SdkInvokePort.isRunning
@@ -1229,6 +1348,7 @@ export class AgentInvoker implements AgentTurnPort {
     params: {
       trigger: '水位' | '手动' | '自重启' | '熔断' | '恢复';
       selfSummary?: string;
+      accepted?: AcceptedWatermarkHandoff | null;
       synthesizePast: boolean;
       modelAlias?: string;
       /** 层积岩清理：lockMode 'none' 死分支删除（注释自认无调用方，
@@ -1343,7 +1463,7 @@ export class AgentInvoker implements AgentTurnPort {
       }
 
       // 机械档案四件（秒级，必有）：近期保留段（jsonl 切片序列化——起
-      // 为最近 4 条 speak 的纯 text，硬顶 ≈6.3K chars）+ 状态盘点 + 文件轨迹 + 谱系
+      // 为固定条数的最近 speak 纯 text，单条超长裁剪）+ 状态盘点 + 文件轨迹 + 谱系
       // slice 恒返回结构——slice undefined 只有「真空 session / jsonl 读失败」
       //  两种形态（reason 随 sliceDegradeReason 上抛）；「无 speak 有原料」slice 非空、
       //  keptEntries=[]，保留段标注「前世无发言」但原料照送合成。两种形态都降级 DB 兜底保留段。
@@ -1519,7 +1639,9 @@ export class AgentInvoker implements AgentTurnPort {
       //  acquireSessionLock），换世的 archive→reset 必须走锁旁路（resetForHandoff），
       //  否则二次取同一把 per-otter 锁 = 自死锁（9/23 实证 4 獭连续「Lock acquire timeout」，
       //  holderHeldForMs 恂 ≈120s、queueLength=0——等的是自己）。
-      const session = await this.manageSession.restartSession(otterId, archive, modelAlias, reason, 'handoff');
+      const session = params.accepted
+        ? await params.accepted.register(archive)
+        : await this.manageSession.restartSession(otterId, archive, modelAlias, reason, 'handoff');
       // 水位状态已在 unifiedHandoff 入口统一清理），此处不再重复。
       // 熔断清零挂「合成成功」（narrativeSummary 非空）而非
       // 「交接成功」——死亡链场景每次交接都是「合成失败→机械档案→restart 成功」，清零挂交接成功
@@ -1635,7 +1757,7 @@ export class AgentInvoker implements AgentTurnPort {
     return text;
   }
 
-  /** jsonl 切片收集（倒序找最近 4 条 speak——token 预算切片退役）。
+  /** jsonl 切片收集（倒序取最近可见发言——token 预算切片退役）。
    * 返回值扩为 {slice, degradeReason}——切片失败的具体形态（真空 session /
    *  jsonl 读失败）随原料上抛，供合成跳过判定与档案文案贯穿统一 reason 枚举。
    * reason 三元方向纠正——`!entries || length===0` 合并分支里，
@@ -1687,18 +1809,13 @@ export class AgentInvoker implements AgentTurnPort {
     }
   }
 
-  /** 近期原文降级收集（jsonl 不可读时用 DB entries 近期窗口——机械档案兜底，非完整 agent 视角）。
-   * 层积岩清理：两套保留段实现量纲统一——向 jsonl 口径对齐（最近 4 条 speak 纯
-   *  text，单条截 1500），此前 DB 兜底 20 speak + 20 user 混排与 jsonl「4 条 speak」口径漂移
-   *  （同一獭两种触发路径拿到体量差 10 倍的保留段）。 */
+  /** 会话记录不可读时，只用对话里的可见发言补近期原话（不补用户消息或完整会话历史）。 */
   private async collectRecencyWindowFallback(conversationId: string): Promise<string> {
     try {
       const reader = this.handoffEntryReader();
-      // 对齐 jsonl：只取 speak（user 不进保留段），最近 4 条，时间正序
-      const speaks = await reader.getEntries(conversationId, { entryType: 'speak', limit: 4 });
-      if (speaks.length === 0) return '';
-      const ordered = [...speaks].sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1)).slice(-4);
-      return ordered
+      const speaks = await reader.getEntries(conversationId, { entryType: 'speak', limit: KEEP_SPEAK_COUNT });
+      // DB 按条目序号从新到旧返回；按原序展示，避免同毫秒发言按时间戳排序失真。
+      return speaks.slice(0, KEEP_SPEAK_COUNT).reverse()
         .map(e => `[海獭]: ${(e.body ?? '').slice(0, 1_500)}`)
         .join('\n');
     } catch {

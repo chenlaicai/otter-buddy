@@ -1,11 +1,11 @@
 /**
- * 保留段简化测试（最近 4 条 speak + 单条截断 + 剥离非 text 块）。
+ * 保留段简化测试（最近 3 条 speak + 单条截断 + 剥离非 text 块）。
  *
  * 验证节规格（方案文档「验证」节第 2 条）：
- * 1. 切片：含 10 条 assistant text → 只保留最近 4 条；不足 4 条全保留；无 assistant text 不报错
+ * 1. 切片：含 10 条 assistant text → 只保留最近 3 条；不足 3 条全保留；无 assistant text 不报错
  * 2. 截断：单条 5000 chars → 750+标记+750；≤1500 不动；多 text 块拼接计长（3×600=1800 → 截）
  * 3. 混合块形态（回归）：text 1000 + thinking 3000 + toolCall args 5000 → 序列化不含
- *    thinking/toolCall 内容，总量 ≤6,500 chars（剥块不截 text 的「硬顶」是假的——实证锚）
+ *    thinking/toolCall 内容，总量 ≤5,000 chars（剥块不截 text 的「硬顶」是假的——实证锚）
  * 4. 契约：messagesToSummarize=保留段之外的全量消息（新口径）；turnPrefixMessages 恒空；isSplitTurn 恒 false
  * 5. 回归：user 消息/注入包/toolResult 不进保留段
  */
@@ -84,8 +84,8 @@ function keptText(entry: SessionEntry): string {
 // tests
 // ---------------------------------------------------------------------------
 
-describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
-  it("切片：10 条 speak 只保留最近 4 条，user/toolResult 不进保留段", () => {
+describe("F20260929kws1 保留段简化：最近 3 条 speak", () => {
+  it("切片：10 条 speak 只保留最近 3 条，user/toolResult 不进保留段", () => {
     const entries: SessionEntry[] = [];
     for (let i = 0; i < 10; i++) {
       entries.push(makeUserEntry(`用户消息 ${i}`));
@@ -94,19 +94,19 @@ describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
     }
     const slice = sliceSessionEntries(entries);
     expect(slice).toBeDefined();
-    expect(slice!.keptEntries.length).toBe(4);
+    expect(slice!.keptEntries.length).toBe(3);
     const serialized = serializeKeptWindow(slice!);
-    // 最近 4 条 speak（-）在；更早的 speak（-）不在
     expect(serialized).toContain("第 9 条 speak");
-    expect(serialized).toContain("第 6 条 speak");
-    expect(serialized).not.toContain("第 5 条 speak");
+    expect(serialized).toContain("第 8 条 speak");
+    expect(serialized).toContain("第 7 条 speak");
+    expect(serialized).not.toContain("第 6 条 speak");
     // user 消息与 toolResult 不进保留段（截断层只保留 assistant text）
     expect(serialized).not.toContain("[User]");
     expect(serialized).not.toContain("[Tool result]");
     expect(serialized).not.toContain("用户消息 9");
   });
 
-  it("不足 4 条：全保留；无 assistant text（纯工具前世）返回 keptEntries 空但原料照送（F20260930hsfx S1）", async () => {
+  it("不足 3 条：全保留；无 assistant text（纯工具前世）返回 keptEntries 空但原料照送（F20260930hsfx S1）", async () => {
     const few = [
       makeUserEntry("问"),
       makeAssistantEntry([textBlock("答 1")]),
@@ -172,7 +172,7 @@ describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
     expect(multiText).toContain("（截断 ");
   });
 
-  it("混合块形态（S1 回归）：剥 thinking/toolCall，总量 ≤6,500 chars", () => {
+  it("混合块形态（S1 回归）：剥 thinking/toolCall，总量 ≤5,000 chars", () => {
     const THINKING_MARK = `THINK${"思".repeat(2_995)}MARK`;
     const ARG_MARK = `ARG${"参".repeat(4_996)}MARK`;
     const entries: SessionEntry[] = [];
@@ -187,7 +187,7 @@ describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
       entries.push(makeToolResultEntry());
     }
     const slice = sliceSessionEntries(entries)!;
-    expect(slice.keptEntries.length).toBe(4);
+    expect(slice.keptEntries.length).toBe(3);
     const serialized = serializeKeptWindow(slice);
     // 不含 thinking 内容与 toolCall 参数 JSON
     expect(serialized).not.toContain("THINK");
@@ -196,8 +196,8 @@ describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
     expect(serialized).not.toContain("参数内容");
     expect(serialized).not.toContain("[Assistant thinking]");
     expect(serialized).not.toContain("[Assistant tool calls]");
-    // 4 × (text 1000 + 序列化开销) ≤ 6,500（硬顶断言——剥块后结构性不可能超）
-    expect(serialized.length).toBeLessThanOrEqual(6_500);
+    // 3 × (text 1000 + 序列化开销) ≤ 5,000（硬顶断言——剥块后结构性不可能超）
+    expect(serialized.length).toBeLessThanOrEqual(5_000);
     expect(serialized).toContain("[Assistant]");
   });
 
@@ -208,11 +208,8 @@ describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
       entries.push(makeAssistantEntry([textBlock(`speak ${i}`)]));
     }
     const slice = sliceSessionEntries(entries)!;
-    // 新口径：原料 = 「保留段（最近 4 条 speak）之外的全量消息」。最近 4 条 speak =
-    //  speak 4..7（index 9,11,13,15），原料 = index 0..8 共 9 条（user 0-3 + speak 0-3 + user 4）——
-    //  与旧「第 4 条 speak 之前」数值相同，但语义改为「保留段之外」（无 speak 时取全量，
-    //  不再拦腰切断 gap 消息、不与保留段陈旧倒挂）。
-    expect(slice.messagesToSummarize.length).toBe(9);
+    // speak 5..7 保留，原料为它们之前的 11 条（user 和 speak 各五条，再加 user 5）。
+    expect(slice.messagesToSummarize.length).toBe(11);
     expect(slice.messagesToSummarize[0]).toMatchObject({ role: "user" });
     // 非空原料 → 叙事合成触发条件成立（agent-invoker 依赖此字段非空；无 speak 时全量消息进原料）
     expect(slice.messagesToSummarize.length).toBeGreaterThan(0);
@@ -220,7 +217,7 @@ describe("F20260929kws1 保留段简化：最近 4 条 speak", () => {
     expect(slice.turnPrefixMessages).toEqual([]);
     expect(slice.isSplitTurn).toBe(false);
     // firstKeptEntryId = 最老保留 speak 的 entry id
-    expect(slice.firstKeptEntryId).toBe(entries[9].id); // speak 4（index 9）
+    expect(slice.firstKeptEntryId).toBe(entries[11].id); // speak 5
     // previousSummary：compaction entry 存在时提取
     const withCompaction = [
       { type: "compaction", id: "c1", summary: "上一代摘要" },

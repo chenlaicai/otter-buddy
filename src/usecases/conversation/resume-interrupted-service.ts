@@ -1,3 +1,7 @@
+import { resumeExactSignal, SerializeExactSignal, type ExactSignalDispatcher } from "./resume-handoff-signal";
+import { resumeWatermark, type ExactWatermarkDispatcher } from "./resume-watermark";
+import { guardSchedulerBoundResume, type ResumeQueueItem, type ResumeTrigger } from "./resume-scheduler-binding";
+import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
 import type { EntryRepository } from "./entry-repository";
 import type { InvokeRepository } from "./invoke-repository";
@@ -16,17 +20,6 @@ import {
 } from "./agent-turn-orchestrator/retry-policy";
 
 /** 恢复队列项（getPendingResumes 返回形态的最小消费面） */
-interface ResumeQueueItem {
-  invokeId: string;
-  conversationId: string;
-  otterId: string;
-  triggerEntryId: string | null;
-}
-
-interface ResumeTrigger {
-  /** connector 完成上线后的定向重查；缺省为进程重启恢复。 */
-  deviceOnline?: string;
-}
 
 /**
  * 服务重启自动恢复（invoke 模型重建版）。
@@ -60,6 +53,7 @@ export class ResumeInterruptedService {
   private readonly bootEpoch: number;
   /** 原机等待告警按恢复项与机器集去重；离线轮询不重复刷 healing。 */
   private readonly reportedMachineWaits = new Set<string>();
+  private readonly serializeExactSignal = new SerializeExactSignal();
 
   constructor(
     private readonly deps: {
@@ -70,6 +64,9 @@ export class ResumeInterruptedService {
       dispatchChainEngine: DispatchChainEngine;
       /** invokeFn 在装配处闭包捕获 agentInvoker（旧模式沿用） */
       invokeFn: InvokeFn;
+      /** Restrict exact consumption to the watermark work assembled by this hub. */
+      exactWatermark?: ExactWatermarkDispatcher;
+      exactSignal?: ExactSignalDispatcher;
       /** 失败/跳过的用户可见系统消息写入（装配处闭包 uc.sendEntry.createSystemEntry） */
       sendSystemEntry: (conversationId: string, body: string) => Promise<void>;
       /** （移植）：healing 台账写入（服务重启事件落账） */
@@ -98,17 +95,10 @@ export class ResumeInterruptedService {
   /** 入口：延迟后逐条恢复。fire-and-forget 调用（不阻塞服务就绪）。
    * 只恢复队列里的中断 invoke——不再做任何历史信号扫描。 */
   async resume(trigger?: ResumeTrigger): Promise<void> {
-    const delay = this.deps.delayMs ?? ResumeInterruptedService.RESUME_DELAY_MS;
+    const delay = trigger?.handoffReady ? 0 : (this.deps.delayMs ?? ResumeInterruptedService.RESUME_DELAY_MS);
     await new Promise(resolve => setTimeout(resolve, delay));
     try {
-      const pending = await this.deps.resumePendingRepo.getPendingResumes();
-      if (pending.length === 0) return;
-      this.deps.logger.info(trigger?.deviceOnline ? "Rechecking interrupted invokes after device online" : "Resuming interrupted invokes after restart", {
-        count: pending.length,
-        deviceId: trigger?.deviceOnline,
-      });
-      // 设备上线重查不是新的服务重启，不重复写重启事件。
-      if (!trigger?.deviceOnline) await this.recordRestartHealingEvent(pending.length);
+      const pending = await this.loadResumeBatch(trigger);
 
       // 三点裁决②：全并行恢复——同会话多 running 说明中断前就是并发
       // （生产实证：同会话同秒不同獭 running 真实存在）；串行是 messages 时代防 seq
@@ -129,6 +119,20 @@ export class ResumeInterruptedService {
     } catch (err) {
       this.deps.logger.error("Resume interrupted invokes failed", err instanceof Error ? err : new Error(String(err)));
     }
+  }
+
+  private async loadResumeBatch(trigger?: ResumeTrigger): Promise<ResumeQueueItem[]> {
+    const pending = await this.deps.resumePendingRepo.getPendingResumes();
+    if (trigger?.handoffReady) return pending.filter(row => this.deps.exactSignal?.ready(row.invokeId));
+    if (pending.length === 0) return pending;
+    this.deps.logger.info(trigger?.deviceOnline ? "Rechecking interrupted invokes after device online" : "Resuming interrupted invokes after restart", {
+      count: pending.length,
+      deviceId: trigger?.deviceOnline,
+    });
+    // 设备上线重查不是新的服务重启，不重复写重启事件。
+    if (!trigger?.deviceOnline) await this.recordRestartHealingEvent(pending.length);
+
+    return pending;
   }
 
   /** （移植）：服务重启事件落 healing 台账（try/catch non-fatal） */
@@ -188,7 +192,23 @@ export class ResumeInterruptedService {
    * 认领 token 在此生成并全程传递（并行恢复下不能走实例字段），
    * 持有者终态收口用 settleResumeHeld（token 校验）。
    */
+  private async resumeExactItem(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
+    if (trigger?.deviceOnline) return "skipped";
+    // 拍板④：exact 地址同样过绑定守卫（signal key/watermark 触发 entry 直查）
+    if (await this.guardSchedulerBoundResume(item)) return "skipped";
+    if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
+    if (!this.deps.exactWatermark) return "skipped";
+    return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
+  }
+
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
+    if (isExactResumeKey(item.invokeId)) return this.resumeExactItem(item, trigger);
+    // Close/hold unproven old room rows before any routing or execution-device wait.
+    // 既有溯源 fence 先行：源头缺失/不匹配的行先 hold（review 语义），
+    // 不能被 scheduler 绑定守卫抢跑（守卫的 invoke 读会越过 stale-read 闸门）。
+    if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
+    // 拍板④：绑定 scheduler 运行中断不自动续跑——根分类后挂起（有声，幂等）
+    if (await this.guardSchedulerBoundResume(item)) return "skipped";
     const claimToken = randomUUID();
     const routingDeps = {
       invokeRepo: this.deps.invokeRepo,
@@ -221,6 +241,21 @@ export class ResumeInterruptedService {
     }
   }
 
+  private async resumeSignalWithRecheck(item: ResumeQueueItem): Promise<"done" | "skipped" | "failed"> {
+    const result = await this.serializeExactSignal.run(item.otterId, () => resumeExactSignal(this.deps, item, token => this.claimForResume(item, token)));
+    if (result !== "retry") return result;
+    // If still blocked, the winning handoff's commit/wake owns the next attempt.
+    // If release beat the failed claimant, re-enter the same consumer now, after returning ownership.
+    if (this.deps.exactSignal?.ready(item.invokeId)) void this.resume({ handoffReady: true });
+    return "skipped";
+  }
+
+  /** 绑定 scheduler 运行的恢复守卫（拍板④）——实现落 resume-scheduler-binding.ts。 */
+  private async guardSchedulerBoundResume(item: ResumeQueueItem): Promise<boolean> {
+    const d = this.deps;
+    return guardSchedulerBoundResume({ ...d, sendSystemEntry: (cid, body) => d.sendSystemEntry(cid, body) }, item);
+  }
+
   /** 持有校验 settle：行被他人接管时 changes=0 不覆盖（交接管者
    *  负责闭环）；写库失败仅日志（收尾异常不逃逸纪律）。 */
   private async settleHeld(invokeId: string, claimToken: string, status: "done" | "failed" | "exhausted"): Promise<void> {
@@ -243,6 +278,24 @@ export class ResumeInterruptedService {
     } catch (err) {
       // EPERM=进程存在但权限不足（活着）；ESRCH=进程不存在（死）。其他异常保守判活（拒绝重认领，防双跑优先）。
       return (err as NodeJS.ErrnoException).code !== "ESRCH";
+    }
+  }
+
+  private async reportResumeExhausted(item: ResumeQueueItem, attempts: number): Promise<void> {
+    if (!this.deps.healingRepo) return;
+    try {
+      await this.deps.healingRepo.create({
+        id: randomUUID(), messageId: "", conversationId: item.conversationId, otterId: item.otterId,
+        errorType: "other", severity: "high",
+        description: `恢复链已达 ${String(attempts)} 次上限，invoke ${item.invokeId} 已标记 exhausted，停止自动恢复`,
+        suggestion: "人工核查该恢复链的原始错误与 unknown 动作；确认前禁止自动重放 unsafe 动作",
+        context: { invokeId: item.invokeId, attempts, reason: "resume-chain-attempts-exhausted" },
+        status: "open", resolution: null, createdAt: new Date().toISOString(), resolvedAt: null,
+      });
+    } catch (err) {
+      this.deps.logger.warn("resume attempts exhausted healing write failed", {
+        invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -288,12 +341,13 @@ export class ResumeInterruptedService {
     // 认领绑定 claim token + 本进程 boot 纪元——同 boot 内拒重认领，
     // 恢复者自身崩溃的旧纪元残留可被新开机重认领（attempts 继续累加，上限不放松）；
     // 认领同时写 pid（供后续开机做死活预检）。
-    const claimed = await this.deps.resumePendingRepo.claimPendingResume(item.invokeId, {
+    const claimed = await this.deps.resumePendingRepo.claimPendingResumeResult(item.invokeId, {
       token: claimToken,
       bootEpoch: this.bootEpoch,
       pid: this.deps.pid ?? process.pid,
     });
-    if (claimed) return "claimed";
+    if (claimed === "claimed") return "claimed";
+    if (claimed === "source-not-eligible") return "skipped";
 
     // 认领失败三类：① attempts 达上限（pending 残留，跨重启无限重试守卫触发）→
     // exhausted 闭环；② 已终态（status 非 pending）→ 保持现状（那已是正确终态）；
@@ -310,22 +364,7 @@ export class ResumeInterruptedService {
         this.deps.logger.warn("resume chain attempts exhausted", {
           invokeId: item.invokeId, conversationId: item.conversationId, attempts: row.attempts,
         });
-        if (this.deps.healingRepo) {
-          try {
-            await this.deps.healingRepo.create({
-              id: randomUUID(), messageId: "", conversationId: item.conversationId, otterId: item.otterId,
-              errorType: "other", severity: "high",
-              description: `恢复链已达 ${String(row.attempts)} 次上限，invoke ${item.invokeId} 已标记 exhausted，停止自动恢复`,
-              suggestion: "人工核查该恢复链的原始错误与 unknown 动作；确认前禁止自动重放 unsafe 动作",
-              context: { invokeId: item.invokeId, attempts: row.attempts, reason: "resume-chain-attempts-exhausted" },
-              status: "open", resolution: null, createdAt: new Date().toISOString(), resolvedAt: null,
-            });
-          } catch (err) {
-            this.deps.logger.warn("resume attempts exhausted healing write failed", {
-              invokeId: item.invokeId, error: err instanceof Error ? err.message : String(err),
-            });
-          }
-        }
+        await this.reportResumeExhausted(item, row.attempts);
       } else {
         // claim_token 值消费——跳过时记录持有者令牌前缀（可观测：排查谁持有）
         this.deps.logger.warn("claim rejected: same-boot holder exists", {

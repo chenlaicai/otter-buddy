@@ -6,7 +6,7 @@ import { PanelLeft, PanelRight } from 'lucide-react'
 import type { LocalOtter, LocalConversation, LocalMessage, LocalLinkedResource, LocalOtterSession, LocalScheduledTask, LocalAttachment } from '../../lib/mappers'
 
 import { mapOtterDTO, mapConversationDTO, mapEntryDTO, mapLinkedResourceDTO, mapSessionDTO, mapParticipantDTO } from '../../lib/mappers'
-import { isInFlight, upsertMessage, insertBySeq, upsertTerminalMessage, insertCenteredByTs, mergeMessages, settleInvokeToTerminal, rollbackOptimisticAbort } from '../../lib/message-stream'
+import { isInFlight, upsertMessage, upsertUserEntryMessage, insertBySeq, upsertTerminalMessage, insertCenteredByTs, mergeMessages, settleInvokeToTerminal, rollbackOptimisticAbort } from '../../lib/message-stream'
 import { applyInvokeStart, applyInvokeEnd, applyInvokeTick, mergeInvokesFromServer, conversationInvokes, updateInvokeViews, type InvokeStates, type InvokeViews } from '../../lib/invoke-tracker'
 import { MessageBatcher } from '../../lib/batch-update'
 import { nowTs } from '../../lib/utils'
@@ -519,6 +519,41 @@ export default function ConversationPage() {
     }
   }, [activeId, hasMoreBefore])
 
+  /** 引用定位补历史：按 50 条/批向前补主时间线直到目标条目出现（有界批次），返回是否已在本地数组中 */
+  const ensureMessageLoaded = useCallback(async (messageId: string, maxBatches = 5): Promise<boolean> => {
+    if (!activeId) return false
+    const convId = activeId
+    const has = () => (allMessagesRef.current[convId] || []).some(m => m.id === messageId)
+    if (has()) return true
+    while (loadingMoreRef.current) await new Promise(resolve => setTimeout(resolve, 50))
+    loadingMoreRef.current = true
+    try {
+      for (let batch = 0; batch < maxBatches && !has(); batch++) {
+        if (activeIdRef.current !== convId) return false
+        const oldest = (allMessagesRef.current[convId] || [])[0]
+        if (!oldest?.id) break
+        const resp = await api.listEntries(convId, 50, oldest.id)
+        if (activeIdRef.current !== convId) return false
+        if (resp.entries.length === 0) { setHasMoreBefore(false); break }
+        const existingIds = new Set((allMessagesRef.current[convId] || []).map(m => m.id))
+        const olderMsgs = resp.entries.map(mapEntryDTO).filter(m => !existingIds.has(m.id))
+        const nextList = [...olderMsgs, ...(allMessagesRef.current[convId] || [])]
+        allMessagesRef.current = { ...allMessagesRef.current, [convId]: nextList }
+        setHasMoreBefore(resp.hasMore)
+        setAllMessages(prev => ({ ...prev, [convId]: nextList }))
+        if (!resp.hasMore) break
+      }
+      if (!has()) return false
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+      return has()
+    } catch (err) {
+      console.error('Failed to load history for reply jump:', err)
+      return false
+    } finally {
+      loadingMoreRef.current = false
+    }
+  }, [activeId])
+
   /** 跳转到消息：已加载则滚动定位，未加载则 expand 加载后定位；高亮 2s */
   const handleJumpToMessage = useCallback((messageId: string) => {
     if (!activeId) return
@@ -564,9 +599,9 @@ export default function ConversationPage() {
     // 彻底切换：事件分发器——单通道（entry.* / invoke.*；message.* 已退役）
     const handlers: Record<string, (data: Record<string, unknown>) => void> = {
       'entry.user': (data) => {
-        const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[] }
+        const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[]; verifiedCardId?: string }
         const userMsg: LocalMessage = {
-          id: d.entryId, st: 'user', si: d.senderId || 'user',
+          id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
           content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
           // 收尾：yieldTargets = 发言石目标（user 气泡「→ 目标」传递行）
           yieldTargets: d.yieldTargets ?? null,
@@ -574,24 +609,8 @@ export default function ConversationPage() {
           sn: d.senderName || undefined,
           ...(d.attachments && d.attachments.length > 0 && { atts: d.attachments }),
         }
-        let added = false
-        batchUpdateMessages(activeId!, (current) => {
-          if (current.some(m => m.id === userMsg.id)) return current
-          // 补漏：tmp 乐观气泡替换（同会话末尾同内容 user tmp → 真实 entryId）——
-          // POST 流与常驻通道都会收到 entry.user，不替换则同一句话渲染两条
-          const tmpIdx = [...current].reverse().findIndex(m =>
-            m.id.startsWith('tmp-') && m.st === 'user' && m.content === userMsg.content)
-          if (tmpIdx !== -1) {
-            const idx = current.length - 1 - tmpIdx
-            added = true
-            const next = [...current]
-            next[idx] = userMsg
-            return next
-          }
-          added = true
-          return [...current, userMsg]
-        })
-        if (added) { if (!pinRef.current) setNewMessagesCount(c => c + 1) }
+        // 统一走 upsertUserEntryMessage——即使真 entry 已先由快照/另一通道插入，也顺带清掉同内容残留 tmp
+        batchUpdateMessages(activeId!, (current) => upsertUserEntryMessage(current, userMsg))
       },
       'entry.speak': (data) => {
         /** speak entry 全量 body——speak 是原子工具调用（无流式生命周期），落库即 completed。
@@ -748,7 +767,7 @@ export default function ConversationPage() {
           m.invokeId === d.invokeId && isInFlight(m)
             ? { ...m, status: d.status === 'completed' ? 'completed' as const : d.status === 'aborted' ? 'aborted' as const : 'failed' as const, content: m.content || (d.status === 'completed' ? '' : d.status === 'aborted' ? '[中断]' : '[未完成]') }
             : m))
-        /** test17：带真实条目 ID 的 invoke_end（有收件人的 yield 仍由
+        /** test17：带真实条目 ID 的 invoke_end（房间移交仍由
          *  entry.yield 顺带插入）。endBody = invoke_end entry 真实 body（如「[搭档中断]…」），
          *  实时渲染与历史渲染同源同文案 */
         if (d.invokeEndEntryId) {
@@ -772,7 +791,7 @@ export default function ConversationPage() {
             content: '', ts: nowTs(), dur: null,
             entryType: 'yield', invokeId: d.invokeId, yieldTargets: targets,
           })
-          /** yield 与 invoke_end 同批原子创建——entry.yield 顺带 invokeEndEntryId，
+          /** 仅房间移交同批创建 yield 与 invoke_end，顺带 invokeEndEntryId，
            *  此处同插「休息」居中条目（实时可见，刷新后由 entries 历史接口接管真实 body）。 */
           if (d.invokeEndEntryId) {
             next = insertCenteredByTs(next, {
@@ -966,7 +985,7 @@ export default function ConversationPage() {
     }
   }, [activeId, activeMessages.length, ackActiveRead])
 
-  const handleSend = useCallback(async (text: string, mentionOtterIds?: string[], attachments?: import('./hooks/useAttachmentStaging').StagedAttachment[], mode?: 'steer' | 'followUp') => {
+  const handleSend = useCallback(async (text: string, mentionOtterIds?: string[], attachments?: import('./hooks/useAttachmentStaging').StagedAttachment[], mode?: 'steer' | 'followUp', confirmation?: { cardId: string; pr: number }) => {
     if (!activeId) return
     /** 发言 = 已看完全部（聊天通用语义）——立即 ack 到当前最新 +
      *  强制回底部 + 清未读分隔线，消除「分隔线定位 × 自动滚底门控」竞争导致的视口上跳。
@@ -996,14 +1015,14 @@ export default function ConversationPage() {
     }))
 
     try {
-      const response = await api.sendMessage(activeId, {
+      const response = confirmation ? await api.confirmMergeCard(activeId, confirmation) : await api.sendMessage(activeId, {
         senderId: 'user', talkingStonePassedTo: targetOtterIds, body: text,
         ...(mode && { mode }),
         ...(attachmentIds && attachmentIds.length > 0 && { attachmentIds }),
       })
       /** 修复：失败 rethrow 给调用方（ChatView）——此前失败只 toast 不抛出，
        *  ChatView 的 clearAll 无法区分成败，会在失败时也清空中转区、附件 blob 被 revoke、用户无法重试。 */
-      if (!response.ok) { removeTmpMsg(); showToast('发送失败', 'error'); throw new Error('sendMessage failed') }
+      if (!response.ok) { removeTmpMsg(); showToast(confirmation ? '卡片确认未被受理，请刷新或让海獭重呈' : '发送失败', 'error'); throw new Error('sendMessage failed') }
 
       // test12：Magic Word「停下」全场急停——后端 202 { status: 'halted', halted }
       //（不落库不点火）；前端移除 tmp 气泡 + 提示，被停 invoke 的终态条目经常驻通道到达
@@ -1023,30 +1042,21 @@ export default function ConversationPage() {
         'entry.user': (data) => {
           // 补漏：POST 流收到的 entry.user = 后端确认落库——替换 tmp 气泡
           //（真实 entryId + seq 接管排序；常驻通道同款去重逻辑幂等）
-          const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[] }
+          const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[]; verifiedCardId?: string }
+          const realMsg: LocalMessage = {
+            id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
+            content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
+            yieldTargets: d.yieldTargets ?? null,
+            ...(d.attachments && d.attachments.length > 0 ? { atts: d.attachments } : {}),
+          }
           batchUpdateMessages(activeId!, (current) => {
-            if (current.some(m => m.id === d.entryId)) return current
-            const realMsg: LocalMessage = {
-              id: d.entryId, st: 'user', si: d.senderId || 'user',
-              content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
-              // 收尾：yieldTargets = 发言石目标（user 气泡「→ 目标」传递行）
-              yieldTargets: d.yieldTargets ?? null,
-              // 终审修复：载荷可能不带 attachments（发送时未带附件）——保留 tmp 已有 atts，
-              // 服务端带回则覆盖（tmp 本地预览字段被剥离前先合并服务端投影）
-              ...(d.attachments && d.attachments.length > 0 ? { atts: d.attachments } : {}),
+            const hadReal = current.some(m => m.id === d.entryId)
+            const next = upsertUserEntryMessage(current, realMsg)
+            // 已存在的真 entry 若仅补 verifiedCardId 标记，保留原位更新
+            if (hadReal && d.verifiedCardId) {
+              return next.map(m => m.id === d.entryId ? { ...m, verifiedCardId: d.verifiedCardId } : m)
             }
-            const tmpIdx = [...current].reverse().findIndex(m =>
-              m.id.startsWith('tmp-') && m.st === 'user' && m.content === realMsg.content)
-            if (tmpIdx !== -1) {
-              const idx = current.length - 1 - tmpIdx
-              const next = [...current]
-              // 终审修复：服务端未回附件投影时保留 tmp 附件（本地已上传完成的服务端 id +
-              // 预览 URL——刷新后历史路径由 entries DTO 补齐）
-              const tmpMsg = current[idx]!
-              next[idx] = realMsg.atts ? realMsg : { ...realMsg, atts: tmpMsg.atts }
-              return next
-            }
-            return [...current, realMsg]
+            return next
           })
         },
         'entry.speak': (data) => {
@@ -1169,6 +1179,18 @@ export default function ConversationPage() {
         },
         'agent.idle': () => { /* 信息性事件 */ },
       }
+      if (confirmation && response.headers.get('content-type')?.includes('application/json')) {
+        const recorded = await response.json() as { status?: string; entry?: Record<string, unknown> }
+        if (recorded.status !== 'already_recorded' || !recorded.entry || recorded.entry.verifiedCardId !== confirmation.cardId) {
+          throw new Error('Missing recorded card confirmation')
+        }
+        // This is persistence readback only; do not restart the dispatch stream.
+        postHandlers['entry.user']!(recorded.entry)
+        removeTmpMsg()
+        showToast('确认已记录', 'info')
+        return
+      }
+
       consumeSSE(response, postHandlers, { onError: () => {
         showToast('SSE 连接中断', 'error')
         /** SSE 中断不代表发言停止（刷新≠停止）：拉取快照播种进行中消息，让轮询续看接管 */
@@ -1201,7 +1223,9 @@ export default function ConversationPage() {
   const { cardPreview, confirmCardPreview, rejectCardPreview } = useCardBridge({
     activeId,
     messages: activeMessages,
-    onSendReply: (body, authorId) => { handleSend(body, authorId ? [authorId] : undefined) },
+    onSendReply: (body, authorId, confirmation) => {
+      void handleSend(body, authorId ? [authorId] : undefined, undefined, undefined, confirmation).catch(() => { /* 已提示 */ })
+    },
   })
 
   /** 彻底切换：停止按钮——abort invoke（invokeId 锚）。
@@ -1637,7 +1661,7 @@ export default function ConversationPage() {
         >
           <LeftPanel conversations={conversations} activeId={activeId || ''} onSelect={handleSelectConv} onNewConversation={handleNewConv} onContextMenu={handleContextMenu} otters={Object.values(allOtters).flat()} />
         </div>
-        <ChatView conversation={activeConv} messages={activeMessages} state={pageState} onSend={handleSend} onStopStream={stopStream} onRetryMessage={handleRetryMessage} onRetry={() => { setPageState('normal'); showToast('正在重试...', 'info') }} onGoToSettings={() => navigate('/settings')} onArchive={handleArchive} otters={activeOtters} runningInvokes={runningInvokes} conversationId={activeId || ''} pinRef={pinRef} newMessagesCount={newMessagesCount} onJumpToBottom={handleJumpToBottom} onPinnedToBottom={handlePinnedToBottom} onLoadMore={loadMoreBefore} loadingMore={loadingMore} hasMoreBefore={hasMoreBefore} loadMoreError={loadMoreError} unreadSeparatorSeq={unreadSeparatorSeq} highlightMessageId={highlightMessageId} cardPreview={cardPreview} onConfirmCard={confirmCardPreview} onRejectCard={rejectCardPreview} userName={userName} linkedResources={activeLinkedRes} showProcessDetail={showProcessDetail} onToggleProcessDetail={() => setShowProcessDetail(v => !v)}
+        <ChatView conversation={activeConv} messages={activeMessages} state={pageState} onSend={handleSend} onStopStream={stopStream} onRetryMessage={handleRetryMessage} onRetry={() => { setPageState('normal'); showToast('正在重试...', 'info') }} onGoToSettings={() => navigate('/settings')} onArchive={handleArchive} otters={activeOtters} runningInvokes={runningInvokes} conversationId={activeId || ''} pinRef={pinRef} newMessagesCount={newMessagesCount} onJumpToBottom={handleJumpToBottom} onPinnedToBottom={handlePinnedToBottom} onLoadMore={loadMoreBefore} onEnsureLoaded={ensureMessageLoaded} loadingMore={loadingMore} hasMoreBefore={hasMoreBefore} loadMoreError={loadMoreError} unreadSeparatorSeq={unreadSeparatorSeq} highlightMessageId={highlightMessageId} cardPreview={cardPreview} onConfirmCard={confirmCardPreview} onRejectCard={rejectCardPreview} userName={userName} linkedResources={activeLinkedRes} showProcessDetail={showProcessDetail} onToggleProcessDetail={() => setShowProcessDetail(v => !v)}
           panelControls={!isLgUp && (
             <>
               {!isMdUp && (
@@ -1702,10 +1726,6 @@ export default function ConversationPage() {
             }}
             onTriggerScheduledTask={triggerScheduledTask}
             onViewScheduledTaskHistory={(taskId) => setExecutionHistoryTaskId(taskId)}
-            // 待办板裁决回执路由——owner 在场显式路由 owner 代执行；owner 已解散传 null 走默认派发（大獭兜底）。
-            // 处置严重1/建议1：handleSend 返回 Promise（成功 resolve / 失败 throw），
-            // onRouteToOtter 改 async 让 useMatters 的 act/register 能接真实发送结果再 toast——不再 fire-and-forget。
-            onRouteToOtter={async (body, ownerOtterId) => { await handleSend(body, ownerOtterId ? [ownerOtterId] : undefined) }}
           />
         </div>
       </div>

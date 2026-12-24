@@ -1,6 +1,10 @@
 import { persistEntryReplyOrigin, readReplyPage, readReplyTargets } from "./entry-reply-sql";
+import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
+import { bindRoomUserAttempt as bindRoomUserAttemptWrite, completeRoomUserAttempt as completeRoomUserAttemptWrite, markRoomUserEndUnconfirmed as markRoomUserEndUnconfirmedWrite } from "./sqlite-room-user-writes";
+import { failInFlightEntries as failInFlightEntriesWrite } from "./sqlite-inflight-writes";
+import { assertNotRetired } from "../otter/assert-not-retired";
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimSuccessfulInvokeEnd, hasOpenCompletedContinuation, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimYieldCommit, claimYieldedInvokeEnd, hasOpenCompletedContinuation } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type { Entry, EntryMetadata, EntryStatus } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -8,11 +12,7 @@ import type {
   CreateEntryOptions,
   EntryRepository,
   GetEntriesOptions,
-  SuccessfulInvokeEnd,
-  RoomYieldFence,
-  RoomYieldProjection,
-  RoomYieldReceipt,
-  RoomYieldReservation,
+  YieldCommit,
 } from "@usecases/conversation/entry-repository";
 import { enqueueProjectionOutbox } from "../memory/projection-outbox-repository";
 import { assertUpdated } from "../assert-updated";
@@ -40,7 +40,13 @@ async function attachSenderIdentity(db: Database.Database, entries: Entry[]): Pr
 }
 
 export class SqliteEntryRepository implements EntryRepository {
+  private admitHandoffSignal?: (entry: Entry) => void;
+
   constructor(private readonly db: Database.Database) {}
+
+  attachHandoffSignalAdmission(admit: (entry: Entry) => void): void {
+    this.admitHandoffSignal = admit;
+  }
 
   async createEntry(entry: Entry, options?: CreateEntryOptions): Promise<void> {
     const insert = this.db.prepare(`
@@ -113,8 +119,17 @@ export class SqliteEntryRepository implements EntryRepository {
     this.indexCreatedEntry(entry, options);
   }
 
+  /** Internal: reuse normal sequence/index projection in a caller-owned SQLite transaction. */
+  insertRestartReviewNotice(entry: Entry): void {
+    if (!this.db.inTransaction || entry.entryType !== 'system') throw new Error('restart review requires a system entry in a transaction');
+    this.insertWithSequence(entry);
+  }
+
   async createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry> {
-    this.db.transaction(() => this.insertWithSequence(entry, options))();
+    this.db.transaction(() => {
+      this.insertWithSequence(entry, options);
+      this.admitHandoffSignal?.(entry);
+    })();
     return (await this.getEntryById(entry.id)) ?? entry;
   }
 
@@ -126,36 +141,48 @@ export class SqliteEntryRepository implements EntryRepository {
     return Promise.all(entries.map(async entry => (await this.getEntryById(entry.id)) ?? entry));
   }
 
-  async completeInvokeAtomic(input: SuccessfulInvokeEnd) {
+  async commitYieldAtomic(input: YieldCommit) {
     return this.db.transaction(() => {
-      const invoke = claimSuccessfulInvokeEnd(this.db, input);
+      const invoke = claimYieldCommit(this.db, input);
       if (!invoke) return null;
       const { yieldEntry, endEntry } = input;
-      if (yieldEntry) this.insertWithSequence({
-        ...yieldEntry, metadata: { ...yieldEntry.metadata, yieldSpeakEntryId: input.speakEntryId },
+      this.insertWithSequence({
+        ...yieldEntry, metadata: { ...yieldEntry.metadata, ...(input.speakEntryId ? { yieldSpeakEntryId: input.speakEntryId } : {}), ...(input.roomUserAttempt && { roomUserAttempt: input.roomUserAttempt.token }) },
       });
-      this.insertWithSequence(endEntry);
+      if (endEntry) this.insertWithSequence(endEntry);
       const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");
       return {
         invoke,
-        invokeEndEntry: rowToEntry(byId.get(endEntry.id) as EntryRow),
-        ...(yieldEntry && { yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow) }),
+        yieldEntry: rowToEntry(byId.get(yieldEntry.id) as EntryRow),
+        ...(endEntry && { invokeEndEntry: rowToEntry(byId.get(endEntry.id) as EntryRow) }),
       };
     })();
   }
 
-  async reserveRoomYield(input: RoomYieldReservation): Promise<RoomYieldFence | null> {
-    return reserveRoomYield(this.db, input);
+  // Internal DB seam. Not exposed on EntryRepository or bound to a runtime consumer in this slice.
+  bindRoomUserAttempt(invokeId: string, conversationId: string, actorId: string, attempt: RoomUserAttempt, previous: RoomUserAttempt | null): boolean {
+    return bindRoomUserAttemptWrite(this.db, { invokeId, conversationId, actorId, attempt, previous });
   }
 
-  async projectRoomYield(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection> {
-    return projectRoomYield(this.db, fence, receipt, {
-      read: id => {
-        const row = this.db.prepare("SELECT * FROM entries WHERE id = ?").get(id) as EntryRow | undefined;
-        return row ? rowToEntry(row) : undefined;
-      },
-      insert: entry => this.insertWithSequence(entry),
-    });
+  markRoomUserEndUnconfirmed(notice: Entry, otterId: string): boolean {
+    return markRoomUserEndUnconfirmedWrite(this.db, notice, otterId, entry => this.insertWithSequence(entry));
+  }
+
+  completeRoomUserAttempt(end: Entry, actorId: string, verified: RoomUserAttempt): boolean {
+    return completeRoomUserAttemptWrite(this.db, end, actorId, verified, entry => this.insertWithSequence(entry));
+  }
+
+  async completeYieldedInvokeAtomic(end: Entry, otterId: string, roomTeamAttempt?: string): Promise<Entry | null> {
+    return this.db.transaction(() => {
+      if (!claimYieldedInvokeEnd(this.db, end, otterId, roomTeamAttempt)) return null;
+      this.insertWithSequence(end);
+      return rowToEntry(this.db.prepare("SELECT * FROM entries WHERE id = ?").get(end.id) as EntryRow);
+    })();
+  }
+
+  async getCommittedYieldIds(conversationId: string, invokeId: string): Promise<string[]> {
+    return (this.db.prepare(`SELECT id FROM entries WHERE conversation_id=? AND invoke_id=?
+      AND entry_type='yield' AND status='completed' ORDER BY sequence_num`).all(conversationId, invokeId) as Array<{id: string}>).map(row => row.id);
   }
 
   hasOpenCompletedContinuation(invokeId: string): boolean {
@@ -214,11 +241,12 @@ export class SqliteEntryRepository implements EntryRepository {
   }
 
   async getLegacyYieldSpeech(conversationId: string, invokeId: string, yieldSequence: number): Promise<Entry | null> {
-    // The old commit predicate required the referenced speak to be the latest speak/end
-    // boundary in this invoke. Do not cross an end marker or consult another invoke.
+    // The referenced speak must be the latest boundary in this invoke and not already
+    // precede an earlier yield. An intervening yield consumes that speech for routing:
+    // a subsequent yield without a fresh speak must not re-deliver the prior body.
     const candidate = this.db.prepare(`
       SELECT id, entry_type FROM entries
-      WHERE conversation_id = ? AND invoke_id = ? AND sequence_num < ? AND entry_type IN ('speak', 'invoke_end')
+      WHERE conversation_id = ? AND invoke_id = ? AND sequence_num < ? AND entry_type IN ('speak', 'invoke_end', 'yield')
       ORDER BY sequence_num DESC LIMIT 1
     `).get(conversationId, invokeId, yieldSequence) as { id: string; entry_type: string } | undefined;
     return candidate?.entry_type === 'speak' ? this.getEntryById(candidate.id) : null;
@@ -427,44 +455,17 @@ export class SqliteEntryRepository implements EntryRepository {
     noticeBody: string,
     skipEntryIds?: ReadonlySet<string>,
   ): Promise<number> {
-    const inFlight = this.db.prepare(
-      "SELECT id, conversation_id, sequence_num FROM entries WHERE status IN ('streaming', 'speaking')",
-    ).all() as Array<{ id: string; conversation_id: string; sequence_num: number }>;
-
-    if (inFlight.length === 0) return 0;
-
-    let count = 0;
-    this.db.transaction(() => {
-      for (const entry of inFlight) {
-        this.db.prepare(
-          "UPDATE entries SET status = 'failed', completed_at = ? WHERE id = ?",
-        ).run(failedAt, entry.id);
-
-        if (!skipEntryIds?.has(entry.id)) {
-          const noticeId = `notice-${entry.id}`;
-          const maxSeq = this.db.prepare(
-            "SELECT MAX(sequence_num) as max_seq FROM entries WHERE conversation_id = ?",
-          ).get(entry.conversation_id) as { max_seq: number };
-          const newSeq = (maxSeq.max_seq ?? 0) + 1;
-
-          this.db.prepare(`
-            INSERT INTO entries (
-              id, conversation_id, sequence_num, entry_type, sender_type, sender_id,
-              body, status, sender_name, created_at, completed_at
-            ) VALUES (?, ?, ?, 'system', 'system', 'system', ?, 'completed', 'system', ?, ?)
-          `).run(
-            noticeId, entry.conversation_id, newSeq, noticeBody,
-            failedAt, failedAt,
-          );
-          this.upsertEntryFts(noticeId, noticeBody);
-        }
-        count++;
-      }
-    })();
-    return count;
+    return failInFlightEntriesWrite(this.db, failedAt, noticeBody, {
+      skipEntryIds, upsertEntryFts: (entryId, body) => this.upsertEntryFts(entryId, body),
+    });
   }
 
   private indexCreatedEntry(entry: Entry, options?: CreateEntryOptions): void {
+    // We already hold the host write transaction. Reject explicit target signals
+    // before attachment/FTS/projection writes; this rolls back the entry and its route.
+    if (entry.yieldTargets && (entry.entryType === "user" || entry.entryType === "system" || entry.entryType === "yield")) {
+      assertNotRetired(this.db, entry.yieldTargets);
+    }
     const intent = options?.attachmentIds === undefined ? options?.attachmentIntentIds
       : (options.allowAttachmentBindingFailure ? bindEntryAttachmentsBestEffort : bindEntryAttachments)(this.db, entry.id, options.attachmentIds);
     this.upsertEntryFts(entry.id, entry.body ?? "", intent);

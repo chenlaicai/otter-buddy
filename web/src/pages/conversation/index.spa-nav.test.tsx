@@ -406,15 +406,22 @@ describe('右栏 invoke 状态对账：缓存模型合并（F20260928icmm）', (
   /** 服务端 invokes 数据（可变——模拟切走期间状态变化） */
   let invokesByConv: Record<string, unknown[]>
 
-  /** 静默 SSE 桩：本组用例只测右栏对账，不测订阅链路；替换真实 jsdom XHR 免其网络噪声
+  /** 默认静默的 SSE 桩：按需向右栏注入服务端事件；替换真实 jsdom XHR 免其网络噪声
    * 干扰 fake-timer 对账计数（移除了订阅身份头后，jsdom XHR 会真去取订阅
    *  响应并触发 onprogress/onload 重连链，污染 listInvokes 计数）。 */
+  let emitSubscribed: SilentXHR['emit']
   class SilentXHR {
     responseText = ''
     onprogress: (() => void) | null = null
     onerror: (() => void) | null = null
     onload: (() => void) | null = null
-    open() {}
+    open(_method: string, url: string) {
+      if (url === '/api/conversations/conv-a/subscribe') emitSubscribed = this.emit.bind(this)
+    }
+    emit(event: string, data: Record<string, unknown>) {
+      this.responseText += `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+      this.onprogress?.()
+    }
     setRequestHeader() {}
     send() {}
     abort() {}
@@ -452,6 +459,22 @@ describe('右栏 invoke 状态对账：缓存模型合并（F20260928icmm）', (
       return json({})
     })
   }
+
+  it('普通交棒后仍显示行动中，收到真实结束事件才显示休息中', async () => {
+    mockApiWithInvokes()
+    const router = createTestRouter('/conversation/conv-a')
+    act(() => { root.render(<RouterProvider router={router} />) })
+    await flushAsync()
+    const owner = { invokeId: 'inv-old', otterId: 'otter-1', otterName: '小獭' }
+    act(() => emitSubscribed('entry.yield', { ...owner, entryId: 'y1', yieldTargets: ['user'] }))
+    await flushAsync()
+    expect(container.textContent).toContain('行动中')
+    expect(container.textContent).not.toContain('先休息一下')
+    act(() => emitSubscribed('invoke.end', { ...owner, invokeEndEntryId: 'e1', status: 'completed', endBody: '🦦 小獭先休息一下～' }))
+    await flushAsync()
+    expect(container.textContent).not.toContain('行动中')
+    expect(container.textContent).toContain('休息中')
+  })
 
   it('切走丢 invoke.end → 切回对话，右栏状态被服务端权威数据纠正（弱合并退役）', async () => {
     mockApiWithInvokes()

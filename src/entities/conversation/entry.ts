@@ -20,6 +20,8 @@ import type { AttachmentRef } from "./attachment";
 export interface EntryMetadata {
   /** Verified HTTP identity at write time (never supplied by a send payload). */
   authoredByUserId?: string;
+  /** Written only by the server Web card-confirmation path. */
+  verifiedMergeCard?: { host: 'github.com'; repository: string; number: number; cardId: string; actorId: string };
   /** 外部去重 ID */
   externalId?: string;
   /** 批量外部去重 ID */

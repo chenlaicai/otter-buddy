@@ -58,6 +58,7 @@ function makeCallbacks(opts: {
   const healingEvents: unknown[] = [];
   const noop = async () => undefined;
   return {
+    completeYieldedInvoke: async () => null,
     getInvokeById: async () => ({ status: "running", toolCallCount: 0 }),
     updateInvokeStatus: noop,
     createInvokeEndEntry: async () => ({ entryId: "e1", body: "body" }),

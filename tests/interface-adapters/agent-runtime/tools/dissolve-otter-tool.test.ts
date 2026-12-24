@@ -22,11 +22,13 @@ function makeDissolveOtterTool(options: {
   dissolveError?: DomainError;
 } = {}) {
   const dissolvedIds: string[] = [];
+  const scopes: unknown[] = [];
   const client = {
     otter: {
-      dissolve: vi.fn(async (id: string) => {
+      dissolve: vi.fn(async (id: string, scope: unknown) => {
         if (options.dissolveError) throw options.dissolveError;
         dissolvedIds.push(id);
+        scopes.push(scope);
       }),
     },
     conversation: {
@@ -45,12 +47,12 @@ function makeDissolveOtterTool(options: {
 
   const tools = createTools(ctx);
   const dissolveOtter = tools.find(t => t.name === "dissolve_otter")!;
-  return { dissolveOtter, dissolvedIds };
+  return { dissolveOtter, dissolvedIds, scopes };
 }
 
 describe("dissolve_otter 工具", () => {
   it("目标在当前对话在场名单 → 调用 client.otter.dissolve", async () => {
-    const { dissolveOtter, dissolvedIds } = makeDissolveOtterTool({
+    const { dissolveOtter, dissolvedIds, scopes } = makeDissolveOtterTool({
       participants: [
         { otterId: "otter-1", otterName: "reviewer" },
         { otterId: "otter-2", otterName: "dev" },
@@ -61,6 +63,7 @@ describe("dissolve_otter 工具", () => {
 
     expect(result.isError).not.toBe(true);
     expect(dissolvedIds).toEqual(["otter-1"]);
+    expect(scopes).toEqual([{ callerOtterId: "parent-otter", conversationId: "conv-1" }]);
   });
 
   it("F20261117dsgrd：目标不在当前对话在场名单 → 拒绝且不调用 dissolve", async () => {

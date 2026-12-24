@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { GOLDEN_DISABLED_STATUS } from "../scripts/golden-gate-policy.mjs";
 import CapabilitySkipReporter from "./capability/helpers/skip-reporter";
 
 /**
@@ -65,6 +66,17 @@ describe("skip-reporter 计数语义（vitest 5 全域探针表固化）", () =>
       expect(out).not.toContain("SKIP REPORT");
       expect(out).toContain("全部用例真实执行，无跳过");
     }
+  });
+
+  it("reports policy-disabled separately from ordinary missing-model skips", () => {
+    const disabled = { ...PROBE_TABLE[1], name: GOLDEN_DISABLED_STATUS };
+    const only = runReporter([disabled]);
+    expect(only).toContain(`${GOLDEN_DISABLED_STATUS} (not run)`);
+    expect(only).not.toContain("LLM");
+    expect(only).not.toContain("全部用例真实执行");
+    const mixed = runReporter([disabled, PROBE_TABLE[2]]);
+    expect(mixed).toContain(GOLDEN_DISABLED_STATUS);
+    expect(mixed).toContain("SKIP REPORT: 1 个用例被跳过");
   });
 
   it("全域混合：2 skip + 1 todo + 1 normal → 计数恰为 2", () => {

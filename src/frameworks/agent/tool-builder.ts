@@ -39,9 +39,6 @@ export interface InvokeRegister {
   currentConversationId: string;
   /** speak 检测「卡片写在 speak 外」用的本轮 assistant 文本缓冲 */
   turnText: { text: string };
-  pendingDispatches: Map<string, string>;
-  dispatchWarningShown: boolean;
-  orchestrationWarningShown: boolean;
   /** synthesizePast 透传（restart_otter 工具参数→自重启统一交接） */
   pendingRestart?: { conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean };
   /** 当前 invoke ID（invoke 级上下文——池命中不刷新则第二次 invoke 复用旧 ID，
@@ -54,14 +51,11 @@ export interface InvokeRegister {
   /** 当前打开的 speak entry ID（speak/yield 检测「本轮已发言」用；
    *  新 invoke 重置为 undefined） */
   lastSpeakEntryId?: string;
-  /** PR 呈递三件套守卫：本回合 speak 出现的 PR URL（强/弱信号分层） */
+  /** speak 落账正文按 entry.id 索引（L2 merge_target 等下游按交棒 speakEntryId 取同源正文） */
+  speakBodyById: Map<string, string>;
+  /** PR 呈递三件套提醒：本回合 speak 出现的 PR URL（强/弱信号分层） */
   turnPrUrls?: { strong: string[]; weak: string[]; registered: string[] };
-  /** yield 边界 PR 守卫拒绝计数（观测用；放行判定走缺口快照比对；恒有值，创建即 0） */
-  turnYieldPrRemindCount: number;
-  /** yield 边界 PR 守卫缺口快照（上次拒绝时的缺口序列化；与当前相同 = 零进展放行；
-   *  invoke 入口重置） */
-  turnYieldPrGapSnapshot: string | null;
-  /** PR 卡片闸事故 PR 呈递拍板机械闸：本回合 speak body 累计（yield 主闸判定面；invoke 入口重置） */
+  /** 本回合 speak body 累计（yield 自动绑定 matter 的判定面；invoke 入口重置） */
   speakBodies: string[];
 }
 
@@ -70,16 +64,12 @@ export function createInvokeRegister(): InvokeRegister {
     currentMessageId: "",
     currentConversationId: "",
     turnText: { text: "" },
-    pendingDispatches: new Map<string, string>(),
-    dispatchWarningShown: false,
-    orchestrationWarningShown: false,
     pendingRestart: undefined,
     currentInvokeId: undefined,
     emitEvent: undefined,
     lastSpeakEntryId: undefined,
+    speakBodyById: new Map(),
     turnPrUrls: undefined,
-    turnYieldPrRemindCount: 0,
-    turnYieldPrGapSnapshot: null,
     speakBodies: [],
   };
 }
@@ -92,18 +82,14 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.currentMessageId = messageId ?? "";
   reg.currentConversationId = invokeDeps?.currentConversationId ?? "";
   reg.turnText.text = "";
-  reg.pendingDispatches.clear();
-  reg.dispatchWarningShown = false;
-  reg.orchestrationWarningShown = false;
   reg.pendingRestart = undefined;
   reg.currentInvokeId = invokeDeps?.currentInvokeId;
   reg.emitEvent = invokeDeps?.emitEvent;
   reg.onYieldCommitted = invokeDeps?.onYieldCommitted;
   reg.isHostAborted = invokeDeps?.isHostAborted;
   reg.lastSpeakEntryId = undefined;
+  reg.speakBodyById = new Map();
   reg.turnPrUrls = undefined;
-  reg.turnYieldPrRemindCount = 0;
-  reg.turnYieldPrGapSnapshot = null;
   reg.speakBodies = [];
 }
 
@@ -162,16 +148,12 @@ export interface BuildCustomToolsResult {
   toolContext: ToolContext;
 }
 
-/** PR 呈递三件套守卫回合寄存器访问器（getter 穿透——池化后闭包跨 invoke 复用，
+/** PR 呈递三件套提醒回合寄存器访问器（getter 穿透——池化后闭包跨 invoke 复用，
  *  寄存器在 invoke 入口重置）。抽出为辅助对象：buildCustomTools 行数预算。 */
-function prGuardAccessors(register: InvokeRegister): Pick<ToolContext, "turnPrUrls" | "turnYieldPrRemindCount" | "turnYieldPrGapSnapshot"> {
+function prGuardAccessors(register: InvokeRegister): Pick<ToolContext, "turnPrUrls"> {
   return {
     get turnPrUrls() { return register.turnPrUrls; },
     set turnPrUrls(v: { strong: string[]; weak: string[]; registered: string[] } | undefined) { register.turnPrUrls = v; },
-    get turnYieldPrRemindCount() { return register.turnYieldPrRemindCount; },
-    set turnYieldPrRemindCount(v: number) { register.turnYieldPrRemindCount = v; },
-    get turnYieldPrGapSnapshot() { return register.turnYieldPrGapSnapshot; },
-    set turnYieldPrGapSnapshot(v: string | null) { register.turnYieldPrGapSnapshot = v; },
   };
 }
 
@@ -201,11 +183,6 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     workLedgerBinder,
     get currentMessageId() { return register.currentMessageId; },
     getTurnAssistantText: () => register.turnText.text,
-    get pendingDispatches() { return register.pendingDispatches; },
-    get dispatchWarningShown() { return register.dispatchWarningShown; },
-    set dispatchWarningShown(v: boolean) { register.dispatchWarningShown = v; },
-    get orchestrationWarningShown() { return register.orchestrationWarningShown; },
-    set orchestrationWarningShown(v: boolean) { register.orchestrationWarningShown = v; },
     get pendingRestart() { return register.pendingRestart; },
     set pendingRestart(v: { conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined) { register.pendingRestart = v; },
     // invoke 级字段 getter 化（与 模式合流——池命中经 resetInvokeRegister 刷新）
@@ -215,6 +192,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     get isHostAborted() { return register.isHostAborted; },
     get lastSpeakMessageId() { return register.lastSpeakEntryId; },
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
+    get speakBodyById() { return register.speakBodyById; },
     ...prGuardAccessors(register),
     get speakBodiesThisTurn() { return register.speakBodies; },
     isOtterRunning, checkWaitProbeCommand,

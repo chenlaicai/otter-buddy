@@ -1,4 +1,5 @@
 import type { ReplyInput } from "@usecases/ports/reply-origin";
+import type { FailureReturn, PublishCommittedYield } from "./yield-routing";
 /**
  * Agent 发言轮端口（usecases 层定义，interface-adapters 层实现）
  *
@@ -8,8 +9,8 @@ import type { ReplyInput } from "@usecases/ports/reply-origin";
  * 旧 AgentInvokePort 的 invokeConversation 返回 { messageId, aggregatedTargets? }；
  * 本端口扩展为完整 TurnResult（含 duration、tokenUsage），与 orchestrator 对齐。
  */
-import type { FailureReturn, PublishCommittedYield } from "./yield-routing";
 import type { SSEEvent } from "@contract/sse/events";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /** Agent 发言轮结果（彻底切换：invokeId 主体；messageId 为兼容别名=invokeId） */
 export interface AgentTurnResult {
@@ -47,14 +48,20 @@ export interface InvokeConversationParams {
   assignmentRole?: "reviewer";
   onYieldCommitted?: PublishCommittedYield;
   yieldEntryId?: string;
+  /** Internal exact queue claim. Only the first resumed hop carries it. */
+  exactHandoffClaim?: { key: string; token: string };
+  exactSignalClaim?: { key: string; token: string };
   /** 冷开从 Pi 权威记录带出的派工键；仅在业务 yield 尚未投影时使用。 */
-  roomAssignmentKey?: string;
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄——scheduler 触发路径注入；
+   *  普通对话 invoke 缺省（无证据面，行为不变）。 */
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   replyInput?: ReplyInput;
   suppressReplyEvidence?: boolean;
   yieldHolderExcluded?: boolean;
+  yieldMode?: "interrupt";
 }
 
 export interface AgentTurnPort {

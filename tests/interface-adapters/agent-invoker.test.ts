@@ -487,16 +487,17 @@ describe("AgentInvoker（F20260913ctlv 彻底切换：invoke 状态机）", () =
     expect(sendEntry.store.tokenUsageUpdates[0]?.input).toBe(10);
   });
 
-  it("yield 去终结化：交棒后尾随发言自然收尾——completed + 未终结 speak 仍判成功，不落 no_yield 重试", async () => {
+  it("yield 去终结化：交棒后尾随发言自然收尾——running + 已交棒仍判成功，不落 no_yield 重试", async () => {
     const events: { event: string; data: Record<string, unknown> }[] = [];
     const sendEntry = mockSendEntry();
     const sdk = mockAgentInvoke({
       invokeImpl: async () => {
-        // 模拟本 run 内模型行为：speak → yield（置 invoke completed）→ 尾随 speak 后停手。
+        // 模拟本 run 内模型行为：speak → yield（仍 running）→ 尾随 speak 后停手。
         // 尾随 speak 之后没有 invoke_end（hasUnterminatedSpeak 为真）——旧判据会误判 no_yield。
         const invoke = [...sendEntry.store.invokes.values()][0]!;
         const handoffSpeak = await sendEntry.createSpeakEntry({ conversationId: "conv-1", invokeId: invoke.id, otterId: "otter-1", body: "结论先交给搭档。" });
         await sendEntry.createYieldEntry({ conversationId: "conv-1", invokeId: invoke.id, otterId: "otter-1", speakEntryId: handoffSpeak.entry.id, yieldTargets: ["user-1"] });
+        expect(invoke.status).toBe("running");
         await sendEntry.createSpeakEntry({ conversationId: "conv-1", invokeId: invoke.id, otterId: "otter-1", body: "补充一句收尾，然后停手。" });
         return { text: "" };
       },
@@ -539,10 +540,11 @@ describe("AgentInvoker（F20260913ctlv 彻底切换：invoke 状态机）", () =
     expect(invoke.status).toBe("failed");
     const end = events.find(e => e.event === "invoke.end");
     expect(end?.data.status).toBe("failed");
-    // invoke_end entry 已建（含错误文案）
+    // invoke_end entry 已建（错误文案已迁系统消息通道，2026-12-22）
     const endEntry = sendEntry.store.invokeEndCalls.find(c => c.invokeId === invoke.id);
     expect(endEntry?.status).toBe("failed");
-    expect(endEntry?.body).toContain("API exploded");
+    expect(endEntry?.body).toBe("");
+    expect(sendEntry.store.systemBodies.some(b => b.includes("API exploded"))).toBe(true);
   });
 
   it("no_yield 重试：首轮发 entry.retry（attempt=1），耗尽后 invoke failed", async () => {

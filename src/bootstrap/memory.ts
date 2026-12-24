@@ -6,8 +6,7 @@ import { StoreMemory } from "@usecases/memory/store-memory";
 import type { EmbeddingGateway } from "@usecases/memory/embedding-gateway";
 import type { ChunkData } from "@usecases/conversation/memory-index-gateway";
 import { cleanMarkdownForFts } from "@usecases/document/markdown-noise-cleaner";
-import { SyncDocuments } from "@usecases/document/sync-documents";
-import type { SyncResult } from "@usecases/document/sync-documents";
+import { SyncDocuments, type SyncOptions, type SyncResult } from "@usecases/document/sync-documents";
 import { NodeFileSystem } from "@frameworks/file-system/node-file-system";
 import { EmbeddingRetryWorker } from "@usecases/memory/embedding-retry-worker";
 import type { EmbeddingRetryWorker as EmbeddingRetryWorkerType } from "@usecases/memory/embedding-retry-worker";
@@ -41,7 +40,7 @@ export class MemoryIndexAdapter implements MemoryIndexGateway {
   async indexEntry(input: EntryProjectionInput): Promise<void> {
     const result = this.entryProjector.apply(decideEntryProjection(input), input.entry.createdAt);
     if (result.kind === "projected") {
-      this.storeMemory.embedEntryProjection(result.entryId, result.content, result);
+      this.storeMemory.embedEntryProjection(result);
     }
   }
 
@@ -171,8 +170,7 @@ export async function syncDocuments(
   memoryIndex: MemoryIndexGateway,
   logger: Logger,
   cwd: string,
-  /** canonical rootDir（服务主仓）——归档判定仅在此视角下启用 */
-  options?: { canonicalRootDir?: string },
+  options?: SyncOptions,
 ): Promise<SyncResult> {
   const fileSystem = new NodeFileSystem();
   const syncDocs = new SyncDocuments(
@@ -188,7 +186,7 @@ export async function syncDocuments(
 /** 源投影无独立时钟：新 entry 弱触发，启动与 PatrolWorker 调 reconcileNow 兜底。 */
 export function createEntryProjectionWorker(
   db: Database.Database,
-  repos: Repositories,
+  repos: Pick<Repositories, "memoryWriter" | "memoryQueue" | "entryProjection">,
   embeddingService: EmbeddingGateway,
   logger: Logger,
 ) {
@@ -198,7 +196,7 @@ export function createEntryProjectionWorker(
     outbox,
     readSource: (task) => readEntryProjectionInput(db, task.entryId, task.attachmentIntentIds),
     projector: new EntryMemoryProjector(repos.entryProjection),
-    onProjected: (result) => storeMemory.embedEntryProjection(result.entryId, result.content, result),
+    onProjected: (result) => storeMemory.embedEntryProjection(result),
     logger,
   });
   return {

@@ -13,11 +13,14 @@ export interface LiveYieldInput {
   mode: "queue" | "interrupt";
   text: string;
   replyInput?: ReplyInput;
+  /** 回执引用的原工作号；回执接纳使用自己的 yieldEntryId，不复用原接收任务。 */
+  replyToYield?: string;
 }
 
 export type LiveYieldDisposition =
   | { state: "not-accepted" }
-  | { state: "accepted" | "unknown"; holderInvokeId: string };
+  | { state: "accepted"; holderInvokeId: string }
+  | { state: "unknown"; holderInvokeId?: string };
 
 /** Only the orchestrator's explicit terminal return-to-trigger branches produce this. */
 export interface FailureReturn {

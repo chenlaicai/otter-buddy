@@ -161,7 +161,7 @@ export function buildOtterToolClient(
   uc: UseCases,
   deps?: {
     /** 审视二轮：文档同步（sync_docs 工具）。由 app.ts 装配时注入。 */
-    syncDocs?: (rootDir?: string) => Promise<{ synced: number; updated: number; skipped: number; archived: number; errors: number; errorDetails: Array<{ file: string; error: string }> }>;
+    syncDocs?: OtterToolClient["docs"]["sync"];
     /** 派工台账正式表 repo（dispatch client 数据源） */
     dispatchRepo?: DispatchRecordRepository;
     /** 统一交接入口（restart_otter 工具重启别人走统一管线）。
@@ -215,7 +215,7 @@ export function buildOtterToolClient(
           const result = await uc.sendEntry.createYieldEntry(params, signal, isHostAborted);
           return {
             yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [] },
-            invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType },
+            ...(result.invokeEndEntry && { invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType } }),
             invoke: {
               id: result.invoke.id,
               status: result.invoke.status,
@@ -233,7 +233,7 @@ export function buildOtterToolClient(
         getEntries: async (convId, opts) => {
           const entries = await uc.sendEntry.getEntries(convId, opts);
           // 批3：投影带 createdAt/senderId（自重启用户介入检测等只读消费）；补 sequenceNum（merge_pr 原话校验命中锚点）
-          return entries.map(e => ({ id: e.id, entryType: e.entryType, body: e.body, senderId: e.senderId, senderType: e.senderType, sequenceNum: e.sequenceNum, createdAt: e.createdAt }));
+          return entries.map(e => ({ id: e.id, entryType: e.entryType, body: e.body, senderId: e.senderId, senderType: e.senderType, sequenceNum: e.sequenceNum, createdAt: e.createdAt, metadata: e.metadata }));
         },
         // 批3：全文搜索（entries_fts，search_messages 工具数据源切换）
         searchEntries: async (convId: string, query: string, limit?: number) => {
@@ -286,7 +286,7 @@ export function buildOtterToolClient(
     },
     otter: {
       create: (params) => uc.createOtter.execute(params),
-      dissolve: (id) => uc.dissolveOtter.execute(id),
+      dissolve: (otterId, scope) => uc.dissolveOtter.retireRoutine({ ...scope, otterId }),
       getById: (id) => uc.queryOtter.getById(id),
       getActiveSession: (otterId) => uc.manageSession.getActiveSession(otterId),
       // restart_otter 工具（大獭重启别人）走统一交接管线——synthesizePast 透传；
@@ -303,7 +303,7 @@ export function buildOtterToolClient(
     resource: buildResourceClient(uc),
     // 审视二轮：sync_docs 工具——写文档后立即入库，不等重启
     docs: {
-      sync: async (rootDir?: string) => {
+      sync: async (rootDir, filePath) => {
         if (!deps?.syncDocs) {
           throw new Error("syncDocs not wired");
         }
@@ -313,7 +313,7 @@ export function buildOtterToolClient(
         }
         syncInFlight = true;
         try {
-          return await deps.syncDocs(rootDir);
+          return await deps.syncDocs(rootDir, filePath);
         } finally {
           syncInFlight = false;
         }

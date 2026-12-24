@@ -40,8 +40,8 @@ const HEALTHY_SESSION_THRESHOLD_MS = 2 * 60 * 60 * 1000; // 2 hours
  * 2h 后仍在工作的 session 显然不是循环。同构 熔断健康窗口。
  * Why: 9/28 现场——session 07:27 由自重启创建，12:38 搭档显式指令重启仍被拦
  * （用户介入判据失效，原因无日志可查）。该窗口兑住判据失效类故障：5h 前的自重启产物不可能是循环。
- * ：导出单点真相源——tool 层（tool-factory isSelfRestartLoop）与
- * invoker 层（本文件 isSessionSelfRestartCreated）两道防线共用同一窗口常量，禁止再双定义。
+ * ：单点真相源——invoker 层（本文件 isSessionSelfRestartCreated）熔断判定使用；
+ * tool 层 isSelfRestartLoop 闸已于 2026-12-23 搭档拍板移除。
  */
 export const SELF_RESTART_LOOP_WINDOW_MS = 2 * 60 * 60 * 1000; // 2 hours
 

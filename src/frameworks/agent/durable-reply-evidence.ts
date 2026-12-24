@@ -20,6 +20,17 @@ export function roomReplySourceGate(
   };
 }
 
+export function beginDurableReplyCapture(
+  evidence: DurableReplyEvidence,
+  invokeId: string,
+  enabled: boolean,
+  room?: { appConversationId: string; isCurrent(): boolean },
+  sameInvocation?: () => boolean,
+): void {
+  if (!enabled) return;
+  evidence.begin(invokeId, room && sameInvocation ? roomReplySourceGate(room, sameInvocation) : undefined);
+}
+
 const MAX_INPUTS = 32;
 const MAX_REQUESTS = 32;
 
@@ -88,7 +99,19 @@ export class DurableReplyEvidence {
       if (this.scope === scope && scope.accepts?.() !== false && assistant === input.assistant) return evidence;
     } catch { return undefined; }
   }
+
+  /** Bind an already-admitted submission once it can be read back; fail-open. */
+  async bindAdmitted(
+    harness: Harness,
+    context: Context,
+    binding: { owner: string; submissionId: SubmissionId; source?: ReplyInput; stillCurrent?: () => boolean },
+  ): Promise<void> {
+    if (!binding.source) return;
+    const submission = await harness.submission(binding.submissionId, context).catch(() => undefined);
+    if (submission && binding.stillCurrent?.() !== false) this.bind(binding.owner, submission, binding.source);
+  }
 }
+
 
 export function appendReplyCandidates<T extends Message>(messages: readonly T[], evidence: ReplyEvidence): readonly T[] {
   let index = messages.length - 1;
@@ -112,3 +135,4 @@ async function toolRoundAssistant(harness: Harness, owner: TaskId, conversationI
   const checkpoint = parent?.state.checkpoint as GenerationCheckpoint | undefined;
   return parent?.conversationId === conversationId && checkpoint?.phase === "tools" ? checkpoint.assistant : undefined;
 }
+

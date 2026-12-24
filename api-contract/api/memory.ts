@@ -21,6 +21,8 @@ export type DetailLevel = "summary" | "snippet" | "full";
 export interface VecCoverageDTO {
   total: number;
   withVec: number;
+  /** topK 中按策略无向量的条目，排除在 ratio 分母之外。 */
+  policyExcluded?: number;
   ratio: number;
   /** vec 路径运行时禁用（disableVec 清表后） */
   vecDisabled?: boolean;
@@ -66,6 +68,7 @@ export interface SearchResultDTO {
   entries: MemoryEntryDTO[];
   total: number;
   vecCoverage: VecCoverageDTO;
+  similarityUnavailable?: "source_vector_missing";
   /** 邻域扩展条目（仅 expand_context=true 时存在） */
   contextEntries?: MemoryEntryDTO[];
 }

@@ -10,6 +10,7 @@ import type { ReplyInput } from "@usecases/ports/reply-origin";
 
 import type { YieldCommitted } from "@usecases/ports/yield-routing";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /**
  * Agent 流式事件。
@@ -104,20 +105,26 @@ export interface InvokeOptions {
   batchMaxSeq?: number;
   /** 当前 invoke ID（invoke 级上下文，由 agent-invoker 注入） */
   currentInvokeId?: string;
+  /** Internal exact recovery: called before Pi may accept the input, not at app registration. */
+  beforeDurableSubmit?: () => void;
   /** 受限外部会话：受限工具、独立 Session 与工作区 MCP，禁止普通池和其他工具面。 */
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄——scheduler 触发路径注入，store 透传到闸。 */
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   replyInput?: ReplyInput;
   suppressReplyEvidence?: boolean;
+  serialYieldId?: string;
   yieldHolderExcluded?: boolean;
+  yieldMode?: "interrupt";
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
   /** Host-issued assignment from a committed room yield. */
-  roomAssignmentKey?: string;
+  teamSourceId?: string;
   /** 宿主按本 invoke 记录的取消；SDK signal 可能尚未同步。 */
   isHostAborted?: () => boolean;
 }

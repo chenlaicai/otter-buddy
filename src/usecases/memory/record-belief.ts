@@ -2,12 +2,14 @@
  * 主动记忆层（belief）写入路径。
  *
  * 现场记录的主要入口（otter-memory-design v4）：
- * 1. BeliefGuard 四维出处校验（空/不存在/身份不符 = 拒收）；
+ * 1. BeliefGuard 校验——四维出处校验仅产生警告（2026-12-23 搭档拍板：机械拒收改日志警告），
+ *    写入照常进行；长度上限/状态迁移/防环违例仍拒收；
  * 2. 通过后走 StoreMemory.execute 复用现有防线（污染拦截 + 嵌入 + FTS）。
  * 新条目一律以 status=recorded 出生（初态 [未核实]，权重低于 verified——见 检索端）。
  */
 import type { BeliefKind } from "@entities/memory/belief";
 import { DomainError } from "@entities/errors";
+import type { Logger } from "@usecases/ports/logger";
 import type { BeliefGuard } from "./belief-guard";
 import type { MemoryEntryInput } from "./store-memory";
 
@@ -34,6 +36,7 @@ export class RecordBelief {
   constructor(
     private readonly guard: BeliefGuard,
     private readonly store: BeliefStore,
+    private readonly logger?: Logger,
   ) {}
 
   async execute(input: RecordBeliefInput): Promise<{ entryId: string }> {
@@ -50,9 +53,13 @@ export class RecordBelief {
 
     if (!validation.ok) {
       throw new DomainError(
-        `belief 出处校验未通过：${validation.errors.map((e) => e.message).join("；")}`,
+        `belief 校验未通过：${validation.errors.map((e) => e.message).join("；")}`,
         "validation",
       );
+    }
+    // 四维出处校验降级为日志警告（搭档 2026-12-23 拍板）：警告不阻断写入，逐条落日志。
+    for (const w of validation.warnings) {
+      this.logger?.warn(`[belief-guard] ${w.dimension}: ${w.message}`, { conversationId: input.conversationId });
     }
 
     const entryId = crypto.randomUUID();

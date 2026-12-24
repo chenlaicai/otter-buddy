@@ -11,7 +11,7 @@ server:
   # 写成 0.0.0.0 等于把整个中枢 API 交给网卡上任何人。
   # host: 127.0.0.1
 
-# === 外部接入对话（CoLink）===
+# === 外部接入对话 ===
 external:
   # 每个外部对话每天可消耗的 input+output token 总额（默认 200000；0=不限）
   # 按 Asia/Shanghai 自然日重置；cache_read/cache_write 不计入，避免上下文缓存重发放大账面。

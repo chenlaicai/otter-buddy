@@ -10,7 +10,7 @@
  * - 文档 chunk 全量落库 embedding_tasks（bulk 优先级）——不再有 RAM 长队
  * - retry worker 按批消费（embedBatch 携带多条文本）
  * - 洪峰落库后单 tick 内旧任务与新任务全部出队（持续出队验收）
- * - live 消息直通优先（洪峰期间实时 embedding 不被堵死）
+ * - live fact直通优先（洪峰期间实时 embedding 不被堵死）
  * - 批内 storeEmbedding 失败的任务回队不丢
  * - 重启恢复——任务在 DB，新 worker 实例接着消费
  * - replaceChunksBySource 不再调用 gateway.embedBatch（RAM 长队删除）
@@ -40,7 +40,7 @@ function insertEntry(id: string, content: string): void {
   db.prepare(`
     INSERT INTO memory_entries (id, layer, content_type, source_id, source_table,
       conversation_id, granularity, content, metadata, created_at)
-    VALUES (?, 'working', 'message', ?, 'entries', NULL, 'fine', ?, NULL, datetime('now'))
+    VALUES (?, 'working', 'fact', ?, 'entries', NULL, 'fine', ?, NULL, datetime('now'))
   `).run(id, id, content);
   db.prepare(`INSERT INTO memory_fts_jieba (memory_entry_id, content) VALUES (?, ?)`).run(id, content);
 }
@@ -235,17 +235,17 @@ describe("F20261109epqst P2/P3：retry worker 批量消费与持续出队", () =
 });
 
 describe("F20261109epqst P4：live 实时优先", () => {
-  it("P4: 洪峰积压期间 live 消息直通完成，live 任务先于 bulk 出队", async () => {
+  it("P4: 洪峰积压期间 live fact直通完成，live 任务先于 bulk 出队", async () => {
     const { gateway } = makeRecordingGateway();
     // 洪峰：bulk 任务积压 60 条
     for (let i = 0; i < 60; i++) {
       seedOldTask(`bulk-${i}`, `洪峰积压任务 ${i} 号，内容长度足够`);
     }
     const store = new StoreMemory(repo, repo, gateway, createTestLogger());
-    // live 消息直通（fireAndForget 单条，不走队列）
+    // live fact直通（fireAndForget 单条，不走队列）
     const liveId = await store.execute({
       layer: "working",
-      contentType: "message",
+      contentType: "fact",
       sourceId: "live-msg-1",
       sourceTable: "entries",
       conversationId: undefined,
@@ -256,7 +256,7 @@ describe("F20261109epqst P4：live 实时优先", () => {
     await vi.waitFor(() => expect(vecCount(liveId)).toBe(1), { timeout: 3000 });
 
     // live 失败任务优先于 bulk 出队：预置一条 live 任务
-    insertEntry("live-retry-1", "实时消息重试任务");
+    insertEntry("live-retry-1", "实时 fact 重试任务");
     db.prepare(`
       INSERT INTO embedding_tasks (entry_id, next_retry_at, status, created_at, priority, attempts)
       VALUES ('live-retry-1', datetime('now', '-10 minutes'), 'pending', datetime('now'), 0, 0)

@@ -1,4 +1,4 @@
-import type { DurablePromptOptions } from "./durable-session";
+import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
 import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
 /**
@@ -26,7 +26,7 @@ import type {
   AgentConfig,
   AgentContext,
   AgentGateway,
-  SteerSessionOptions,
+  SteerSessionOptions, SteerSessionResult,
 } from "@usecases/otter/agent-gateway";
 import type { OtterType } from "@entities/otter/otter";
 // 以下四项自 interface-adapters 上移 @usecases/ports——消除 frameworks→interface-adapters 倒穿
@@ -191,7 +191,6 @@ import { updateLastReadSeq } from "@frameworks/db/conversation/conversation-repo
 import { readSessionEntries } from "./session-slicer";
 import type { SessionEntryLike } from "@usecases/ports/sdk-invoke-port";
 import { attachGuards, buildResult } from "./circuit-breaker-helpers";
-import { checkOrchestrationGuard } from "@usecases/conversation/dispatch-guard";
 import { haltRegistry, type HaltDirective } from "@usecases/signal/halt-registry";
 
 import type { ModelPool } from "@frameworks/llm/model-pool";
@@ -229,12 +228,12 @@ const EMPTY_TOOL_CONTEXT_BASE: ToolContext = {
   currentMessageId: "",
   lastSpeakMessageId: undefined,
   turnPrUrls: undefined,
-  turnYieldPrRemindCount: 0,
-  turnYieldPrGapSnapshot: null,
 };
 
 /** Agent 执行结果 */
 export interface AgentRunResult {
+  roomUserNaturalEnd?: RoomUserAttempt;
+  roomTeamNaturalEnd?: string;
   text: string;
   /** 锁超时后已交给当前 session 的 SDK 队列：本次 invoke 不代表模型执行。 */
   queued?: boolean;
@@ -281,22 +280,29 @@ export interface InvokeOptions {
   batchMaxSeq?: number;
   /** 当前 invoke ID（invoke 级上下文，由 agent-invoker 注入） */
   currentInvokeId?: string;
+  beforeDurableSubmit?: () => void;
   /** 受限外部会话：受限工具、独立 Session 与工作区 MCP，禁止普通池和其他工具面。 */
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄——注入 invoke 上下文 store，闸落证据用。 */
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   replyInput?: ReplyInput;
   suppressReplyEvidence?: boolean;
+  serialYieldId?: string;
   yieldHolderExcluded?: boolean;
+  /** 发出獭决定的忙碌时投递方式（yield 的 mode 参数逐层透传）：interrupt=目标忙碌时 steer 打断，
+   *  缺省=followUp 排队。仅作用于 room 正式认领的原子 admit。 */
+  yieldMode?: "interrupt";
   /** 外部 conversation/connector 已审公开配置；绝不回退普通 otter systemPrompt。 */
   externalTaskConfig?: ExternalTaskConfig;
   /** SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
   /** Host-issued assignment from a committed room yield. Never supplied by a tool. */
-  roomAssignmentKey?: string;
+  teamSourceId?: string;
   isHostAborted?: () => boolean;
   /** 本对话搭档（用户）id——belief preference 来源身份校验用。
    *  Web 缺省走 tool-builder "user"；IM 平台由装配层经 PartnerResolver 解析后注入。
@@ -306,16 +312,21 @@ export interface InvokeOptions {
 
 /** 多模态：把 InvokeOptions 折叠成 SDK PromptOptions（images 缺省返回 undefined，保持纯文本路径行为等价） */
 function buildPromptOptions(options: InvokeOptions | undefined): DurablePromptOptions | undefined {
-  if (options?.externalProfile || options?.suppressReplyEvidence) return { images: options.images, suppressReplyEvidence: true };
-  const replyInput = getScopedReplyInput(options?.conversationId, options?.replyInput);
-  if (options?.images?.length || replyInput) return { images: options?.images, replyInput };
+const images = options?.images?.length ? options.images : undefined;
+  const beforeSubmit = options?.beforeDurableSubmit;
+  const reply = replyPromptOptions(options);
+  if (images || beforeSubmit || reply.replyInput || reply.suppressReplyEvidence) return { images, beforeSubmit, ...reply };
+  return undefined;
   return undefined;
 }
 
 /** initAgentSessionFactory 配置 */
 export interface AgentSessionFactoryConfig {
   db: Database.Database;
+  handoffWriteFence?: HandoffWriteFence;
   sessionDir?: string;
+  mcpOAuthDir?: string;
+  trustedLocalPixso?: boolean;
   otterToolClient: OtterToolClient | null;
   /** pi-ai Model 对象（由 models-factory 创建，为 modelPool 的默认模型） */
   model: Model<Api>;
@@ -361,7 +372,7 @@ export interface AgentSessionFactoryConfig {
 
 /** Durable 1.6.1 是唯一执行 runtime；ResourceLoader 仅用于只读 profile/MCP。 */
 
-import type { DurableSession, DurableSessionOptions } from "./durable-session";
+import type { DurablePromptOptions, DurableSession, DurableSessionOptions } from "./durable-session";
 import { DurableSession as DurableAgentSession } from "./durable-session";
 import { DurableEventStream } from "./durable-event-stream";
 import { getModelSource, withModelOverride } from "./durable-model-runtime";
@@ -369,8 +380,6 @@ import { readDurableActiveSessionEntries } from "./durable-slice-source";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { PiSessionPool } from "@frameworks/pi/pi-session-pool";
 import { RoomRuntimeManager } from "./room-runtime";
-import { roomAssignmentKey } from "@entities/conversation/execution-mode";
-import type { RoomAssignmentReceipt, RoomYieldFence, RoomYieldReceipt } from "@usecases/conversation/entry-repository";
 
 /** 启动游标推进守卫——batchMaxSeq<=0（「无新读」哨兵）时不推进，
  *  防 0 写入把游标归零、下一轮全历史当未读注入（10-13 三起同型爆窗事故）。
@@ -379,12 +388,15 @@ export function shouldPushCursorOnStartup(batchMaxSeq: number): boolean {
   return batchMaxSeq > 0;
 }
 
+import { type HandoffWriteFence } from './handoff-write-fence';
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
+
 export class PiSessionFactory implements AgentGateway {
   private readonly sessionStore: AgentSessionStore;
   // 条目携带铸造它的 invoke 的 epoch——finally delete 只在 epoch 引用
   // 匹配时执行（stale steal 后旧 invoke 苏醒不得删新 invoke 的条目）。epoch 缺失 = 铸造点
   // 未执行（真 bug），set 侧拒绝注册 + warn（fail-loud）。
-  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; yieldHolderExcluded?: boolean }>();
+  private readonly activeSessions = new Map<string, { abort: () => Promise<void>; steer?: (text: string, options?: SteerSessionOptions) => Promise<void>; toolCallCount: number; guardAbortReason?: string; epoch?: InvokeEpoch; otterId?: string; conversationId?: string; yieldHolderExcluded?: boolean; roomBound?: boolean }>();
   private readonly circuitBreakerConfig: CircuitBreakerConfig;
   private readonly lockManager: SimpleLockManager;
   private readonly roomRuntime: RoomRuntimeManager;
@@ -419,6 +431,9 @@ export class PiSessionFactory implements AgentGateway {
     private readonly cfg: {
       db: Database.Database;
       sessionDir: string;
+      mcpOAuthDir?: string;
+      trustedLocalPixso?: boolean;
+      handoffWriteFence?: HandoffWriteFence;
       otterToolClient: OtterToolClient | null;
       model: Model<Api>;
       modelPool?: ModelPool;
@@ -480,117 +495,9 @@ export class PiSessionFactory implements AgentGateway {
     this.pool.start();
   }
 
-  private async ensureRoomSession(conversationId: string, otterId: string): Promise<DurableSession> {
-    const poolKey = this.poolKey(otterId, conversationId);
-    const existing = this.poolMeta.get(poolKey);
-    if (existing) return existing.session;
-    const epoch = mintEpoch(otterId, `room-binding:${poolKey}`);
-    return invokeEpochStorage.run(epoch, async () => {
-      const release = await this.lockManager.acquire(`session:${poolKey}`, undefined, epoch);
-      try {
-        const current = this.poolMeta.get(poolKey);
-        if (current) return current.session;
-        const otterConfig = this.cfg.otterConfigProvider.getConfig(otterId);
-        if (!otterConfig) throw new Error(`Otter config not found: ${otterId}`);
-        const register = createInvokeRegister();
-        resetInvokeRegister(register, undefined, { currentConversationId: conversationId, currentInvokeId: `room-binding:${randomUUID()}` });
-        const created = await this._createSessionWithTools(otterId, otterConfig.otterType, {
-          conversationId, currentInvokeId: register.currentInvokeId,
-        }, register);
-        this._deleteActiveSessionIfOwned(poolKey);
-        this.poolMeta.set(poolKey, { session: created.session, toolContext: created.toolContext, register, otterType: otterConfig.otterType, otterId, epoch });
-        this.pool.adopt(poolKey, created.session);
-        return created.session;
-      } finally {
-        release();
-      }
-    });
-  }
-
-  async acceptRoomYield(fence: RoomYieldFence): Promise<RoomYieldReceipt> {
-    const conversationId = fence.endEntry.conversationId;
-    const source = this.poolMeta.get(this.poolKey(fence.otterId, conversationId));
-    if (!source || source.register.currentInvokeId !== fence.endEntry.invokeId) {
-      throw new Error('Room yield source is not the live invocation owner');
-    }
-    const targets = [...new Set(fence.yieldEntry.yieldTargets?.filter(id => id !== 'user') ?? [])];
-    const assignments: RoomAssignmentReceipt[] = [];
-    for (const target of targets) {
-      const targetSession = await this.ensureRoomSession(conversationId, target);
-      const assignee = targetSession.roomConversationId;
-      if (!assignee) throw new Error(`Room target is not bound: ${target}`);
-      const accepted = await source.session.acceptRoomAssignment({
-        key: roomAssignmentKey(fence.key, target),
-        assignee,
-        instruction: fence.instruction,
-        recipientId: fence.otterId,
-        fromOtterId: fence.otterId,
-        assigneeOtterId: target,
-        yieldEntryId: fence.yieldEntry.id,
-      }, BACKGROUND_CONTEXT) as { taskId: unknown; entryId: unknown; key: string };
-      assignments.push({ key: accepted.key, taskId: String(accepted.taskId), entryId: String(accepted.entryId), target });
-    }
-    return { key: fence.key, assignments };
-  }
-
-  async recordRoomProgress(input: { invokeId: string; entryId: string; text: string }): Promise<void> {
-    const invoke = this.cfg.db.prepare('SELECT conversation_id, otter_id, metadata FROM invokes WHERE id = ?')
-      .get(input.invokeId) as { conversation_id: string; otter_id: string; metadata: string | null } | undefined;
-    const metadata = invoke?.metadata ? JSON.parse(invoke.metadata) as Record<string, unknown> : undefined;
-    const key = metadata?.roomAssignmentKey;
-    if (!invoke || typeof key !== 'string') throw new Error('Room progress has no assignment');
-    const session = this.poolMeta.get(this.poolKey(invoke.otter_id, invoke.conversation_id))?.session;
-    if (!session) throw new Error('Room progress source is not live');
-    await session.recordRoomProgress(key, input.text, BACKGROUND_CONTEXT);
-  }
-
-  readonly #roomRecoveryInFlight = new Set<string>();
-
-  async recoverRoomAssignments(dispatch: (input: {
-    conversationId: string;
-    userMessageContent: string;
-    senderId: string;
-    initialTargets: string[];
-    triggerMessageId: string;
-    initialYieldEntryId: string;
-    initialRoomAssignmentKey: string;
-    failOnInvokeError: true;
-    triggerSenderType: 'otter';
-  }) => Promise<unknown>): Promise<{ found: number; dispatched: number; failed: number }> {
-    const assignments = await this.roomRuntime.recoverableAssignments();
-    let dispatched = 0;
-    let failed = 0;
-    for (const assignment of assignments) {
-      const { conversationId, assigneeOtterId, fromOtterId, yieldEntryId, key, instruction } = assignment;
-      if (!assigneeOtterId || !fromOtterId || !yieldEntryId || this.#roomRecoveryInFlight.has(key)) continue;
-      const active = this.cfg.db.prepare(`SELECT 1 FROM invokes
-        WHERE conversation_id = ? AND otter_id = ? AND status = 'running'
-          AND json_extract(metadata, '$.roomAssignmentKey') = ?`).get(conversationId, assigneeOtterId, key);
-      if (active) continue;
-      this.#roomRecoveryInFlight.add(key);
-      try {
-        await dispatch({
-          conversationId, userMessageContent: instruction, senderId: fromOtterId,
-          initialTargets: [assigneeOtterId], triggerMessageId: yieldEntryId,
-          initialYieldEntryId: yieldEntryId, initialRoomAssignmentKey: key,
-          failOnInvokeError: true, triggerSenderType: 'otter',
-        });
-        dispatched++;
-      } catch (error) {
-        failed++;
-        this.logger.warn('Room assignment cold recovery failed; durable assignment retained', {
-          conversationId, key, error: error instanceof Error ? error.message : String(error),
-        });
-      } finally {
-        this.#roomRecoveryInFlight.delete(key);
-      }
-    }
-    return { found: assignments.length, dispatched, failed };
-  }
-
   async close(): Promise<void> {
     const sessions = new Set([...this.poolMeta.values()].map(entry => entry.session));
-    await Promise.allSettled([...sessions].map(session => session.close(BACKGROUND_CONTEXT)));
+    await Promise.allSettled([...sessions].map(session => session.closeForHostShutdown(BACKGROUND_CONTEXT)));
     this.pool.disposeAll();
     await this.roomRuntime.close();
   }
@@ -717,6 +624,9 @@ export class PiSessionFactory implements AgentGateway {
       }
       this.logger.warn('[handoff-swap] resetForHandoff not implemented, degrading to normal reset (lock path)', { otterId });
     }
+    if (this.cfg.handoffWriteFence?.holdsGeneration(this.durableFile(otterId))) {
+      return this._resetInternal(otterId, context);
+    }
     const release = await this.lockManager.acquire(`session:${otterId}`);
     try {
       await this._resetInternal(otterId, context);
@@ -745,9 +655,48 @@ export class PiSessionFactory implements AgentGateway {
     await this._resetInternal(otterId, context);
   }
 
-  private async _resetInternal(otterId: string, context?: AgentContext): Promise<void> {
-    const roomKeys = [...this.poolMeta.keys()].filter(key => key.startsWith('room:') && this.poolMeta.get(key)?.otterId === otterId);
+  /** Keyed reset edits the durable file directly. Drop any cached pre-reset handle
+   * while the caller holds both the session lock and the generation fence. */
+  invalidateKeyedHandoffSession(otterId: string): void {
+    if (!this.holdsGenerationWrite(otterId)) throw Error('Keyed handoff requires generation ownership');
+    this.assertNotRunningForReset(otterId);
+    this.pool.markStale(otterId);
+    this.poolMeta.delete(otterId);
+  }
+
+  holdsGenerationWrite(otterId: string): boolean {
+    return this.cfg.handoffWriteFence?.holdsGeneration(this.durableFile(otterId)) ?? false;
+  }
+
+  async withGenerationWrite<T>(otterId: string, write: () => Promise<T>, resetChannel?: 'normal' | 'handoff'): Promise<T> {
+    const fence = this.cfg.handoffWriteFence;
+    if (!fence) return write();
+    const file = this.durableFile(otterId);
+    if (!resetChannel) return fence.generation(file, write);
+    if (fence.holdsGeneration(file)) throw new Error('Generation reset requires the Pi session lock first');
+    // Unified handoff already owns this same lock; ordinary restart must acquire it first.
+    const release = resetChannel === 'normal' ? await this.lockManager.acquire(`session:${otterId}`) : undefined;
+    try {
+      return await fence.generation(file, async () => {
+        this.assertNotRunningForReset(otterId);
+        return write();
+      });
+    } finally { release?.(); }
+  }
+
+  private assertNotRunningForReset(otterId: string): void {
     if (this.isRunning(otterId)) throw new Error(`generation reset refused while session running (otter=${otterId})`);
+  }
+
+  private async _resetInternal(otterId: string, context?: AgentContext): Promise<void> {
+    const fence = this.cfg.handoffWriteFence;
+    return fence ? fence.generation(this.durableFile(otterId), () => this._resetWithOwnership(otterId, context))
+      : this._resetWithOwnership(otterId, context);
+  }
+
+  private async _resetWithOwnership(otterId: string, context?: AgentContext): Promise<void> {
+    const roomKeys = [...this.poolMeta.keys()].filter(key => key.startsWith('room:') && this.poolMeta.get(key)?.otterId === otterId);
+    this.assertNotRunningForReset(otterId);
     for (const key of roomKeys) {
       this.pool.markStale(key);
       this.poolMeta.delete(key);
@@ -817,6 +766,7 @@ export class PiSessionFactory implements AgentGateway {
     const session = await DurableAgentSession.open({
       otterId,
       file: this.durableFile(otterId),
+      handoffWriteFence: this.cfg.handoffWriteFence,
       models: getModelSource(this.cfg.modelPool),
       model: resolvedModel,
       ...(resolvedThinkingLevel ? { thinkingLevel: resolvedThinkingLevel } : {}),
@@ -1050,7 +1000,7 @@ export class PiSessionFactory implements AgentGateway {
     }
   }
 
-  private isRoomConversation(conversationId?: string): boolean {
+  isRoomConversation(conversationId?: string): boolean {
     return conversationId !== undefined && this.roomRuntime.isRoom(conversationId);
   }
 
@@ -1520,14 +1470,16 @@ export class PiSessionFactory implements AgentGateway {
         // 1. session 已由 _acquirePooled 提供（池化：命中复用 / 未命中冷启动入池）
         this.logger.debug('[execute] Using pooled session', { otterId, sessionKey });
 
-        // 2. 熔断器 + 输出退化检测 + 编排守卫+ 循环熔断拦截 healing。
+        // 2. 熔断器 + 输出退化检测 + 循环熔断拦截 healing。
         // （guard-v4）：bash 守卫已迁 tool_call 门（model-runtime-registry
         //    bashGuardGate 直读 store 的 guard* 参数），不再经本链传参。
-        const { activeEntry, circuitBreaker, unregisterToolCall, outputGuard, cleanupOutputGuard, armFirstByte } = attachGuards({ session, sessionKey, otterId, activeSessions: this.activeSessions, circuitBreakerConfig: this.circuitBreakerConfig, logger: this.logger, orchestrationCheck: (toolName: string, _args?: unknown) => checkOrchestrationGuard(toolContext, toolName), loopBlockedTools });
+        const { activeEntry, circuitBreaker, unregisterToolCall, outputGuard, cleanupOutputGuard, armFirstByte } = attachGuards({ session, sessionKey, otterId, activeSessions: this.activeSessions, circuitBreakerConfig: this.circuitBreakerConfig, logger: this.logger, loopBlockedTools });
 
         // 3. 构建用户消息（dynamicContext 仍拼在 user message；system prompt 已编译为唯一 renderedPrompt）
         const fullMessage = buildMessageWithContext("", message, options?.dynamicContext);
-        this.logger.info('LLM request', { otterId, conversationId: options?.conversationId, modelAlias: this.getModelAliasForLog(otterId), messageLength: fullMessage.length, messagePreview: fullMessage.substring(0, 300) });
+        this.logger.info('LLM request', { otterId, conversationId: options?.conversationId, modelAlias: this.getModelAliasForLog(otterId), messageLength: fullMessage.length,
+          messagePreview: fullMessage.substring(0, 300),
+        });
 
         // 包装事件处理器——首次事件时推进游标（启动成功语义）。
         // pushCursorOnStartup 第 4 参为 invokeId（批4a 键控语义，getTurnNumberByInvokeId 新模型链）
@@ -1546,17 +1498,15 @@ export class PiSessionFactory implements AgentGateway {
           /** prompt 前 arm 首字节超时（覆盖排队+prefill 静默，此前区间无任何兜底） */
           armFirstByte();
           /** 每 invoke 在 submit 前替换完整 system 面，池命中与 restart 走同一契约。 */
-          session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt, roomAssignmentKey: options?.roomAssignmentKey });
+          session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt });
           /** 多模态 images 透传（机制层不做策略；SDK 按模型 input 自动降级）。
    *  空对象省略：undefined 与 {images:[]} 等价走纯文本路径 */
-          await session.prompt(fullMessage, buildPromptOptions(options), durableStream, BACKGROUND_CONTEXT);
-          if (options?.roomAssignmentKey && this.roomRuntime.isRoom(conversationId)) {
-            const projection = this.latestSpeakProjection(options.currentInvokeId);
-            await session.settleRoomAssignment(options.roomAssignmentKey, projection, BACKGROUND_CONTEXT);
-          }
+          const roomUserNaturalEnd = await session.prompt(fullMessage, this.dispatchPromptOptions(options, toolContext), durableStream, BACKGROUND_CONTEXT);
           const result: AgentRunResult = buildResult(session.turnText, session.tokenUsage, circuitBreaker, session.contextWindow, session.ctxTokens);
           // Durable tokenUsage 已在测量点证明为本 attempt 增量；仅在此出口复制到 delta，
           // 不改通用 buildResult——其他 session 快照可能是累计值。
+          result.roomUserNaturalEnd = roomUserNaturalEnd;
+          result.roomTeamNaturalEnd = session.roomTeamNaturalEnd;
           result.tokenUsageDelta = session.tokenUsage;
           result.lastStopReason = session.lastStopReason;
           result.outputGuardMetadata = outputGuard.getMetadata();
@@ -1629,14 +1579,6 @@ export class PiSessionFactory implements AgentGateway {
   }
 
 
-
-  private latestSpeakProjection(invokeId: string | undefined): { entryId: string; text: string } | undefined {
-    if (!invokeId) return undefined;
-    const row = this.cfg.db.prepare(`SELECT id, body FROM entries
-      WHERE invoke_id = ? AND entry_type = 'speak' AND status = 'completed'
-      ORDER BY sequence_num DESC LIMIT 1`).get(invokeId) as { id: string; body: string | null } | undefined;
-    return row?.body?.trim() ? { entryId: row.id, text: row.body } : undefined;
-  }
 
   /** pendingRestart 消费点的归属校验 evict。
    * 三条件叠加的误逐场景：旧 invoke 卡死超 300s → stale steal放行
@@ -1713,7 +1655,8 @@ export class PiSessionFactory implements AgentGateway {
       epoch,
       otterId,
       conversationId,
-      yieldHolderExcluded: options?.yieldHolderExcluded || options?.requiredExecutionMachineIds !== undefined,
+      roomBound: session.roomConversationId !== undefined,
+      yieldHolderExcluded: options?.yieldHolderExcluded || options?.requiredExecutionMachineIds !== undefined || !!options?.externalProfile,
     });
   }
 
@@ -1777,6 +1720,24 @@ export class PiSessionFactory implements AgentGateway {
     }
   }
 
+  private dispatchPromptOptions(options: InvokeOptions | undefined, toolContext: ToolContext): DurablePromptOptions {
+    return {
+      ...buildPromptOptions(options), teamSourceId: options?.teamSourceId, serialYieldId: options?.serialYieldId,
+      ordinaryRoomDispatch: this.ordinaryRoomDispatch(options, toolContext),
+      observeRoomUserAttempt: this.observeRoomUserAttempt(options),
+    };
+  }
+
+  private ordinaryRoomDispatch(options: InvokeOptions | undefined, toolContext: ToolContext): boolean {
+    return !!options?.currentInvokeId && !options.readOnly && !options.externalProfile &&
+      !options.beforeDurableSubmit && (toolContext.otterType !== "night-reviewer" || !!options.serialYield);
+  }
+
+  private observeRoomUserAttempt(options: InvokeOptions | undefined): boolean {
+    return !!options?.currentInvokeId && !options.readOnly && !options.externalProfile &&
+      !options.beforeDurableSubmit && !options.serialYield && !options.teamSourceId && !options.requiredExecutionMachineIds?.length;
+  }
+
   /** 计算某 otter 类型的自定义工具白名单（manifest 展开以注册全集为 universe） */
   private buildOtterToolWhitelist(otterType: string): string[] {
     // 注册工具全集先于白名单计算——manifest "*" 展开以此为全集，
@@ -1797,6 +1758,20 @@ export class PiSessionFactory implements AgentGateway {
     };
     const registeredTools = this.cfg.createTools(ctx, this.cfg.healingRepo, this.logger);
     return getOtterToolNamesForType(otterType, registeredTools.map(t => t.name), process.cwd(), this.logger);
+  }
+
+  private async createSessionMcp(workspaceCwd: string, external: boolean, readOnly?: boolean) {
+    const { DurableMcpBridge, readAdminMcpConfig, readSessionMcpConfig } = await import("./durable-mcp");
+    const mcpPath = (await import("node:path")).default;
+    const credentialDir = external ? undefined : this.cfg.mcpOAuthDir;
+    // Never run an MCP subprocess or accept workspace-supplied endpoints inside the credential-holding Hub.
+    const entries = credentialDir
+      ? (await readAdminMcpConfig(this.cfg.sessionDir)).filter(entry => "url" in entry.config)
+      : await readSessionMcpConfig(workspaceCwd, mcpPath.resolve(this.cfg.sessionDir, "mcp.json"), external ? "restricted" : undefined);
+    return entries.length ? new DurableMcpBridge(entries, workspaceCwd, this.logger, {
+      allowResources: !external, oauthSessionDir: credentialDir, readOnly,
+      trustedPixsoSessionDir: !external && this.cfg.trustedLocalPixso ? this.cfg.sessionDir : undefined,
+    }) : undefined;
   }
 
   private _resolveModelForOtter(otterId: string) {
@@ -1845,16 +1820,14 @@ export class PiSessionFactory implements AgentGateway {
     });
 
     const workspaceCwd = resolveSessionCwd(conversationId, this.cfg.dataDir ?? "./data");
-    const { DurableMcpBridge, readSessionMcpConfig } = await import("./durable-mcp");
-    const mcpPath = (await import("node:path")).default;
-    const mcpEntries = await readSessionMcpConfig(workspaceCwd, mcpPath.resolve(this.cfg.sessionDir, "mcp.json"), options?.externalProfile);
-    const mcp = mcpEntries.length ? new DurableMcpBridge(mcpEntries, workspaceCwd, this.logger, { allowResources: !external }) : undefined;
+    const mcp = await this.createSessionMcp(workspaceCwd, external, readOnly);
     const room = external ? undefined : this.roomRuntime.route(conversationId);
     const sessionFile = room ? this.durableRoomFile(conversationId) : this.durableFile(otterId, options?.externalProfile, conversationId);
     if (!room) this.legacySessionOtters.add(otterId);
     const session = await DurableAgentSession.open({
       otterId,
       file: sessionFile,
+      handoffWriteFence: !room && !external ? this.cfg.handoffWriteFence : undefined,
       models: getModelSource(this.cfg.modelPool),
       model: resolvedModel,
       thinkingLevel: this.cfg.modelPool?.getThinkingLevel(resolvedAlias),
@@ -1869,8 +1842,9 @@ export class PiSessionFactory implements AgentGateway {
       mcp,
       haltRegistry,
       onHaltFirstBlock: this.cfg.onHaltFirstBlock as never,
-      ...this.roomSessionOptions(room, conversationId, otterId, options?.roomAssignmentKey),
+      ...this.roomSessionOptions(room, conversationId, otterId),
     });
+    toolContext.verifyPlacedTeamInput = (yieldId, invokeId) => session.verifyPlacedTeamInput(yieldId, invokeId);
     this.logger.info('Durable session opened', { otterId, modelAlias: resolvedAlias, sessionFile, executionMode: room?.mode ?? 'per-otter' });
 
     const poolKey = this.poolKey(otterId, options?.conversationId);
@@ -1884,15 +1858,13 @@ export class PiSessionFactory implements AgentGateway {
     room: { mode: 'room'; epoch: number } | undefined,
     conversationId: string,
     otterId: string,
-    roomAssignmentKey?: string,
-  ): Pick<DurableSessionOptions, 'room' | 'roomAssignmentKey'> {
+  ): Pick<DurableSessionOptions, 'room'> {
     if (!room) return {};
     return {
       room: {
         attach: (input: Parameters<NonNullable<DurableSessionOptions['room']>['attach']>[0]) =>
           this.roomRuntime.attach({ conversationId, otterId, generation: this.currentGeneration(otterId), ...input }),
       },
-      ...(roomAssignmentKey ? { roomAssignmentKey } : {}),
     };
   }
 
@@ -1959,33 +1931,42 @@ export class PiSessionFactory implements AgentGateway {
   /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
   async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, replyInput }: LiveYieldInput): Promise<LiveYieldDisposition> {
     const refused = { state: "not-accepted" } as const;
-    const holder = this.findCommittedYieldHolder(otterId, conversationId);
-    if (!holder) return refused;
+    const holder = this.findLiveHolder(otterId, conversationId);
+    const readBack = async () => await (holder?.session ?? this.poolMeta.get(this.poolKey(otterId, conversationId))?.session)
+      ?.readCommittedTeamInput(yieldEntryId);
+    if (!holder) return this.readCommittedYieldWithoutHolder(readBack, refused);
     const { session, invokeId } = holder;
 
     try {
-      // Both SDK methods submit with whenIdle=reject. Unlike the human path, Steer does not wake wait.
-      const source = getScopedReplyInput(conversationId, replyInput);
-      if (mode === "interrupt") await session.steer(text, BACKGROUND_CONTEXT, ...(source ? [{ replyInput: source }] as const : []));
-      else await session.followUp(text, BACKGROUND_CONTEXT, ...(source ? [source] as const : []));
+      // Native admission rejects an idle race. Unlike the human path, steer does not wake wait.
+      const current = () => this.findLiveHolder(otterId, conversationId)?.invokeId === invokeId;
+      await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId, ...(getScopedReplyInput(conversationId, replyInput) ? { replyInput: getScopedReplyInput(conversationId, replyInput) } : {}) }, current);
     } catch (error) {
       if (error instanceof ConversationIdle) return refused;
+      try {
+        const owner = await readBack();
+        if (owner) return { state: "accepted", holderInvokeId: owner };
+      } catch { /* A missing or conflicting read cannot authorize another invoke. */ }
       try { this.logger.warn("Committed yield admission unknown", { conversationId, otterId, yieldEntryId, holderInvokeId: invokeId, mode, error: String(error) }); }
       catch { /* Preserve the actual holder anchor if diagnostics fail. */ }
       return { state: "unknown", holderInvokeId: invokeId };
     }
 
-    // Scope the bookkeeping to the original invoke; it cannot reverse admission.
+    // Successful admission is not a lock degradation. Keep its log anchored to the holder.
     try {
       this.logger.info("Committed yield admitted", { conversationId, otterId, yieldEntryId, holderInvokeId: invokeId, mode });
-      void this.recordLockDegradation(otterId, { currentInvokeId: invokeId, conversationId }, "chain-delegated", true,
-        "已提交交棒被 SDK 接纳；不代表接收者已读或已处理。").catch(() => {});
     } catch { /* Observability cannot change admission. */ }
     return { state: "accepted", holderInvokeId: invokeId };
   }
 
-  private findCommittedYieldHolder(otterId: string, conversationId: string): { session: DurableSession; invokeId: string } | undefined {
-    if (this.roomRuntime.isRoom(conversationId)) return;
+  private async readCommittedYieldWithoutHolder(readBack: () => Promise<string | undefined>, refused: LiveYieldDisposition): Promise<LiveYieldDisposition> {
+    try {
+      const owner = await readBack();
+      return owner ? { state: "accepted", holderInvokeId: owner } : refused;
+    } catch { return { state: "unknown", holderInvokeId: undefined }; }
+  }
+
+  private findLiveHolder(otterId: string, conversationId: string): { session: DurableSession; invokeId: string } | undefined {
     const key = this.poolKey(otterId, conversationId);
     const lock = `session:${key}`;
     const holder = this.poolMeta.get(key);
@@ -1993,22 +1974,20 @@ export class PiSessionFactory implements AgentGateway {
     const invokeId = holder.register.currentInvokeId;
     if (!invokeId) return;
     const active = this.activeSessions.get(`${key}:${invokeId}`);
-    if (active?.epoch !== holder.epoch || active.conversationId !== conversationId || active.yieldHolderExcluded) return;
+    if (active?.epoch !== holder.epoch || active.otterId !== otterId || active.conversationId !== conversationId || active.yieldHolderExcluded) return;
     return { session: holder.session, invokeId };
   }
 
   /** 合流：向运行中的 session 队列追加 followUp 消息。
    *  Part A signal-router 依赖（followUp 注入语义）。
    * 双路径设计（终审）：本方法从 poolMeta 取池级 session（idle 期队列追加，
-   *  SDK 原生排队）；steerSession 走 activeSessions 前缀扫描（invoke 运行期实时
+   *  SDK 原生排队）；旧 per-otter steer 走 activeSessions 前缀扫描（invoke 运行期实时
    *  打断）——两条注入路径的 session 取源不同是设计意图，非遗漏 */
   followUp(otterId: string, text: string, options?: { replyInput?: ReplyInput }): Promise<boolean>;
   followUp(otterId: string, text: string, options: { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean>;
   followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions; replyInput?: ReplyInput }): Promise<boolean> {
     if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text, options?.replyInput);
     const conversationId = options.delegatedOptions?.conversationId;
-    // A formal room assignment must claim its own durable slot; SDK followUp would bypass the ledger.
-    if (this.roomRuntime.isRoom(conversationId)) return Promise.resolve(false);
     const poolKey = this.poolKey(otterId, conversationId);
     // 也不向交接旧世排队；false 让链回退锁等待，由 统一处理超时。
     if (this.lockManager.isHandoffMode(`session:${poolKey}`)) return Promise.resolve(false);
@@ -2021,12 +2000,12 @@ export class PiSessionFactory implements AgentGateway {
     const pooled = this.poolMeta.get(poolKey);
     if (!pooled || !pooled.session.isStreaming) return false;
     if (!this.canDelegateInput(pooled.toolContext, options.delegatedOptions)) return false;
-    // 队列多点：同獭可挂多条排队委托（不再限 1）——SDK 原生队列 FIFO 消化，路由完整性由「逐条消化、逐条 yield 交还」承担。
+    // 队列多点：同獭可挂多条排队委托（不再限 1）——SDK 原生队列 FIFO 消化；注入文本只带派工方归因，消化后是否交还由接收獭按上下文自决。
     // in-flight 标记语义降为「本 session 有排队委托」：清理闸仍由原 prompt settle（= 队列 drain 完成）统一触发。
     pooled.delegatedFollowUpInFlight = pooled.delegatedFollowUpInFlight ?? randomUUID();
     pooled.delegatedOwnerEpoch = pooled.delegatedOwnerEpoch ?? pooled.epoch;
     try {
-      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT);
+      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, this.delegatedRoomOwner(poolKey, pooled));
       if (disposition !== "queued") {
         this.clearDelegation(poolKey, pooled.delegatedOwnerEpoch);
         return false;
@@ -2040,6 +2019,13 @@ export class PiSessionFactory implements AgentGateway {
       this.logger.warn('delegated followUp failed', { otterId, error: err instanceof Error ? err.message : String(err) });
       return false;
     }
+  }
+
+  private delegatedRoomOwner(poolKey: string, pooled: { session: DurableSession; epoch?: InvokeEpoch }): (() => boolean) | undefined {
+    if (!pooled.session.roomConversationId) return;
+    const epoch = pooled.epoch;
+    return () => this.poolMeta.get(poolKey) === pooled && pooled.epoch === epoch &&
+      !!epoch && this.lockManager.isHeldBy(`session:${poolKey}`, epoch) && !this.lockManager.isHandoffMode(`session:${poolKey}`);
   }
 
   private canDelegateInput(holder: ToolContext, requested?: InvokeOptions): boolean {
@@ -2072,7 +2058,7 @@ export class PiSessionFactory implements AgentGateway {
     if (!pooled || !pooled.session.isStreaming) return false;
     try {
       const source = getScopedReplyInput(pooled.toolContext.conversationId, replyInput);
-      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, ...(source ? [source] as const : []));
+      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, undefined, source);
       return disposition === "queued";
     } catch (err) {
       if (!(err instanceof ConversationIdle)) {
@@ -2096,10 +2082,36 @@ export class PiSessionFactory implements AgentGateway {
   /**  只有 durable 原子 admission 成功才允许路由销账。
    *  activeSessions 可能短暂保留已 idle 的 entry；whenIdle=reject 让该竞态回退新 invoke，
    *  不再把 fire-and-forget 请求误记为 steered。 */
-  async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean> {
+  steerSession(otterId: string, text: string): Promise<boolean>;
+  steerSession(otterId: string, text: string, options: SteerSessionOptions | undefined): Promise<SteerSessionResult>;
+  async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult> {
+    const conversationId = options?.wakeWaitInConversationId;
+    if (conversationId && this.roomRuntime.isRoom(conversationId)) {
+      return options?.requiresImagePayload ? false : this.steerRoomUser(otterId, conversationId, text, getScopedReplyInput(conversationId, options?.replyInput));
+    }
+    return this.steerLegacySession(otterId, text, options);
+  }
+
+  private async steerRoomUser(otterId: string, conversationId: string, text: string, replyInput?: ReplyInput): Promise<SteerSessionResult> {
+    const holder = this.findLiveHolder(otterId, conversationId);
+    if (!holder) return false;
+    try {
+      return await holder.session.steerRoomUser(text, () => {
+        const current = this.findLiveHolder(otterId, conversationId);
+        return current?.session === holder.session && current.invokeId === holder.invokeId;
+      }, replyInput);
+    } catch (error) {
+      if (error instanceof ConversationIdle) return false;
+      // No second invoke when a transport/storage failure could follow admission.
+      this.logger.warn("Room user Steer admission unconfirmed", { conversationId, otterId, invokeId: holder.invokeId });
+      return 'unknown';
+    }
+  }
+
+  private async steerLegacySession(otterId: string, text: string, options?: SteerSessionOptions): Promise<boolean> {
     for (const [key, entry] of this.activeSessions) {
       if ((entry.otterId === otterId || key === otterId || key.startsWith(`${otterId}:`)) && entry.steer) {
-        if (entry.conversationId && this.roomRuntime.isRoom(entry.conversationId)) return false;
+        if (entry.roomBound || this.roomRuntime.isRoom(entry.conversationId)) return false;
         try {
           await entry.steer(text, options);
           return true;
@@ -2143,6 +2155,9 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
   return new PiSessionFactory({
     db: config.db,
     sessionDir: config.sessionDir ?? "./data/sessions",
+    mcpOAuthDir: config.mcpOAuthDir,
+    trustedLocalPixso: config.trustedLocalPixso,
+    handoffWriteFence: config.handoffWriteFence,
     otterToolClient: config.otterToolClient,
     model: config.model,
     modelPool: config.modelPool,
@@ -2165,6 +2180,12 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
     promptAssetRoot: config.promptAssetRoot,
     synthesisFallbackAlias: config.synthesisFallbackAlias,
   }, logger);
+}
+
+function replyPromptOptions(options: InvokeOptions | undefined): Pick<DurablePromptOptions, "replyInput" | "suppressReplyEvidence"> {
+  const suppressReplyEvidence = !!(options?.externalProfile || options?.suppressReplyEvidence);
+  const replyInput = suppressReplyEvidence ? undefined : getScopedReplyInput(options?.conversationId, options?.replyInput);
+  return { ...(replyInput ? { replyInput } : {}), ...(suppressReplyEvidence ? { suppressReplyEvidence: true } : {}) };
 }
 
 function getScopedReplyInput(conversationId: string | undefined, input: ReplyInput | undefined): ReplyInput | undefined {

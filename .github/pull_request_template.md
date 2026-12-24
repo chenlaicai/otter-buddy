@@ -41,7 +41,7 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 
 ## Verification
 
-这里写做了哪些验证及结果；可点开的命令、日志、CI 与未复验说明归到下方证据区，跨段引用而不重复抄写。长日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
+清单只记录已执行项，未执行或待 CI 如实说明；开 PR 不要求作者先在本地跑完。命令、日志、CI 与未复验说明归到下方证据区，跨段引用而不重复抄写。长日志和多轮历史放链接、附件或折叠详情，不追加到阅读层。
 
 - [ ] `npm run lint`
 - [ ] `npm run build`
@@ -49,7 +49,7 @@ How to roll this back (revert commit / feature flag / manual steps). For changes
 - [ ] Manual verification completed
 - [ ] **证据分层已标注**（改系统状态的交付必须）：机器锚点与 agent 陈述（标未复验）分开列，无混排冒充已验证
 - [ ] **Intent 块存在**（新特性文档必须）：frontmatter 含 problem + expected_effect + verify_by
-- [ ] **Golden Gate 已执行或合规豁免**（软代码改动必须）：非豁免类型给 results.jsonl 记录及 fail 处置；static_only / human_judge 写明豁免类型与理由，不得虚勾已跑
+- [ ] **Golden Gate 状态**：先读取仓库策略；关闭时在本节单独写 `Golden Gate: disabled by repository policy`（未执行，不是通过），不跑锚点重放。开启时遵循软代码规则：非豁免类型给 results.jsonl 记录及 fail 处置；static_only / human_judge 写明豁免类型与理由，不得虚勾已跑
 
 ### 失败用例证据（bugfix）
 

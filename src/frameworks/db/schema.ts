@@ -737,6 +737,9 @@ function createScheduledTaskTables(db: Database.Database): void {
       timeout_minutes INTEGER,
       executor_type TEXT NOT NULL DEFAULT 'agent' CHECK (executor_type IN ('agent', 'function')),
       function_name TEXT,
+      /* 目标执行机透传列（F20261224schof）：NULL=不绑定（现状）。纯透传+触发快照源，
+       * 调度器零机器决策；约束经锚点 entry metadata 冻结后端到端流转。 */
+      target_machine_id TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -753,7 +756,14 @@ function createScheduledTaskTables(db: Database.Database): void {
       completed_at TEXT,
       status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'completed', 'failed', 'skipped')),
       error_message TEXT,
-      message_id TEXT
+      message_id TEXT,
+      /* 正向结算三列（F20261224schof）：attempt_machine_id=触发快照冻结的绑定机（佐证），
+       * failure_reason=结构化失败归因（target_machine_offline/action_result_unknown/
+       * settlement_unconfirmed/reconcile_stale，单调合并只升不降），
+       * settled_at=已记录结算决定（completed 必须带 settled_at 才算正向证明）。 */
+      attempt_machine_id TEXT,
+      failure_reason TEXT,
+      settled_at TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_executions_task ON scheduled_task_executions(task_id, triggered_at);
@@ -1021,12 +1031,14 @@ function createMattersTable(db: Database.Database): void {
       owner_otter_id TEXT,
       level TEXT,
       closure_kind TEXT,
+      merge_target TEXT,
       state TEXT NOT NULL,
       waiting_on TEXT,
       waiting_for TEXT,
       payload TEXT,
       resolution TEXT,
       resolved_by TEXT,
+      waiting_since TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       closed_at TEXT
@@ -1035,6 +1047,7 @@ function createMattersTable(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_matters_conv_state ON matters(conversation_id, state);
     CREATE INDEX IF NOT EXISTS idx_matters_state ON matters(state);
     CREATE INDEX IF NOT EXISTS idx_matters_waiting_on ON matters(waiting_on);
+    CREATE INDEX IF NOT EXISTS idx_matters_terminal_page ON matters(state, updated_at, id);
   `);
 
   // 存量库迁移——closure_kind 列（存量 NULL 保守视同 decision，守卫不放开）。
@@ -1057,6 +1070,26 @@ function createMattersTable(db: Database.Database): void {
   } catch {
     // 列已存在，忽略
   }
+
+  // 可空合入关联：存量 NULL 表示没有强证据，禁止从标题或裸号补猜。
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN merge_target TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
+
+  // 存量库迁移——waiting_since 列（本轮等待起点：进 WAITING_PARTNER 时写入；存量 NULL 回退 created_at）。
+  // 同 closure_kind 幂等模式：列已存在时 SQLite 抛错，静默忽略。
+  try {
+    db.exec(`ALTER TABLE matters ADD COLUMN waiting_since TEXT`);
+  } catch {
+    // 列已存在，忽略
+  }
+
+  // 拆除同 PR 唯一索引（搭档 2026-12-23 裁定「不要跟 PR 关联、不要各种闸」）：
+  // 旧版曾建 idx_matters_single_waiting_per_target 部分唯一索引，待办不做 PR 关联的等待机制——
+  // 同一 PR 多条待决策点是正常的多条独立待办，不拦不去重不提醒，幂等 DROP 清掉存量库已建的。
+  db.exec('DROP INDEX IF EXISTS idx_matters_single_waiting_per_target');
 }
 
 
@@ -1256,8 +1289,54 @@ function createRestartPendingResumesTable(db: Database.Database): void {
       claim_token TEXT,
       boot_epoch INTEGER,
       claim_pid INTEGER,
-      recovery_invoke_id TEXT
+      recovery_invoke_id TEXT,
+      /* 挂起原因持久留痕（F20261224schof）：绑定 scheduler 运行不自动续跑的
+       * 收敛终态（failed）必须原因可查——与终态同一条 UPDATE 原子写入，
+       * 崩溃在终态之后、提示之前时原因仍可从本行直查（不依赖尽力提示）。 */
+      settle_reason TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS restart_pending_source_reviews (
+      invoke_id TEXT PRIMARY KEY REFERENCES restart_pending_resumes(invoke_id) ON DELETE CASCADE,
+      reason TEXT NOT NULL CHECK(reason IN ('source_missing','source_mismatch')),
+      created_at TEXT NOT NULL
+    );
+
+    -- The old binary only reads and claims from restart_pending_resumes. This ledger
+    -- deliberately lives outside that table and is not a terminal execution result.
+    CREATE TABLE IF NOT EXISTS restart_pending_held (
+      invoke_id TEXT PRIMARY KEY,
+      conversation_id TEXT NOT NULL,
+      otter_id TEXT NOT NULL,
+      trigger_entry_id TEXT,
+      attempts INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      settled_at TEXT,
+      claim_token TEXT,
+      boot_epoch INTEGER,
+      claim_pid INTEGER,
+      recovery_invoke_id TEXT,
+      review_reason TEXT NOT NULL CHECK(review_reason IN ('source_missing','source_mismatch','restart_provenance_missing','route_already_committed')),
+      held_at TEXT NOT NULL
+    );
+    CREATE TRIGGER IF NOT EXISTS restart_pending_held_prevent_enqueue
+    BEFORE INSERT ON restart_pending_resumes
+    WHEN EXISTS(SELECT 1 FROM restart_pending_held WHERE invoke_id=NEW.invoke_id)
+    BEGIN SELECT RAISE(IGNORE); END;
+
+    -- Convert the two previously persisted sideband representations before returning
+    -- from schema init. Existing notices already belong to these facts; do not repeat.
+    INSERT INTO restart_pending_held(invoke_id,conversation_id,otter_id,trigger_entry_id,attempts,created_at,
+      settled_at,claim_token,boot_epoch,claim_pid,recovery_invoke_id,review_reason,held_at)
+    SELECT p.invoke_id,p.conversation_id,p.otter_id,p.trigger_entry_id,p.attempts,p.created_at,
+      p.settled_at,p.claim_token,p.boot_epoch,p.claim_pid,p.recovery_invoke_id,
+      COALESCE(r.reason,'restart_provenance_missing'),COALESCE(r.created_at,strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    FROM restart_pending_resumes p
+    LEFT JOIN restart_pending_source_reviews r ON r.invoke_id=p.invoke_id
+    LEFT JOIN invokes i ON i.id=p.invoke_id
+    WHERE p.status='pending' AND (r.reason IS NOT NULL OR json_extract(i.metadata,'$.roomRestartReviewReason')='restart_provenance_missing')
+    ON CONFLICT(invoke_id) DO NOTHING;
+    DELETE FROM restart_pending_resumes WHERE invoke_id IN (SELECT invoke_id FROM restart_pending_held);
 
     CREATE INDEX IF NOT EXISTS idx_restart_pending_resumes_status ON restart_pending_resumes(status);
   `);

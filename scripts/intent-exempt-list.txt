@@ -254,7 +254,6 @@ docs/features/2026/09/21/F20260921imux-im-ux-flow.md
 docs/features/2026/09/21/F20260921otcl-otter-color-identity.md
 docs/features/2026/09/22/F20260922cgrp-conversation-groups-pagination.md
 docs/features/2026/09/22/F20260922handoff-handoff-deadlink-fix.md
-docs/features/2026/09/22/F20260922pmgd-pr-merge-partner-gate.md
 docs/features/2026/09/22/F20260922txes-timeout-retry-exhausted-escalation.md
 docs/features/2026/09/24/F20260924ircc-sidebar-invoke-reconcile.md
 docs/features/2026/09/24/F20260924uxrc-ux-restart-close-and-skills-page.md
