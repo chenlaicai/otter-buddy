@@ -174,9 +174,21 @@ interface CommittedYieldRow {
  * 发言链调度引擎。
  * 同时服务于 SSE 和非 SSE 两条路径，通过 invokeFn 注入解耦差异。
  */
-/** 未读批中实际面向该獭（或无定向接收者）的条目 ID——写入 deliveredEntryIds 供终态精确归因。 */
-function injectedUnreadIds(items: ReadonlyArray<{ id: string; yieldTargets: string[] | null }>, otterId: string): string[] {
-  return items.filter(m => !m.yieldTargets || m.yieldTargets.length === 0 || m.yieldTargets.includes(otterId)).map(m => m.id);
+const CARD_PLACEHOLDER_RE = /\s*\[html-card(?:-reply)?:[^\]]*\]/g;
+
+/** 未读批中实际面向该獭、剥卡片后仍有实质文本且完整渲染片段进入最终 prompt 的条目 ID。 */
+function collectDeliveredReceiptIds(
+  rendered: ReadonlyArray<{ item: { id: string; yieldTargets: string[] | null }; body: string; line: string }>,
+  otterId: string,
+  finalMessage: string,
+): string[] {
+  return rendered
+    .filter(({ item, body, line }) => {
+      const targetedToOtter = !item.yieldTargets || item.yieldTargets.length === 0 || item.yieldTargets.includes(otterId);
+      const hasSubstance = body.replace(CARD_PLACEHOLDER_RE, "").trim().length > 0;
+      return targetedToOtter && hasSubstance && finalMessage.includes(line);
+    })
+    .map(({ item }) => item.id);
 }
 
 export class DispatchChainEngine {
@@ -671,11 +683,11 @@ export class DispatchChainEngine {
       return { messageId: '', delegated: true };
     }
     const queued = await this.tryQueueFollowUp(conversationId, otterId, fullMessage, requiredExecutionMachineIds, dispatcherId);
-    if (queued && yieldEntryId) await this.recordDelegatedReceipt(conversationId, yieldEntryId, otterId, "followed_up");
+    if (queued && yieldEntryId) await this.recordDelegatedReceipt(conversationId, yieldEntryId, otterId, "queued");
     return queued;
   }
 
-  private async recordDelegatedReceipt(conversationId: string, yieldEntryId: string, targetId: string, action: "steered" | "followed_up"): Promise<void> {
+  private async recordDelegatedReceipt(conversationId: string, yieldEntryId: string, targetId: string, action: "steered" | "queued"): Promise<void> {
     const repo = this.deps.entryRepo as typeof this.deps.entryRepo & { updateEntryMetadata?: (id: string, metadata: Record<string, unknown>) => Promise<void> };
     if (!repo?.updateEntryMetadata || !repo.getEntryById) return;
     try {
@@ -1159,12 +1171,12 @@ export class DispatchChainEngine {
       const text = stripHtmlCardsOnly(m.body ?? '');
       return `[${label}]（历史 · ${m.createdAt == null ? '时间未知' : fmtTime(m.createdAt)}）${text}${this.appendUnreadAttachmentLine(m.attachments as AttachmentRef[] | undefined)}`;
     };
-    const formatted = filtered.map(formatEntry).join('\n');
+    const rendered = filtered.map(m => ({ item: m, body: stripHtmlCardsOnly(m.body ?? ''), line: formatEntry(m) }));
 
     // 触发消息带发送者标签（triggerLabel 已在前置段计算）——
     // 原本读批剔除后裸文追加，一问一答流（窗口唯一消息即触发消息）称呼不进海獭视野
-    const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n${formatted}\n\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
-    return { message: result, batchMaxSeq, deliveredEntryIds: injectedUnreadIds(filtered, otterId) };
+    const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n${rendered.map(r => r.line).join('\n')}\n\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
+    return { message: result, batchMaxSeq, deliveredEntryIds: collectDeliveredReceiptIds(rendered, otterId, result) };
   }
 
   /** 触发消息「新鲜 vs 重放」判定 + 真实 createdAt。

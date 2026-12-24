@@ -89,7 +89,7 @@ it("live yield 被宿主接纳后把 yieldEntryId 合并进 holder invoke 的 de
   expect(holderMetadata.deliveredEntryIds).toEqual(["existing-yield", "yield-live-1"]);
 });
 
-it("忙碌目标 delegated followUp 成功时写入该目标的 signalReceipts 回执", async () => {
+it("忙碌目标 delegated followUp 仅入队时写入 queued 回执（不冒充已消费 steered 回执）", async () => {
   const { commits, logger, conversationRepo, queryOtter } = baseDeps();
   let entryMeta: Record<string, unknown> = { keep: 1 };
   const entryRow = { id: "yield-busy-1", entryType: "yield", status: "completed", conversationId: "conv-1", sequenceNum: 2 };
@@ -111,6 +111,6 @@ it("忙碌目标 delegated followUp 成功时写入该目标的 signalReceipts �
     initialTargets: ["otter-1"], initialYieldEntryId: "yield-busy-1", invokeFn,
   });
   const receipts = entryMeta.signalReceipts as Record<string, { action: string }>;
-  expect(receipts?.["otter-1"]?.action).toBe("followed_up");
+  expect(receipts?.["otter-1"]?.action).toBe("queued");
   expect(entryMeta.keep).toBe(1);
 });

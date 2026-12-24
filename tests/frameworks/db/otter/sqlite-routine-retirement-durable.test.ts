@@ -149,7 +149,7 @@ describe("存量 yield 投递信封与历史未读注入兜底", () => {
     expect(() => store.inspect(scope)).toThrow(/e-quoted-yield 未见精确终态/);
   });
 
-  it("历史未读携带 yield：speech 正文进入对话历史 prompt + done submission 回答任务完成 + 宿主终态 → 放行", () => {
+  it("历史未读携带 yield：只有 speech 正文进入对话历史 prompt 而无精确 yield ID 信封时仍 veto", () => {
     const speech = "这是一段足够长的正式派工说明文字，包含具体任务范围与验收标准，长度超过三十个字符以确保唯一匹配。";
     insertEntry({ id: "spk-body-1", entryType: "speak", offsetSeconds: 10, body: speech });
     insertEntry({ id: "e-yield-history", entryType: "yield", offsetSeconds: 15, metadata: { yieldSpeakEntryId: "spk-body-1" } });
@@ -158,7 +158,15 @@ describe("存量 yield 投递信封与历史未读注入兜底", () => {
     insertDurableSubmission(500, 501, 502);
     insertDurableTask(601, 22, 25);
     insertInvoke({ id: "i-recovery-host", startOffset: 18, endOffset: 40, status: "completed" });
-    expect(store.inspect(scope).deliveryEntryId).toBe("e-yield-history");
+    expect(() => store.inspect(scope)).toThrow(/e-yield-history 未见精确终态/);
+  });
+
+  it("精确 yield 交棒标记变体【本次交棒 · <id>】且有完成生成任务与终态宿主 → 放行", () => {
+    insertEntry({ id: "e-exact-yield-tag", entryType: "yield", offsetSeconds: 15 });
+    insertDurableEntry(521, "pi.user", `【本次交棒 · e-exact-yield-tag】本次不支持关联回执。\n\n## 链式交棒\n任务正文`, 621);
+    insertDurableTask(621, 22, 25);
+    insertInvoke({ id: "i-exact-yield-host", startOffset: 18, endOffset: 40, status: "completed" });
+    expect(store.inspect(scope).deliveryEntryId).toBe("e-exact-yield-tag");
   });
 
   it("历史未读携带 yield 负例：只有正文文本而无 done submission 时仍 veto", () => {

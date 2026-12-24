@@ -136,16 +136,14 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
           WHERE json_extract(value,'$.target')=@otterId LIMIT 1), '') END AS formal,
       EXISTS (SELECT 1 FROM invokes i WHERE i.conversation_id=e.conversation_id AND i.otter_id=@otterId
         AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id
-          -- 显式投递清单：冷 invoke 起跑时写入实际注入 prompt 的定向条目 ID（含合并/恢复未读携带）
+          -- 显式投递清单：只认定向条目自身 ID（yield 只认 yield ID，不认 speak ID），禁止用 speak 替代
           OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(i.metadata,'$.deliveredEntryIds')='array'
               THEN json_extract(i.metadata,'$.deliveredEntryIds') ELSE NULL END) delivered
-            WHERE delivered.value=e.id
-              OR (e.entry_type='yield' AND json_type(e.metadata,'$.yieldSpeakEntryId')='text'
-                AND delivered.value=json_extract(e.metadata,'$.yieldSpeakEntryId')))
-          -- 按目标隔离的热池投递回执：只认本目标回执，禁止共享条目级 signalMeta 跨目标消账
+            WHERE delivered.value=e.id)
+          -- 按目标隔离的热池投递回执：只认本目标已确认注入的 steered，入队 queued/followed_up 不消账
           OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(e.metadata,'$.signalReceipts')='object'
               THEN json_extract(e.metadata,'$.signalReceipts') ELSE NULL END) receipt
-            WHERE receipt.key=@otterId AND json_extract(receipt.value,'$.action') IN ('steered','followed_up')
+            WHERE receipt.key=@otterId AND json_extract(receipt.value,'$.action')='steered'
               AND json_type(receipt.value,'$.consumedAt')='text'
               AND ((json_type(receipt.value,'$.holderInvokeId')='text'
                     AND i.id=json_extract(receipt.value,'$.holderInvokeId'))
@@ -155,7 +153,7 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
           -- 存量单目标回执：单目标条目的 signalMeta 不可能写给别的目标；consumedAt 须有覆盖它的终态宿主 invoke
           OR (json_array_length(e.yield_targets)=1 AND json_extract(e.yield_targets,'$[0]')=@otterId
             AND json_extract(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))
-              THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumed') IN ('steered','followed_up')
+              THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumed')='steered'
             AND json_type(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))
               THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumedAt')='text'
             AND i.started_at <= json_extract(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))

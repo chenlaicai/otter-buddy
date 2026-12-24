@@ -56,6 +56,34 @@ describe("SignalRouter signalReceipts 按目标归因", () => {
     expect(JSON.parse(meta.signalMeta ?? "{}")).toMatchObject({ consumed: "steered" });
   });
 
+  it("followUp 仅入队时 signalReceipts 记 queued（不作完成凭证），signalMeta 仍记 followed_up 防重燃", async () => {
+    let storedMeta: EntryMetadata = { injectionMode: "followUp" };
+    const baseEntry = {
+      id: "entry-fu", conversationId: "conv-1", sequenceNum: 1, entryType: "user",
+      senderType: "user", senderId: "user-1", body: "排队消息", invokeId: null,
+      yieldTargets: ["otter-a"], status: "completed", source: "web", metadata: storedMeta,
+      senderName: "chen", contextTokens: null, contextTokensMax: null,
+      createdAt: "2026-12-24T08:00:00.000Z", completedAt: "2026-12-24T08:00:00.000Z",
+    } as unknown as Entry;
+    const entryRepo = {
+      getEntryById: async () => ({ ...baseEntry, metadata: { ...storedMeta } }),
+      updateEntryMetadata: async (_id: string, meta: EntryMetadata) => { storedMeta = meta; },
+    } as unknown as EntryRepository;
+    const router = new SignalRouter({
+      conversationRepo: { getById: async () => ({ kind: "normal" }) } as unknown as ConversationRepository,
+      entryRepo, queryOtter: { getById: async () => ({ id: "otter-a", status: "active" }) } as unknown as QueryOtter,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger,
+      factory: { isRunning: () => true, followUp: async () => true, steerSession: async () => true },
+      dispatchChainEngine: { executeChain: vi.fn() } as unknown as DispatchChainEngine,
+      invokeFn: vi.fn(),
+    });
+    const results = await router.routeSignals("conv-1", { triggerMessageId: "entry-fu" });
+    expect(results[0]?.action).toBe("followed_up");
+    const receipts = storedMeta.signalReceipts as Record<string, { action: string }>;
+    expect(receipts["otter-a"]?.action).toBe("queued");
+    expect(JSON.parse(storedMeta.signalMeta ?? "{}")).toMatchObject({ consumed: "followed_up" });
+  });
+
   it("多目标依次 steer 成功时：后写的目标不覆盖先写目标的回执", async () => {
     const { router, readMeta } = makeHarness(() => true, ["otter-a", "otter-b"]);
     await router.routeSignals("conv-1", { triggerMessageId: "entry-multi" });

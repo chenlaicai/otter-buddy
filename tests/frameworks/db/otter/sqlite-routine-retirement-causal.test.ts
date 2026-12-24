@@ -113,7 +113,7 @@ it("deliveredEntryIds 只精确关闭清单内条目，不关闭同对话同目�
   expect(() => store.inspect(scopeA)).toThrow(/e-not-in-manifest 未见精确终态/);
 });
 
-it("deliveredEntryIds 覆盖发言史引用（yieldSpeakEntryId）且非数组 deliveredEntryIds 不抛错", () => {
+it("deliveredEntryIds 不把 yieldSpeakEntryId 当 yield 凭证，只认 yield 自身 ID 且非数组不抛错", () => {
   insertEntry({ id: "spk-1", entryType: "speak", offsetSeconds: 0, targets: [], body: "history speech" });
   insertEntry({
     id: "e-yield-with-speech", entryType: "yield", offsetSeconds: 10,
@@ -121,12 +121,16 @@ it("deliveredEntryIds 覆盖发言史引用（yieldSpeakEntryId）且非数组 d
   });
   insertInvoke({
     id: "i-carries-speech", startOffset: 20, endOffset: 30, status: "completed",
+    metadata: { deliveredEntryIds: ["spk-1"] },
+  });
+  insertInvoke({
+    id: "i-carries-bad-shape", startOffset: 25, endOffset: 35, status: "completed",
     metadata: { deliveredEntryIds: "bad-shape" },
   });
   expect(() => store.inspect(scopeA)).toThrow(/e-yield-with-speech 未见精确终态/);
   insertInvoke({
-    id: "i-carries-speech-ok", startOffset: 31, endOffset: 40, status: "completed",
-    metadata: { deliveredEntryIds: ["spk-1"] },
+    id: "i-carries-yield-id", startOffset: 31, endOffset: 40, status: "completed",
+    metadata: { deliveredEntryIds: ["e-yield-with-speech"] },
   });
   expect(store.inspect(scopeA).deliveryEntryId).toBe("e-yield-with-speech");
 });

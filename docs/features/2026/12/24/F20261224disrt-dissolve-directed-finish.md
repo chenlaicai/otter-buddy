@@ -1,14 +1,14 @@
 ---
 id: F20261224disrt
-title: 修正 dissolve 定向工作终态判别，改为显式因果凭证与可核验存量证明
-summary: 保留 partner 拍板保留的定向工作精确终态 veto，移除「后发即覆盖」与多目标共享 signalMeta 消账的误放面，改为 invoke 投递清单、按目标隔离回执与存量因果证明；只读核验 9 个历史 workId 均可凭因果证据通过退场检查。
+title: 修正 dissolve 定向工作终态判别为精确因果凭证，并收窄误放边界
+summary: 保留 partner 拍板保留的定向工作精确终态 veto；以精确绑定条目自身 ID 的投递清单、steered 按目标回执与可核会话投递信封消账，移除裸时间窗、多目标共享 signalMeta、speak 替代 yield、followUp 排队当完成与卡片剥除后空壳 ID 等误放路径。10 个历史样本 8 个凭精确证据放行、2 个因缺精确 yield ID 凭证继续拦截。
 change_type: fix
 capability_test: "n/a: 定向终态归因修正由真实 SQLite 仓储单测（含临时 durable 会话库）与链引擎/路由单测覆盖；生命周期能力测试需 LLM 端点"
 created_at: 2026-12-24
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 intent:
-  problem: "dissolve 退场闸的定向工作精确终态判定只认 trigger_entry_id/yieldEntryId 直绑 invoke 或 replyToYield 回链，漏掉合并 hop、恢复注入未读与 steer 消费路径；但纯时间窗（条目入库后起跑即算覆盖）与条目级共享 signalMeta 又会把无关 invoke 或他人 steer 回执错算成该工作已完成。"
-  expected_effect: "直接绑定与 replyToYield 回链判定保持原样；新发生的投递以显式因果凭证关闭（invoke metadata.deliveredEntryIds 精确包含条目 ID 或对应发言 ID、按目标隔离的 signalReceipts 绑定目标与宿主回执）；存量数据仅在单目标 signalMeta 回执与覆盖 consumedAt 的终态宿主吻合、或 durable 会话记录证明精确投递信封进入已完成生成任务且宿主 invoke 覆盖该任务区间时放行；纯时间靠后的无关 invoke 与多目标共享 signalMeta 不再消账。"
+  problem: "dissolve 退场闸的定向工作精确终态判定漏掉原生 followUp/steer、合并 hop 与恢复注入等消费路径；但任何宽松替代（条目后任意 invoke 起跑、多目标共享 signalMeta、speak 正文或 speak ID 替代 yield ID、followUp 仅入队回执、剥掉卡片正文后仍记条目 ID）都会让从未交付的工作被误当已完成并放行退场。"
+  expected_effect: "只保留直接绑定（trigger_entry_id/yieldEntryId/replyToYield）与显式因果凭证：deliveredEntryIds 仅匹配条目自身 e.id（yield 只认 yield ID 且该 ID 来自真实交棒 hop/holder 接纳，历史未读行须剥卡片后有实质文本且完整进入最终 prompt）；signalReceipts 与单目标 legacy signalMeta 仅认 steered（followUp 入队记 queued 不消账）；存量 durable 兜底仅认含完整条目 ID 的投递信封且关联已完成生成任务与包含任务区间的终态宿主 invoke，绝不按 speak 正文子串匹配。无法提供上述精确凭证的历史条目继续 veto。"
   verify_by:
     type: behavior_check
 ---
@@ -17,70 +17,65 @@ intent:
 
 #2326 报告交付完成的 small 獭 dissolve 被 `定向工作 <workId> 未见精确终态` 大面积拦截。
 
-硬约束：`F20261223rgate` 记录 partner 拍板拆 10 道过度防御闸时，明确把「定向工作无精确终态」列在**仍拦**保留面内（`docs/features/2026/12/23/F20261223rgate-gate-removal.md` 预注册段）。因此本修复**不删除、不豁免该闸**，只修正 `finished` 判别与投递证据链（`Modification-Class: narrow-fix`）。
+硬约束：`F20261223rgate` 记录 partner 拍板拆过度防御闸时，明确把「定向工作无精确终态」列在**仍拦**保留面内（`docs/features/2026/12/23/F20261223rgate-gate-removal.md`）。本修复**不删除、不豁免该闸**。
 
-首轮异体审查指出本 PR 初版两处误放与一个健壮性问题，本版全部闭合：
-- **S1（纯时间窗误放）**：`i.started_at >= e.created_at` 不证明条目被注入该 invoke。复现：旧派工 `pending-task`（+10s）从未投递，另一条无关 `separate-task`（+20s）触发 failed invoke（+21~+22s），退场闸会把目标直接 `dissolved`。
-- **S2（条目级共享回执串账）**：`signalMeta` 写在 entry.metadata 上且不含 targetId，多目标消息中 A、B 任一 steer 成功都会覆写它。只 steer 给 B 时，A 的一条覆盖 `consumedAt` 的无关终态 invoke 就能替 A 消账。
-- **A1（畸形内层 JSON 抛错）**：`metadata.signalMeta` 为 `'not JSON'` 时双层 `json_extract` 抛 `malformed JSON` 中止整个快照查询，丢失「哪个条目缺证据」的归因。
+修改类别 `Modification-Class: scope-reduction`：本 PR 的核心是收窄退场终态证据的接受边界，剔除一切不能唯一绑定到真实定向任务 ID 的近似匹配；尤其第二轮（D1–D3）是在已落地的回执框架上进一步收窄判定条件，而非新增独立机制。
 
-## 根因与真实投递链（file:line）
+## 两轮审查问题与闭合概览
 
-`src/frameworks/db/otter/sqlite-routine-retirement.ts` 的 `directedEntries()` 原 SQL 只认直绑与 `replyToYield` 回链，漏掉：
-1. `dispatch-chain-engine.ts` 的 `buildMessageWithContext` / `invokeHop`：合并 hop 只把末尾 hop 写进 `yieldEntryId`，而 prompt 实际拼接了未读批 `filtered`；跨重启恢复 invoke 的 `trigger_entry_id` 可能指向前序 invoke 而非条目。
-2. `dispatch-chain-engine.ts` 的 `admitLiveYield` → `pi-session-factory.ts` `admitCommittedYield`：live yield 经 `admitLegacyTeamInput` 直接注入正在运行的 holder invoke，`holderInvokeId` 原先未落主库 invoke 元数据。
-3. `signal-router.ts` 热池 `steer` / `followUp`：成功注入运行中会话时只写条目级 `signalMeta`，没有按目标区分的回执。
+首轮（S1/S2/A1）与第二轮 delta（D1/D2/D3）均通过收紧凭证定义闭合：
+- **S1 裸时间窗**：`i.started_at >= e.created_at` 曾让无关后发 failed invoke 关闭 `pending-task`。已删除。
+- **S2 共享 signalMeta 跨目标串账**：条目级 `signalMeta` 无 targetId，多目标互相覆盖。改为 `signalReceipts` 按目标键隔离；多目标不再读共享 `signalMeta`。
+- **A1 内层畸形 JSON**：`signalMeta='not JSON'` 双层 `json_extract` 抛 `malformed JSON`。统一用 `CASE WHEN json_valid(...) THEN ... ELSE NULL END` 与 `json_type` 守卫包裹。
+- **D1 speak 替代 yield 消账**：初版允许 `deliveredEntryIds` 中的 `yieldSpeakEntryId` 给 yield 消账，durable 兜底也按 speak 正文子串匹配任意历史 prompt。由于 `getUnreadEntries`（`sqlite-entry-repository.ts:368-383`）在目标正常运行时就会读到 speak 正文，一篇 +10s 的旧 speak 就能给 +50s 才创建、从未投递的 `yield-2-pending` 消账。现 SQL 与 durable 都**只认真实条目 ID（yield 只认 yield entry.id）**，彻底去掉 `yieldSpeakEntryId` 匹配和 speak 正文子串匹配。
+- **D2 仅入队 followUp 被当终态**：`durable-session.ts` 的 `followUp` 只返回 `'queued'`，宿主 abort 时 SDK 撤回未消费输入。把 `followed_up` 回执配 `aborted` 宿主终态会误放。现 `signalReceipts` 与单目标 legacy `signalMeta` 在 `finished` 中**仅认 `'steered'`**；`followUp` 入队成功只写 `signalReceipts[targetId].action='queued'`（`signalMeta.consumed` 仍写 `'followed_up'` 维持原有防重燃语义），`queued` 与 `followed_up` 均不进入 `finished`。
+- **D3 卡片剥除后仍记完整送达**：`stripHtmlCardsOnly` 把 `html-card` 围栏替换为 `[html-card: ...]` 占位符，只有卡片的 `user` 条目渲染后不含任务正文。现 `buildMessageWithContext` 计算凭证 ID 时基于与实际拼接同一 `formatEntry` 产出的渲染行，并同时要求剥卡片正文去掉占位符后仍有非空文本、`message.includes(renderedLine)`（渲染行完整出现在最终返回 prompt 中），以及归属过滤（`yieldTargets` 为空或包含本獭）。
 
-## 方案与边界（因果证据模型）
+## 因果证据模型（当前真实生效规则）
 
-### 1. 新发生投递的显式因果凭证（写入端）
+### 1. 既有直接绑定（不变）
+- `i.trigger_entry_id = e.id`
+- `json_extract(i.metadata,'$.yieldEntryId') = e.id`
+- `replyToYield` 回链（回复 yield 的 `reply.invoke_id = i.id`、指向源 invoke 发送者 `e.yield_targets = json_array(source.otter_id)`）
 
-- **冷 invoke 投递清单 `deliveredEntryIds`**：`buildMessageWithContext` 额外返回实际拼入 `## 对话历史` 且目标面向本獭（或无定向接收者）的条目 ID；`invokeHop` 连同 `yieldEntryId` 透传 `deliveredEntryIds`，由 `agent-invoker.ts` 在 `sendEntry.createInvoke` **创建 invoke 同一语句**写入 `invokes.metadata.deliveredEntryIds`（先于 invoke 终态落库，无事后补写竞态）。
-- **live yield holder 绑定**：`admitLiveYield` 收到 `state: 'accepted'` 后把 `yieldEntryId` 合并写入返回的 `holderInvokeId` 对应 invoke 的 `metadata.deliveredEntryIds`（保留原有数组元素，失败只记 warn 不阻断路由；存量未写清单的情况由回复链或 durable 兜底判定）。
-- **按目标隔离回执 `signalReceipts`**：
-  - `signal-router.ts` 在 `markEntrySignalConsumed` 写原有 `signalMeta`（防重燃字段保持不变）的同时，回读最新 entry metadata 并合并写入 `metadata.signalReceipts[targetId] = { action, consumedAt }`，多目标依次销账互不覆盖；`routeTriggerMessage` 显式把 `targetId` 传给 `markConsumed`。
-  - 链上忙碌 hop `delegateBusyHop` 委托成功后按实际命中的投递方式（steer 或 followUp）写同一格式的 `signalReceipts[targetId]`。
+以上均在 `i.conversation_id=e.conversation_id AND i.otter_id=@otterId` 且 `i.status IN ('completed','aborted','failed')` 下判定。
 
-### 2. 退场读取侧 `finished` 判定（SQL）
+### 2. 显式投递清单 `deliveredEntryIds`（只匹配 `e.id`）
+- 冷 `user`/`system` 历史行：ID 进入 `deliveredEntryIds` 的前提是同时满足 D3 三项条件（归属本獭、剥卡片去占位符后有实质文本、渲染行完整包含在最终 `message` 中）。`filtered` 来自未读 `entry_type IN ('user','system','speak')`，不包含 yield 行，因此历史里见到某篇 speak **不会**给任何 yield ID 生成凭证。
+- `yieldEntryId`：由当前 hop 的真实 `hop.yieldEntryId`（`invokeHop`）或 live yield 被宿主接纳时的 `yieldEntryId`（`admitLiveYield` 合并写入 `holderInvokeId` 的 `deliveredEntryIds`）写入。这两个来源绑定的是被投递的那笔 yield entry 自身 UUID。
+- SQL：`json_type(i.metadata,'$.deliveredEntryIds')='array'` 时 `json_each` 匹配 `delivered.value = e.id`，**不再**映射 `metadata.yieldSpeakEntryId`。
 
-所有子句都在既有 `i.conversation_id=e.conversation_id AND i.otter_id=@otterId` 与 `i.status IN ('completed','aborted','failed')` 约束下并列：
+### 3. 按目标隔离 `steered` 回执与存量单目标 `signalMeta` steer
+- `signalReceipts`：`receipt.key = @otterId` 且 `json_extract(receipt.value,'$.action') = 'steered'`，有字符串 `holderInvokeId` 时只匹配该 invoke，否则要求 `i.started_at <= consumedAt <= i.ended_at` 且终态。
+- 单目标 legacy `signalMeta`：仅当 `json_array_length(e.yield_targets)=1` 且 `json_extract(e.yield_targets,'$[0]')=@otterId` 时，认可 `consumed = 'steered'`（不再含 `'followed_up'`）且宿主 invoke 区间覆盖 `consumedAt`。
 
-1. **既有保留**：`i.trigger_entry_id=e.id`、`json_extract(i.metadata,'$.yieldEntryId')=e.id`、`replyToYield` 回指发送者的终态 yield 链。
-2. **显式投递清单**：`deliveredEntryIds` 为数组（`json_type` 守卫）且 `json_each` 精确包含 `e.id`（或 yield 条目的 `yieldSpeakEntryId` 字符串）。
-3. **按目标隔离回执 `signalReceipts`**：`signalReceipts` 为对象时只取 `receipt.key=@otterId` 且 `action IN ('steered','followed_up')` 的回执；有字符串 `holderInvokeId` 时只认该 invoke 本身，无 `holderInvokeId` 时要求该 invoke 区间覆盖 `consumedAt` 且已到终态（外层 `i.status` 与 `ended_at IS NOT NULL` 保证）。
-4. **存量单目标 `signalMeta` 兼容**：仅当 `json_array_length(e.yield_targets)=1` 且唯一目标就是 `@otterId` 时，`signalMeta.consumed IN ('steered','followed_up')` 不可能写给别的目标（不存在跨目标串账），结合 `i.started_at <= consumedAt <= i.ended_at` 且 `i.ended_at IS NOT NULL` 认定宿主已消费。内层解析统一经 `CASE WHEN json_valid(...) THEN json_extract(...) ELSE NULL END`，CASE 短路保证 `'not JSON'` 不抛错（闭合 A1）。
+### 4. 存量 durable 只读兜底（`routine-retirement-durable-proof.ts`）
+`app.ts` 注入 `durableSessionDir(sessionDir)`。仅对 SQL `finished=0` 的条目只读打开目标 durable sqlite：
+- 候选 `pi.user` prompt **必须包含精确完整条目 ID 的真实信封标记**之一：
+  1. `【急讯 msg:<entry.id>】`（`buildSteerText` 生成的急讯模板）；
+  2. `交棒 ID：<entry.id>；来源：` 且同一文本含 `；接收者：<targetOtterId>`（`renderCommittedYield` 模板，见 `dispatch-chain-engine.ts:555`）；
+  3. `【本次交棒 · <entry.id>】`（`agent-invoker.ts:640` 为受保护交棒注入的前缀，`receivedAssignmentId` 即 `sourceYield.id`）。
+- **删除原「speak 正文子串 + `## 对话历史`」候选分支与 `resolveSpeechBody`**。含精确 yield ID 的信封才可能在交棒创建后生成，不会用历史可见性给未来条目背书。
+- 关联任务（prompt `byTaskId` 或 `done` input submission `answer` 条目的 `byTaskId`）在 durable `tasks` 中 `status='terminal'` 且 `state.outcome.status='completed'`，有起止时间窗；主库存在同目标同对话、终态（`completed/aborted/failed`）invoke 满足 `i.started_at <= startIso AND i.ended_at >= endIso`（完整包含任务执行区间）。
+- 文件缺失、异常、找不到信封或任务未完成一律返回 `false` 继续 veto。
 
-`json_each` 入参一律用 `json_type(...)='array'/'object'` 的 CASE 守卫，非数组/非对象 metadata 不会抛错。**纯时间窗 `i.started_at >= e.created_at` 与多目标共享 `signalMeta` 彻底移除。**
+### 保留不动的拦截面
+唯一临时绑定核实、DB `running` invoke、进程内执行体运行检查、房间派工未投影、room `formal`、换世待恢复/预留、未闭环待办、未结束定时任务，以及 `commit()` 同事务快照比对。
 
-### 3. 存量历史兜底（`routine-retirement-durable-proof.ts`）
+## 取舍与机制识别检查点
 
-对 SQL `finished=0` 的存量定向条目，`SqliteRoutineRetirement` 在注入了 `durableSessionsDir`（`app.ts` 装配时传 `durableSessionDir(sessionDir)`）且目标 durable 文件存在时做**只读**因果核验（`readonly: true` 打开 `<durableSessionsDir>/<targetOtterId>.sqlite`）：
-
-- **急讯与 live yield 投递信封**：在 durable `entries` 找 `kind='pi.user'` 且内容含精确标记的记录——急讯 `【急讯 msg:<entryId>】`，或 yield 交棒信封 `交棒 ID：<entryId>；来源：` 且同一记录含 `；接收者：<targetOtterId>`（防止引用转述误判）。
-- **历史未读注入的 yield 发言**：对 yield 取 `yieldSpeakEntryId` 指向的已完成 speak 正文（缺省按源 invoke 前序最近 speak 回退，正文 ≥30 字符），要求出现在 durable `pi.user` 中，且**必须存在 `status='done'` 的 input submission 指向该 prompt 条目**（防纯文本巧合）。
-- **终态闭环**：候选 prompt 关联的生成任务（prompt 自身 `byTaskId` 或 done submission `answer` 条目的 `byTaskId`）在 durable `tasks` 中 `status='terminal'` 且 `state.outcome.status='completed'`，并有起止时间窗 `[startedAt, endedAt]`；同时主库存在**同一目标獭、同一对话**、状态为 `completed`/`aborted`/`failed` 的 invoke 满足 `i.started_at <= startIso AND i.ended_at >= endIso`（完整包含任务执行区间，而非仅时间重叠）。
-- 宿主为 `aborted`/`failed` 也可通过：steer 打断宿主或宿主后续工具失败时，durable 中该消息对应的生成任务仍可能已 `completed`（生产实证如此），关键是消息确已进入该宿主会话处理。
-- durable 文件缺失、打不开或任何查询异常一律返回 `false`（继续 veto），不在退场主路径抛新异常。若某条历史定向工作确实找不到上述因果证据，仍如实报 `定向工作 <id> 未见精确终态` 继续拦截——不以「全放行」为目标。
-
-保留不动的拦截面：唯一临时绑定核实、DB `running` invoke、进程内执行体运行检查、房间派工未投影、room `formal`、换世待恢复/预留、未闭环待办、未结束定时任务，以及 `commit()` 同事务快照比对（`lastInvoke` / `roomKeys` / `deliveryEntryId` 等）。
-
-## 取舍
-
-- **不采纳纯时间窗**：S1 复现已证明时间先后不构成消费因果，会吞掉未处理派工，违背 `F20261223rgate` 保留保险丝的本意。
-- **不采纳条目级共享 `signalMeta` 给多目标消账**：S2 证明多目标写账互相覆盖；保留单目标兼容是因为单目标不存在第二收件人，再配合宿主区间覆盖闭合因果。
-- **不采纳跨库裸时间重叠代替 durable 证据**：durable 回退优先用投递信封 `request_id`/标记/`done` submission 与任务终态的绑定，再用任务区间反查唯一宿主 invoke；对无投递标记或未完成任务的记录宁可继续 veto。
-- **不采纳 issue 备选建议①（按工具池豁免整闸）**：会删掉 partner 保留的保险丝。
-- 残余边界：`signalReceipts` 无 `holderInvokeId` 时仍以 `consumedAt` 宿主区间归因；`delegateBusyHop` 的 followUp 排队回执同样按该口径判定。`deliveredEntryIds` 覆盖上线后的新冷 invoke，历史未写该字段的冷 invoke 若有未读未消费记录仍可依赖 durable 或回复链核验。
+- **诚实接受 8/10 而非凑 10/10**：收紧后生产样本 `cbe56559` 与 `fe9e5548` 只剩「对应 speak 正文进过后续 invoke 的对话历史 prompt」，找不到含精确 yield ID 的交棒信封、`deliveredEntryIds`、`yieldEntryId` 或回复链凭证。虽然对应獭后续确有推进任务，但那是 speak 历史可见性，不能证明该笔 yield 作为定向交棒已交付。按保险丝原意让它们继续 veto，需搭档/owner 事后显式核对或重新确认，不放松闸。
+- **followUp 排队不消账的保守代价**：仅经 followUp 入队且没有 `steered` 回执、`deliveredEntryIds` 或 durable 精确信封佐证的条目可能继续被拦——这比在 abort 撤队时误放未完成工作更符合保留保险丝的原意。
+- **不采纳纯时间窗或时间下界**：D1 反例证明即使加 `invoke.started_at >= yield.created_at` 时间下界也无法区分同一篇旧 speak 对应的不同 yield 任务（新 yield 在 speak 读取后才创建，或时间相近仍不可靠）；唯一可靠锚点是 yield entry 自身 ID。
+- **机制识别七项检查点**（支撑 `Modification-Class: scope-reduction` 而非 `mechanism-addition`）：新增配置字段/枚举 ✗；新增状态机生命周期 ✗（仅收窄既有 `finished` 判定接受的回执值与 ID 类型，`queued` 只是回执 JSON 值标签）；新增定时任务 ✗；新增信号类型 ✗；新增持久化表/列或新存储职责 ✗（复用既有 `metadata` JSON 中 R1 已引入的 `deliveredEntryIds`/`signalReceipts` 键，不新增键名）；新增被记住的后台分支 ✗（无后台任务）；新增跨模块调用路径 ✗（复用 R1 已建立的引擎→仓储与路由→仓储调用点，durable 兜底沿用既有只读模式）。本轮净变化是删除误放分支、收窄匹配条件。
+- **B5 基线核对**：`git fetch origin main` 后 `origin/main` 为 `fe79d0921758edf02064ce50894f246e74fe590e`；`git merge-tree $(git merge-base HEAD origin/main) HEAD origin/main` 无冲突标记。与 `origin/main` 新增提交同改的文件仅 `src/usecases/conversation/dispatch-chain-engine.ts` 且行级可干净合并，故不 rebase、保持线性增量提交。
 
 ## 验证
 
-- 仓储测试：
-  - `tests/frameworks/db/otter/sqlite-routine-retirement.test.ts`（7 例）、`sqlite-routine-retirement-causal.test.ts`（S1/S2/A1 负例与 `deliveredEntryIds`/`signalReceipts` 正例共 9 例）、`sqlite-routine-retirement-durable.test.ts`（durable 兜底正负例 7 例）：共 23 例全部通过；连同既有 `otter-retirement-race.test.ts`（16 例）共 39 例通过。
-  - 判别力：换回初版仓储实现 12 例翻红（含 S1/S2 负例与 A1）；换回基线实现 11 例正例翻红且 S1/S2 负例保持绿；分别单独移除 `deliveredEntryIds` / `signalReceipts` / 单目标 legacy `signalMeta` / durable 兜底四个子句，对应正例分别翻红（4 / 2 / 2 / 3 例）。
-- 路由与写入测试：`signal-router-receipts.test.ts`（2 例，多目标部分/全部 steer 归因）、`dispatch-chain-causal-receipts.test.ts`（3 例，`deliveredEntryIds` 透传、live yield holder 合并写入、delegated 回执）、`agent-invoker-delivered-metadata.test.ts`（1 例，`createInvoke` metadata 落库）全部通过；既有 dispatch-chain / signal-router / agent-invoker 相关回归 254+ 例通过。
-- 只读真实库核验（`/tmp/check-legacy-2326.cjs`，生产主库与 durable 均 `readonly: true`）：9 个历史 workId `store.inspect(scope)` 全部 `INSPECT OK`，且不依赖时间窗：
-  - `a7f8544d`、`d56b5353`、`c81e37f2`、`f7d43695`、`dc48a800`、`7d80661e` 6 条单目标 steer 由纯 SQL 单目标 legacy `signalMeta` + 覆盖宿主终态判定 `finished=1`（去掉 durable 兜底仍通过）；
-  - `80b97dbd` 由既有 `replyToYield` 回链经 holder invoke `c1cfd02d`（completed）`finished=1`（另有 durable 投递信封证据）；
-  - `cbe56559` 纯 SQL `finished=0`，由 durable 历史未读注入证明放行（speech 正文进入恢复 invoke prompt + done submission 回答任务完成 + 主库 invoke `d37dd31b` 完整包含任务区间）；无 durable 兜底时它仍报 `cbe56559 未见精确终态`；
-  - `bbeb0886` 修复前已通过，`finished=1`。
-- `npm run check:doc-frontmatter` 通过。
+- **D1/D2/D3 红绿证据**：先在未改实现的 `20a7421ec` 上运行新写/改写的 6 个测试文件 → **12 failed | 19 passed**（D1 四变体含真实 `commit` 校验全红、D2 `signalReceipts`/`signalMeta` 负例与两处 `queued` 写入测试红、D3 剥卡片单元+E2E 测试红）。改实现后同批及扩展回归全绿。
+- **基线与旧 head 交叉**：仓储三测试文件（24 例）在 `20a7421ec` SQL+durable 实现下 9 失败，在本轮实现下 24/24 通过；D1/D2 全部 7 个仓储负例在基线 `eb997c036` 上 7/7 通过（证明负例测的是防误放，不是新增机制独占的绿）。
+- **本轮测试集**：`sqlite-routine-retirement.test.ts`(7) + `sqlite-routine-retirement-causal.test.ts`(9) + `sqlite-routine-retirement-durable.test.ts`(8) + `sqlite-routine-retirement-d123.test.ts`(7) + `otter-retirement-race.test.ts`(16) + `signal-router-receipts.test.ts`(3) + `dispatch-chain-causal-receipts.test.ts`(3) + `dispatch-chain-d3-receipts.test.ts`(1) + `agent-invoker-delivered-metadata.test.ts`(1) 共 55 例全部通过；关联 dispatch-chain/signal-router/agent-invoker 18 个文件 223 例通过。
+- **生产只读核验 10 个样本**（`/tmp/check-legacy-2326.cjs`，主库与 durable 均 `readonly: true`）：**8/10 放行，2/10 继续拦截**：
+  - 放行 8 条（全部纯 SQL 因果绑定，`entry SQL finished=1`，去掉 durable 兜底仍 `INSPECT OK`）：`a7f8544d`、`d56b5353`、`c81e37f2`、`f7d43695`、`dc48a800`、`7d80661e`（6 条单目标 steer `signalMeta` + 宿主区间）、`80b97dbd`（`replyToYield` 回链 holder `c1cfd02d`）、`bbeb0886`。
+  - 继续拦截 2 条：`cbe56559`（目标 `e3036174`）与 `fe9e5548`（目标 `23ec9cbd`），`SQL finished=0`、durable 精确信封兜底也为 `false`，`inspect` 抛 `定向工作 <完整 id> 未见精确终态`——均无精确 yield ID 凭证，只有历史 speak 正文可见性，按设计如实保留保险丝拦截。
+- `npm run check:doc-frontmatter`、ESLint、`tsc --noEmit` 通过。

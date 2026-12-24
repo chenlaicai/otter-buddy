@@ -428,7 +428,7 @@ export class SignalRouter {
     };
   }
 
-  /** entry 信号销账：signalMeta 保持既有防重燃语义；signalReceipts 按目标记录互不覆盖的回执 */
+  /** entry 信号销账：signalMeta 保持既有防重燃语义；signalReceipts 仅 steer 记已注入，followUp 入队记 queued */
   private async markEntrySignalConsumed(entry: Entry, action: "followed_up" | "steered", targetId?: string): Promise<void> {
     const key = targetId ?? entry.yieldTargets?.find(t => t !== "user") ?? "";
     const consumedAt = new Date().toISOString();
@@ -436,7 +436,8 @@ export class SignalRouter {
     const base = { ...(latest?.metadata ?? entry.metadata ?? {}) } as Record<string, unknown>;
     const prev = base.signalReceipts;
     const receipts = prev && typeof prev === "object" && !Array.isArray(prev) ? prev as Record<string, unknown> : {};
-    const signalReceipts = key ? { ...receipts, [key]: { action, consumedAt } } : receipts;
+    const receiptAction = action === "steered" ? "steered" : "queued";
+    const signalReceipts = key ? { ...receipts, [key]: { action: receiptAction, consumedAt } } : receipts;
     const meta = { ...base, signalMeta: JSON.stringify({ consumed: action, consumedAt }), signalReceipts };
     await this.deps.entryRepo.updateEntryMetadata(entry.id, meta);
   }
