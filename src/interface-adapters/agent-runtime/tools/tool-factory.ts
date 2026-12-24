@@ -105,7 +105,7 @@ const RESTRICTED_YIELD_PARAMETERS = {
 async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logger?: Logger): Promise<string> {
   if (!ctx.matterRepo || !cardFenceValues(cleanBody).some(card => card.includes('otterCard.submit'))) return '';
   try {
-    return await buildPartnerDecisionAgenda(ctx.matterRepo, '', { forOtterType: ctx.otterType });
+    return await buildPartnerDecisionAgenda(ctx.matterRepo, '', { forOtterType: ctx.otterType, conversationId: ctx.conversationId });
   } catch (err) {
     logger?.warn?.(`[speak] 聚合议程失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
     return '';
@@ -198,8 +198,8 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
           logger?.warn?.(`[speak] pr-remind 记录失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
         }
 
-        // 聚合呈递提前点（提交前提醒，三修检视严重 1）：本轮含决策卡时在 speak 回执
-        // 附存量等待清单——獭在 yield 之前还有机会并入卡内或追加存量事项卡。
+        // 呈递议程附注（提交前提示）：本轮含决策卡时在 speak 回执给出同对话参考事项
+        // 与跨对话计数边界提示，跨对话明细默认不注入。
         const agendaNote = await speakDecisionAgendaNote(ctx, cleanBody, logger);
 
         return {
@@ -410,32 +410,42 @@ function hasUnboundMergeCard(ctx: ToolContext): boolean {
   return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
 }
 
-/** 聚合决策议程（拆出控复杂度，导出供行为单测）：登记成功后查跨对话全量等待搭档清单（排除刚登记的这件），
- *  生成附给獭的注记——引导獭把存量决策点与本呈请一并呈上（决策卡可多按钮逐条决策）。
- *  查询失败不阻断登记（best-effort 注记）。上限 10 件防回执爆炸，超出部分指向 list_partner_pending_matters。 */
+/** 呈递议程附注（拆出控复杂度，导出供行为单测）：按对话边界区分本对话与他对话存量等待事项——
+ *  本对话事项最多列前 5 条供参考（未传 conversationId 时保守不列明细），排除刚登记的这件；
+ *  跨对话事项默认只给一行计数与边界提示，不泄短锚/标题/PR 号明细，也不诱导并入当前决策卡。
+ *  查询失败不阻断登记（best-effort 注记）。 */
 export async function buildPartnerDecisionAgenda(
   repo: MatterRepository,
   justRegisteredId: string,
-  opts: { forOtterType?: string } = {},
+  opts: { forOtterType?: string; conversationId?: string } = {},
 ): Promise<string> {
-  // 仅 big 型生成：跨对话 payload/议程属决策证据，small 型不在名单（与 list_partner_pending_matters
-  // 同口径——yield 回执泄跨对话议程给 small 即绕过权限，三修检视严重 3）。
+  // 仅 big 型生成：跨对话计数注记仍只给 big（与 list_partner_pending_matters 同口径）。
   if (opts.forOtterType === 'small') return '';
   try {
     const waiting = (await repo.findWaitingOnPartner()).filter(m => m.id !== justRegisteredId);
     if (waiting.length === 0) return '';
-    const now = Date.now();
-    const shown = waiting.slice(0, 10);
-    const lines = shown.map(m => {
-      const since = m.waitingSince ?? m.createdAt;
-      const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
-      return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
-    });
-    const overflow = waiting.length > shown.length
-      ? `\n…另有 ${waiting.length - shown.length} 件，溢出部分查 list_partner_pending_matters 全量（big 型）。`
-      : '';
-    return `\n[聚合呈递] 除本次呈请外，当前还有 ${waiting.length} 件事项等你（跨对话）：\n${lines.join('\n')}${overflow}\n`
-      + `建议在 yield 提交前把以上事项并入本次决策卡（多事项多按钮），或紧接追加一张存量事项卡——一次带到搭档面前处理完，不要分次打扰。`;
+    const sameConv = opts.conversationId
+      ? waiting.filter(m => m.conversationId === opts.conversationId)
+      : [];
+    const crossCount = waiting.length - sameConv.length;
+    const parts: string[] = [];
+    if (sameConv.length > 0) {
+      const now = Date.now();
+      const shown = sameConv.slice(0, 5);
+      const lines = shown.map(m => {
+        const since = m.waitingSince ?? m.createdAt;
+        const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
+        return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
+      });
+      const overflow = sameConv.length > shown.length
+        ? `\n…本对话另有 ${sameConv.length - shown.length} 件，查 list_matters。`
+        : '';
+      parts.push(`[聚合呈递] 本对话另有 ${sameConv.length} 件等待事项（仅在与本次呈请相关时参考，无关事项不强行并入）：\n${lines.join('\n')}${overflow}`);
+    }
+    if (crossCount > 0) {
+      parts.push(`[跨对话待办边界] 其他对话另有 ${crossCount} 件等待事项——默认不在本次呈递处理或合并；仅当搭档明确要求或进入跨对话清账场景时，才调用 list_partner_pending_matters 拉取明细。`);
+    }
+    return '\n' + parts.join('\n');
   } catch {
     return '';
   }
@@ -475,9 +485,9 @@ async function registerMatterOnTaggedYield(
       : hasUnboundMergeCard(ctx)
         ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
-    // 联合呈递议程（搭档 2026-12-23 裁定「呈我时把挂在待办上的也一并呈我」）：
+    // 呈递议程附注：同对话事项供参考，跨对话默认只给计数边界提示；
     // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
-    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id, { forOtterType: ctx.otterType });
+    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id, { forOtterType: ctx.otterType, conversationId: ctx.conversationId });
     return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${agenda}`;
   } catch (err) {
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。

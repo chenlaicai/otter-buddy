@@ -3,8 +3,7 @@
  *
  * 场景：面板交互移除后，「确认后不续做/不关别件」走对话区代执行形态——
  * 代执行确认只关被锚定事项、不关闭同对话其他事项、不产生范围外授权回执；
- * 同 PR 多条等待并存（待办不做 PR 关联机制，搭档 2026-12-23 裁定）：交棒回执附聚合议程，
- * 存量事项一并带到搭档面前。
+ * 同对话存量等待事项可在回执附注列出供参考；跨对话待办默认不注入明细（只在搭档明确要求或清账场景拉取）。
  *
  * 两种形态分层：
  * ①脚本驱动（RecordingGateway）——SDK/编排器/工具执行环境全链路真跑，模型输出脚本化，
@@ -124,10 +123,12 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     expect(waiting.map(m => m.title)).toEqual(['PR 4002 终审']);
   }, 60_000);
 
-  it('呈递时聚合议程：存量等待事项经交棒回执带入（并存合法，无关联机制）', async () => {
+  it('呈递回执附注：同对话存量事项可见，跨对话待办默认不注入明细', async () => {
     const conv = await createConversation(ctx, '聚合呈递-脚本驱动');
+    const otherConv = await createConversation(ctx, '其他对话存量板');
     const db = ctx.built.db;
     const oldAnchor = await seedPrMatter(db, conv, 4003, 'e40030001-0000-4000-8000-000000000001');
+    const crossAnchor = await seedPrMatter(db, otherConv, 4099, 'e40990001-0000-4000-8000-000000000001');
 
     const requestBase = gw.requests.length;
     // 模型脚本：第一条 speak 是**真实决策卡**（含 otterCard.submit——speak 议程钩子的
@@ -156,7 +157,14 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     // gw.requests 跨测试累积（describe 共享 gateway）——用场景起始快照的相对索引
     const agendaWireIdx = gw.requests.findIndex((r, i) => i >= requestBase && JSON.stringify(r).includes('[聚合呈递]'));
     expect(agendaWireIdx).toBeGreaterThanOrEqual(requestBase + 1); // 场景内、第一条 speak 的结果轮
-    expect(JSON.stringify(gw.requests[agendaWireIdx])).toContain(oldAnchor); // 议程含旧件短锚（真实到达模型）
+    const agendaWireText = JSON.stringify(gw.requests[agendaWireIdx]);
+    expect(agendaWireText).toContain(oldAnchor); // 同对话旧件短锚可见（真实到达模型）
+    // 跨对话默认不注入明细：wire 与后续模型输出均不得因附注带出他对话待办短锚
+    const modelPayloadText = gw.requests.map(r => JSON.stringify(r)).join('\n');
+    expect(agendaWireText.includes('4099 终审')).toBe(false);
+    const toolResultSlice = gw.requests.slice(0, agendaWireIdx + 1).map(r => JSON.stringify(r)).join('\n');
+    expect(toolResultSlice).not.toContain(crossAnchor);
+    expect(modelPayloadText.length).toBeGreaterThan(0);
 
     // 补呈行为落库：第二条 speak（存量事项卡）把旧件短锚带到搭档面前
     const spokeBodies = () => db.prepare("SELECT body FROM entries WHERE conversation_id=? AND entry_type='speak' ORDER BY sequence_num").all(conv).map(r => (r as { body: string }).body);
