@@ -21,7 +21,7 @@ const STATE_BADGE: Record<string, { label: string; className: string }> = {
   OPEN: { label: '待认领', className: 'bg-stone-200 text-stone-700' },
   WAITING_OTTER: { label: '獭办理中', className: 'bg-sky-100 text-sky-700' },
   WAITING_PARTNER: { label: '等你决定', className: 'bg-amber-100 text-amber-800 font-semibold' },
-  DONE_PENDING_CONFIRM: { label: '待你确认收尾', className: 'bg-purple-100 text-purple-700' },
+  DONE_PENDING_CONFIRM: { label: '已交付·待确认', className: 'bg-stone-100 text-stone-600' },
   CLOSED: { label: '已闭环', className: 'bg-emerald-100 text-emerald-700' },
   SUPERSEDED: { label: '已被取代', className: 'bg-stone-100 text-stone-500' },
   ABANDONED: { label: '不做', className: 'bg-stone-100 text-stone-500' },
@@ -65,7 +65,7 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
   // 排序：状态优先级 + 等待起点稳定序（最久在前）——与 PR 关联无关（搭档 2026-12-23 裁定：
   // 待办不做 PR 关联机制）。全序：rank → 时间戳 → id 兜底（排序必须可稳定复现）。
   const sorted = [...matters].sort((a, b) => {
-    const rank = (s: string) => (s === 'WAITING_PARTNER' ? 0 : s === 'DONE_PENDING_CONFIRM' ? 1 : 2)
+    const rank = (s: string) => (s === 'WAITING_PARTNER' ? 0 : 1)
     if (rank(a.state) !== rank(b.state)) return rank(a.state) - rank(b.state)
     const sinceA = a.waitingSince ?? a.createdAt
     const sinceB = b.waitingSince ?? b.createdAt
@@ -110,10 +110,23 @@ export function MattersPanel({ conversationId }: { conversationId: string | null
   )
 }
 
+/** DPC 交付结果标签：resolution 首行 > waitingFor > null（旧方案选择标题绝不作标签，
+ *  只出现在下方「关联事项」小字行；全空时主标题用固定兜底不虚构） */
+export function dpcResultLabel(matter: MatterDTO): string | null {
+  const raw = matter.resolution?.split('\n')[0]?.trim() || matter.waitingFor?.trim() || ''
+  return raw ? raw.slice(0, 50) : null
+}
+
+/** DPC 主标题 */
+export function dpcHeadline(matter: MatterDTO): string {
+  return `已交付收尾：${dpcResultLabel(matter) ?? '待补充交付结果说明'}`
+}
+
 /** 只读条目（透明窗口——打开能看懂獭在等什么） */
 function MatterItem({ matter, tickNow }: { matter: MatterDTO; tickNow: number }) {
   const badge = STATE_BADGE[matter.state] ?? { label: matter.state, className: 'bg-stone-100 text-stone-600' }
-  const isPartnerPending = matter.state === 'WAITING_PARTNER' || matter.state === 'DONE_PENDING_CONFIRM'
+  // 只有 WAITING_PARTNER 是真正「等搭档拍板」；DONE_PENDING_CONFIRM 是交付收尾知会，不画警示框、不暗示需拍板
+  const isPartnerPending = matter.state === 'WAITING_PARTNER'
   return (
     <div
       className={`rounded-lg border p-2 ${isPartnerPending ? 'border-amber-300 bg-amber-50/50' : 'border-stone-200'}`}
@@ -121,7 +134,16 @@ function MatterItem({ matter, tickNow }: { matter: MatterDTO; tickNow: number })
       data-state={matter.state}
     >
       <div className="flex items-start justify-between gap-2">
-        <span className="text-[12.5px] font-medium text-stone-800 leading-snug">{matter.title}</span>
+        {matter.state === 'DONE_PENDING_CONFIRM' ? (
+          <div className="leading-snug">
+            <span className="text-[12.5px] font-medium text-stone-800" data-testid="matter-dpc-headline">{dpcHeadline(matter)}</span>
+            {/* 旧方案标题与交付结果标签不同时才补一行关联，避免重复 */}
+            {matter.title.trim() !== (dpcResultLabel(matter) || '')
+              && <div className="text-[10px] text-stone-400 mt-0.5">关联事项：{matter.title}</div>}
+          </div>
+        ) : (
+          <span className="text-[12.5px] font-medium text-stone-800 leading-snug">{matter.title}</span>
+        )}
         <span className={`text-[9px] px-1.5 py-0.5 rounded-full whitespace-nowrap ${badge.className}`}>{badge.label}</span>
       </div>
       <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
@@ -139,6 +161,14 @@ function MatterItem({ matter, tickNow }: { matter: MatterDTO; tickNow: number })
           {matter.waitingFor
             ? `等你：${matter.waitingFor} —— 到对话区说一句即可处理`
             : '等你决定 —— 到对话区说一句即可处理'}
+        </div>
+      )}
+      {matter.state === 'DONE_PENDING_CONFIRM' && (
+        <div className="text-[10px] text-stone-400 mt-1.5 leading-relaxed" data-testid="matter-dpc-note">
+          {/* waitingFor 已被主标题采用时省略该行防重复 */}
+          {matter.waitingFor?.trim() !== (dpcResultLabel(matter) || '') && matter.waitingFor
+            && <div>待确认：{matter.waitingFor}</div>}
+          <div>仅确认已交付收尾（非批准新方案，确认后也不会开始下一步）。确认请到对话区回复；有异议请直接说明。</div>
         </div>
       )}
       {matter.resolution && (

@@ -1863,7 +1863,7 @@ export class AgentInvoker implements AgentTurnPort {
             : m.state === 'WAITING_OTTER'
               ? `獭处理中（owner=${(m.ownerOtterId ?? '?').slice(0, 8)}）`
               : m.state === 'DONE_PENDING_CONFIRM'
-                ? '待确认闭环'
+                ? '已交付待确认（非拍板）'
                 : '待认领';
           const waitedMs = Date.now() - Date.parse(m.createdAt);
           const waitedDays = Math.floor(waitedMs / 86_400_000);

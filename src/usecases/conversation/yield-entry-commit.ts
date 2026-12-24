@@ -27,17 +27,23 @@ type YieldRoute = {
   roomHandover: boolean;
 };
 
+function buildYieldMetadata(input: CreateYieldEntryInput): Record<string, unknown> | null {
+  const metadata: Record<string, unknown> = {};
+  if (input.terminate) metadata.terminateRequested = true;
+  if (input.assignmentRole) metadata.assignmentRole = input.assignmentRole;
+  if (input.yieldMode) metadata.yieldMode = input.yieldMode;
+  if (input.yieldReason) metadata.yieldReason = input.yieldReason;
+  if (input.handoffNote) metadata.handoffNote = input.handoffNote;
+  if (input.expectsPartnerDecision) metadata.expectsPartnerDecision = true;
+  return Object.keys(metadata).length > 0 ? metadata : null;
+}
+
 function buildYieldEntry(input: CreateYieldEntryInput, otterName: string, now: string): Entry {
   return {
     id: crypto.randomUUID(), conversationId: input.conversationId, sequenceNum: 0, entryType: "yield",
     senderType: null, senderId: null, body: `→ 交给 ${input.yieldTargets.join(", ")}`, invokeId: input.invokeId,
     yieldTargets: input.yieldTargets, status: "completed", source: null,
-    metadata: input.assignmentRole || input.yieldMode || input.yieldReason || input.terminate ? {
-      ...(input.terminate && { terminateRequested: true }),
-      ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
-      ...(input.yieldMode && { yieldMode: input.yieldMode }),
-      ...(input.yieldReason && { yieldReason: input.yieldReason }),
-    } : null,
+    metadata: buildYieldMetadata(input),
     senderName: otterName, contextTokens: null, contextTokensMax: null, createdAt: now, completedAt: now,
   };
 }

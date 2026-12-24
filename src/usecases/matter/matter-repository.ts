@@ -42,7 +42,8 @@ export interface MatterRepository {
   waitingPartnerPage(after?: MatterPageCursor, limit?: number): Promise<MatterPage>;
   /** 按对话查询（可选 state/openOnly/owner/waitingOn 过滤），created_at 倒序 */
   findByConversation(conversationId: string, filter?: MatterQueryFilter, limit?: number): Promise<Matter[]>;
-  /** 等待搭档清单：不传 conversationId 时跨对话全量（日报獭数据源）；传 conversationId 时 SQL 下推只查本对话 */
+  /** 等待搭档清单（含 WAITING_PARTNER 与收尾态 DONE_PENDING_CONFIRM；日报獭数据源，big 型专属）：
+   *  不传 conversationId 时跨对话全量；传 conversationId 时 SQL 下推只查本对话 */
   findWaitingOnPartner(conversationId?: string): Promise<Matter[]>;
   /**
    * 状态迁移写路径（单入口的物理落点）。条件更新同时锁定状态与合入关联；
