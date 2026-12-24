@@ -1008,6 +1008,9 @@ export default function ConversationPage() {
           const d = data as { entryId: string; sequenceNum?: number; senderId?: string; body?: string; createdAt?: string; yieldTargets?: string[]; senderName?: string; attachments?: LocalAttachment[]; verifiedCardId?: string }
           const realMsg: LocalMessage = {
             id: d.entryId, st: 'user', si: d.senderId || 'user', verifiedCardId: d.verifiedCardId,
+            // 与常驻 SSE handler 对齐：senderName（IM 用户身份链）快照进 sn——
+            // realMsg 直接替换 tmp 时无 sn 会回退全局名（IM 场景把访客显示成「我」）
+            sn: d.senderName || undefined,
             content: d.body ?? '', status: 'completed', seq: d.sequenceNum, ts: d.createdAt || nowTs(), dur: null,
             yieldTargets: d.yieldTargets ?? null,
             ...(d.attachments && d.attachments.length > 0 ? { atts: d.attachments } : {}),
