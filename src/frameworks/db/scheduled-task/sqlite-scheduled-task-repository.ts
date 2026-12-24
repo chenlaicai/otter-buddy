@@ -6,6 +6,7 @@ import type {
   ScheduledTaskStatus,
   ExecutionStatus,
 } from '@entities/scheduled-task/scheduled-task';
+import type { ScheduledFailureReason } from '@entities/execution/scheduled-evidence';
 import type {
   ScheduledTaskRepository,
   ListExecutionsOptions,
@@ -32,13 +33,14 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
       INSERT INTO scheduled_tasks (
         id, conversation_id, name, schedule_type, cron, trigger_at, timezone, body, description,
         executor_role, talking_stone_passed_to, sender_id, status, consecutive_failures,
-        last_triggered_at, restart_before_invoke, timeout_minutes, executor_type, function_name, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        last_triggered_at, restart_before_invoke, timeout_minutes, executor_type, function_name,
+        target_machine_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       row.id, row.conversation_id, row.name, row.schedule_type, row.cron, row.trigger_at, row.timezone,
       row.body, row.description, row.executor_role, row.talking_stone_passed_to, row.sender_id, row.status,
       row.consecutive_failures, row.last_triggered_at, row.restart_before_invoke, row.timeout_minutes,
-      row.executor_type, row.function_name, row.created_at, row.updated_at,
+      row.executor_type, row.function_name, row.target_machine_id, row.created_at, row.updated_at,
     );
   }
 
@@ -78,13 +80,13 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
         name = ?, schedule_type = ?, cron = ?, trigger_at = ?, timezone = ?, body = ?, description = ?,
         executor_role = ?, talking_stone_passed_to = ?, sender_id = ?, status = ?,
         consecutive_failures = ?, last_triggered_at = ?, restart_before_invoke = ?, timeout_minutes = ?,
-        executor_type = ?, function_name = ?, updated_at = ?
+        executor_type = ?, function_name = ?, target_machine_id = ?, updated_at = ?
       WHERE id = ?
     `).run(
       row.name, row.schedule_type, row.cron, row.trigger_at, row.timezone, row.body, row.description,
       row.executor_role, row.talking_stone_passed_to, row.sender_id, row.status,
       row.consecutive_failures, row.last_triggered_at, row.restart_before_invoke, row.timeout_minutes,
-      row.executor_type, row.function_name, row.updated_at,
+      row.executor_type, row.function_name, row.target_machine_id, row.updated_at,
       row.id,
     );
   }
@@ -146,13 +148,49 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     this.db.prepare(`
       INSERT INTO scheduled_task_executions (
         id, task_id, triggered_at, completed_at, status,
-        error_message, message_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        error_message, message_id, attempt_machine_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       execution.id, execution.taskId, execution.triggeredAt,
       execution.completedAt, execution.status, execution.errorMessage,
-      toNullableId(execution.messageId),
+      toNullableId(execution.messageId), execution.attemptMachineId ?? null,
     );
+  }
+
+  async getExecutionById(id: string): Promise<ScheduledTaskExecution | null> {
+    const row = this.db.prepare(
+      'SELECT * FROM scheduled_task_executions WHERE id = ?',
+    ).get(id) as ScheduledTaskExecutionRow | undefined;
+    return row ? rowToExecution(row) : null;
+  }
+
+  /** 单调合并证据（严重度只升不降）：结果不可证只能升级、不能被抹掉——
+   *  先离线后未知必须升为 unknown；先未知后较轻原因不得覆盖。
+   *  attempt_machine_id 仅在行内为空时补写。SQL 守卫落仓储层，不靠调用方自觉。 */
+  async mergeExecutionEvidence(
+    executionId: string,
+    reason: ScheduledFailureReason,
+    attemptMachineId: string | null,
+  ): Promise<void> {
+    this.db.prepare(`
+      UPDATE scheduled_task_executions
+      SET failure_reason = CASE
+        WHEN failure_reason IS NULL THEN ?
+        WHEN (CASE failure_reason
+                WHEN 'action_result_unknown' THEN 3
+                WHEN 'target_machine_offline' THEN 2
+                WHEN 'settlement_unconfirmed' THEN 1
+                ELSE 0 END)
+           < (CASE ? WHEN 'action_result_unknown' THEN 3
+                     WHEN 'target_machine_offline' THEN 2
+                     WHEN 'settlement_unconfirmed' THEN 1
+                     ELSE 0 END)
+          THEN ?
+        ELSE failure_reason
+      END,
+          attempt_machine_id = COALESCE(attempt_machine_id, ?)
+      WHERE id = ?
+    `).run(reason, reason, reason, attemptMachineId, executionId);
   }
 
   async getRunningExecutions(taskId?: string): Promise<ScheduledTaskExecution[]> {
@@ -164,11 +202,13 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     return rows.map(rowToExecution);
   }
 
-  /** 启动对账误标「执行被中断」的 failed 行——对账分级修复时回查 invoke 是否真收尾。 */
+  /** 启动对账误标「执行被中断」的 failed 行——对账分级修复时回查 invoke 是否真收尾。
+   *  自本特性起仅打捞遗留行（failure_reason IS NULL）：新版对账落 reason=reconcile_stale
+   *  的行已有结算决定，不得再被修复路径回捞。 */
   async getReconciliationFailedExecutions(): Promise<ScheduledTaskExecution[]> {
     const rows = this.db.prepare(`
       SELECT * FROM scheduled_task_executions
-      WHERE status = 'failed' AND error_message LIKE '%执行被中断%'
+      WHERE status = 'failed' AND error_message LIKE '%执行被中断%' AND failure_reason IS NULL
       ORDER BY triggered_at DESC
     `).all() as ScheduledTaskExecutionRow[];
     return rows.map(rowToExecution);
@@ -181,9 +221,11 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
     const result = this.db.prepare(`
       UPDATE scheduled_task_executions
       SET status = 'failed', completed_at = ?,
-          error_message = COALESCE(error_message || '; ', '') || '进程重启对账：执行被中断，锚点后无近期产出证据'
+          error_message = COALESCE(error_message || '; ', '') || '进程重启对账：执行被中断，锚点后无近期产出证据',
+          failure_reason = COALESCE(failure_reason, 'reconcile_stale'),
+          settled_at = COALESCE(settled_at, ?)
       WHERE status = 'running' ${preserveClause}
-    `).run(new Date().toISOString(), ...preserveExecutionIds);
+    `).run(new Date().toISOString(), new Date().toISOString(), ...preserveExecutionIds);
     return result.changes;
   }
 
@@ -208,6 +250,36 @@ export class SqliteScheduledTaskRepository implements ScheduledTaskRepository {
       toNullableId(updates.messageId),
       id,
     );
+  }
+
+  /** 正向结算：status+settled_at 同一条 UPDATE 原子写入。
+   *  status='completed' 时成功写条件化 `AND failure_reason IS NULL`——已有证据的行
+   *  不得被写成成功（返回 false，调用方降级为 failed+settlement_unconfirmed）。 */
+  async settleExecution(
+    id: string,
+    updates: {
+      status: ExecutionStatus;
+      completedAt: string;
+      settledAt: string;
+      errorMessage?: string | null;
+      messageId?: string | null;
+    },
+  ): Promise<boolean> {
+    const guard = updates.status === 'completed' ? 'AND failure_reason IS NULL' : '';
+    const result = this.db.prepare(`
+      UPDATE scheduled_task_executions SET
+        status = ?, completed_at = ?, settled_at = ?,
+        error_message = ?, message_id = ?
+      WHERE id = ? ${guard}
+    `).run(
+      updates.status,
+      updates.completedAt,
+      updates.settledAt,
+      updates.errorMessage ?? null,
+      toNullableId(updates.messageId),
+      id,
+    );
+    return result.changes > 0;
   }
 
   async getExecutions(

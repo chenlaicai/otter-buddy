@@ -1,6 +1,9 @@
 /** 定时任务状态 */
 export type ScheduledTaskStatus = 'active' | 'disabled' | 'error';
 
+export type { ScheduledFailureReason } from '../execution/scheduled-evidence';
+import type { ScheduledFailureReason } from '../execution/scheduled-evidence';
+
 /** 调度类型：cron=周期性，once=一次性 */
 export type ScheduleType = 'cron' | 'once';
 
@@ -42,6 +45,10 @@ export interface ScheduledTask {
   executorType: ExecutorType;
   /** PR4: function executor 时注册的函数名 */
   functionName?: string;
+  /** 目标执行机绑定（拍板①透传列）。null=不绑定（现状）。
+   *  纯透传+触发快照源：调度器零机器决策，触发时把本值冻结进锚点 entry metadata，
+   *  约束经信号链端到端流转到既有闸 fail-closed。function 任务禁止绑定。 */
+  targetMachineId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -55,6 +62,12 @@ export interface ScheduledTaskExecution {
   status: ExecutionStatus;
   errorMessage: string | null;
   messageId: string | null;
+  /** 触发快照冻结的绑定机（佐证）。 */
+  attemptMachineId: string | null;
+  /** 结构化失败归因（单调合并只升不降）。 */
+  failureReason: ScheduledFailureReason | null;
+  /** 正向结算证明时间戳：completed 必须带 settledAt 才算正向证明。 */
+  settledAt: string | null;
 }
 
 export type ScheduledTaskPendingStatus = 'pending' | 'consumed';

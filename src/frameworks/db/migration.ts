@@ -179,6 +179,12 @@ export function migrateDatabase(db: Database.Database, logger: Logger): void {
    *  回填存量助理对话（微信助理 · / 飞书助理 · → 'assistant'）。幂等：PRAGMA 检测。 */
   ensureConversationsKindColumn(db, logger);
 
+  /** 定时任务离线语义：正向结算与约束透传的新列。
+   * scheduled_tasks.target_machine_id：绑定机透传（NULL=不绑定）；
+   * scheduled_task_executions 三列：正向结算证明（单调合并只升不降）；
+   * restart_pending_resumes.settle_reason：挂起原因与终态原子同写。幂等：PRAGMA 检测。 */
+  ensureScheduledOfflineColumns(db, logger);
+
   /** 收尾批4b：messages → entries 幂等回填迁移（先迁后 drop——4c）。 */
   migrateMessagesToEntries(db, logger);
 
@@ -960,6 +966,25 @@ function ensureInvokesCtxWindowUsedColumn(db: Database.Database, logger: Logger)
  * 老库已跑过 rebuildDocumentTablesDropCheck（标记 done 不会重建），
  * 需要独立 ADD COLUMN 补列。PRAGMA table_info 检测列存在性作幂等。
  */
+/** 定时任务离线语义的 5 列（ADD COLUMN 幂等，PRAGMA 检测）。 */
+function ensureScheduledOfflineColumns(db: Database.Database, logger: Logger): void {
+  const addColumn = (table: string, column: string, ddl: string): void => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    // 表不存在（messages→entries 批4c drop 后、initSchema 重建前的窗口）——跳过：
+    // schema.ts 的 CREATE 已含全部新列，重建即全量；ALTER 打缺表会炸 no such table。
+    if (cols.length === 0) return;
+    if (!cols.some((col) => col.name === column)) {
+      db.prepare(`ALTER TABLE ${table} ADD COLUMN ${ddl}`).run();
+      logger.info(`Added ${column} column to ${table} table`);
+    }
+  };
+  addColumn('scheduled_tasks', 'target_machine_id', 'target_machine_id TEXT');
+  addColumn('scheduled_task_executions', 'attempt_machine_id', 'attempt_machine_id TEXT');
+  addColumn('scheduled_task_executions', 'failure_reason', 'failure_reason TEXT');
+  addColumn('scheduled_task_executions', 'settled_at', 'settled_at TEXT');
+  addColumn('restart_pending_resumes', 'settle_reason', 'settle_reason TEXT');
+}
+
 /** conversations.kind 列迁移 + 助理对话回填（title 前缀约定 → schema 字段）。 */
 function ensureConversationsKindColumn(db: Database.Database, logger: Logger): void {
   const cols = db.prepare("PRAGMA table_info(conversations)").all() as Array<{ name: string }>;

@@ -22,6 +22,7 @@ interface PendingResumeRow {
   boot_epoch: number | null;
   claim_pid: number | null;
   recovery_invoke_id: string | null;
+  settle_reason: string | null;
 }
 
 function rowToPendingResume(row: PendingResumeRow): PendingResume {
@@ -38,6 +39,7 @@ function rowToPendingResume(row: PendingResumeRow): PendingResume {
     bootEpoch: row.boot_epoch,
     claimPid: row.claim_pid,
     recoveryInvokeId: row.recovery_invoke_id,
+    settleReason: row.settle_reason ?? null,
   };
 }
 
@@ -161,6 +163,24 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     return binding ?? this.settleRoomSourceReview(invokeId);
   }
 
+  /** room 围栏行判定（与 claimPendingResumeResult 内联谓词同一真相，勿两份漂移）：
+   *  房间模式且不可普通恢复 / 已提交路由的行。scheduler 绑定守卫用它跳过——
+   *  room 行不可能是 scheduler 绑定运行，且守卫的 invoke 读会越过 stale-read 闸门。 */
+  private roomFenceBlocksLocked(invokeId: string): boolean {
+    if (isExactResumeKey(invokeId)) return false;
+    return !!this.db.prepare(`SELECT 1 FROM invokes i
+        JOIN restart_pending_resumes p ON p.invoke_id=i.id
+        WHERE i.id=? AND (json_extract(i.metadata,'$.roomUserYieldCommitted')=1 OR
+          (json_extract(i.metadata,'$.executionMode')=? AND NOT (
+            i.status='failed' AND COALESCE(json_extract(i.metadata,'$.roomOrdinaryRestartEligible'),0)=1
+            AND i.conversation_id=p.conversation_id AND i.otter_id=p.otter_id)))`).get(invokeId,ROOM_EXECUTION_MODE);
+  }
+
+  /** 守卫探测：room 围栏行（claim 必拒）——守卫放行走既有 claim 拒绝路径。 */
+  async isRoomFencedPending(invokeId: string): Promise<boolean> {
+    return this.roomFenceBlocksLocked(invokeId);
+  }
+
   async claimPendingResume(invokeId: string, claim: ResumeClaim): Promise<boolean> {
     return (await this.claimPendingResumeResult(invokeId,claim)) === 'claimed';
   }
@@ -170,12 +190,7 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
       if (this.settleRoomPendingReviewLocked(invokeId)) return 'source-not-eligible';
       // Under the same write lock as the CAS. An ordinary room source yields only while running;
       // restart reconciliation consumes running and alone stamps eligibility on the failed row.
-      if (!isExactResumeKey(invokeId) && this.db.prepare(`SELECT 1 FROM invokes i
-        JOIN restart_pending_resumes p ON p.invoke_id=i.id
-        WHERE i.id=? AND (json_extract(i.metadata,'$.roomUserYieldCommitted')=1 OR
-          (json_extract(i.metadata,'$.executionMode')=? AND NOT (
-            i.status='failed' AND COALESCE(json_extract(i.metadata,'$.roomOrdinaryRestartEligible'),0)=1
-            AND i.conversation_id=p.conversation_id AND i.otter_id=p.otter_id)))`).get(invokeId,ROOM_EXECUTION_MODE)) {
+      if (this.roomFenceBlocksLocked(invokeId)) {
         return 'source-not-eligible';
       }
     // 认领绑定 token+epoch（补 pid）——同 boot 内已认领
@@ -234,14 +249,26 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     token: string,
     status: ResumePendingStatus,
     settledAt: string,
+    settleReason: string | null = null,
   ): Promise<boolean> {
-    // claim_token 真消费——持有者收口终态。仅当行无主（token IS NULL，
-    // 存量库迁移行）或持有者即本 token 时写入；行已被他人接管则 changes=0（本持有者
-    // 不覆盖他人终态，交由接管者负责闭环）。
+    // 收紧（恢复终态合同）：①未持有认领 token 不得结算——
+    //   claim_token IS NULL 兼容路径退役（无主行按现行流程先认领再结算）；
+    //   ②status='pending' 原子前置——已终态行不可再流转（赢得方才发提示的机械基础）。
     const result = this.db.prepare(
-      "UPDATE restart_pending_resumes SET status = ?, settled_at = ? "
-      + "WHERE invoke_id = ? AND (claim_token = ? OR claim_token IS NULL)",
-    ).run(status, settledAt, invokeId, token);
+      "UPDATE restart_pending_resumes SET status = ?, settled_at = ?, settle_reason = COALESCE(?, settle_reason) "
+      + "WHERE invoke_id = ? AND status = 'pending' AND claim_token = ?",
+    ).run(status, settledAt, settleReason, invokeId, token);
+    return result.changes > 0;
+  }
+
+  /** 挂起（拍板④：绑定 scheduler 运行不自动续跑）——既有 failed 终态
+   *  + settle_reason 原子同写 + 原子认领（status='pending' 且未被认领）：仅赢得方返回 true
+   *  （由赢得方发提示——幂等防重，提示尽力、原因可查、终态可靠）。 */
+  async suspendResumeItem(invokeId: string, reason: string, settledAt: string): Promise<boolean> {
+    const result = this.db.prepare(
+      "UPDATE restart_pending_resumes SET status = 'failed', settled_at = ?, settle_reason = ? "
+      + "WHERE invoke_id = ? AND status = 'pending' AND claim_token IS NULL",
+    ).run(settledAt, reason, invokeId);
     return result.changes > 0;
   }
 }

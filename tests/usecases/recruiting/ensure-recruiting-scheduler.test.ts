@@ -26,6 +26,8 @@ function activeTask(body: string): ScheduledTask {
     restartBeforeInvoke: false,
     timeoutMinutes: null,
     executorType: 'agent',
+
+    targetMachineId: null,
     functionName: undefined,
     createdAt: now,
     updatedAt: now,

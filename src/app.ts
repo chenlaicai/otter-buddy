@@ -861,6 +861,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 清扫完成前不接受新连接语义上更干净，且代价仅一行 UPDATE）。
   // 上线投影换真 RemoteExecutionMachine（总闸三道→登记→下发→等待/超时落 unknown）。
   const connectorRepo = new SqliteConnectorRegistryRepository(db);
+  // 定时任务 target_machine_id 存在性/在线状态目录（devices 台账含离线设备）。
+  // 装配顺序注入（connectorRepo 晚于 usecases 诞生——同 attachSignalRouter 先例）。
+  uc.manageScheduledTask.attachMachineDirectory({
+    getOnlineStatus: async (machineId) => {
+      const all = await connectorRepo.listDeviceOnlineStatus();
+      const found = all.find(d => d.deviceId === machineId);
+      return found ? { name: found.name, online: found.online } : null;
+    },
+  });
   const connectorPackageRoot = getRepoRoot();
   const connectorCliVersion = (JSON.parse(fs.readFileSync(path.join(connectorPackageRoot, "package.json"), "utf8")) as { version: string }).version;
   const connectorCliFileName = `otter-buddy-connector-${connectorCliVersion}.tgz`;

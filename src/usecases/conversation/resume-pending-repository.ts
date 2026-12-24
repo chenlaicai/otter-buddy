@@ -13,6 +13,9 @@ export type ResumeClaim = { token: string; bootEpoch: number; pid: number };
 
 export interface ResumePendingRepository {
   settleRoomPendingReview?(invokeId: string): Promise<boolean>;
+  /** room 围栏行探测（与 claim 拒绝同一谓词）：scheduler 绑定守卫跳过用——
+   *  room 行不可能是 scheduler 绑定运行，守卫的 invoke 读会越过 stale-read 闸门。 */
+  isRoomFencedPending?(invokeId: string): Promise<boolean>;
   /** 取全部 pending 队列项（恢复服务消费入口） */
   getPendingResumes(): Promise<PendingResume[]>;
   /** 原子认领（绑定 claim token + boot epoch；补 pid）：
@@ -36,13 +39,17 @@ export interface ResumePendingRepository {
     status: ResumePendingStatus,
     settledAt: string,
   ): Promise<void>;
-  /** 持有校验 settle——仅当行未被他人持有（claim_token IS NULL）
-   *  或持有者即本认领 token 时流转终态；changes=0 返回 false（行已被他人接管，
-   *  本持有者不再覆盖他人终态——认领失败分支的 exhausted 兜底只对无主行生效）。 */
+  /** 持有校验 settle（收紧）：必须持有认领 token 且行仍 pending
+   *  才流转终态（原子前置）；changes=0 返回 false（行已被他人接管或已终态）。
+   *  settleReason 可选——挂起/异常终态的原因留痕（与终态原子同写）。 */
   settleResumeHeld(
     invokeId: string,
     token: string,
     status: ResumePendingStatus,
     settledAt: string,
+    settleReason?: string | null,
   ): Promise<boolean>;
+  /** 挂起（拍板④：绑定 scheduler 运行不自动续跑）——failed 终态 + 原因原子同写；
+   *  仅 status='pending' 且未认领的行可挂起（原子认领，赢得方发提示，幂等）。 */
+  suspendResumeItem?(invokeId: string, reason: string, settledAt: string): Promise<boolean>;
 }

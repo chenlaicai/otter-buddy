@@ -4,6 +4,7 @@ import type {
   ScheduledTaskStatus,
   ExecutionStatus,
 } from '@entities/scheduled-task/scheduled-task';
+import type { ScheduledFailureReason } from '@entities/execution/scheduled-evidence';
 
 export interface ListExecutionsOptions {
   limit?: number;
@@ -36,6 +37,25 @@ export interface ScheduledTaskRepository {
 
   // 执行记录
   createExecution(execution: ScheduledTaskExecution): Promise<void>;
+  getExecutionById(id: string): Promise<ScheduledTaskExecution | null>;
+  /** 单调合并证据（只升不降）：已写非空 failure_reason 的行不被覆盖。 */
+  mergeExecutionEvidence(
+    executionId: string,
+    reason: ScheduledFailureReason,
+    attemptMachineId: string | null,
+  ): Promise<void>;
+  /** 正向结算：completed 写条件化（failure_reason IS NULL），
+   *  返回 false 表示行已有证据，调用方须降级。 */
+  settleExecution(
+    id: string,
+    updates: {
+      status: ExecutionStatus;
+      completedAt: string;
+      settledAt: string;
+      errorMessage?: string | null;
+      messageId?: string | null;
+    },
+  ): Promise<boolean>;
   /** 全部 running execution（可按任务过滤；无 20 条窗口，忙判/对账不能漏旧行）。 */
   getRunningExecutions(taskId?: string): Promise<ScheduledTaskExecution[]>;
   /** 取启动对账误标「执行被中断」的 failed 行——对账分级修复时回查其 invoke 是否真收尾。 */

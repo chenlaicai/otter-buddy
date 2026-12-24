@@ -1,5 +1,6 @@
 import { resumeExactSignal, SerializeExactSignal, type ExactSignalDispatcher } from "./resume-handoff-signal";
 import { resumeWatermark, type ExactWatermarkDispatcher } from "./resume-watermark";
+import { guardSchedulerBoundResume, type ResumeQueueItem, type ResumeTrigger } from "./resume-scheduler-binding";
 import { isExactResumeKey } from "@entities/conversation/exact-resume-key";
 import type { ConversationRepository } from "./conversation-repository";
 import type { EntryRepository } from "./entry-repository";
@@ -19,18 +20,6 @@ import {
 } from "./agent-turn-orchestrator/retry-policy";
 
 /** 恢复队列项（getPendingResumes 返回形态的最小消费面） */
-interface ResumeQueueItem {
-  invokeId: string;
-  conversationId: string;
-  otterId: string;
-  triggerEntryId: string | null;
-}
-
-interface ResumeTrigger {
-  /** connector 完成上线后的定向重查；缺省为进程重启恢复。 */
-  deviceOnline?: string;
-  handoffReady?: true;
-}
 
 /**
  * 服务重启自动恢复（invoke 模型重建版）。
@@ -205,6 +194,8 @@ export class ResumeInterruptedService {
    */
   private async resumeExactItem(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (trigger?.deviceOnline) return "skipped";
+    // 拍板④：exact 地址同样过绑定守卫（signal key/watermark 触发 entry 直查）
+    if (await this.guardSchedulerBoundResume(item)) return "skipped";
     if (this.deps.exactSignal?.ready(item.invokeId)) return this.resumeSignalWithRecheck(item);
     if (!this.deps.exactWatermark) return "skipped";
     return resumeWatermark(this.deps, this.deps.exactWatermark, item, token => this.claimForResume(item, token));
@@ -213,7 +204,11 @@ export class ResumeInterruptedService {
   private async resumeItemSafe(item: ResumeQueueItem, trigger?: ResumeTrigger): Promise<"done" | "skipped" | "failed"> {
     if (isExactResumeKey(item.invokeId)) return this.resumeExactItem(item, trigger);
     // Close/hold unproven old room rows before any routing or execution-device wait.
+    // 既有溯源 fence 先行：源头缺失/不匹配的行先 hold（review 语义），
+    // 不能被 scheduler 绑定守卫抢跑（守卫的 invoke 读会越过 stale-read 闸门）。
     if (await this.deps.resumePendingRepo.settleRoomPendingReview?.(item.invokeId)) return 'skipped';
+    // 拍板④：绑定 scheduler 运行中断不自动续跑——根分类后挂起（有声，幂等）
+    if (await this.guardSchedulerBoundResume(item)) return "skipped";
     const claimToken = randomUUID();
     const routingDeps = {
       invokeRepo: this.deps.invokeRepo,
@@ -253,6 +248,12 @@ export class ResumeInterruptedService {
     // If release beat the failed claimant, re-enter the same consumer now, after returning ownership.
     if (this.deps.exactSignal?.ready(item.invokeId)) void this.resume({ handoffReady: true });
     return "skipped";
+  }
+
+  /** 绑定 scheduler 运行的恢复守卫（拍板④）——实现落 resume-scheduler-binding.ts。 */
+  private async guardSchedulerBoundResume(item: ResumeQueueItem): Promise<boolean> {
+    const d = this.deps;
+    return guardSchedulerBoundResume({ ...d, sendSystemEntry: (cid, body) => d.sendSystemEntry(cid, body) }, item);
   }
 
   /** 持有校验 settle：行被他人接管时 changes=0 不覆盖（交接管者

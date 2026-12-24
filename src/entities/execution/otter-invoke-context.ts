@@ -11,6 +11,8 @@ import type { OtterPromptConfig } from "@contract/api/otter";
  */
 
 /** per-invoke 上下文，通过 AsyncLocalStorage 传递给 extension handler。 */
+import type { ScheduledExecutionEvidenceHandle } from './scheduled-evidence';
+
 export interface OtterInvokeContext {
   /** 当前 invoke id——动作台账归属用。 */
   currentInvokeId?: string;
@@ -19,6 +21,9 @@ export interface OtterInvokeContext {
   /** 恢复链已有动作的原执行机集合；仅恢复 invoke 注入，工具闸拒绝换机。
    *  普通 invoke 缺省，保留每次动作显式选机的自由。 */
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄：scheduler 触发 invoke 注入，
+   *  闸 pre-RPC 拒绝/执行机结果不可证时落证据（单调合并，executionId 归属）。 */
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** 当前正在执行的工具调用 id（DurableSession.beforeTool 写入、
    * 下一枚 beforeTool 覆盖）——动作台账按 toolCallId 铸造 actionId。 */
   currentToolCallId?: string;

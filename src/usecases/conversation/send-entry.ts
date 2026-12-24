@@ -107,6 +107,9 @@ export interface CreateSystemEntryInput {
    *  仅 scheduler 生产者使用；无目标的居中系统条目不传 */
   yieldTargets?: string[];
   senderName?: string;
+  /** 创建即携带的 metadata（scheduler 触发锚点写 source:'scheduler'
+   *  + 冻结的 requiredExecutionMachineIds——服务端可信根标记，约束快照源）。 */
+  metadata?: Record<string, unknown> | null;
 }
 
 /** invoke 结果 */
@@ -431,7 +434,7 @@ export class SendEntry {
       yieldTargets: input.yieldTargets ?? null,
       status: "completed",
       source: null,
-      metadata: null,
+      metadata: (input.metadata ?? null) as Entry["metadata"],
       senderName: input.senderName ?? "system",
       contextTokens: null,
       contextTokensMax: null,

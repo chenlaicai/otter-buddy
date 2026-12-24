@@ -9,6 +9,7 @@
 
 import type { RoomRecoveryAdmission, YieldCommitted } from "@usecases/ports/yield-routing";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
 /**
  * Agent 流式事件。
@@ -109,6 +110,8 @@ export interface InvokeOptions {
   externalProfile?: 'restricted';
   /** 恢复链已有动作的原执行机；仅恢复 invoke 注入，统一机器闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
+  /** 定时任务执行证据句柄——scheduler 触发路径注入，store 透传到闸。 */
+  scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
   yieldHolderExcluded?: boolean;
