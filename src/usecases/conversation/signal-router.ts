@@ -125,7 +125,7 @@ export interface SignalView {
    *  入口 sendMessage 按 body.mode 落 entry.metadata.injectionMode，路由时消费 */
   injectionMode?: "steer" | "followUp";
   /** 销账写回通道（entry metadata 或 message signal_meta） */
-  markConsumed: (action: "followed_up" | "steered") => Promise<void>;
+  markConsumed: (action: "followed_up" | "steered", targetId?: string) => Promise<void>;
   /** 附件 ID 持久投影（user entry.attachments → id 列表）——附件注入载荷重建数据源。 */
   attachmentIds?: string[];
   /** scheduler 触发锚点冻结的绑定约束：仅 entry.metadata.source==='scheduler'
@@ -253,17 +253,17 @@ export class SignalRouter {
     const msg = await this.loadSignalView(triggerMessageId);
     if (!msg || msg.status !== "completed" || msg.senderType === "otter") return [];
     const targets = (msg.talkingStonePassedTo ?? []).filter(t => t !== "user");
-    const results: Array<{ signal: SignalView; action: RouteAction }> = [];
+    const results: Array<{ signal: SignalView; action: RouteAction; targetId: string }> = [];
     const wake = msg.userConversationId === conversationId ? { wakeWaitInConversationId: conversationId } : undefined;
     for (const targetId of targets) {
       if (otterIdFilter && targetId !== otterIdFilter) continue;
       const action = await this.routeSignalForTarget(conversationId, targetId, msg, wake);
-      results.push({ signal: msg, action });
+      results.push({ signal: msg, action, targetId });
     }
-    // 销账：注入成功（followed_up/steered）的信号打 consumed 标记，防重燃
+    // 销账：注入成功（followed_up/steered）的信号打 consumed 标记 + 按目标隔离回执，防重燃且不跨目标消账
     for (const r of results) {
       if (r.action !== "followed_up" && r.action !== "steered") continue;
-      await r.signal.markConsumed(r.action).catch(() => {});
+      await r.signal.markConsumed(r.action, r.targetId).catch(() => {});
     }
     return results;
   }
@@ -422,15 +422,22 @@ export class SignalRouter {
       sequenceNum: entry.sequenceNum,
       injectionMode: entry.metadata?.injectionMode,
       schedulerBoundMachineIds: schedulerBoundMachineIdsOf(entry),
-      markConsumed: async (action) => this.markEntrySignalConsumed(entry, action),
+      markConsumed: async (action, targetId) => this.markEntrySignalConsumed(entry, action, targetId),
       // 附件 ID 投影——注入载荷重建数据源（持久化真相源，替代入口内存载荷）
       attachmentIds: attachmentIdsOf(entry),
     };
   }
 
-  /** entry 信号销账：consumed 标记写 metadata.signalMeta */
-  private async markEntrySignalConsumed(entry: Entry, action: "followed_up" | "steered"): Promise<void> {
-    const meta = { ...(entry.metadata ?? {}), signalMeta: JSON.stringify({ consumed: action, consumedAt: new Date().toISOString() }) };
+  /** entry 信号销账：signalMeta 保持既有防重燃语义；signalReceipts 按目标记录互不覆盖的回执 */
+  private async markEntrySignalConsumed(entry: Entry, action: "followed_up" | "steered", targetId?: string): Promise<void> {
+    const key = targetId ?? entry.yieldTargets?.find(t => t !== "user") ?? "";
+    const consumedAt = new Date().toISOString();
+    const latest = await this.deps.entryRepo.getEntryById(entry.id).catch(() => null);
+    const base = { ...(latest?.metadata ?? entry.metadata ?? {}) } as Record<string, unknown>;
+    const prev = base.signalReceipts;
+    const receipts = prev && typeof prev === "object" && !Array.isArray(prev) ? prev as Record<string, unknown> : {};
+    const signalReceipts = key ? { ...receipts, [key]: { action, consumedAt } } : receipts;
+    const meta = { ...base, signalMeta: JSON.stringify({ consumed: action, consumedAt }), signalReceipts };
     await this.deps.entryRepo.updateEntryMetadata(entry.id, meta);
   }
 

@@ -612,6 +612,7 @@ export class AgentInvoker implements AgentTurnPort {
       metadata: {
         ...buildInvokeCreationMetadata(params.assignmentRole),
         ...(params.yieldEntryId && { yieldEntryId: params.yieldEntryId }),
+        ...(params.deliveredEntryIds?.length ? { deliveredEntryIds: params.deliveredEntryIds } : {}),
         ...(exactHandoff && triggerMessageId && triggerMessageId !== exactHandoff.triggerEntryId && { chainTriggerEntryId: triggerMessageId }),
         ...(externalProfile ? { externalProfile } : {}),
         ...(params.requiredExecutionMachineIds?.length ? { requiredExecutionMachineIds: params.requiredExecutionMachineIds } : {}),

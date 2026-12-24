@@ -2,6 +2,7 @@ import type Database from "better-sqlite3";
 import {
   preserveOtter, type RetirementSnapshot, type RoutineRetirementScope, type RoutineRetirementStore,
 } from "@usecases/otter/routine-retirement";
+import { hasDurableCompletionProof } from "./routine-retirement-durable-proof";
 
 interface Binding {
   name: string;
@@ -15,7 +16,7 @@ type Witness = { id: string };
 /** This retires only the host binding of a uniquely owned, ordinary temporary otter.
  * All unfinished or unclassifiable work is a veto, not an instruction to cancel it. */
 export class SqliteRoutineRetirement implements RoutineRetirementStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: Database.Database, private readonly durableSessionsDir?: string) {}
 
   inspect(scope: RoutineRetirementScope): RetirementSnapshot {
     return this.db.transaction(() => this.read(scope))();
@@ -60,7 +61,7 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
       if (entry.formal !== null) {
         if (binding.epoch === null || !entry.formal) preserveOtter(otterId, `房间派工 ${entry.id} 的受理凭证不明`);
         roomKeys.push(entry.formal);
-      } else if (!entry.finished) {
+      } else if (!this.isDirectedFinished({ conversationId, otterId }, entry)) {
         preserveOtter(otterId, `定向工作 ${entry.id} 未见精确终态`);
       }
     }
@@ -69,6 +70,12 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
       .get(otterId) as { lastInvoke: string | null };
     return { generation: binding.generation, roomEpoch: binding.epoch, roomKeys: [...new Set(roomKeys)].sort(),
       deliveryEntryId: latest?.id ?? "", roomDeliveryKey: latest?.formal ?? null, lastInvoke };
+  }
+
+  private isDirectedFinished(scope: Pick<RoutineRetirementScope, "conversationId" | "otterId">, entry: { id: string; finished: 0 | 1 }): boolean {
+    return Boolean(entry.finished) || hasDurableCompletionProof(this.db, this.durableSessionsDir, {
+      conversationId: scope.conversationId, otterId: scope.otterId, entryId: entry.id,
+    });
   }
 
   private binding({ otterId, callerOtterId, conversationId }: RoutineRetirementScope): Binding {
@@ -129,14 +136,33 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
           WHERE json_extract(value,'$.target')=@otterId LIMIT 1), '') END AS formal,
       EXISTS (SELECT 1 FROM invokes i WHERE i.conversation_id=e.conversation_id AND i.otter_id=@otterId
         AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id
-          -- 原生合并/恢复投递不逐条回指 yieldEntryId：条目入库后新起跑并到终态的 invoke 已覆盖它
-          OR i.started_at >= e.created_at
-          -- 已确认 steer 注入由当轮宿主消费（可能打断宿主不另建 invoke）：宿主到终态即已消费
-          OR (json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumed')='steered'
-            AND json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumedAt') IS NOT NULL
-            AND i.started_at <= json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumedAt')
+          -- 显式投递清单：冷 invoke 起跑时写入实际注入 prompt 的定向条目 ID（含合并/恢复未读携带）
+          OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(i.metadata,'$.deliveredEntryIds')='array'
+              THEN json_extract(i.metadata,'$.deliveredEntryIds') ELSE NULL END) delivered
+            WHERE delivered.value=e.id
+              OR (e.entry_type='yield' AND json_type(e.metadata,'$.yieldSpeakEntryId')='text'
+                AND delivered.value=json_extract(e.metadata,'$.yieldSpeakEntryId')))
+          -- 按目标隔离的热池投递回执：只认本目标回执，禁止共享条目级 signalMeta 跨目标消账
+          OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_type(e.metadata,'$.signalReceipts')='object'
+              THEN json_extract(e.metadata,'$.signalReceipts') ELSE NULL END) receipt
+            WHERE receipt.key=@otterId AND json_extract(receipt.value,'$.action') IN ('steered','followed_up')
+              AND json_type(receipt.value,'$.consumedAt')='text'
+              AND ((json_type(receipt.value,'$.holderInvokeId')='text'
+                    AND i.id=json_extract(receipt.value,'$.holderInvokeId'))
+                OR (json_type(receipt.value,'$.holderInvokeId') IS NULL
+                    AND i.started_at <= json_extract(receipt.value,'$.consumedAt')
+                    AND i.ended_at IS NOT NULL AND i.ended_at >= json_extract(receipt.value,'$.consumedAt'))))
+          -- 存量单目标回执：单目标条目的 signalMeta 不可能写给别的目标；consumedAt 须有覆盖它的终态宿主 invoke
+          OR (json_array_length(e.yield_targets)=1 AND json_extract(e.yield_targets,'$[0]')=@otterId
+            AND json_extract(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))
+              THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumed') IN ('steered','followed_up')
+            AND json_type(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))
+              THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumedAt')='text'
+            AND i.started_at <= json_extract(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))
+              THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumedAt')
             AND i.ended_at IS NOT NULL
-            AND i.ended_at >= json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumedAt'))
+            AND i.ended_at >= json_extract(CASE WHEN json_valid(json_extract(e.metadata,'$.signalMeta'))
+              THEN json_extract(e.metadata,'$.signalMeta') ELSE NULL END,'$.consumedAt'))
           OR EXISTS (
             SELECT 1 FROM entries reply JOIN invokes source ON source.id=e.invoke_id AND source.conversation_id=e.conversation_id
             WHERE e.entry_type='yield' AND reply.invoke_id=i.id AND reply.conversation_id=e.conversation_id

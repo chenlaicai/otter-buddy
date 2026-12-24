@@ -1,6 +1,6 @@
 /**
  * SqliteRoutineRetirement 定向工作精确终态判定单测。
- * 覆盖：无 invoke 保留、直接触发终态放行、合并 hop/恢复 invoke 覆盖、steer 宿主终态覆盖，以及宿主仍在运行时的拦截。
+ * 覆盖：无 invoke 保留、直接触发终态放行、带显式投递清单的合并 hop/恢复 invoke 覆盖、单目标 steer 宿主终态覆盖，以及宿主仍在运行时的拦截。
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type Database from "better-sqlite3";
@@ -85,21 +85,21 @@ describe("定向工作精确终态判定", () => {
     expect(store.inspect(scope).deliveryEntryId).toBe("e-direct");
   });
 
-  it("合并 hop：后续同目标派工合并触发的终态 invoke 同时覆盖先前条目", () => {
+  it("合并 hop：后续派工触发的终态 invoke 在 deliveredEntryIds 中显式携带先前条目时同时覆盖先前条目", () => {
     insertEntry({ id: "e-first", entryType: "yield", offsetSeconds: 10 });
     insertEntry({ id: "e-second", entryType: "yield", offsetSeconds: 15 });
     insertInvoke({
       id: "i-coalesced", startOffset: 20, endOffset: 30, status: "completed", triggerEntryId: "e-second",
-      metadata: { yieldEntryId: "e-second" },
+      metadata: { yieldEntryId: "e-second", deliveredEntryIds: ["e-first", "e-second"] },
     });
     expect(store.inspect(scope).deliveryEntryId).toBe("e-second");
   });
 
-  it("串行队列跨重启恢复：无 yieldEntryId 回指但晚于派工起跑的终态 invoke 覆盖队列条目", () => {
+  it("串行队列跨重启恢复：恢复 invoke 显式携带 deliveredEntryIds 时覆盖队列条目", () => {
     insertEntry({ id: "e-queued", entryType: "yield", offsetSeconds: 10 });
     insertInvoke({
       id: "i-recovery", startOffset: 300, endOffset: 400, status: "completed", triggerEntryId: "i-prior-ancestor",
-      metadata: { traceId: "t-recovery" },
+      metadata: { traceId: "t-recovery", deliveredEntryIds: ["e-queued"] },
     });
     expect(store.inspect(scope).deliveryEntryId).toBe("e-queued");
   });

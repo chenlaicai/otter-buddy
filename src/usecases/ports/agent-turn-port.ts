@@ -47,6 +47,8 @@ export interface InvokeConversationParams {
   assignmentRole?: "reviewer";
   onYieldCommitted?: PublishCommittedYield;
   yieldEntryId?: string;
+  /** 本次冷 invoke prompt 实际携带/交棒投递的定向条目 ID（起跑建 invoke 时落 metadata.deliveredEntryIds） */
+  deliveredEntryIds?: string[];
   /** Internal exact queue claim. Only the first resumed hop carries it. */
   exactHandoffClaim?: { key: string; token: string };
   exactSignalClaim?: { key: string; token: string };

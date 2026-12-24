@@ -62,6 +62,7 @@ import { initUseCases } from "./bootstrap/usecases";
 import { QueryOtterProfile } from "@usecases/otter/query-otter-profile";
 import { RoutineRetirement } from "@usecases/otter/routine-retirement";
 import { SqliteRoutineRetirement } from "@frameworks/db/otter/sqlite-routine-retirement";
+import { durableSessionDir } from "@frameworks/agent/durable-session-path";
 import { SqliteStatsQuery } from "@frameworks/db/stats/sqlite-stats-query";
 import { buildOtterToolClient, capSyncErrorDetails } from "./bootstrap/clients";
 import {
@@ -485,7 +486,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     repos, entryRepo: repos.entry, invokeRepo: repos.invoke, agentGateway,
     embeddingService: queryEmbedding, memoryIndex, appConfig: config, logger,
     workspaceGateway, otterConfigProvider, modelPool,
-    routineRetirement: new RoutineRetirement(new SqliteRoutineRetirement(db), agentGateway),
+    routineRetirement: new RoutineRetirement(new SqliteRoutineRetirement(db, durableSessionDir(sessionDir)), agentGateway),
     onEntryProjectionEnqueued: () => {
       const worker = projectionWorkerRef.current;
       if (!worker) return;

@@ -49,6 +49,8 @@ export interface InvokeFnParams {
   /** 本次 yield 派工角色；由链引擎逐 hop 显式传递 */
   assignmentRole?: "reviewer";
   yieldEntryId?: string;
+  /** 本次 invoke prompt 实际注入的定向条目 ID（随 invoke 创建落库，作精确终态因果凭证） */
+  deliveredEntryIds?: string[];
   onYieldCommitted: PublishCommittedYield;
   /** 恢复链已有动作的原执行机；仅自动恢复注入，工具闸禁止换机。 */
   requiredExecutionMachineIds?: string[];
@@ -172,6 +174,11 @@ interface CommittedYieldRow {
  * 发言链调度引擎。
  * 同时服务于 SSE 和非 SSE 两条路径，通过 invokeFn 注入解耦差异。
  */
+/** 未读批中实际面向该獭（或无定向接收者）的条目 ID——写入 deliveredEntryIds 供终态精确归因。 */
+function injectedUnreadIds(items: ReadonlyArray<{ id: string; yieldTargets: string[] | null }>, otterId: string): string[] {
+  return items.filter(m => !m.yieldTargets || m.yieldTargets.length === 0 || m.yieldTargets.includes(otterId)).map(m => m.id);
+}
+
 export class DispatchChainEngine {
   /** 名册快照缓存（进程内纯运行时缓存，key=conversation:otter，重启自然重建）——
    *  delta 注入对比基准：内容未变不重复注入，变化时重新注入并更新快照 */
@@ -202,7 +209,7 @@ export class DispatchChainEngine {
       /** 生产装配必注入：未读上下文及已提交交棒的校验来源。 */
       entryRepo?: { getUnreadEntries(conversationId: string, otterId: string): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null; createdAt?: string | null; attachments?: Array<{ kind: string; originalName: string }> }>>; getEntries(conversationId: string, options?: { entryType?: string; limit?: number }): Promise<Array<{ id: string; entryType: string; senderType: string | null; senderId: string | null; body: string | null; senderName: string; sequenceNum: number; invokeId: string | null; yieldTargets: string[] | null }>>; getEntryById?(id: string): Promise<(CommittedYieldRow & { createdAt?: string | null }) | null>; getLegacyYieldSpeech?(conversationId: string, invokeId: string, yieldSequence: number): Promise<CommittedYieldRow | null> };
       readCommittedYieldIds?: (conversationId: string, invokeId: string) => Promise<string[]>;
-      invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; conversationId?: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null> };
+      invokeRepo?: { getInvokeById(invokeId: string): Promise<{ id: string; conversationId?: string; status: string; otterId: string; talkingStonePassedTo: string[] | null; endedAt: string | null; metadata?: Record<string, unknown> | null } | null>; updateInvokeMetadata?(invokeId: string, metadata: Record<string, unknown>): Promise<void> };
       /** 专用决定性记录读取：透明条目不消耗有限证据窗口；旧适配器降级通用读取。 */
       selfYieldEntryRepo?: {
         getSelfYieldDecisionEntries(conversationId: string, otterId: string, beforeYieldEntryId: string, limit: number): Promise<Array<{ id: string; entryType: string; senderId: string | null; invokeId: string | null; yieldTargets: string[] | null }>>;
@@ -415,11 +422,29 @@ export class DispatchChainEngine {
       this.deps.logger.warn("Committed yield admission could not be verified", { conversationId, otterId, yieldEntryId, error: String(error) });
     }
     if (result?.state === "not-accepted") return false;
-    if (result?.state !== "accepted") {
+    if (result?.state === "accepted") {
+      await this.recordLiveYieldDelivery(result.holderInvokeId, yieldEntryId);
+    } else {
       const holder = result?.holderInvokeId ?? "未能确认";
       await this.reportYieldRoutingGap(conversationId, `交棒（${yieldEntryId}）接纳状态不明，接收运行：${holder}。没有自动重投，也不能确认对方已收到。`);
     }
     return true;
+  }
+
+  private async recordLiveYieldDelivery(holderInvokeId: string | undefined, yieldEntryId: string | undefined): Promise<void> {
+    if (!holderInvokeId || !yieldEntryId) return;
+    const repo = this.deps.invokeRepo;
+    if (!repo?.updateInvokeMetadata) return;
+    try {
+      const holder = await repo.getInvokeById(holderInvokeId);
+      if (!holder) return;
+      const prev = holder.metadata?.deliveredEntryIds;
+      const ids = Array.isArray(prev) ? prev.filter((id): id is string => typeof id === "string") : [];
+      if (ids.includes(yieldEntryId)) return;
+      await repo.updateInvokeMetadata(holderInvokeId, { deliveredEntryIds: [...ids, yieldEntryId] });
+    } catch (error) {
+      this.deps.logger.warn("Live yield delivery receipt write failed", { holderInvokeId, yieldEntryId, error: String(error) });
+    }
   }
 
   private async reportYieldRoutingGap(conversationId: string, body: string): Promise<void> {
@@ -608,7 +633,8 @@ export class DispatchChainEngine {
     if (hop.committedText) {
       return input.invokeFn({
         otterId, conversationId, senderId, userMessageContent: hop.committedText, externalProfile,
-        triggerMessageId, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
+        triggerMessageId, yieldEntryId, deliveredEntryIds: yieldEntryId ? [yieldEntryId] : undefined,
+        onYieldCommitted, requiredExecutionMachineIds, serialYield: true,
         yieldMode,
         scheduledEvidence: input.scheduledEvidence,
       });
@@ -621,27 +647,50 @@ export class DispatchChainEngine {
     if (steerText) fullMessage = `${steerText}\n\n${fullMessage}`;
     if (reminder) fullMessage += `\n\n${reminder}`;
     // Restricted input must never be delegated into the ordinary session pool.
-    const delegatedHop = externalProfile || hop.serialYield ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId });
+    const delegatedHop = externalProfile || hop.serialYield ? null : await this.delegateBusyHop(conversationId, otterId, fullMessage, { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId: fromOtterId, yieldEntryId });
     if (delegatedHop) return delegatedHop;
     this.deps.logger.info('发言链调用', { otterId, messageLength: fullMessage.length, yieldEntryId,
       messagePreview: fullMessage.substring(0, 200),
     });
     return input.invokeFn({
       otterId, conversationId, senderId, userMessageContent: fullMessage, externalProfile, images,
-      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId, onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
+      batchMaxSeq: context.batchMaxSeq, triggerMessageId, assignmentRole, yieldEntryId,
+      deliveredEntryIds: [...new Set([...context.deliveredEntryIds, ...(yieldEntryId ? [yieldEntryId] : [])])],
+      onYieldCommitted, requiredExecutionMachineIds, serialYield: hop.serialYield, yieldHolderExcluded: hop.returningFailure,
       yieldMode,
       scheduledEvidence: input.scheduledEvidence,
     });
   }
 
   /** 忙碌目标投递：interrupt 走 steer steer 打断，缺省转 SDK 队列（可挂多条）；仅真实送达才返回 delegated 进程内结果。 */
-  private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, options?: { requiredExecutionMachineIds?: string[]; yieldMode?: "interrupt"; yieldReason?: string; dispatcherId?: string }): Promise<InvokeFnResult | null> {
-    const { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId } = options ?? {};
+  private async delegateBusyHop(conversationId: string, otterId: string, fullMessage: string, options?: { requiredExecutionMachineIds?: string[]; yieldMode?: "interrupt"; yieldReason?: string; dispatcherId?: string; yieldEntryId?: string }): Promise<InvokeFnResult | null> {
+    const { requiredExecutionMachineIds, yieldMode, yieldReason, dispatcherId, yieldEntryId } = options ?? {};
     if (!this.deps.isRunning?.(otterId, conversationId)) return null;
     if (yieldMode === "interrupt" && await this.tryInterruptSteer(conversationId, otterId, fullMessage, yieldReason)) {
+      if (yieldEntryId) await this.recordDelegatedReceipt(conversationId, yieldEntryId, otterId, "steered");
       return { messageId: '', delegated: true };
     }
-    return this.tryQueueFollowUp(conversationId, otterId, fullMessage, requiredExecutionMachineIds, dispatcherId);
+    const queued = await this.tryQueueFollowUp(conversationId, otterId, fullMessage, requiredExecutionMachineIds, dispatcherId);
+    if (queued && yieldEntryId) await this.recordDelegatedReceipt(conversationId, yieldEntryId, otterId, "followed_up");
+    return queued;
+  }
+
+  private async recordDelegatedReceipt(conversationId: string, yieldEntryId: string, targetId: string, action: "steered" | "followed_up"): Promise<void> {
+    const repo = this.deps.entryRepo as typeof this.deps.entryRepo & { updateEntryMetadata?: (id: string, metadata: Record<string, unknown>) => Promise<void> };
+    if (!repo?.updateEntryMetadata || !repo.getEntryById) return;
+    try {
+      const entry = await repo.getEntryById(yieldEntryId);
+      if (!entry || entry.conversationId !== conversationId) return;
+      const base = (entry.metadata ?? {}) as Record<string, unknown>;
+      const prev = base.signalReceipts;
+      const receipts = prev && typeof prev === "object" && !Array.isArray(prev) ? prev as Record<string, unknown> : {};
+      await repo.updateEntryMetadata(yieldEntryId, {
+        ...base,
+        signalReceipts: { ...receipts, [targetId]: { action, consumedAt: new Date().toISOString() } },
+      });
+    } catch (error) {
+      this.deps.logger.warn("Delegated hop receipt write failed", { conversationId, yieldEntryId, targetId, error: String(error) });
+    }
   }
 
   /** 缺省路径：忙碌目标转 SDK 队列（多点——同獭可挂多条，FIFO 消化）；仅真实 queued 才返回 delegated 进程内结果。 */
@@ -1025,7 +1074,7 @@ export class DispatchChainEngine {
     roster: string,
     excludeMessageIds?: Set<string>,
     triggerMessageId?: string,
-  ): Promise<{ message: string; batchMaxSeq: number }> {
+  ): Promise<{ message: string; batchMaxSeq: number; deliveredEntryIds: string[] }> {
     // 闲置小獭预警（增强功能，失败不影响主流程）
     // 必须在早返回路径之前计算，否则无未读消息时预警会被跳过
     const idleWarning = await this.buildIdleOttersWarning(conversationId, otterId).catch(() => null); /* 预警失败不影响主流程 */
@@ -1097,7 +1146,7 @@ export class DispatchChainEngine {
 
     if (filtered.length === 0) {
       const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
-      return { message: result, batchMaxSeq };
+      return { message: result, batchMaxSeq, deliveredEntryIds: [] };
     }
     const names = await this.resolveSenderNames(filtered);
     // user 消息优先用持久化快照名（飞书群聊多人识别）。
@@ -1115,7 +1164,7 @@ export class DispatchChainEngine {
     // 触发消息带发送者标签（triggerLabel 已在前置段计算）——
     // 原本读批剔除后裸文追加，一问一答流（窗口唯一消息即触发消息）称呼不进海獭视野
     const result = `${rosterSegment}## 当前时间\n- ${timeAnchor}（Asia/Shanghai）\n\n## 对话历史（你上次发言后的消息）\n${historyNote}\n${formatted}\n\n[${triggerLabel}]（${triggerTimeStr}）${userMessageContent}${idleWarning ? `\n\n${idleWarning}` : ''}`;
-    return { message: result, batchMaxSeq };
+    return { message: result, batchMaxSeq, deliveredEntryIds: injectedUnreadIds(filtered, otterId) };
   }
 
   /** 触发消息「新鲜 vs 重放」判定 + 真实 createdAt。
