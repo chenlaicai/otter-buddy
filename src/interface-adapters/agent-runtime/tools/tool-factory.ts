@@ -385,7 +385,7 @@ function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType
   return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
 }
 
-/** 交棒 reason 是否明确指向目标 PR：编号（#N / PR N / N合入）或该仓库 canonical PR URL。 */
+/** 交棒 reason 是否明确指向目标 PR：编号（带数字井号、PR 前缀编号、编号紧邻合入）或该仓库 canonical PR URL。 */
 function reasonReferencesMergeTarget(reason: string, target: { number: number; repository: string }): boolean {
   const n = target.number;
   const numberRef = new RegExp(`#${n}(?!\\d)|\\bPR\\s*#?${n}(?!\\d)|(?<!\\d)${n}\\s*合入`, 'i');
