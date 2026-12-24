@@ -232,10 +232,10 @@ export class MessageController {
       if (!isOriginalCard(original, conversationId)) {
         return c.json({ error: 'Card not found in this conversation' }, 404);
       }
-      const verdict = verifyMergeConfirmationTarget(
-        original.body ?? '', location.fenceIndex,
-        typeof request.pr === 'number' && Number.isSafeInteger(request.pr) ? request.pr : undefined,
-      );
+      if (typeof request.pr !== 'number' || !Number.isSafeInteger(request.pr) || request.pr <= 0) {
+        return c.json({ code: 'card_merge_pr_mismatch', error: '请求 pr 必须是有效的正整数 PR 编号' }, 409);
+      }
+      const verdict = verifyMergeConfirmationTarget(original.body ?? '', location.fenceIndex, request.pr);
       if (!verdict.ok) return c.json({ code: verdict.code, error: verdict.error }, 409);
       const target = verdict.target;
       const cardId = `${original.id}:${location.fenceIndex}`;

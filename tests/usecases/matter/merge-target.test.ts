@@ -535,18 +535,32 @@ describe('单卡核验补充边界（#2331）', () => {
     expect(validateMergeCardsForSpeak(body)).toContain('合入卡预检未通过（第 1 张 html-card）');
   });
 
-  it('卡内自带 canonical URL 时优先于正文同编号异仓参考链接；无卡内 URL 时正文同号异仓仍拒', () => {
-    const card = [
+  it('同 PR 编号跨仓链接只要出现在消息任意位置（含卡内与正文冲突）均拒，两处一致才通过', () => {
+    const card = (withUrl: boolean) => [
       '```html-card',
-      '<div>仓库 https://github.com/ownerA/r/pull/88</div>',
+      ...(withUrl ? ['<div>仓库 https://github.com/ownerA/r/pull/88</div>'] : []),
       `<button onclick="otterCard.submit({ summary: '88合入', data: { pr: 88 } })">合入</button>`,
       '```',
     ].join('\n');
-    const body = `顺带看 ${'https://github.com/ownerB/other/pull/88'}\n\n${card}`;
-    expect(parseMergeConfirmationTarget(body, 0)).toEqual({ host: 'github.com', repository: 'ownera/r', number: 88 });
-    const noFenceUrl = body.replace('<div>仓库 https://github.com/ownerA/r/pull/88</div>', '');
-    expect(parseMergeConfirmationTarget(noFenceUrl, 0)).toEqual({ host: 'github.com', repository: 'ownerb/other', number: 88 });
-    const bothInBody = noFenceUrl + '\nhttps://github.com/ownerA/r/pull/88';
-    expect(parseMergeConfirmationTarget(bothInBody, 0)).toBeNull();
+    const conflict = `顺带看 https://github.com/ownerB/other/pull/88\n\n${card(true)}`;
+    expect(parseMergeConfirmationTarget(conflict, 0)).toBeNull();
+    expect(verifyMergeConfirmationTarget(conflict, 0, 88)).toMatchObject({ ok: false, code: 'card_merge_repo_unresolved' });
+    const sameRepo = `主呈递 https://github.com/ownerA/r/pull/88\n\n${card(true)}`;
+    expect(parseMergeConfirmationTarget(sameRepo, 0)).toEqual({ host: 'github.com', repository: 'ownera/r', number: 88 });
+    const bodyOnly = `主呈递 https://github.com/ownerB/other/pull/88\n\n${card(false)}`;
+    expect(parseMergeConfirmationTarget(bodyOnly, 0)).toEqual({ host: 'github.com', repository: 'ownerb/other', number: 88 });
+  });
+
+  it('非字面量 summary（变量提供）即使带 data.pr 也不被预检误拒，但若当确认卡点按仍 fail-closed 拒', async () => {
+    const { validateMergeCardsForSpeak } = await import('@usecases/matter/merge-target');
+    const card = [
+      '```html-card',
+      `<script>function later() { otterCard.submit({ summary: label, data: { pr: 88 } }); }</script>`,
+      '```',
+    ].join('\n');
+    const body = `讨论第 88 号议题\n\n${card}`;
+    expect(validateMergeCardsForSpeak(body)).toBeNull();
+    expect(parseMergeConfirmationTarget(body, 0)).toBeNull();
+    expect(validateMergeCardsForSpeak(`otterCard.submit(payload)\n${card}`)).toBeNull();
   });
 });

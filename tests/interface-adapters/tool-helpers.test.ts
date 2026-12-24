@@ -502,3 +502,13 @@ describe('validateSpeakBody 合入卡预检（#2331）', () => {
     expect(validateSpeakBody(undefined, card)).toBeNull();
   });
 });
+
+it('动态变量 summary 的普通选项卡带 data.pr 不被 speak 预检误拒（S4 回归）', () => {
+  const body = [
+    '稍后审阅卡片',
+    '```html-card',
+    '<script>const label = "稍后审阅"; function go() { otterCard.submit({ summary: label, data: { pr: 101 } }); }</script>',
+    '```',
+  ].join('\n');
+  expect(validateSpeakBody(undefined, body)).toBeNull();
+});

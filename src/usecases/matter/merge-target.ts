@@ -95,17 +95,11 @@ function matchedGroup(source: string, pattern: RegExp, group = 1): string | null
   return source.match(pattern)?.[group] ?? null;
 }
 
-/** 非字面量对象参数（如 otterCard.submit(payload)）的保守分类：只拦带合入意图的。 */
-function classifyNonLiteralCall(source: string): number | null | undefined {
-  const nearby = source.slice(0, 200);
-  const summaryLiteral = nearby.match(SUMMARY_LITERAL_RE)?.[2];
-  if (summaryLiteral !== undefined && MERGE_SUMMARY_RE.test(summaryLiteral.trim())) return null;
-  return /\bpr\s*:\s*\d+/.test(nearby) ? null : undefined;
-}
-
 function submissionFromObjectBody(body: string): number | null | undefined {
   const summaryText = body.match(SUMMARY_LITERAL_RE)?.[2];
-  if (summaryText === undefined) return /合入|\bpr\s*:/.test(body) ? null : undefined;
+  // 非字面量 summary（如变量 label）交由点击时 confirmCard fail-closed 核验；
+  // 发卡预检只拒可静态证明格式错误的合入字面量，不误伤带 data.pr 讨论对象号的普通卡。
+  if (summaryText === undefined) return undefined;
   const summaryNumber = summaryText.trim().match(MERGE_SUMMARY_RE)?.[1];
   // 与前端 mergeConfirmationNumber 同口径：summary 非「<PR号>合入」固定格式即普通卡回执，不是合入确认。
   if (!summaryNumber) return undefined;
@@ -118,7 +112,7 @@ function submissionFromObjectBody(body: string): number | null | undefined {
 /** number=合入提交；undefined=非合入选项；null=合入意图存在但载荷不完整或矛盾。 */
 function submissionNumber(source: string): number | null | undefined {
   const objectBody = source.match(OBJECT_ARG_RE)?.[1];
-  return objectBody !== undefined ? submissionFromObjectBody(objectBody) : classifyNonLiteralCall(source);
+  return objectBody === undefined ? undefined : submissionFromObjectBody(objectBody);
 }
 
 function recordSubmission(scan: SubmissionScan, submission: number | null | undefined): void {
@@ -234,7 +228,7 @@ export function verifyMergeConfirmationTarget(
   }
   const numbers = [...new Set(submissions)];
   if (numbers.length === 0) {
-    return { ok: false, code: 'card_merge_submission_invalid', error: '该卡片不含合入确认按钮（含「合入」字样的非合入选项不会触发合入授权），不能作为合入授权来源' };
+    return { ok: false, code: 'card_merge_submission_invalid', error: '该卡片不含可静态核验的字面量合入确认按钮（须写死 summary \'<PR号>合入\' 且 data.pr 为相同数字），不能作为合入授权来源' };
   }
   if (numbers.length > 1) {
     return { ok: false, code: 'card_merge_submission_invalid', error: `同一张卡包含多个不同 PR 的合入提交（${numbers.join('、')}），请按「一卡一 PR」拆分呈递` };
@@ -243,19 +237,23 @@ export function verifyMergeConfirmationTarget(
   if (expectedPr !== undefined && number !== expectedPr) {
     return { ok: false, code: 'card_merge_pr_mismatch', error: `卡内合入目标与请求不一致：被点卡为 PR #${number}，请求提交 PR #${expectedPr}` };
   }
-  return resolveMergeRepoForNumber(body, fence.content, number);
+  return resolveMergeRepoForNumber(body, number);
 }
 
-function resolveMergeRepoForNumber(body: string, fenceContent: string, number: number): MergeConfirmationVerification {
-  const inFence = canonicalTargetsForNumber(fenceContent, number);
-  const chosen = inFence.size === 1 ? inFence : canonicalTargetsForNumber(body, number);
-  if (inFence.size > 1 || chosen.size > 1) {
-    return { ok: false, code: 'card_merge_repo_unresolved', error: `存在多个不同仓库的 PR #${number} canonical 链接，无法唯一确定合入仓库` };
+function uniqueRepoForPrNumber(body: string, number: number): MatterMergeTargetIdentity | null {
+  const targets = canonicalTargetsForNumber(body, number);
+  return targets.size === 1 ? [...targets.values()][0]! : null;
+}
+
+function resolveMergeRepoForNumber(body: string, number: number): MergeConfirmationVerification {
+  const targets = canonicalTargetsForNumber(body, number);
+  if (targets.size > 1) {
+    return { ok: false, code: 'card_merge_repo_unresolved', error: `同一 PR 编号 #${number} 在消息中出现多个不同仓库的 canonical 链接，无法唯一确定合入仓库` };
   }
-  if (chosen.size !== 1) {
+  if (targets.size !== 1) {
     return { ok: false, code: 'card_merge_repo_unresolved', error: `缺少与被点卡编号一致的 canonical GitHub PR 链接（https://github.com/<owner>/<repo>/pull/${number}），无法确认合入仓库` };
   }
-  return { ok: true, target: [...chosen.values()][0]! };
+  return { ok: true, target: [...targets.values()][0]! };
 }
 
 /** speak 落库前预检：只拦截「含合入意图但必死/多义」的卡，普通卡与纯非合入选项卡直接放行。 */
@@ -323,6 +321,12 @@ function isTargetIdentity(identity: MatterMergeTargetIdentity | null, target: Ma
   return identity?.number === target.number && identity.repository === target.repository;
 }
 
+/** 人工补证目标核对：静态可解析按被点卡比对；动态脚本退回该编号全消息唯一仓库匹配（真伪归人工核验）。 */
+function receiptTargetMatches(body: string, fenceIndex: number, target: MatterMergeTarget): boolean {
+  const identity = parseMergeConfirmationTarget(body, fenceIndex) ?? uniqueRepoForPrNumber(body, target.number);
+  return isTargetIdentity(identity, target);
+}
+
 async function assertReceiptReference(
   repo: MatterRepository,
   conversationId: string,
@@ -337,8 +341,7 @@ async function assertReceiptReference(
   }
   const fence = defaultCardFenceEntries(original.body ?? '')[receipt.fenceIndex];
   if (!fence || fence.language !== 'html-card') throw validationError('回执引用的原卡序号不存在或不是 html-card');
-  const presentation = uniqueCanonicalPr(original.body ?? '');
-  if (!isTargetIdentity(presentation, target)) {
+  if (!receiptTargetMatches(original.body ?? '', receipt.fenceIndex, target)) {
     throw validationError('回执原卡与目标 PR 身份不一致');
   }
 }

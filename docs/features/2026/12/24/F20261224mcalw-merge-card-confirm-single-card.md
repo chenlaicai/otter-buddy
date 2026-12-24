@@ -48,14 +48,14 @@ intent:
   1. `fenceIndex` 处必须是已落库的 `html-card`（否则 `card_merge_fence_invalid`）。
   2. 卡内 `mergeSubmissionNumbers` 不为 `null`（无格式无效/矛盾的合入提交），按编号去重后**恰好 1 个** PR 号（0 个 → `card_merge_submission_invalid`「该卡不含合入确认按钮」；多个不同 PR 号 → `card_merge_submission_invalid`「一卡一 PR」）。同号重复按钮因载荷完全一致不视为多目标。
   3. 若传了 `expectedPr`（来自请求 `pr`），必须等于卡内 PR 号（否则 `card_merge_pr_mismatch`）。
-  4. 仓库解析：在 canonical GitHub PR URL 中筛出 `prNumber === 卡内 PR 号` 的链接——卡内（fence 内）若恰有 1 个不同仓库则优先采用；否则用整条 speak 正文里的该编号链接集合；最终不同仓库数**必须恰好为 1**（同号多仓歧义或找不到对应链接 → `card_merge_repo_unresolved`）。
+  4. 仓库解析：在整条 speak 正文（天然包含被点卡内容）的所有 canonical GitHub PR URL 中筛出 `prNumber === 卡内 PR 号` 的链接，其不同仓库集合**必须恰好为 1**（同号跨仓链接无论在正文还是卡内一律视为歧义拒绝，不做卡内覆盖正文的特例；找不到对应链接也拒绝 → `card_merge_repo_unresolved`）。
 
 ### 2. 合入提交分类与前端 `mergeConfirmationNumber` 同源
 
 `submissionNumber` 拆为 `classifyNonLiteralCall` / `submissionFromObjectBody` 纯函数（同时满足 eslint `complexity ≤ 12`）：
 - 提取对象字面量内 `summary` 字符串字面量：若 `summary.trim()` 匹配 `/^(?:PR\s*)?#?(\d+)\s*合入$/i`，则它是合入意图提交，必须带 `data` 且 `data.pr` 恰好一个字面量数字并等于 summary 编号，否则返回 `null`（`invalid`）。
 - `summary` 是其他字符串字面量（如 `'先不合入'`、`'先补齐再合'`、`'方案 A'`）→ 一律返回 `undefined`（普通卡回执），**不再因含「合入」子串判 `invalid`**。
-- 非字面量参数（如 `otterCard.submit(payload)`）→ 附近片段出现合入 summary 字面量或 `pr: <数字>` 才保守判 `null`。
+- 非字面量 `summary`（如 `summary: label` 变量）与非字面量对象参数（如 `otterCard.submit(payload)`）→ 返回 `undefined`（发卡预检不强猜，避免把「用 `data.pr` 记讨论对象编号、摘要由变量给出」的普通卡误拒）；若这类按钮在运行时被当合入确认点击，点击侧 `confirmCard` 仍因找不到静态可核验的字面量合入提交而 fail-closed 拒 409，不会放行授权。
 
 ### 3. 发卡侧同源预检与 409 原因透传
 
@@ -122,3 +122,17 @@ intent:
 ## 回滚方式
 
 PR 为标准 squash commit：直接 `git revert` 该合并提交（或回退到合入前 main）即可恢复。回滚影响仅为恢复旧的「多 PR/多按钮卡点击 409 + 前端弹发送失败」行为；数据库 schema、持久化字段、已落库的 `verifiedMergeCard` 元数据与回执 entry 格式均未改变，回滚无需数据迁移或清理。已按旧契约重发的新格式卡（带 `data.pr`）在旧后端上单卡单 URL 时本就兼容（旧 `BUTTON_SUBMIT_RE` 同样接受带 `data` 的字面量写法）。
+
+
+## 首轮对抗审视处置记录（检视獭-2340，PR 首轮 6 项严重发现）
+
+首轮回执（review id `6493822162`，挂于 `9efa376f1`）结论「需要修改」。逐条处置如下：
+
+- **S1（请求 `pr` 缺失/无效跳过匹配仍签发回执）→ 采纳修复**：`confirmCard` 入口先校验 `typeof request.pr === 'number' && Number.isSafeInteger(request.pr) && request.pr > 0`，不满足直接 409 `{ code: 'card_merge_pr_mismatch', error }`，不再把非数值请求降级为 `expectedPr = undefined`。HTTP 测试覆盖缺失、`'102'`、`0`、负数、小数五种输入全拒且无回执落库。
+- **S2（同号跨仓「卡内优先覆盖正文」与契约冲突）→ 采纳修复**：删除卡内优先特例，统一为「整条消息内该 PR 编号的 canonical 链接对应的仓库集合必须恰为 1」；卡内放 `ownerA` URL 而正文另有 `ownerB` 同号 URL 时同样拒绝。契约、代码、单测口径一致。
+- **S3（多 PR 卡确认成功后人工补证 `source_ref` 仍必拒）→ 采纳修复**：`assertReceiptReference` 原先只用 `uniqueCanonicalPr(整条原文)` 比对，改为 `receiptTargetMatches`：优先 `parseMergeConfirmationTarget(原文, 回执.fenceIndex)` 按被点卡精确比对；若原卡脚本含动态表达式导致静态解析为空（保留既有「原卡表达式无法词法识别时人工核验仍可补绑」语义），退回该 PR 编号在整条消息中的唯一仓库匹配。L2 自动绑定 `parseMergePresentationTarget` 的全 speak 唯一口径不变。HTTP 测试实测同 speak 两张卡各自点击 200 后，用第二张卡的 `html-card-reply` 条目 ID 调 `assertMergeTargetEvidence(..., { allowReceipt: true })` 成功绑定对应 PR，拿 102 回执补绑 101 被拒。
+- **S4（`summary: label` 变量摘要带 `data.pr` 的普通卡被预检误拒）→ 采纳修复**：预检静态分类收窄为只拒「字面量 summary 匹配合入格式但载荷矛盾/缺失」的确定坏卡；非字面量 summary/参数直接跳过预检、点击时 fail-closed 兜底。新增 `validateSpeakBody` 与 `validateMergeCardsForSpeak` 回归用例。
+- **S5（CI `check` 失败）→ 非源码问题，重跑验证**：失败发生在 `npm ci` 安装 `onnxruntime-node` 下载阶段 `ETIMEDOUT`，尚未执行任何仓库代码检查；本轮 push 新 head 触发全新 CI 运行，并在汇总前确认必需检查全绿。
+- **S6（PR 缺修复前失败证据）→ 采纳补齐**：在隔离临时 detached worktree（基线 `2849c7ecdb9258bb973141f1424d5ba97ca91423`）原样拷入本 PR 的目标测试跑出红，再在修复后 worktree 跑同一命令跑绿，临时 worktree 已清理；命令与原始断言输出已写入 PR `## Verification` 的「基线红 / 修复后绿对照」代码块（另含单卡 `先不合入` 按钮单测级前后对照）。
+
+修复后圈复杂度经 `npm run lint` 复验 0 error；相关后端测试与前端测试全绿。
