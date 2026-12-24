@@ -10,7 +10,7 @@ import { createGetHtmlCardContractTool } from "./html-card-contract-tool";
 import { createGetMessageTool, createListMessagesTool, createSearchMessagesTool } from "./message-tools";
 /** 前后端共享常量，单一真相源在 @contract/api/html-card */
 import { CARD_SCHEMA_VERSION } from "@contract/api/html-card";
-import { validateSpeakBody, hasCardFences, cardFenceValues, extractPlayableCardSummary, stripToolCallSerializationLeak } from "./tool-helpers";
+import { validateSpeakBody, hasCardFences, hasCardOutsideSpeak, cardFenceValues, extractPlayableCardSummary, stripToolCallSerializationLeak } from "./tool-helpers";
 import { recordTurnPrUrls, verifyTurnPrsOnYield, recordRegisteredPr, factPrUrlHint } from "./speak-pr-remind";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 
@@ -71,9 +71,8 @@ function validateAndPersistSpeakParams(
   return null;
 }
 
-/** speak 侧内容校验（空 body/卡片外写）。 */
+/** speak 侧内容校验（空 body / 卡片预算与体积 / base64；卡片外写改回执提醒见 hasCardOutsideSpeak）。 */
 function runSpeakBodyChecks(turnAssistantText: string | undefined, cleanBody: string): string | null {
-  /** 空 body + 卡片写在 speak 外的统一校验（后者：assistant 文本不持久化，搭档看不到，拒绝并指导重试） */
   return validateSpeakBody(turnAssistantText, cleanBody);
 }
 
@@ -112,6 +111,32 @@ async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logg
   }
 }
 
+async function buildSpeakSuccessResponse(
+  ctx: ToolContext,
+  speakEntry: { id: string; entryType: string; sequenceNum: number; createdAt: string },
+  cleanBody: string,
+  restricted: boolean,
+  logger?: Logger,
+): Promise<ReturnType<typeof textResponse> & { terminate: boolean; details: Record<string, unknown> }> {
+  await (restricted ? Promise.resolve() : autoRegisterPlayableCards(ctx, cleanBody, speakEntry.id)).catch((err) =>
+    logger?.warn?.(`playable-card register failed: ${err instanceof Error ? err.message : String(err)}`),
+  );
+  try {
+    recordTurnPrUrls(ctx, cleanBody);
+  } catch (err) {
+    logger?.warn?.(`[speak] pr-remind 记录失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const agendaNote = await speakDecisionAgendaNote(ctx, cleanBody, logger);
+  const cardOutsideHint = hasCardOutsideSpeak(ctx.getTurnAssistantText?.(), cleanBody)
+    ? "提示：你本轮的文本输出里含有 html-card 围栏，但本次 speak body 未包含卡片（搭档只看到文字未看到卡片）。若本意发卡片，请再用一次 speak(body) 发出完整 ```html-card 围栏；只想发纯文字可忽略。"
+    : "";
+  return {
+    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${cardOutsideHint}${agendaNote}`),
+    terminate: false,
+    details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt },
+  };
+}
+
 function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话标记（invoke 级，来自 session 工厂） */
   const restricted = ctx.externalRestricted === true;
@@ -120,7 +145,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
     // 判断标准归位（原设计 L81，在 description 压缩中失传）。
     // 勿再移出：行为触发类引导必须在工具 description（每请求随 tools 参数注入，pi-ai
     // anthropic-messages.js convertTools），references 指针对「要不要用」的决策无效。
-    description: restricted ? RESTRICTED_SPEAK_DESCRIPTION : "发言工具——你在聊天室里唯一的发言通道：普通文本输出其他人不可见，只有 speak(body) 的内容会被所有人看到；进展/结论/提问/汇报一律 speak. 纯内容输出不移交行动权，调用后 agent loop 继续，可连续多次 speak（body 按顺序拼接）. TIP: 形态选择（六形态平权，什么场景选什么形态）——短问答/代码片段/简单列表等纯对话用 md 言语直答；方案对比/设计思路/排查结论/结构化数据正文先写 1-2 句结论、html-card 卡片放详情（每条都出卡等于没出卡）；可交互演示/游戏/小工具用 html-card-play 围栏（默认展开运行，自动登记产物）；外部链接/PR 呈递把 URL 裸写独占一段（勿 [label](url)、勿句中夹带——独占一段才自动 unfurl 预览卡；编排者动作）；PR/文档/报告等产物用 create_linked_resource 登记（摘要卡自动混排进时间轴）；技术图解（架构/流程/时序/关系图）用图类卡＝html-card 内联 SVG（importance=\"high\" 默认展开——图的感知动词是「看」，折叠态没意义；绘制规范见 diagram skill）；图片文件类暂无我方发图通道（lightbox 只管消息附件）；形态选对 ≠ 内容讲清——内容纪律仍由 SYSTEM.md 兑住. GOTCHA: speak 不是结束——如果还有授权范围内可执行的下一步，继续做，不要因为已汇报就 yield。先验证结果落在指定交付位置；真需要搭档行动时，正文先说清楚具体要做什么；满足收尾条件后才单独调用 yield；HTML 卡片（```html-card 围栏）必须完整写在 body 内（写在外面系统会拒绝并指导重试），一条消息最多 4 张、单卡体积限制等具体数值以 get_html_card_contract 返回的契约为准；写卡前必调该工具. 议题汇报卡（L2 拍板）用 importance=\"high\" 默认展开——写进 meta 属性（如 ```html-card title=\"议题\" importance=\"high\"），不豁免单消息卡片预算；折叠态摘要行取卡内首个有效文本行（≤120 字符），关键结论放可见文本靠前位置. 呈递 PR 请拍板时必出一张带授权按钮的决策卡（脚本内 otterCard.submit({ summary: '<PR号>合入' })，搭档点按即合法授权源）. 搭档回复中的 ```html-card-reply 围栏是卡片回执（内嵌 JSON 可解析）. 系统自愈：遇系统问题（工具故障/检索缺失/格式异常/工具难用等）用 healing 参数上报——数组，每条 {type, severity, description, suggestion}；type 选 tool_failure/missing_context/wrong_tool/format_violation/knowledge_gap/performance/other/tool_use_feedback/runtime_status_mismatch，severity 缺省 low。禁止在 body 文本里写 <healing> 标签——body 原样展示给搭档，不再解析剥离。工具难用报 type=tool_use_feedback，description 以 [tool:工具名] 开头写清痛点与建议；该报的时机：调用失败且自行绕路解决/同一意图连试多个工具/参数语义反直觉/疑似与相邻工具职责重叠. 獭间信号：对派工的事实性异议/卡住升级用 signal 参数上报（objection/blocked，每条 {type, severity, payload}）；禁止在 body 文本写 <signal> 标签——body 原样展示，不再解析剥离；halt 只能大獭经 halt_otter 工具发出。",
+    description: restricted ? RESTRICTED_SPEAK_DESCRIPTION : "发言工具——你在聊天室里唯一的发言通道：普通文本输出其他人不可见，只有 speak(body) 的内容会被所有人看到；进展/结论/提问/汇报一律 speak. 纯内容输出不移交行动权，调用后 agent loop 继续，可连续多次 speak（body 按顺序拼接）. TIP: 形态选择（六形态平权，什么场景选什么形态）——短问答/代码片段/简单列表等纯对话用 md 言语直答；方案对比/设计思路/排查结论/结构化数据正文先写 1-2 句结论、html-card 卡片放详情（每条都出卡等于没出卡）；可交互演示/游戏/小工具用 html-card-play 围栏（默认展开运行，自动登记产物）；外部链接/PR 呈递把 URL 裸写独占一段（勿 [label](url)、勿句中夹带——独占一段才自动 unfurl 预览卡；编排者动作）；PR/文档/报告等产物用 create_linked_resource 登记（摘要卡自动混排进时间轴）；技术图解（架构/流程/时序/关系图）用图类卡＝html-card 内联 SVG（importance=\"high\" 默认展开——图的感知动词是「看」，折叠态没意义；绘制规范见 diagram skill）；图片文件类暂无我方发图通道（lightbox 只管消息附件）；形态选对 ≠ 内容讲清——内容纪律仍由 SYSTEM.md 兑住. GOTCHA: speak 不是结束——如果还有授权范围内可执行的下一步，继续做，不要因为已汇报就 yield。先验证结果落在指定交付位置；真需要搭档行动时，正文先说清楚具体要做什么；满足收尾条件后才单独调用 yield；HTML 卡片（```html-card 围栏）建议完整写在 body 内（若写在外层助手消息而 body 未含，系统仍保存正文并在回执提醒补发卡片），一条消息最多 4 张、单卡体积限制等具体数值以 get_html_card_contract 返回的契约为准；写卡前必调该工具. 议题汇报卡（L2 拍板）用 importance=\"high\" 默认展开——写进 meta 属性（如 ```html-card title=\"议题\" importance=\"high\"），不豁免单消息卡片预算；折叠态摘要行取卡内首个有效文本行（≤120 字符），关键结论放可见文本靠前位置. 呈递 PR 请拍板时必出一张带授权按钮的决策卡（脚本内 otterCard.submit({ summary: '<PR号>合入' })，搭档点按即合法授权源）. 搭档回复中的 ```html-card-reply 围栏是卡片回执（内嵌 JSON 可解析）. 系统自愈：遇系统问题（工具故障/检索缺失/格式异常/工具难用等）用 healing 参数上报——数组，每条 {type, severity, description, suggestion}；type 选 tool_failure/missing_context/wrong_tool/format_violation/knowledge_gap/performance/other/tool_use_feedback/runtime_status_mismatch，severity 缺省 low。禁止在 body 文本里写 <healing> 标签——body 原样展示给搭档，不再解析剥离。工具难用报 type=tool_use_feedback，description 以 [tool:工具名] 开头写清痛点与建议；该报的时机：调用失败且自行绕路解决/同一意图连试多个工具/参数语义反直觉/疑似与相邻工具职责重叠. 獭间信号：对派工的事实性异议/卡住升级用 signal 参数上报（objection/blocked，每条 {type, severity, payload}）；禁止在 body 文本写 <signal> 标签——body 原样展示，不再解析剥离；halt 只能大獭经 halt_otter 工具发出。",
     parameters: restricted ? RESTRICTED_SPEAK_PARAMETERS : {
       type: "object",
       properties: {
@@ -162,9 +187,11 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       const bodyError = runSpeakBodyChecks(ctx.getTurnAssistantText?.(), cleanBody);
       if (bodyError) return errorResponse(bodyError);
 
+      // 并行 speak+yield 保护（#2317）：同一工具块里 yield 可能在 createSpeakEntry 完成前进入校验，
+      // 挂出落账 Promise 供 yield 先 await 再判定，避免误报「尚未落账 speak / 普通文本草稿」。
+      let resolveSpeakReady: () => void = () => {};
+      ctx.pendingSpeakTask = new Promise<void>((resolve) => { resolveSpeakReady = resolve; });
       try {
-        // 彻底切换：唯一路径——speak entry（entries 表，獭气泡唯一来源）。
-        // 旧 speak message（messages 表）路径已删除。
         const speakEntry = await ctx.client.conversation.entry.createSpeakEntry({
           conversationId: ctx.conversationId,
           invokeId: ctx.currentInvokeId,
@@ -176,42 +203,13 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
         // 已发言标记（validateMessageHasContent 短路「已发言」判定；yield 后重置）。
         // 复用 lastSpeakMessageId 字段存 entry id。
         ctx.lastSpeakMessageId = speakEntry.id;
-
-        // 本回合 speak body 累计（matter 自动绑定的判定面）。fail-open：装配未注入字段时
-        // 静默跳过（台账是增强，不能反过来阻断发言）。
         if (ctx.speakBodiesThisTurn) ctx.speakBodiesThisTurn.push(cleanBody);
-
-        // 活类产物登记挂钩：宪法「产物=主体×时刻×形态」——活类卡是产物就该进
-        // 时间轴混排体系（已铺好）。best-effort：登记失败不阻断发言（卡片本身已落库，
-        // 只是少一张摘要卡）；title 取围栏 title 属性，content 提供可检索摘要
-        await (restricted ? Promise.resolve() : autoRegisterPlayableCards(ctx, cleanBody, speakEntry.id)).catch((err) =>
-          logger?.warn?.(`playable-card register failed: ${err instanceof Error ? err.message : String(err)}`),
-        );
-
-        // PR 呈递三件套守卫（回合记录侧）：记录本回合出现的 PR URL（强=独占段
-        // unfurl 口径 / 弱=句中形态），yield 边界统一复核台账——speak 时刻登记
-        // 必然尚未发生（正确顺序 speak→登记→yield），此处提醒必误报，故只记录。
-        // best-effort：提取失败不阻断发言。
-        try {
-          recordTurnPrUrls(ctx, cleanBody);
-        } catch (err) {
-          logger?.warn?.(`[speak] pr-remind 记录失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
-        }
-
-        // 聚合呈递提前点（提交前提醒，三修检视严重 1）：本轮含决策卡时在 speak 回执
-        // 附存量等待清单——獭在 yield 之前还有机会并入卡内或追加存量事项卡。
-        const agendaNote = await speakDecisionAgendaNote(ctx, cleanBody, logger);
-
-        return {
-          ...textResponse(`[系统控制信号] 已记录发言，继续工作。${agendaNote}`),
-          terminate: false,
-          /** agent-invoker 检测此标记并发射 entry.start/entry.speak SSE（真实 entryId）。
-           * 契约收口：sequenceNum/createdAt 必带——已读游标与排序的数据源，
-           *  禁发射点手拼缺失 */
-          details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt },
-        };
+        return await buildSpeakSuccessResponse(ctx, speakEntry, cleanBody, restricted, logger);
       } catch (err) {
         return errorResponse(`[错误] 发言落库失败：${err instanceof Error ? err.message : String(err)}。请重试。`);
+      } finally {
+        // 无论落库成功或抛错都放行可能在等待的并行 yield（失败时走原有「未落账 speak」指引，不死等）
+        resolveSpeakReady();
       }
     },
   };
@@ -376,6 +374,11 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
 function validateMessageHasContent(ctx: ToolContext): string | null {
   if (!ctx.currentInvokeId) return "[错误] 系统错误：当前 invoke ID 未设置，无法交棒。";
   if (ctx.lastSpeakMessageId) return null;
+  // 本 invoke 已有落账 speak（已被上一次 yield 消费清空）：明确提示「每次交棒需新 speak」，
+  // 不再甩锅给「普通文本草稿」或「尚未落账」（#2317 实证 speak→yield(otter)→yield(user) 误报）。
+  if ((ctx.speakBodiesThisTurn?.length ?? 0) > 0) {
+    return "[错误] 本轮上一条发言已随交棒提交（每次交棒对应一条新的 speak 记录）。如需再交棒（或交给其他对象），请再调用一次 speak(body) 说明本次交棒内容，然后立即 yield；不要排查工具。";
+  }
   if (ctx.getTurnAssistantText?.().trim()) {
     return "[错误] 你刚才输出的是普通文本草稿，只有你自己能看到，搭档和其他海獭看不到。请把结论通过 speak(body) 工具正式重发，再调用 yield 交棒。";
   }
@@ -609,6 +612,10 @@ const ROUTED_YIELD_PARAMETERS = {
 };
 
 async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: string }> {
+  // 并行 speak+yield：若同块 speak 正在落账，先等其完成（#2317），再检查本轮是否已有可交棒发言
+  if (!ctx.lastSpeakMessageId && ctx.pendingSpeakTask) {
+    await ctx.pendingSpeakTask.catch(() => {});
+  }
   const msgError = validateMessageHasContent(ctx);
   if (msgError) return { error: errorResponse(msgError), prRemind: "" };
   const paramsError = validateYieldParams(params, legacyUserReturn);

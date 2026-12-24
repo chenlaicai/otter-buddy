@@ -204,6 +204,9 @@ export interface ToolContext {
   /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;
+  /** 当前 invoke 尚未完成的 speak 落账任务（invoke 入口重置）。
+   * 同一工具块并行调用 speak+yield 时，yield 在判定「尚未落账」前先等它完成（#2317）。 */
+  pendingSpeakTask?: Promise<void>;
   /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
   otterType?: string;
 
