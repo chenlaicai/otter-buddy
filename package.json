@@ -14,7 +14,7 @@
     "mcp:list": "node scripts/mcp-oauth.mjs list",
     "mcp:logout": "node scripts/mcp-oauth.mjs logout",
     "health:backfill": "node scripts/health-backfill.mjs",
-    "build": "node scripts/check-sdk-patch.mjs && node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && npx tsc && npx tsc-alias -f && (node scripts/download-bge-m3.mjs || echo \"[bge-m3] 模型下载失败，启动时将重试或降级 FTS-only\") && npm run package:connector && npm run package:app",
+    "build": "node scripts/check-sdk-patch.mjs --fix && node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && npx tsc && npx tsc-alias -f && (node scripts/download-bge-m3.mjs || echo \"[bge-m3] 模型下载失败，启动时将重试或降级 FTS-only\") && npm run package:connector && npm run package:app",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "lint:docs": "node scripts/lint-docs.mjs",

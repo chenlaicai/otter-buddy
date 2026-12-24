@@ -9,16 +9,19 @@
  * 走本地入口不经 npx；start 入口保持「先校验、失败再补打、补打后复核」接线。
  */
 import { describe, it, expect, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { fork, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as sdkPatch from "../../scripts/check-sdk-patch.mjs";
 import {
   checkSdkPatch,
   buildGitApplyCheck,
   shouldHeal,
   patchPackageEntry,
 } from "../../scripts/check-sdk-patch.mjs";
+const { healWithPatchPackage } = sdkPatch;
 
 const PATCH = `diff --git a/node_modules/@earendil-works/pi-durable/dist/env/data.js b/node_modules/@earendil-works/pi-durable/dist/env/data.js
 --- a/node_modules/@earendil-works/pi-durable/dist/env/data.js
@@ -31,12 +34,16 @@ const PATCH = `diff --git a/node_modules/@earendil-works/pi-durable/dist/env/dat
 `;
 
 const dirs: string[] = [];
+const registryChildren: ChildProcess[] = [];
+const envRestores: Array<() => void> = [];
 function sandbox() {
   const dir = mkdtempSync(join(tmpdir(), "sdkhf-"));
   dirs.push(dir);
   return dir;
 }
 afterEach(() => {
+  while (registryChildren.length) registryChildren.pop()!.kill("SIGKILL");
+  while (envRestores.length) envRestores.pop()!();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
@@ -218,3 +225,378 @@ describe("start 入口接线（防自愈被移除/挪序）", () => {
     expect(pkg.scripts.start.startsWith("node scripts/check-sdk-patch.mjs --fix &&")).toBe(true);
   });
 });
+
+describe("patch 文件演进（旧版补丁残留）自愈——#2306", () => {
+  it("packageNameFromPatch 解析 scoped/非 scoped 包名并拒绝越界与畸形文件名", () => {
+    const parse = sdkPatch.packageNameFromPatch as ((name: string) => string | null) | undefined;
+    expect(typeof parse).toBe("function");
+    expect(parse!("@earendil-works+pi-durable+1.10.0.patch")).toBe("@earendil-works/pi-durable");
+    expect(parse!("patch-package+8.0.1.patch")).toBe("patch-package");
+    expect(parse!("../evil+1.0.0.patch")).toBeNull();
+    expect(parse!("..+evil+1.0.0.patch")).toBeNull();
+    expect(parse!("@scope+1.0.0.patch")).toBeNull();
+    expect(parse!("bad name+1.0.0.patch")).toBeNull();
+    expect(parse!("foo.patch")).toBeNull();
+  });
+
+  it("补丁失败文案不误诊 pnpm（区分未打补丁与旧版补丁残留）", () => {
+    const cwd = sandbox();
+    makeFixture(cwd, { patched: false });
+    const errors = checkSdkPatch(cwd);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.some((e) => e.kind === "patch")).toBe(true);
+    expect(errors.some((e) => e.message.includes("pnpm"))).toBe(false);
+  });
+
+  it("build 脚本接 check-sdk-patch --fix（restart 走 npm run build 可自愈）", () => {
+    const pkg = JSON.parse(readFileSync(join(__dirname, "../../package.json"), "utf8"));
+    expect(pkg.scripts.build).toContain("check-sdk-patch.mjs --fix");
+  });
+
+  it("真实 npm + patch-package：symlink node_modules 下旧补丁残留经 --fix 自愈为新补丁，且不碰无关文件", { timeout: 90000 }, async () => {
+    const regEnv = await startPiDurableRegistry(["1.0.0"]);
+    const hostRoot = sandbox();
+    const nmDir = join(hostRoot, "node_modules");
+    const realPkgDir = join(nmDir, "@earendil-works/pi-durable");
+    writePiDurableTree(realPkgDir, "1.0.0");
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+    const hostPkgText = JSON.stringify({ name: "host", version: "1.0.0", dependencies: { "@earendil-works/pi-durable": "1.0.0" } });
+    const hostLockText = JSON.stringify({ name: "host", version: "1.0.0", lockfileVersion: 3 });
+    writeFileSync(join(hostRoot, "package.json"), hostPkgText);
+    writeFileSync(join(hostRoot, "package-lock.json"), hostLockText);
+
+    // 模拟主仓 node_modules 已带「旧版补丁」+ 无关哨兵文件
+    writeFileSync(join(realPkgDir, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeFileSync(join(nmDir, "keep-pkg/custom-marker.txt"), "untouched\n");
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    const before = checkSdkPatch(cwd);
+    expect(before.length).toBeGreaterThan(0);
+    expect(shouldHeal(before)).toBe(true);
+
+    useRegistryEnv(regEnv.url, regEnv.cacheDir);
+    expect(healWithPatchPackage(cwd)).toBe(true);
+    expect(checkSdkPatch(cwd)).toEqual([]);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-NEW-patch\nline3\n");
+    expect(readFileSync(join(nmDir, "keep-pkg/custom-marker.txt"), "utf8")).toBe("untouched\n");
+    expect(readFileSync(join(nmDir, "keep-pkg/index.js"), "utf8")).toBe("keep-original\n");
+    // 不触碰安装根 manifest / lockfile，暂存目录全部清理
+    expect(readFileSync(join(hostRoot, "package.json"), "utf8")).toBe(hostPkgText);
+    expect(readFileSync(join(hostRoot, "package-lock.json"), "utf8")).toBe(hostLockText);
+    expect(readdirSync(nmDir).some((n) => n.startsWith(".sdk-patch-heal-"))).toBe(false);
+  });
+
+  it("scoped 中间目录为符号链接指向真实 node_modules 外部 → 兜底拒绝替换，外部目录原样保留", { timeout: 60000 }, async () => {
+    const regEnv = await startPiDurableRegistry(["1.0.0"]);
+    const base = sandbox();
+    const outsideScope = join(base, "outside-scope");
+    const outsidePkg = join(outsideScope, "pi-durable");
+    writePiDurableTree(outsidePkg, "1.0.0");
+    writeFileSync(join(outsidePkg, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeFileSync(join(outsidePkg, "outside-marker.txt"), "external-payload\n");
+
+    const installRoot = sandbox();
+    const nmDir = join(installRoot, "node_modules");
+    mkdirSync(nmDir, { recursive: true });
+    // scoped 父目录是 symlink，字符串前缀仍在 nmDir 下，但真实目标在 nmDir 之外
+    symlinkSync(outsideScope, join(nmDir, "@earendil-works"));
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+    writeFileSync(join(installRoot, "package.json"), JSON.stringify({ name: "host", version: "1.0.0" }));
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    expect(shouldHeal(checkSdkPatch(cwd))).toBe(true);
+
+    useRegistryEnv(regEnv.url, regEnv.cacheDir);
+    expect(healWithPatchPackage(cwd)).toBe(false);
+    expect(readFileSync(join(outsidePkg, "outside-marker.txt"), "utf8")).toBe("external-payload\n");
+    expect(readFileSync(join(outsidePkg, "dist/env/data.js"), "utf8")).toBe("line1\nline2-OLD-patch\nline3\n");
+  });
+
+  it("真实安装目录非标准命名且宿主清单版本分叉 → 按当前分支补丁版本恢复，宿主 manifest/lockfile 不变", { timeout: 90000 }, async () => {
+    const regEnv = await startPiDurableRegistry(["1.0.0", "9.9.9"]);
+    const hostRoot = sandbox();
+    const nmDir = join(hostRoot, "vendor-nm");
+    const realPkgDir = join(nmDir, "@earendil-works/pi-durable");
+    writePiDurableTree(realPkgDir, "1.0.0");
+    writeFileSync(join(realPkgDir, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+    // 宿主根目录声明的是 9.9.9，而发起分支与补丁文件名要求 1.0.0
+    const hostPkgText = JSON.stringify({ name: "host", version: "1.0.0", dependencies: { "@earendil-works/pi-durable": "9.9.9" } });
+    const hostLockText = '{"name":"host","lockfileVersion":3,"sentinel":"must-not-change"}';
+    writeFileSync(join(hostRoot, "package.json"), hostPkgText);
+    writeFileSync(join(hostRoot, "package-lock.json"), hostLockText);
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    useRegistryEnv(regEnv.url, regEnv.cacheDir);
+
+    expect(healWithPatchPackage(cwd)).toBe(true);
+    expect(checkSdkPatch(cwd)).toEqual([]);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-NEW-patch\nline3\n");
+    expect(JSON.parse(readFileSync(join(realPkgDir, "package.json"), "utf8")).version).toBe("1.0.0");
+    expect(readFileSync(join(hostRoot, "package.json"), "utf8")).toBe(hostPkgText);
+    expect(readFileSync(join(hostRoot, "package-lock.json"), "utf8")).toBe(hostLockText);
+    expect(readFileSync(join(nmDir, "keep-pkg/index.js"), "utf8")).toBe("keep-original\n");
+    expect(readdirSync(nmDir).some((n) => n.startsWith(".sdk-patch-heal-"))).toBe(false);
+  });
+
+  it("registry 拉取干净包失败 → 原旧补丁目录完整保留不变成缺包，registry 恢复后再次 --fix 自愈成功", { timeout: 90000 }, async () => {
+    const regEnv = await startPiDurableRegistry(["1.0.0"]);
+    const hostRoot = sandbox();
+    const nmDir = join(hostRoot, "node_modules");
+    const realPkgDir = join(nmDir, "@earendil-works/pi-durable");
+    writePiDurableTree(realPkgDir, "1.0.0");
+    writeFileSync(join(realPkgDir, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeFileSync(join(realPkgDir, "old-install-marker.txt"), "pre-existing-install\n");
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+    writeFileSync(join(hostRoot, "package.json"), JSON.stringify({ name: "host", version: "1.0.0", dependencies: { "@earendil-works/pi-durable": "1.0.0" } }));
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    useRegistryEnv(regEnv.url, regEnv.cacheDir);
+
+    // registry 故障期间：原包目录不能被删丢，也不能从 patch 类退化成 install 缺包类
+    regEnv.setMode("down");
+    expect(healWithPatchPackage(cwd)).toBe(false);
+    expect(existsSync(join(realPkgDir, "package.json"))).toBe(true);
+    expect(readFileSync(join(realPkgDir, "old-install-marker.txt"), "utf8")).toBe("pre-existing-install\n");
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-OLD-patch\nline3\n");
+    const afterFail = checkSdkPatch(cwd);
+    expect(afterFail.length).toBeGreaterThan(0);
+    expect(afterFail.every((e) => e.kind === "patch")).toBe(true);
+    expect(shouldHeal(afterFail)).toBe(true);
+
+    // registry 恢复后无需人工干预即可再次自愈
+    regEnv.setMode("ok");
+    expect(healWithPatchPackage(cwd)).toBe(true);
+    expect(checkSdkPatch(cwd)).toEqual([]);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-NEW-patch\nline3\n");
+  });
+
+  it("patches/ 目录缺失 → checkSdkPatch 返回结构化 env 错误而不抛异常，禁止触发自愈", () => {
+    const cwd = sandbox();
+    makeFixture(cwd);
+    rmSync(join(cwd, "patches"), { recursive: true, force: true });
+    expect(() => checkSdkPatch(cwd)).not.toThrow();
+    const errors = checkSdkPatch(cwd);
+    expect(errors.some((e) => e.kind === "env" && e.message.includes("patches/"))).toBe(true);
+    expect(shouldHeal(errors)).toBe(false);
+  });
+
+  it("直接补打主路径：包目录是指向外部干净包的 symlink 时先预检拒绝，不穿透 symlink 改写外部文件", { timeout: 60000 }, () => {
+    const base = sandbox();
+    const outsidePkg = join(base, "outside-clean-pkg");
+    writePiDurableTree(outsidePkg, "1.0.0");
+
+    const installRoot = sandbox();
+    const nmDir = join(installRoot, "node_modules");
+    mkdirSync(join(nmDir, "@earendil-works"), { recursive: true });
+    symlinkSync(outsidePkg, join(nmDir, "@earendil-works/pi-durable"));
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    expect(shouldHeal(checkSdkPatch(cwd))).toBe(true);
+    expect(healWithPatchPackage(cwd)).toBe(false);
+    expect(readFileSync(join(outsidePkg, "dist/env/data.js"), "utf8")).toBe("line1\nline2\nline3\n");
+  });
+
+  it("暂存取包 integrity 校验：lockfile 锁定版本一致但哈希不符时拒绝替换；哈希匹配时正常恢复", { timeout: 90000 }, async () => {
+    const regEnv = await startPiDurableRegistry(["1.0.0"]);
+    const hostRoot = sandbox();
+    const nmDir = join(hostRoot, "node_modules");
+    const realPkgDir = join(nmDir, "@earendil-works/pi-durable");
+    writePiDurableTree(realPkgDir, "1.0.0");
+    writeFileSync(join(realPkgDir, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+    writeFileSync(join(hostRoot, "package.json"), JSON.stringify({ name: "host", version: "1.0.0", dependencies: { "@earendil-works/pi-durable": "1.0.0" } }));
+
+    const lockPath = join(hostRoot, "package-lock.json");
+    const writeLock = (integrity: string) => writeFileSync(lockPath, JSON.stringify({
+      name: "host", version: "1.0.0", lockfileVersion: 3,
+      packages: {
+        "node_modules/@earendil-works/pi-durable": {
+          version: "1.0.0", resolved: `${regEnv.url}/pi-durable-1.0.0.tgz`, integrity,
+        },
+      },
+    }));
+    const wrongIntegrity = "sha512-" + createHash("sha512").update("tampered-or-other-tarball").digest("base64");
+    writeLock(wrongIntegrity);
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    useRegistryEnv(regEnv.url, regEnv.cacheDir);
+
+    expect(healWithPatchPackage(cwd)).toBe(false);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-OLD-patch\nline3\n");
+    expect(readdirSync(nmDir).some((n) => n.startsWith(".sdk-patch-heal-"))).toBe(false);
+
+    writeLock(regEnv.integrityFor("1.0.0"));
+    expect(healWithPatchPackage(cwd)).toBe(true);
+    expect(checkSdkPatch(cwd)).toEqual([]);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-NEW-patch\nline3\n");
+    expect(readdirSync(nmDir).some((n) => n.startsWith(".sdk-patch-heal-"))).toBe(false);
+  });
+
+  it("packageSpecFromPatch 同时解析包名与严格语义化版本，拒绝非版本号与畸形段", () => {
+    const parse = sdkPatch.packageSpecFromPatch as ((name: string) => { name: string; version: string } | null) | undefined;
+    expect(typeof parse).toBe("function");
+    expect(parse!("@earendil-works+pi-durable+1.10.0.patch")).toEqual({ name: "@earendil-works/pi-durable", version: "1.10.0" });
+    expect(parse!("patch-package+8.0.1.patch")).toEqual({ name: "patch-package", version: "8.0.1" });
+    expect(parse!("foo+not-a-version.patch")).toBeNull();
+    expect(parse!("foo+1.0.patch")).toBeNull();
+    expect(parse!("foo++1.0.0.patch")).toBeNull();
+    expect(parse!("foo+..+1.0.0.patch")).toBeNull();
+  });
+});
+
+const NEW_PATCH = `diff --git a/node_modules/@earendil-works/pi-durable/dist/env/data.js b/node_modules/@earendil-works/pi-durable/dist/env/data.js
+--- a/node_modules/@earendil-works/pi-durable/dist/env/data.js
++++ b/node_modules/@earendil-works/pi-durable/dist/env/data.js
+@@ -1,3 +1,3 @@
+ line1
+-line2
++line2-NEW-patch
+ line3
+`;
+
+const REGISTRY_SERVER_MJS = `
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+const packages = JSON.parse(process.env.REG_PACKAGES);
+const stateFile = process.env.REG_STATE_FILE;
+const cache = new Map();
+function getTgz(p) {
+  if (!cache.has(p.tarballPath)) {
+    const buf = readFileSync(p.tarballPath);
+    cache.set(p.tarballPath, {
+      buf,
+      shasum: createHash("sha1").update(buf).digest("hex"),
+      integrity: "sha512-" + createHash("sha512").update(buf).digest("base64"),
+    });
+  }
+  return cache.get(p.tarballPath);
+}
+const server = createServer((req, res) => {
+  const mode = readFileSync(stateFile, "utf8").trim();
+  const u = decodeURIComponent(req.url.split("?")[0]).replace(/^\\//, "");
+  if (mode !== "ok") {
+    // 返回 404 让 npm 立即失败重试少，快速验证「拉包失败时现场不被破坏」
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "simulated registry package unavailable" }));
+    return;
+  }
+  const versionsFor = {};
+  for (const p of packages) {
+    if (p.name !== u) continue;
+    const t = getTgz(p);
+    versionsFor[p.version] = {
+      name: p.name,
+      version: p.version,
+      dist: { tarball: "http://127.0.0.1:" + server.address().port + "/" + p.tarballName, shasum: t.shasum, integrity: t.integrity },
+    };
+  }
+  if (Object.keys(versionsFor).length > 0) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ name: u, "dist-tags": { latest: Object.keys(versionsFor)[0] }, versions: versionsFor }));
+    return;
+  }
+  const hit = packages.find((p) => p.tarballName === u);
+  if (hit) {
+    res.writeHead(200, { "content-type": "application/octet-stream" });
+    res.end(getTgz(hit).buf);
+    return;
+  }
+  res.writeHead(404, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: "not found" }));
+});
+server.listen(0, "127.0.0.1", () => process.send(server.address().port));
+`;
+
+function writePiDurableTree(dir: string, version: string) {
+  mkdirSync(join(dir, "dist/tools"), { recursive: true });
+  mkdirSync(join(dir, "dist/env"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@earendil-works/pi-durable", version }));
+  writeFileSync(join(dir, "dist/index.d.ts"), "export { Harness };\n");
+  writeFileSync(join(dir, "dist/tools/index.d.ts"), "export declare function createCodingTools(): void;\n");
+  writeFileSync(join(dir, "dist/env/index.d.ts"), "onSpawn?: (pid: number) => void\n");
+  writeFileSync(join(dir, "dist/env/node.js"), "options?.onSpawn?.(child.pid)\n");
+  writeFileSync(join(dir, "dist/env/data.js"), "line1\nline2\nline3\n");
+}
+
+function packPiDurableTarball(baseDir: string, version: string) {
+  const srcDir = join(baseDir, `src-${version}`);
+  writePiDurableTree(srcDir, version);
+  const pack = spawnSync("npm", ["pack", "--pack-destination", baseDir], { cwd: srcDir, encoding: "utf8", timeout: 60000 });
+  if (pack.status !== 0) throw new Error(`fixture npm pack failed: ${pack.stderr}`);
+  const tarballName = pack.stdout.trim().split("\n").pop()!;
+  return { name: "@earendil-works/pi-durable", version, tarballPath: join(baseDir, tarballName), tarballName };
+}
+
+/** 起独立子进程 mock npm registry（spawnSync 会阻塞测试进程事件循环，不能同进程起 http server）。 */
+async function startPiDurableRegistry(versions: string[]) {
+  const dir = sandbox();
+  const packages = versions.map((v) => packPiDurableTarball(dir, v));
+  const serverPath = join(dir, "registry-server.mjs");
+  const stateFile = join(dir, "mode.txt");
+  writeFileSync(serverPath, REGISTRY_SERVER_MJS);
+  writeFileSync(stateFile, "ok");
+  const child = fork(serverPath, {
+    execArgv: [],
+    env: { ...process.env, REG_PACKAGES: JSON.stringify(packages), REG_STATE_FILE: stateFile },
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+  });
+  registryChildren.push(child);
+  const port = await new Promise<number>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("mock registry startup timeout")), 10000);
+    child.once("message", (m) => { clearTimeout(timer); resolve(m as number); });
+    child.once("exit", (code) => { clearTimeout(timer); reject(new Error(`mock registry exited early: ${code}`)); });
+  });
+  return {
+    url: `http://127.0.0.1:${port}`,
+    cacheDir: join(dir, "npm-cache"),
+    setMode: (mode: string) => writeFileSync(stateFile, mode),
+    integrityFor: (version: string) => {
+      const pkg = packages.find((p) => p.version === version)!;
+      return "sha512-" + createHash("sha512").update(readFileSync(pkg.tarballPath)).digest("base64");
+    },
+  };
+}
+
+function useRegistryEnv(registryUrl: string, cacheDir: string) {
+  for (const key of ["npm_config_registry", "npm_config_cache", "NO_PROXY", "no_proxy"]) {
+    const prev = process.env[key];
+    envRestores.push(() => {
+      if (prev === undefined) delete process.env[key];
+      else process.env[key] = prev;
+    });
+  }
+  process.env.npm_config_registry = registryUrl;
+  process.env.npm_config_cache = cacheDir;
+  process.env.NO_PROXY = "127.0.0.1,localhost";
+  process.env.no_proxy = "127.0.0.1,localhost";
+}
+
+function writeKeepPkg(nmDir: string) {
+  const keepDir = join(nmDir, "keep-pkg");
+  mkdirSync(keepDir, { recursive: true });
+  writeFileSync(join(keepDir, "package.json"), JSON.stringify({ name: "keep-pkg", version: "1.0.0", main: "index.js" }));
+  writeFileSync(join(keepDir, "index.js"), "keep-original\n");
+}
+
+function linkRealPatchPackage(nmDir: string) {
+  symlinkSync(join(__dirname, "../../node_modules/patch-package"), join(nmDir, "patch-package"));
+}
+
+/** worktree：package.json 与 patches/ 为本分支版本（新补丁），node_modules 软链到目标真实安装目录。 */
+function makeStaleBranchCwd(nmTarget: string) {
+  const cwd = sandbox();
+  writeFileSync(join(cwd, "package.json"), JSON.stringify({ dependencies: { "@earendil-works/pi-durable": "1.0.0" } }));
+  symlinkSync(nmTarget, join(cwd, "node_modules"));
+  mkdirSync(join(cwd, "patches"));
+  writeFileSync(join(cwd, "patches/@earendil-works+pi-durable+1.0.0.patch"), NEW_PATCH);
+  return cwd;
+}
