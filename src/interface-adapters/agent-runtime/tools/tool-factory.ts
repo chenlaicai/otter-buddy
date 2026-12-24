@@ -377,15 +377,15 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
   }
 }
 
-function markMergeTargetBound(ctx: ToolContext, sourceRef: string): void {
-  (ctx.mergeTargetBoundSpeakIds ??= new Set<string>()).add(sourceRef);
-}
-
 function readBoundSpeakBody(ctx: ToolContext, speakEntryId?: string): string | undefined {
   return speakEntryId ? ctx.speakBodyById?.get(speakEntryId) ?? ctx.speakBodiesThisTurn?.at(-1) : undefined;
 }
 
-/** L2 合入卡目标绑定（可选）：仅有对应 speak entry 时才取同源正文比对，同一 speak 只绑定一次，不阻断交棒。 */
+function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType: string; body: string | null } | null | undefined, conversationId: string, body: string): boolean {
+  return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
+}
+
+/** L2 合入卡目标绑定（可选）：仅在解析匹配前同步占位防并发双绑；未匹配/写库失败时回滚释放，同一 speak 最多绑定一次。 */
 async function resolveYieldMergeTarget(
   ctx: ToolContext,
   sourceRef?: string,
@@ -393,12 +393,23 @@ async function resolveYieldMergeTarget(
   if (!sourceRef || ctx.mergeTargetBoundSpeakIds?.has(sourceRef)) return null;
   const body = readBoundSpeakBody(ctx, sourceRef);
   if (!body || !ctx.matterRepo) return null;
-  const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
-  if (evidence?.conversationId !== ctx.conversationId || evidence.entryType !== 'speak' || evidence.body !== body) return null;
-  // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
-  const target = parseMergePresentationTarget(body);
-  if (target) markMergeTargetBound(ctx, sourceRef);
-  return target ? { ...target, sourceRef } : null;
+  const boundIds = (ctx.mergeTargetBoundSpeakIds ??= new Set<string>());
+  // 首个 await 前同步占位：并发第二条 yield 进入时立即被拦截
+  boundIds.add(sourceRef);
+  try {
+    const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
+    if (!matchesMergeSpeakEvidence(evidence, ctx.conversationId, body)) {
+      boundIds.delete(sourceRef);
+      return null;
+    }
+    // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
+    const target = parseMergePresentationTarget(body);
+    if (!target) boundIds.delete(sourceRef);
+    return target ? { ...target, sourceRef } : null;
+  } catch (error) {
+    boundIds.delete(sourceRef);
+    throw error;
+  }
 }
 
 function hasUnboundMergeCard(ctx: ToolContext, speakEntryId?: string): boolean {
@@ -448,12 +459,12 @@ async function registerMatterOnTaggedYield(
   if (params.expects_partner_decision !== true || !resolvedIds.includes('user') || !ctx.matterRepo) {
     return '';
   }
+  let boundSourceRef: string | undefined;
   try {
     const register = new RegisterMatter(ctx.matterRepo);
-    // reason 已放宽为可选：缺省时用固定兜底文案登记，不能让 trim 抛错把登记吞掉
-    const rawReason = typeof params.reason === "string" ? params.reason.trim() : "";
-    const reason = rawReason || "待搭档裁决（本轮 yield 未填 reason，详见本轮发言）";
+    const reason = taggedMatterReason(params);
     const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef).catch(() => null);
+    if (mergeTarget?.sourceRef) boundSourceRef = mergeTarget.sourceRef;
     const matter = await register.execute({
       ...(mergeTarget ? { mergeTarget } : {}),
       conversationId: ctx.conversationId,
@@ -467,21 +478,39 @@ async function registerMatterOnTaggedYield(
       // 简报内容单源：payload 存 reason 全文——板上详情/ P2 简报卡渲染的数据源
       payload: JSON.stringify({ brief: reason }),
     });
-    const binding = mergeTarget
-      ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
-      : hasUnboundMergeCard(ctx, sourceRef)
-        ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
-        : '';
-    // 联合呈递议程（搭档 2026-12-23 裁定「呈我时把挂在待办上的也一并呈我」）：
-    // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
-    const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id, { forOtterType: ctx.otterType });
-    return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${agenda}`;
+    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, sourceRef, mergeTarget);
   } catch (err) {
+    // 事项写库失败回滚本次合入卡占位，允许后续明确重呈时重新绑定
+    if (boundSourceRef) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
     // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。
     const detail = err instanceof Error ? err.message : String(err);
     return `\n[待办] 登记失败（不阻断交棒，但本次拍板未入台账——该决定不会出现在等待清单）：${detail}`;
   }
+}
+
+function taggedMatterReason(params: Record<string, unknown>): string {
+  // reason 已放宽为可选：缺省时用固定兜底文案登记，不能让 trim 抛错把登记吞掉
+  const rawReason = typeof params.reason === "string" ? params.reason.trim() : "";
+  return rawReason || "待搭档裁决（本轮 yield 未填 reason，详见本轮发言）";
+}
+
+async function buildTaggedMatterNote(
+  repo: MatterRepository,
+  matterId: string,
+  ctx: ToolContext,
+  sourceRef: string | undefined,
+  mergeTarget: MatterMergeTarget | null,
+): Promise<string> {
+  const binding = mergeTarget
+    ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
+    : hasUnboundMergeCard(ctx, sourceRef)
+      ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
+      : '';
+  // 联合呈递议程（搭档 2026-12-23 裁定「呈我时把挂在待办上的也一并呈我」）：
+  // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
+  const agenda = await buildPartnerDecisionAgenda(repo, matterId, { forOtterType: ctx.otterType });
+  return `\n[待办] 已登记 ${matterShortAnchor(matterId)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${agenda}`;
 }
 
 
@@ -655,8 +684,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
           ...(replyToYield && { replyToYield }),
           ...(params.terminate === true && { terminate: true }),
-          // speakEntryId 仅作参考锚点落库（不作交棒前置条件，mergeTarget 另有单次绑定去重）
-          conversationId, invokeId, otterId, ...(speakEntryId && { speakEntryId }), yieldTargets: resolvedIds,
+          // 工具层 yield 与 speak 解耦：落库不带历史 speak 锚点，链引擎用本次交棒 reason/说明投递
+          conversationId, invokeId, otterId, yieldTargets: resolvedIds,
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
           yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
           yieldReason: typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined,

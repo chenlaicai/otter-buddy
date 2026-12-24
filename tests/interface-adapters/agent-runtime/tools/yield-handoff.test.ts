@@ -20,7 +20,7 @@ const approvalCardWithResidual = [
   '```',
 ].join('\n');
 
- 
+
 // eslint-disable-next-line max-lines-per-function
 describe('yield：只指定收件人，等待态由待办承载', () => {
   let db: Database.Database;
@@ -306,6 +306,54 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     const dateMatter = matters.find(m => m.title === '请决定报告日期');
     expect(mergeMatter?.mergeTarget).toMatchObject({ number: 2128 });
     expect(dateMatter?.mergeTarget ?? null).toBeNull();
+  });
+
+  it('合入卡并发两条 L2：仅一条绑定该卡，另一条不串绑且正常落账', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    const round = await turn();
+    round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    await round.speak(cardBody);
+    const results = await Promise.all([
+      round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入' }),
+      round.end({ to: ['user'], expects_partner_decision: true, reason: '请决定报告日期' }),
+    ]);
+    expect(results.every(r => !r.isError)).toBe(true);
+    const matters = await repos.matter.findByConversation('conv');
+    expect(matters).toHaveLength(2);
+    expect(matters.filter(m => m.mergeTarget?.number === 2128)).toHaveLength(1);
+    expect(matters.find(m => m.title === '请决定报告日期')?.mergeTarget ?? null).toBeNull();
+  });
+
+  it('合入卡事项写库失败时释放占位：同一 speak 后续重呈仍可正常绑定', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    const round = await turn();
+    round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    await round.speak(cardBody);
+    const repoAny = repos.matter as unknown as { create: (...args: unknown[]) => Promise<unknown> };
+    const origCreate = repoAny.create.bind(repos.matter);
+    let failNext = true;
+    repoAny.create = async (...args: unknown[]) => {
+      if (failNext) { failNext = false; throw new Error('injected matter write failure'); }
+      return origCreate(...args);
+    };
+    try {
+      const first = await round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入-首次' });
+      expect(first.isError).toBeFalsy();
+      expect(String(first.content[0].text)).toContain('登记失败');
+      expect(await repos.matter.findByConversation('conv')).toHaveLength(0);
+
+      const second = await round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入-重试' });
+      expect(second.isError).toBeFalsy();
+      const matters = await repos.matter.findByConversation('conv');
+      expect(matters).toHaveLength(1);
+      expect(matters[0]?.mergeTarget).toMatchObject({ number: 2128 });
+    } finally {
+      repoAny.create = origCreate;
+    }
   });
 
 });

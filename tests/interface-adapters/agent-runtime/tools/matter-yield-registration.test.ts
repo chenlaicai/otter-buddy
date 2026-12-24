@@ -468,9 +468,12 @@ it('并发 speak 乱序落库（普通 A 慢、含决策卡 B 快）：交棒 ID
 
     const matters = await repo.findByConversation('conv-1');
     expect(matters).toHaveLength(1);
-    const bEntryId = yieldCalls[0]?.speakEntryId;
+    const bRow = db.prepare("SELECT id FROM entries WHERE entry_type = 'speak' AND body LIKE '%PR %2128%' OR entry_type = 'speak' AND body LIKE '%pull/2128%'").all() as Array<{ id: string }>;
+    const bEntryId = matters[0]?.mergeTarget?.sourceRef ?? bRow.at(-1)?.id;
     expect(bEntryId).toBeTruthy();
     expect(String(bEntryId)).toContain('-B');
+    // 工具层 yield 落库不再写 speakEntryId 锚点（与 speak 解耦），但 mergeTarget 仍绑定同源最新卡正文
+    expect(yieldCalls[0] && 'speakEntryId' in yieldCalls[0]).toBe(false);
     expect(matters[0]?.mergeTarget).toEqual({
       host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2128, sourceRef: bEntryId,
     });

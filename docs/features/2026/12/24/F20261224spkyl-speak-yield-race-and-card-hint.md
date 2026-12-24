@@ -29,8 +29,10 @@ intent:
 - `src/interface-adapters/agent-runtime/tools/tool-factory.ts`：
   - 移除 `validateYieldExecution` / `validateMessageHasContent` 对 `lastSpeakMessageId` / `speakBodiesThisTurn` / 助手草稿文本的拦截；不等待在途 speak、不消费 `lastSpeakMessageId`。
   - 保留无关边界：`to` 非空有效参与者校验、interrupt 必填 `reason`、`expects_partner_decision` 仅 `user`、受保护路径（`protectedRoute` / `externalRestricted`）能力边界。
-  - `yieldReason` 不再仅限 interrupt 模式传递：任何模式下非空 `reason` 都会传给落库（修复 queue 模式丢 reason）；`yield` 落库的 `speakEntryId` 仅作可选参考 metadata，不再作为交棒前提。
-  - L2 合入卡绑定与提醒（`resolveYieldMergeTarget` / `hasUnboundMergeCard`）从最近一条同源 speak 读取正文，且**同一 `sourceRef` 的合入卡在一个 `ctx` 生命周期内只自动绑定一次**（`mergeTargetBoundSpeakIds` Set 在 `committedCtx` 浅拷贝间共享引用）：后续不补新 speak 就另一件无关 L2 事项拍板时，不会把旧 PR 卡错挂到新事项上，也不会误报「merge_target 未绑定」。
+  - `yieldReason` 不再仅限 interrupt 模式传递：任何模式下非空 `reason` 都会传给落库（修复 queue 模式丢 reason）；工具层 `yield` 落库不再传 `speakEntryId`（不写 `metadata.yieldSpeakEntryId` 历史锚点），`onYieldCommitted` 第二参也不携带旧 speak ID，交棒与历史 speak 彻底解耦。
+  - L2 合入卡绑定与提醒（`resolveYieldMergeTarget` / `hasUnboundMergeCard`）从最近一条同源 speak 读取正文，且**同一 `sourceRef` 的合入卡只自动绑定一次**（`mergeTargetBoundSpeakIds` Set 挂在共享 `ctx` 上）：
+    - 在首个 `await`（`findEntryEvidence`）之前**同步占位**，同一 invoke 并发 `Promise.all` 两条 L2 也只有一条能占用该卡，另一条不串绑且正常落账；
+    - evidence 不匹配或无合入目标时立即释放占位；`register.execute` 写库失败进入 catch 时删除 `boundSourceRef` 占位，允许后续明确重呈重新绑定（解析成功不等于绑定成功）。
 - `src/usecases/conversation/yield-entry-commit.ts`：
   - `buildYieldEntry` 的 metadata 非空条件纳入 `input.yieldReason`（此前 queue 模式只有 reason 时 metadata 整体为 null）。
   - 提交被拒错误文案改为「当前回合不能交棒：同一目标刚完成紧邻交棒（重复提交已拦截），或当前回合已结束/中断、执行权归属已变更。」——不再误导模型去补发 speak。
@@ -49,7 +51,10 @@ intent:
 
 - **区分显式锚点与无锚交棒**：`hasExplicitAnchor = event.speakEntryId !== undefined || entry.metadata?.yieldSpeakEntryId !== undefined`。
   - 显式绑定锚点但校验失败（跨会话/跨 invoke/非本人/错配/查询异常）：维持原契约，拒投（`return []`）并提示「未能校验对应发言」，防跨会话串话（`dispatch-chain-engine.test.ts` 严格锚点 79 例原样通过）。
-  - 未显式绑锚点：照常以提交条目 `yieldTargets` 中的非 `user` 目标生成投递目标（自交另走自交护栏分支），若 `getLegacyYieldSpeech` 查到合格近期 speak 则用其正文投递；无合格 speak 时用 `renderYieldWithoutSpeech` 生成兜底文本通过 `admitCommittedYield` 真实派发，不发错误提示。
+  - 未显式绑锚点：照常以提交条目 `yieldTargets` 中的非 `user` 目标生成投递目标（自交另走自交护栏分支），若 `getLegacyYieldSpeech` 查到合格 speak 则用其正文投递；无合格 speak 时用 `renderYieldWithoutSpeech` 生成兜底文本通过 `admitCommittedYield` 真实派发，不发错误提示。
+- **无锚正文防重投（二轮 D1）**：`getLegacyYieldSpeech`（`sqlite-entry-repository.ts`）把边界类型从 `('speak', 'invoke_end')` 扩展为 `('speak', 'invoke_end', 'yield')`——仅当本次 yield 之前最近的边界条目是 `speak`（而非更早 yield 或 `invoke_end`）时才返回该 speak。由此：
+  - `speak(第一棒正文) → yield1 → yield2(reason=请确定报告日期)`：`yield1` 正常投递第一棒正文；`yield2` 与 speak 之间隔着 `yield1`，不再重投旧正文，而是投递含「请确定报告日期」的 `renderYieldWithoutSpeech`。
+  - 存量 `legacy-unanchored` 与每条交棒前各有新 speak 的连续回执（`dispatch-committed-yield-e2e.test.ts` 45 例）保持原契约：每条 yield 前最近边界仍是本次新 speak，正文照常投递。
 - `renderYieldWithoutSpeech`（无 speak 时的投递消息格式）：
   - `reason` 采用与 `renderCommittedYield` 相同的单行化（换行折叠为 ` / `）和 200 字截断；`interrupt` 模式在头行标注 `打断理由：…`，`queue` 模式直接把 `reason` 作为正文；
   - 无 `reason` 时正文为「（本次交棒未附带 speak 正文，背景请查看对话上下文。）」，并附标准链式交棒头（交棒 ID / 来源 `fromOtterId` / 接收者）与工作号指引。受保护路径（`!liveRoute`）语义不变。
@@ -60,19 +65,39 @@ intent:
 - `tool-factory.ts`：`buildSpeakSuccessResponse` 在落账成功后若检测到卡在外层文本，追加非阻断补发提醒。
 - Durable 文本缓冲：`durable-event-stream.ts` 的 `message_start` 携带完整 `message`（含 `role: 'assistant'`）；`agent-event-utils.ts` 的 `updateTurnText` 对 `msg` 缺失或 `role === undefined` 的兼容形态同样清零，`user`/`toolResult` 不清零。
 
-## Modification-Class 声明与四问（机制识别对齐）
+## Modification-Class 声明与机制预算
 
 声明：`Modification-Class: mechanism-addition`
 
-理由与清单核对：主改动是**删除机制**（拆除 yield 前置 speak 强校验闸），但为防「拆掉闸后假交棒/重放/错绑」，diff 同时净增了两项机制清单命中的行为面：
-1. 基于已持久化相邻条目的「同目标+同理由+同 replyToYield 紧邻无进展重放」SQL 去重分支（持久化状态影响后续提交决策）；
-2. 面向无锚无 speak 交棒的新消息格式 `renderYieldWithoutSpeech`（新增交棒投递文本模板）。
+### 设计取舍索引
+| 取舍 | 决策 | 替代方案（被否原因） | 理由 |
+|---|---|---|---|
+| yield 与 speak 是否强绑 | 彻底解耦，移除前置闸 | 等待在途 speak 并每次要求新 speak（被搭档拍板否决） | 搭档明确决策：yield 是路由交棒，不是朗读发言；加等待/序号规则属于继续叠规则 |
+| 防重放 | 同 invoke 紧邻同目标+同 reason+同 reply 幂等去重；带 `endEntry` 的终态交棒额外受 invoke 级单次约束 | 完全不去重（重放会重复终结房间/重复写终态） | 正确性优先：去掉发言前提后仍需拦截无新输入的机械重放，同时不误拦不同 reason 的新 L2 呈请 |
+| 无锚交棒正文来源 | 最近边界为 speak 才取 speak 正文，否则 `renderYieldWithoutSpeech` 兜底 | 一律取最近 speak（D1 串话根因）；或一律不带正文（存量连续回执丢正文） | 根因覆盖：既不重投上一棒旧正文，也不破坏存量紧邻 speak 回执 |
 
-机制四问答案：
-1. **决策者变了吗？** 没有。交棒时机与目标仍由模型（及搭档规则）决定；本 PR 移除的是机械闸对模型的误拦，新 SQL 幂等只拦截「无任何新输入的完全相同紧邻重放」这一非决策行为，且带不同 reason 的新决策不受影响。
-2. **靠自觉还是靠守卫？** 幂等防重由 SQLite 事务内 SQL 原子判定（机械守卫），不依赖模型自觉；L2 卡单次绑定由进程内 Set 机械去重；理由截断/单行化由纯函数格式化机械执行。
-3. **深潜成本降了吗？** 降低了误拒与重试死循环，交棒附言（reason）在无 speak 时也能真实送达接收方；同时保留显式锚点校验失败时的系统提示与回执可定位原因，未削弱可追溯性。
-4. **重对抗与边界**：本方案的「解耦 yield 与 speak」方向由搭档本人拍板（非獭自行加机制）；上述两个伴随防护点已纳入异体对抗审视（首轮提出 S1–S4 边界问题并已逐一修复补测，delta 复核覆盖完整 diff）。
+### 机制预算四问（针对净增的 SQL 幂等分支、终态单次约束、`renderYieldWithoutSpeech` 模板与合入卡占位 Set）
+- ① **谁需要它**：
+  - SQL 紧邻幂等与终态单次约束服务于房间编排和接收方獭：房间交回 user 后 SDK/宿主重试不能把同一回合再终结一次、同一组接棒人换序重发不能重复派工。
+  - 合入卡单次绑定与失败回滚服务于搭档与呈请獭：防止同一张 PR 合入卡被挂到两件不相关的事项上，也防止因偶发写库失败永久丢绑。
+  - `renderYieldWithoutSpeech` 服务于接收交棒的獭（small/big）：无 speak 的交棒仍能把 `reason` 和交棒来源送达，而不是静默丢失或直接拒投。
+- ② **失败后果**（用户可感知损害）：
+  - 缺幂等/终态约束：搭档时间线重复出现同一组 `yield`/`invoke_end`、房间终态时间被改写、同一接棒人被重复唤醒或重复推进；或误伤把不同 `reason` 的第二件 L2 呈请吞掉导致搭档漏看决策点。
+  - 缺合入卡并发/回滚保护：事项 `mergeTarget` 串绑到未呈递的 PR（误导审批与 merge_pr 校验上下文）或在写库失败后永久丢失合法绑定（后续 sweep 点名未绑定）。
+  - 缺兜底投递格式或无锚正文边界：无 speak 交棒被丢弃/假路由，或把第一件任务正文（如「核对发票」）当作第二件事内容投给接收獭造成执行错任务。
+- ③ **后续机制（新状态可能出什么问题、怎么修）**：
+  - `mergeTargetBoundSpeakIds` 是挂在 session 级 `toolContext` 上的进程内 Set，缓存 speak entry UUID：进程重启即清空重建，不落库；正常路径中 `lastSpeakMessageId` 每次 invoke 重置、每次新 speak 生成新 UUID，因此跨 invoke 不复用同一 UUID。若未来出现异常（如某卡绑定后对应 matter 被手工关闭且需要同 speak 再次呈请），当前契约仍禁止同 speak 自动重复绑卡（走人工 `transition_matter` 补证或新发 speak），不扩大自动绑定面。
+  - SQL 幂等依赖 `entries` 的 `invoke_id`、`sequence_num`、`yield_targets` 与 metadata JSON：若历史数据 metadata 缺失字段按 `COALESCE(..., '')` 处理（保守视为空串）；若后续 schema 演进调整 `yield_targets` 或 metadata 键名，必须同步修改 `YIELD_WHERE` 并跑 `room-yield` / `yield-handoff` 幂等用例。
+  - 新增 `invoke_end` 记录会影响 `endPresent` 判定：后续机制修复若清理/重写异常终态条目，必须保证不遗留半状态 `invoke_end` 阻断合法房间交棒。
+- ④ **退役条件**：
+  - 若未来落库层引入唯一约束/交棒请求幂等键（例如数据库级 idempotency key 或 `(invoke_id, request_id)` 唯一索引）能更精确地区分「客户端重试」与「新的交棒决策」，且经数据验证紧邻 reason/reply 启发式去重存在误拦新交棒时，应删除 `YIELD_WHERE` 中基于相邻条目的启发式去重分支（终态单次约束由 invoke 状态 CAS 承担）。
+  - 若将来撤销 `renderYieldWithoutSpeech` 的投递场景（例如所有交棒强制结构化 payload 投递、不再走自然语言消息注入接收方），该模板随对应注入通道一并退役。
+  - `mergeTargetBoundSpeakIds` 在事项合并绑定改由数据库唯一约束或原子 `UPDATE ... WHERE merge_target IS NULL` 保证后可退役（当前 `RegisterMatter` 尚无该原子绑定入口）。
+
+### 机制提案准入三问（SYSTEM.md R8.5）
+1. **决策者变了吗**：没有。交棒时机、目标、`reason` 与是否拍板仍由模型按搭档规则决定；SQL 幂等只拦无新输入的机械重放，合入卡绑定只是词法证据关联（不构成合入授权，`merge_pr` 仍需搭档亲手授权原话）。P0 负面清单（自动巡检/随机审计/限速/自动跳过/智能预审替人判断）均不命中。
+2. **靠自觉还是靠守卫**：机械守卫优先。SQL 去重与终态 `invoke_end` 检查在 SQLite 同一事务 `UPDATE ... WHERE` 中原子执行；合入卡占位在首个 `await` 前同步 `Set.add` 并在写库失败时回滚；兜底文本单行化/200 字截断由纯函数机械执行。仅「卡写在 speak 外提醒」属提示性文案（非决策闸），标注「半机械+异体审」。
+3. **深潜成本降了吗**：降低。排障时可直接从 yield 条目 `metadata.yieldReason`、拒绝回执（区分重复交棒/执行权变更）、以及 `renderYieldWithoutSpeech` 的兜底标识判断交棒为何未带 speak 正文；PR 呈递保留合入卡绑定/未绑定注记，不需要翻进程内状态。重对抗门结论：首轮与第 2 轮 delta 对抗审视均由异模型检视獭执行（首轮 `6493108927`、第 2 轮 `6493465662`），S1/S2/D1 根因修复后由第 3 轮 delta 复核确认治本/收敛状态。
 
 ## 影响面与兼容
 
@@ -88,10 +113,18 @@ intent:
 - **修复前失败输出**（基线 `40a99c5af8` 实测）：
   - `Test Files  5 failed (5)` / `Tests  19 failed | 49 passed (68)`。
   - 19 个失败覆盖：并行 speak+yield 独立交棒、未 speak 普通文本直接交棒、连续两次 yield 不补 speak、speak 失败 yield 不受影响、卡片在 speak 外提醒后 yield、无 speak 时链引擎兜底投递（3 例）、未 speak 的 queue reason 落 metadata、目标换序幂等、无 speak 并发交棒单次落库、新 invoke 无 speak 交棒、房间 user-only yield 幂等与去 speak 绑定。
-- **修复后通过输出**（当前分支 worktree 实测，同一批测试文件另加 `matter-yield-registration.test.ts`、`dispatch-chain-engine.test.ts`、`dispatch-committed-yield-e2e.test.ts`、`turn-text-buffer.test.ts` 等 11 个文件）：
-  - `Test Files  11 passed (11)`，相关测试全部通过（其中核心 8 文件 211 例全过）；`npx tsc --noEmit` 退出码 0，改动文件 `eslint` 0 error。
+- **修复后通过输出**（当前分支 worktree 实测，上述核心文件加 `matter-yield-registration.test.ts`、`dispatch-chain-engine.test.ts`、`dispatch-committed-yield-e2e.test.ts`、`yield-speak-decoupling-e2e.test.ts`、`turn-text-buffer.test.ts`、`durable-speak-yield.test.ts`）：
+  - 11 个测试文件共 `223 passed`（`dispatch-committed-yield-e2e` 45 例、`dispatch-chain-engine` 79 例、`room-yield` 41 例、`yield-handoff` 19 例、`matter-yield-registration` 19 例等全部通过）；
+  - 另跑 `tests/usecases/conversation/`、`tests/interface-adapters/agent-runtime/tools/`、`tests/frameworks/db/conversation/` 全目录：`Test Files 100 passed | 1 skipped (101)`，`Tests 1348 passed | 1 skipped`；
+  - `npx tsc --noEmit` 退出码 0，改动文件 `eslint` 0 error（含 complexity ≤ 12），`git diff --check` 无空白告警。
 
 ### 测试改动说明
 
 - 删除的断言：仅限被拍板拆除的「yield 必须先有新 speak」报错断言（如 `room-yield.test.ts` 要求旧 speak 报错、跨轮旧 speak 拒绝）。
-- 保留并补强的断言：同 invoke 紧邻同目标重复交棒拒落（含真实 SQLite 触发器回滚后重试成功）、显式错锚拒投、并发 `Promise.all` 同目标交棒仅一条落库（新增）、目标换序去重（新增）、房间 `invoke_end` 伴随下重试幂等（新增）、L2 卡单次绑定不串绑无关 L2（新增）、queue `reason` 落库（新增）、interrupt reason 单行截断格式（新增）。
+- 保留并补强的断言：
+  - 同 invoke 紧邻同目标重复交棒拒落（含真实 SQLite 触发器回滚后重试成功）、显式错锚拒投；
+  - 并发 `Promise.all` 同目标交棒仅一条落库、目标换序去重、房间 `invoke_end` 伴随下原样重试幂等，且改 `reason` 也不能二次终结同一 invoke（yield/invoke_end 各 1 条）；
+  - L2 卡顺序防串绑、并发 `Promise.all` 两条 L2 仅一条绑定、写库失败释放占位后重试可绑定；
+  - queue `reason` 落库、interrupt reason 单行截断格式；
+  - `matter-yield-registration.test.ts` 适配落库不再传 `speakEntryId`（断言 `createYieldEntry` 入参不含 `speakEntryId`，mergeTarget 从 `sourceRef` 等正确绑定）。
+- 接收端投递覆盖（对应 N1 说明）：并发落账单测验证 `Promise.all` 一成功一失败、只写一条记录（不直接断言旧例的接收器调用次数与真实 SSE 次数）；接收方实际收到的文本由 `yield-speak-decoupling-e2e.test.ts`（真工具 + 真 SQLite + `DispatchChainEngine`，断言 `admitCommittedYield` 两次入参：第一次含「第一棒：核对发票」、第二次含「请确定报告日期」且不含旧正文）和 `dispatch-committed-yield-e2e.test.ts`（含真实 SDK 会话/Steer/FollowUp 接收，45 例全过）验证。

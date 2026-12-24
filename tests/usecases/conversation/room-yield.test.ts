@@ -61,8 +61,10 @@ it("anchors multiple room handoffs to separate fresh speeches in the same invoke
 it("retries of a user-only room yield with no intervening progress stay idempotent despite terminal invoke_end", async () => {
   const f = fixture();
   try {
-    await f.send.createYieldEntry({ ...src, yieldTargets: ["user"] });
-    await expect(f.send.createYieldEntry({ ...src, yieldTargets: ["user"] })).rejects.toThrow("重复提交已拦截");
+    await f.send.createYieldEntry({ ...src, yieldTargets: ["user"], yieldReason: "结束确认" });
+    await expect(f.send.createYieldEntry({ ...src, yieldTargets: ["user"], yieldReason: "结束确认" })).rejects.toThrow("重复提交已拦截");
+    // 改 reason 也不能重复终结同一已结束 invoke
+    await expect(f.send.createYieldEntry({ ...src, yieldTargets: ["user"], yieldReason: "另一个原因" })).rejects.toThrow();
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'yield'").get()).toEqual({ n: 1 });
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'invoke_end'").get()).toEqual({ n: 1 });
   } finally { f.db.close(); }

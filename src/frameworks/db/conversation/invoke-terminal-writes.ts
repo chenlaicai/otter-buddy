@@ -37,7 +37,7 @@ export function claimAbnormalInvokeEnd(db: Database.Database, end: Entry, otterI
     otterId, returnTargets: returnTargets ? JSON.stringify(returnTargets) : null }).changes;
 }
 
-function routingBindings(yieldEntry: Entry) {
+function routingBindings(yieldEntry: Entry, endEntry?: Entry | null) {
   const targets = yieldEntry.yieldTargets ?? [];
   const role = yieldEntry.metadata?.assignmentRole ?? null;
   return {
@@ -46,12 +46,16 @@ function routingBindings(yieldEntry: Entry) {
     externalAllowed: targets.length === 1 && targets[0] === 'user' && !role ? 1 : 0,
     yieldReason: yieldEntry.metadata?.yieldReason ?? null,
     yieldReply: yieldEntry.metadata?.replyToYield ?? null,
+    endPresent: Number(Boolean(endEntry)),
   };
 }
 
 const YIELD_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
       AND i.status IN ('running', 'completed')
       AND @targets IS NOT NULL
+      AND (@endPresent = 0 OR NOT EXISTS (
+        SELECT 1 FROM entries ee WHERE ee.conversation_id = i.conversation_id AND ee.invoke_id = i.id AND ee.entry_type = 'invoke_end'
+      ))
       AND (COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted' OR @externalAllowed = 1)
       AND NOT EXISTS (
         SELECT 1 FROM entries prev
@@ -117,7 +121,7 @@ export function claimYieldCommit(db: Database.Database, { endEntry, otterId, yie
   `).get({
     team: roomTeamAttempt ?? null, reply: yieldEntry.metadata?.replyToYield ?? null, now: endEntry?.createdAt ?? null, attempt: roomUserAttempt ? JSON.stringify(roomUserAttempt) : null, previousAttempt: previousRoomUserAttempt ? JSON.stringify(previousRoomUserAttempt) : null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId,
     teamTargets: recipients.length ? 1 : 0, members: JSON.stringify([otterId, ...recipients]),
-    ...routingBindings(yieldEntry),
+    ...routingBindings(yieldEntry, endEntry),
   }) as InvokeRow | undefined;
   return row ? rowToInvoke(row) : null;
 }

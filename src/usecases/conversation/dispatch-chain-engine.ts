@@ -454,6 +454,7 @@ export class DispatchChainEngine {
     const protectedRoute = this.isProtectedAssignment(input, entry);
     const liveRoute = await this.canRouteLive(entry, protectedRoute, targets, hop.otterId);
     const hasExplicitAnchor = event.speakEntryId !== undefined || entry.metadata?.yieldSpeakEntryId !== undefined;
+    // 无显式锚点时仅当紧邻边界的最新条目是 speak（中间未隔其他 yield/invoke_end）才取正文，避免重投上一棒正文
     const source = liveRoute ? await this.readYieldSpeech(input.conversationId, event, entry, hasExplicitAnchor) : undefined;
     const self = targets.includes(hop.otterId)
       ? await this.checkSelfYieldGuardrail(input.conversationId, hop.otterId, entryId, event.invokeId)
