@@ -201,15 +201,9 @@ export interface ToolContext {
   listExecutionMachines?: () => Promise<ExecutionMachinePoolSnapshot>;
   /** 条件探针复用宿主的 Bash 安全门。返回拒绝理由；缺省禁止条件探针。 */
   checkWaitProbeCommand?: (command: string) => string | undefined;
-  /** 当前打开的 speak entry ID（speak/yield 检测本轮已发言用）。
+  /** 本 invoke 最近一次成功落库的 speak entry ID（仅作可选元数据参考，yield 不消费也不强制要求其存在）。
    * 池化合流：getter 化穿透寄存器（invoke 入口重置） */
   lastSpeakMessageId?: string;
-  /** 当前 invoke 尚未完成的全部 speak 落账 Promise 集合（invoke 入口重置）。
-   * 同一工具块并行调用 speak+yield 时，yield 在判定前先等集合内任务全部结算。 */
-  pendingSpeakTasks?: Set<Promise<void>>;
-  /** speak 发起序号计数器（invoke 入口重置）：新 speak 发起时递增并作废旧的待交棒标记，
-   * 落库成功时仅当本条仍是最新发起序号才写入 lastSpeakMessageId（更新发起的 speak 失败时不回退旧发言）。 */
-  speakCommitOrder?: { nextSeq: number };
   /** 本 invoke 成功落库的 speak 正文映射（entry.id -> body，invoke 入口重置）：供交棒后处理按交棒的 speakEntryId 精确取正文 */
   speakBodyById?: Map<string, string>;
   /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */

@@ -6,8 +6,8 @@ import { initRepositories } from '../../../../src/bootstrap/repositories';
 import { buildOtterToolClient } from '../../../../src/bootstrap/clients';
 import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
-import { DispatchChainEngine } from '@usecases/conversation/dispatch-chain-engine';
-import { QueryOtter } from '@usecases/otter/query-otter';
+// '@usecases/conversation/dispatch-chain-engine';
+// '@usecases/otter/query-otter';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import type { ToolContext } from '@usecases/ports/agent-tools';
 
@@ -22,7 +22,7 @@ const approvalCardWithResidual = [
   '```',
 ].join('\n');
 
-// eslint-disable-next-line max-lines-per-function -- 一个 describe 覆盖交回/派工/L2/闸/竞态全链路
+ 
 describe('yield：只指定收件人，等待态由待办承载', () => {
   let db: Database.Database;
   let repos: ReturnType<typeof initRepositories>;
@@ -146,32 +146,19 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(await status()).toBe('idle');
   });
 
-  it('接纳复用同一 invoke 时，新的发言可收尾，已提交的真实链路仍只派一次', async () => {
-    const logger = createTestLogger();
-    const engine = new DispatchChainEngine({ conversationRepo: repos.conversation, queryOtter: new QueryOtter(repos.otter), logger, entryRepo: repos.entry, invokeRepo: repos.invoke });
-    const hops: string[] = [];
-    await engine.executeChain({ conversationId: 'conv', initialTargets: ['big'], senderId: 'user', userMessageContent: '先把检查派出去。', invokeFn: async ({ otterId, onYieldCommitted }) => {
-      hops.push(otterId);
-      if (otterId !== 'big') return { messageId: 'fixture-recipient' };
-      const round = await turn(otterId);
-      round.ctx.onYieldCommitted = entryId => onYieldCommitted(entryId, round.invokeId);
-      await round.speak('当前步骤已处理。');
-      const oldSpeak = round.ctx.lastSpeakMessageId;
-      expect((await round.end({ to: ['小獭'], assignmentRole: 'reviewer' })).terminate).toBeUndefined();
-      round.ctx.lastSpeakMessageId = oldSpeak;
-      expect((await round.end(handoff)).isError).toBe(true);
-      await round.speak('续轮答疑已结束。');
-      const results = await Promise.all([round.end(handoff), round.end(handoff)]);
-      expect(results.filter(r => !r.isError)).toHaveLength(1);
-      expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running', talkingStonePassedTo: ['user'] });
-      await round.finish();
-      return { messageId: round.invokeId };
-    } });
-    expect(hops).toEqual(['big', 'small']);
-    expect(dispatched).toEqual(['small']);
-    expect((await sendEntry.getEntries('conv', { entryType: 'yield' })).map(e => e.yieldTargets)).toEqual([['user'], ['small']]);
-    expect(events.map(e => (e as { event: string }).event)).toEqual(['entry.yield', 'entry.yield']);
-    expect(await status()).toBe('idle');
+  it('同一 invoke 紧邻重复交同一棒只落一次；新 invoke 不开 speak 也可直接交棒', async () => {
+    const round = await turn();
+    await round.speak('当前步骤已处理。');
+    expect((await round.end(handoff)).isError).toBeFalsy();
+    // 无任何新 entry 间隔、目标相同的重复交棒被幂等拒绝
+    expect((await round.end(handoff)).isError).toBe(true);
+    expect(await repos.invoke.getInvokeById(round.invokeId)).toMatchObject({ status: 'running', talkingStonePassedTo: ['user'] });
+    await round.finish();
+
+    const next = await turn();
+    // 新 invoke 完全不调用 speak，直接 yield 仍正常提交
+    expect((await next.end(handoff)).isError).toBeFalsy();
+    expect(await sendEntry.getEntries('conv', { entryType: 'yield' })).toHaveLength(2);
   });
 
   it('收件人已离场仍拒绝交棒', async () => {
@@ -215,14 +202,11 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(events).toEqual([]);
   });
 
-  it('无本轮发言或发言归属不符拒绝；交棒插入失败时回滚路由，且无事件', async () => {
+  it('跨轮旧发言 ID 不阻断交棒尝试；交棒插入失败时回滚路由，且无事件', async () => {
     const old = await turn();
     await old.speak('早先那轮的发言。');
     const round = await turn();
-    expect((await round.end(handoff)).isError).toBe(true);
     round.ctx.lastSpeakMessageId = old.ctx.lastSpeakMessageId;
-    expect((await round.end(handoff)).isError).toBe(true);
-    await round.speak('当前轮次已发言。');
     db.exec(`CREATE TEMP TRIGGER reject_yield BEFORE INSERT ON entries WHEN NEW.entry_type = 'yield'
       BEGIN SELECT RAISE(ABORT, '故意拒绝交棒条目'); END;`);
     expect((await round.end(handoff)).content[0].text).toContain('故意拒绝交棒条目');
@@ -267,14 +251,13 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
 
   it('F20261223ydesc：小獭档/受限档描述为直白收尾序列，完整档保持双模式语义不变', async () => {
     const small = await turn('small');
-    // 小獭档：指令序列直白呈现（speak→yield→停），否定式「不终结回合」概念移除，双模式能力以正向表述保留
-    expect(small.description).toContain('先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束');
+    // 小獭档：yield 只负责路由交棒、不强制先 speak；否定式「不终结回合」概念移除
+    expect(small.description).toContain('只负责路由交棒，不强制先 speak');
     expect(small.description).toContain('交棒后还有事就继续做');
     expect(small.description).not.toContain('yield 不终结回合');
 
     const external = await turn('big', { externalProfile: 'restricted' }, true);
-    // 受限档同样直白化；双模式能力（交棒后继续）与小獭档同口径保留——运行时普通 yield 不终结回合
-    expect(external.description).toContain('先 speak，再 yield，然后停止调用任何工具即结束');
+    expect(external.description).toContain('只负责路由交棒，不强制先 speak');
     expect(external.description).toContain('交棒后还有事就继续做');
     expect(external.description).not.toContain('yield 不终结回合');
 

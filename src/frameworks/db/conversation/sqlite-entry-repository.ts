@@ -145,7 +145,7 @@ export class SqliteEntryRepository implements EntryRepository {
       if (!invoke) return null;
       const { yieldEntry, endEntry } = input;
       this.insertWithSequence({
-        ...yieldEntry, metadata: { ...yieldEntry.metadata, yieldSpeakEntryId: input.speakEntryId, ...(input.roomUserAttempt && { roomUserAttempt: input.roomUserAttempt.token }) },
+        ...yieldEntry, metadata: { ...yieldEntry.metadata, ...(input.speakEntryId ? { yieldSpeakEntryId: input.speakEntryId } : {}), ...(input.roomUserAttempt && { roomUserAttempt: input.roomUserAttempt.token }) },
       });
       if (endEntry) this.insertWithSequence(endEntry);
       const byId = this.db.prepare("SELECT * FROM entries WHERE id = ?");

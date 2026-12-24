@@ -51,10 +51,6 @@ export interface InvokeRegister {
   /** 当前打开的 speak entry ID（speak/yield 检测「本轮已发言」用；
    *  新 invoke 重置为 undefined） */
   lastSpeakEntryId?: string;
-  /** 当前 invoke 所有在途 speak 落账 Promise 集合（并行 speak+yield 时供 yield 等待全部结算；invoke 入口重置） */
-  pendingSpeakTasks: Set<Promise<void>>;
-  /** speak 发起序号计数器（仅最新发起序号且成功落库的 speak 才作为当前交棒目标） */
-  speakCommitOrder: { nextSeq: number };
   /** speak 落账正文按 entry.id 索引（L2 merge_target 等下游按交棒 speakEntryId 取同源正文） */
   speakBodyById: Map<string, string>;
   /** PR 呈递三件套提醒：本回合 speak 出现的 PR URL（强/弱信号分层） */
@@ -72,8 +68,6 @@ export function createInvokeRegister(): InvokeRegister {
     currentInvokeId: undefined,
     emitEvent: undefined,
     lastSpeakEntryId: undefined,
-    pendingSpeakTasks: new Set(),
-    speakCommitOrder: { nextSeq: 0 },
     speakBodyById: new Map(),
     turnPrUrls: undefined,
     speakBodies: [],
@@ -94,8 +88,6 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.onYieldCommitted = invokeDeps?.onYieldCommitted;
   reg.isHostAborted = invokeDeps?.isHostAborted;
   reg.lastSpeakEntryId = undefined;
-  reg.pendingSpeakTasks = new Set();
-  reg.speakCommitOrder = { nextSeq: 0 };
   reg.speakBodyById = new Map();
   reg.turnPrUrls = undefined;
   reg.speakBodies = [];
@@ -200,8 +192,6 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     get isHostAborted() { return register.isHostAborted; },
     get lastSpeakMessageId() { return register.lastSpeakEntryId; },
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
-    get pendingSpeakTasks() { return register.pendingSpeakTasks; },
-    get speakCommitOrder() { return register.speakCommitOrder; },
     get speakBodyById() { return register.speakBodyById; },
     ...prGuardAccessors(register),
     get speakBodiesThisTurn() { return register.speakBodies; },

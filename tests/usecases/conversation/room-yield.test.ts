@@ -58,14 +58,14 @@ it("anchors multiple room handoffs to separate fresh speeches in the same invoke
   } finally { f.db.close(); }
 });
 
-it("keeps user-only room yields on the ordinary terminal path and rejects stale dispatch", async () => {
+it("keeps user-only room yields on the ordinary terminal path without requiring a latest or fresh speak", async () => {
   const f = fixture();
   try {
     const first = await f.send.createSpeakEntry({ ...src, body: "first" });
-    const second = await f.send.createSpeakEntry({ ...src, body: "second" });
-    await expect(f.send.createYieldEntry({ ...src, speakEntryId: first.entry.id, yieldTargets: ["target"] }))
-      .rejects.toThrow("当前回合不能交棒");
-    const result = await f.send.createYieldEntry({ ...src, speakEntryId: second.entry.id, yieldTargets: ["user"] });
+    await f.send.createSpeakEntry({ ...src, body: "second" });
+    // 不绑 speak 新鲜度：旧 speak 引用与无 speakEntryId 均允许交棒
+    await f.send.createYieldEntry({ ...src, speakEntryId: first.entry.id, yieldTargets: ["target"] });
+    const result = await f.send.createYieldEntry({ ...src, yieldTargets: ["user"] });
     expect(result).toMatchObject({ roomHandover: true, invokeEndEntry: { entryType: "invoke_end" } });
     expect(f.db.prepare("SELECT id FROM entries WHERE entry_type = 'invoke_end'").all()).toEqual([{ id: result.invokeEndEntry!.id }]);
     expect(f.db.prepare("SELECT status FROM invokes WHERE id = 'invoke'").get()).toEqual({ status: "completed" });

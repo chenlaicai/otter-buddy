@@ -111,15 +111,10 @@ async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logg
   }
 }
 
-function markSpeakCommitted(ctx: ToolContext, seq: number, entryId: string, cleanBody: string): void {
-  const order = ctx.speakCommitOrder;
+function recordSpeakCommitted(ctx: ToolContext, entryId: string, cleanBody: string): void {
+  ctx.lastSpeakMessageId = entryId;
   ctx.speakBodyById?.set(entryId, cleanBody);
   ctx.speakBodiesThisTurn?.push(cleanBody);
-  // 仅当本条仍是「最新发起」的 speak 时才更新当前可交棒标记：若更新发起的 speak 已失败，
-  // 较早发起的 speak 即使在途后落库成功也不回退绑定（lastSpeakMessageId 保持空，yield 明确报错指引重发）。
-  if (!order || order.nextSeq === seq) {
-    ctx.lastSpeakMessageId = entryId;
-  }
 }
 
 async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Promise<{
@@ -128,14 +123,6 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
 }> {
   const invokeId = ctx.currentInvokeId;
   if (!invokeId) return { error: "[错误] 系统错误：当前 invoke ID 未设置，无法发言。" };
-  // 在途 Promise 入集合供 yield 全部等待；新发言发起即作废旧待交棒标记，落库成功按发起序号择优记录，
-  // 避免「旧 lastSpeakMessageId 残留导致交棒错绑旧发言」或「单槽覆盖丢在途任务」。
-  const order = ctx.speakCommitOrder;
-  const seq = order ? ++order.nextSeq : 0;
-  ctx.lastSpeakMessageId = undefined;
-  let resolveSpeakReady: () => void = () => {};
-  const ready = new Promise<void>((resolve) => { resolveSpeakReady = resolve; });
-  ctx.pendingSpeakTasks?.add(ready);
   try {
     const entry = await ctx.client.conversation.entry.createSpeakEntry({
       conversationId: ctx.conversationId,
@@ -145,13 +132,10 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
       // 含 html-card 的条目写入 schemaVersion（保留字段）
       ...(hasCardFences(cleanBody) ? { metadata: { cardSchemaVersion: CARD_SCHEMA_VERSION } } : {}),
     });
-    markSpeakCommitted(ctx, seq, entry.id, cleanBody);
+    recordSpeakCommitted(ctx, entry.id, cleanBody);
     return { entry };
   } catch (err) {
     return { error: `[错误] 发言落库失败：${err instanceof Error ? err.message : String(err)}。请重试。` };
-  } finally {
-    ctx.pendingSpeakTasks?.delete(ready);
-    resolveSpeakReady();
   }
 }
 
@@ -393,34 +377,12 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
   }
 }
 
-/** 彻底切换：消息非空校验——有 speak entry 即视为有内容（lastSpeakMessageId = entry id） */
-function validateMessageHasContent(ctx: ToolContext): string | null {
-  if (!ctx.currentInvokeId) return "[错误] 系统错误：当前 invoke ID 未设置，无法交棒。";
-  if (ctx.lastSpeakMessageId) return null;
-  // 本 invoke 已有落账 speak 但 lastSpeakMessageId 为空（已被上一次 yield 消费，或新发言未落账）：
-  // 明确提示需重新 speak，不再甩锅给「普通文本草稿」。
-  if ((ctx.speakBodiesThisTurn?.length ?? 0) > 0) {
-    return "[错误] 当前没有已就绪的新交棒发言（每次交棒对应一条新的 speak 记录）：可能是上一条发言已随交棒提交，也可能是最近一次 speak 尚未成功落库。请再调用一次 speak(body) 说明本次要交棒的内容，然后立即 yield（若刚收到 speak 报错回执，按其原因调整后重发即可）。";
-  }
-  if (ctx.getTurnAssistantText?.().trim()) {
-    return "[错误] 你刚才输出的是普通文本草稿，只有你自己能看到，搭档和其他海獭看不到。请把结论通过 speak(body) 工具正式重发，再调用 yield 交棒。";
-  }
-  // 跨世重启/自动重试后模型常把「历史里说过」误当本轮已发言，直接 yield 被拒后
-  // 又去排查工具而非补一句 speak——此处把语义戳破：计数按 invoke 归零，补 speak 即可，勿排查。
-  return "[错误] 本轮 invoke 尚未落账 speak，拒绝交棒。speak 计数在每次 invoke（含服务重启/自动重试）都会归零——即使你记得刚才说过，也请在本轮再调用一次 speak(body) 输出结论，然后立刻再 yield；不要排查工具、不要重复空 yield。";
-}
-
- 
-/**
- * 准入路径 1——L2 显式拍板项的 yield to user 打标即登记。
- * 不打标不登记（防泛滥=机械）；默认通过模式不打标（默认通过不登记，硬边界）。
- * matterRepo 未注入（旧装配）时静默跳过——登记是增强不是 yield 前置条件。
- * 返回附在交棒回执后的待办注记（空串 = 无登记）。
- */
+/** L2 合入卡目标绑定（可选）：仅有对应 speak entry 时才取同源正文比对，不阻断交棒。 */
 async function resolveYieldMergeTarget(
   ctx: ToolContext,
-  sourceRef: string,
+  sourceRef?: string,
 ): Promise<MatterMergeTarget | null> {
+  if (!sourceRef) return null;
   const body = ctx.speakBodyById?.get(sourceRef) ?? ctx.speakBodiesThisTurn?.at(-1);
   if (!body || !ctx.matterRepo) return null;
   const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
@@ -431,7 +393,8 @@ async function resolveYieldMergeTarget(
   return target ? { ...target, sourceRef } : null;
 }
 
-function hasUnboundMergeCard(ctx: ToolContext, speakEntryId: string): boolean {
+function hasUnboundMergeCard(ctx: ToolContext, speakEntryId?: string): boolean {
+  if (!speakEntryId) return false;
   const body = ctx.speakBodyById?.get(speakEntryId) ?? ctx.speakBodiesThisTurn?.at(-1) ?? '';
   return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
 }
@@ -472,7 +435,7 @@ async function registerMatterOnTaggedYield(
   params: Record<string, unknown>,
   resolvedIds: string[],
   yieldEntryId: string,
-  sourceRef: string,
+  sourceRef?: string,
 ): Promise<string> {
   if (params.expects_partner_decision !== true || !resolvedIds.includes('user') || !ctx.matterRepo) {
     return '';
@@ -544,7 +507,7 @@ async function finalizeYieldSideEffects(
   params: Record<string, unknown>,
   resolvedIds: string[],
   yieldResult: { invoke?: { metadata?: Record<string, unknown> | null }; yieldEntry: { id: string } },
-  sourceRef: string,
+  sourceRef?: string,
 ): Promise<string> {
   await recordCompletedReviewRoundOnYield(ctx, yieldResult.invoke?.metadata, resolvedIds);
   // （改造）：yield 成功后记账派工——
@@ -560,10 +523,9 @@ async function publishYieldPresentation(
   params: Record<string, unknown>,
   targets: string[],
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
-  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId: string; logger?: Logger },
+  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId?: string; logger?: Logger },
 ): Promise<string> {
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
-  if (ctx.currentInvokeId === origin.invokeId && ctx.lastSpeakMessageId === origin.speakEntryId) ctx.lastSpeakMessageId = undefined;
   try { origin.onYieldCommitted?.(result.yieldEntry.id, origin.speakEntryId); } catch (err) { report(err); }
   const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent };
   const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
@@ -635,12 +597,6 @@ const ROUTED_YIELD_PARAMETERS = {
 };
 
 async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: string }> {
-  // 并行 speak+yield：只要当前仍有在途 speak 落账（无论 lastSpeakMessageId 是否残留旧值），先等全部在途任务结算再校验
-  while (ctx.pendingSpeakTasks && ctx.pendingSpeakTasks.size > 0) {
-    await Promise.all(Array.from(ctx.pendingSpeakTasks));
-  }
-  const msgError = validateMessageHasContent(ctx);
-  if (msgError) return { error: errorResponse(msgError), prRemind: "" };
   const paramsError = validateYieldParams(params, legacyUserReturn);
   if (paramsError) return { error: paramsError, prRemind: "" };
   // PR 呈递三件套提醒（yield 复核侧）：缺口不拒绝，提醒留声（拆出控行数，best-effort）
@@ -658,10 +614,10 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
   return {
     name: "yield",
     description: legacyUserReturn
-      ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。回合收尾动作序列：先 speak，再 yield，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次；交棒后还有事就继续做。"
+      ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。只负责路由交棒，不强制先 speak。可多次使用；交棒后还有事就继续做。"
       : routedOnly
-        ? "路由工具——指定回合交给谁（to）。回合收尾动作序列：先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。yield 指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -676,8 +632,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       const { resolvedIds, error } = validateAndResolve(recipients, active);
       if (error) return errorResponse(error);
 
-      if (!invokeId || !speakEntryId || ctx.currentInvokeId !== invokeId || ctx.lastSpeakMessageId !== speakEntryId) {
-        return errorResponse("[错误] 复核期间本轮发言已更新，请重新检查后再交棒。");
+      if (!invokeId) {
+        return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法交棒。");
       }
       let yieldResult;
       try {
@@ -688,7 +644,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
           ...(replyToYield && { replyToYield }),
           ...(params.terminate === true && { terminate: true }),
-          conversationId, invokeId, otterId, speakEntryId, yieldTargets: resolvedIds,
+          conversationId, invokeId, otterId, ...(speakEntryId && { speakEntryId }), yieldTargets: resolvedIds,
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
           yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
           yieldReason: params.mode === "interrupt" ? (params.reason as string) : undefined,
@@ -2565,8 +2521,6 @@ function appendScheduledTaskTools(tools: AgentTool[], ctx: ToolContext, deps?: S
 /** 兜底确保交棒同步状态三件套存在：即使外部手写 ctx 漏传可选字段，也绝不让并行等待/顺序保护静默失效。
  *  生产 InvokeRegister 已注入非空实例（getter 返回值非空，不触发赋值）；手写普通对象在此一次性补齐。 */
 function ensureSpeakSyncFields(ctx: ToolContext): void {
-  if (!ctx.pendingSpeakTasks) ctx.pendingSpeakTasks = new Set<Promise<void>>();
-  if (!ctx.speakCommitOrder) ctx.speakCommitOrder = { nextSeq: 0 };
   if (!ctx.speakBodyById) ctx.speakBodyById = new Map<string, string>();
 }
 
