@@ -37,33 +37,41 @@ export function claimAbnormalInvokeEnd(db: Database.Database, end: Entry, otterI
     otterId, returnTargets: returnTargets ? JSON.stringify(returnTargets) : null }).changes;
 }
 
-function routingBindings(yieldEntry: Entry) {
+function routingBindings(yieldEntry: Entry, endEntry?: Entry | null) {
   const targets = yieldEntry.yieldTargets ?? [];
   const role = yieldEntry.metadata?.assignmentRole ?? null;
   return {
     targets: targets.length ? JSON.stringify(targets) : null,
     role,
     externalAllowed: targets.length === 1 && targets[0] === 'user' && !role ? 1 : 0,
+    yieldReason: yieldEntry.metadata?.yieldReason ?? null,
+    yieldReply: yieldEntry.metadata?.replyToYield ?? null,
+    endPresent: Number(Boolean(endEntry)),
   };
 }
 
 const YIELD_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @conversationId AND i.otter_id = @otterId
       AND i.status IN ('running', 'completed')
       AND @targets IS NOT NULL
+      AND (@endPresent = 0 OR NOT EXISTS (
+        SELECT 1 FROM entries ee WHERE ee.conversation_id = i.conversation_id AND ee.invoke_id = i.id AND ee.entry_type = 'invoke_end'
+      ))
       AND (COALESCE(json_extract(i.metadata, '$.externalProfile'), '') <> 'restricted' OR @externalAllowed = 1)
-      AND EXISTS (
-        SELECT 1 FROM entries s
-        WHERE s.id = @speakEntryId AND s.conversation_id = i.conversation_id AND s.invoke_id = i.id
-          AND s.entry_type = 'speak' AND s.sender_type = 'otter' AND s.sender_id = i.otter_id
-          AND s.status = 'completed' AND LENGTH(TRIM(s.body)) > 0
+      AND NOT EXISTS (
+        SELECT 1 FROM entries prev
+        WHERE prev.conversation_id = i.conversation_id AND prev.invoke_id = i.id
+          AND prev.entry_type = 'yield'
+          AND COALESCE(prev.yield_targets, '') = COALESCE(@targets, '')
+          AND COALESCE(json_extract(prev.metadata, '$.yieldReason'), '') = COALESCE(@yieldReason, '')
+          AND COALESCE(json_extract(prev.metadata, '$.replyToYield'), '') = COALESCE(@yieldReply, '')
           AND NOT EXISTS (
-            SELECT 1 FROM entries e WHERE e.conversation_id = i.conversation_id AND e.invoke_id = i.id
-              AND e.entry_type IN ('invoke_end', 'speak', 'yield') AND e.sequence_num > s.sequence_num
+            SELECT 1 FROM entries later WHERE later.conversation_id = i.conversation_id AND later.invoke_id = i.id
+              AND later.sequence_num > prev.sequence_num AND later.entry_type <> 'invoke_end'
           )
       )`;
 
 /** 普通交棒只更新路由。房间交回 user 才一并终结；事务内复核模式与发言新鲜度。 */
-export function claimYieldCommit(db: Database.Database, { endEntry, otterId, speakEntryId, yieldEntry, roomUserAttempt, previousRoomUserAttempt, roomTeamAttempt }: YieldCommit) {
+export function claimYieldCommit(db: Database.Database, { endEntry, otterId, yieldEntry, roomUserAttempt, previousRoomUserAttempt, roomTeamAttempt }: YieldCommit) {
   const recipients = (yieldEntry.yieldTargets ?? []).filter(target => target !== "user");
   const row = db.prepare(`
     UPDATE invokes AS i SET status = CASE WHEN @now IS NULL THEN status ELSE 'completed' END,
@@ -111,9 +119,9 @@ export function claimYieldCommit(db: Database.Database, { endEntry, otterId, spe
           AND json_extract(y.metadata, '$.roomAssignments') IS NOT NULL))
     RETURNING *
   `).get({
-    team: roomTeamAttempt ?? null, reply: yieldEntry.metadata?.replyToYield ?? null, now: endEntry?.createdAt ?? null, attempt: roomUserAttempt ? JSON.stringify(roomUserAttempt) : null, previousAttempt: previousRoomUserAttempt ? JSON.stringify(previousRoomUserAttempt) : null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId, speakEntryId,
+    team: roomTeamAttempt ?? null, reply: yieldEntry.metadata?.replyToYield ?? null, now: endEntry?.createdAt ?? null, attempt: roomUserAttempt ? JSON.stringify(roomUserAttempt) : null, previousAttempt: previousRoomUserAttempt ? JSON.stringify(previousRoomUserAttempt) : null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId,
     teamTargets: recipients.length ? 1 : 0, members: JSON.stringify([otterId, ...recipients]),
-    ...routingBindings(yieldEntry),
+    ...routingBindings(yieldEntry, endEntry),
   }) as InvokeRow | undefined;
   return row ? rowToInvoke(row) : null;
 }
