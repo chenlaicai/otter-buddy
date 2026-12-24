@@ -9,6 +9,7 @@ import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { AgentInvoker } from "../../agent-runtime/agent-invoker";
 import type { Logger } from "@usecases/ports/logger";
 import type { MessageBroadcaster } from "@usecases/im/message-broadcaster";
+import { WEB_USER_SENDER_ID } from "@usecases/im/partner-resolver";
 import type { SSEEvent } from "@contract/sse/events";
 import type { DispatchChainEngine } from "@usecases/conversation/dispatch-chain-engine";
 import type { SignalRouter } from "@usecases/conversation/signal-router";
@@ -238,7 +239,10 @@ export class MessageController {
       const key = createHash('sha256').update(JSON.stringify([conversationId, cardId, original.body, actor.userId])).digest('hex');
       const entryId = `card-confirm-${key}`;
       const body = `${target.number}合入\n\n\`\`\`html-card-reply card="${cardId}"\n${JSON.stringify({ pr: target.number })}\n\`\`\``;
-      return await this.sendUserMessage(c, { senderId: actor.userId, body, talkingStonePassedTo: [original.senderId] }, { entryId, metadata });
+      // entry senderId 必须走 web 渠道约定 WEB_USER_SENDER_ID（'user'）——事故锚：
+      // 误用 session 身份 actor.userId（'owner'）会被 PartnerResolver 判为访客，
+      // 名册注入「非我的搭档」、搭档专属判定全链污染。审计身份留在 metadata.actorId。
+      return await this.sendUserMessage(c, { senderId: WEB_USER_SENDER_ID, body, talkingStonePassedTo: [original.senderId] }, { entryId, metadata });
     } catch (err) {
       return handleError(c, err, this.logger);
     }
