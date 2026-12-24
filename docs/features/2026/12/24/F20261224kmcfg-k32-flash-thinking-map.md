@@ -66,7 +66,7 @@ intent:
 ## 负向验收：破坏或改变了什么旧契约
 
 - 有意改变的旧行为：「目录未收录的 `api.kimi.com` 自定义模型 `thinkingLevelMap` 恒为 `{}`、`off`/`undefined` 原样回落成 `none`」这一隐含行为不再保留（正是 400 事故源）。
-- 不破坏的保护：未知 host 的未收录自定义模型仍注入 `{}` 且合成仍选 `'off'`（既有测试「F1 反例：未知 host」原样通过）；已在 `kimi-coding` 目录精确命中的模型合成时仍使用目录精确表（既有 `KIMI_K3_TRUTH_MAP` 断言原样通过）；`models-factory` 的 `input`/`contextWindow`/`maxTokens`/`compat` 注入逻辑零改动。
+- 不破坏的保护（机器锚点：`npx vitest run tests/frameworks/agent/synthesis-thinking-capability.test.ts tests/frameworks/llm/models-factory.test.ts` 45 用例全 PASS）：未知 host 的未收录自定义模型仍注入 `{}` 且合成仍选 `'off'`（`tests/frameworks/agent/synthesis-thinking-capability.test.ts`「F1 反例：未知 host」与 `models-factory.test.ts`「未知第三方网关未收录模型」）；已在 `kimi-coding` 目录精确命中的模型合成时仍使用目录精确表（`KIMI_K3_TRUTH_MAP` 断言）；`models-factory` 的 `input`/`contextWindow`/`maxTokens`/`compat` 注入逻辑零改动（`models-factory.test.ts` 既有 30 用例全 PASS）。
 
 ## Verification
 

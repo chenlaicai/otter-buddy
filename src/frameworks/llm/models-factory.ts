@@ -117,7 +117,7 @@ async function loadProviderApi(providerType: string, apiFormat?: "responses" | "
 }
 
 /**
- * api.kimi.com Responses 端点实测档位（#2346，2026-12-24 curl 实测）：
+ * api.kimi.com Responses 端点实测档位（curl 实测）：
  * low / medium / high / max 均 200，minimal 400，none 400（不支持关思考）。
  * off:null 让 pi-ai clamp 把 off 抬到 low，并在 reasoning 缺省时跳过 effort:"none" 兜底；
  * medium 映射为 "medium"（responses 实测支持），避免 medium 被 clamp 到 high 抬升计费档。
@@ -133,7 +133,7 @@ const KIMI_RESPONSES_THINKING_LEVEL_MAP: Record<string, string | null> = {
 };
 
 /**
- * 目录未收录自定义模型的 thinkingLevelMap 兜底（#2346）。
+ * 目录未收录自定义模型的 thinkingLevelMap 兜底。
  * 空表 {} 会让 pi-ai openai-responses 在 reasoning 缺省 / off 时回落到 `map.off ?? "none"`，
  * 向 api.kimi.com 发出 reasoning.effort:"none" → 400。
  * 已知拒收 none 的 host（api.kimi.com）按协议给真实能力表；未知 host 仍保持空表不猜能力。
