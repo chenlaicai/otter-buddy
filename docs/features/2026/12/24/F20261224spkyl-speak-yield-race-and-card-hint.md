@@ -31,7 +31,7 @@ intent:
   - 保留无关边界：`to` 非空有效参与者校验、interrupt 必填 `reason`、`expects_partner_decision` 仅 `user`、受保护路径（`protectedRoute` / `externalRestricted`）能力边界。
   - `yieldReason` 不再仅限 interrupt 模式传递：任何模式下非空 `reason` 都会传给落库（修复 queue 模式丢 reason）；工具层 `yield` 落库不再传 `speakEntryId`（不写 `metadata.yieldSpeakEntryId` 历史锚点），`onYieldCommitted` 第二参也不携带旧 speak ID，交棒与历史 speak 彻底解耦。
   - L2 合入卡绑定与提醒（`resolveYieldMergeTarget` / `hasUnboundMergeCard`）从最近一条同源 speak 读取正文，且**同一 `sourceRef` 的合入卡只自动绑定一次**（`mergeTargetBoundSpeakIds` Set 挂在共享 `ctx` 上）：
-    - **归属前置条件（第 3/4 轮 S2 收敛）**：先用纯函数 `parseMergePresentationTarget(body)` 解析目标，再核对本次交棒 `reason` 明确指向该 PR（见 `reasonReferencesMergeTarget`）才尝试绑定。指向判据：①提取 reason 中完整 `https://github.com/...` URL 用 `parseGitHubPrUrl` 精确比对同 `owner/repo` 与同 `prNumber`（不用 `includes` 前缀子串，杜绝 `/pull/21280` 误配 `/pull/2128`）；②带「合入」语义的编号表达：`数字+合入`（如 `2128合入`）、`合入` 紧邻可选 `PR`/数字井号 + 编号、`PR` + 可选数字井号 + 编号 + `合入`（不匹配孤立裸编号井号，避免「工单 #2128 的报告日期」这类非合入事项误绑）。与卡无关的 L2 交棒不读库、不占位、不写 `mergeTarget`，因此**无关事项先完成登记的乱序下也抢不走卡片**，且无关事项回执不误报「merge_target=未绑定」。
+    - **归属前置条件（无歧义识别边界，第 3–5 轮 S2 收敛）**：先用纯函数 `parseMergePresentationTarget(body)` 解析目标，再核对本次交棒 `reason` 无歧义指向该 PR（见 `collectReasonPrRefs` / `reasonReferencesMergeTarget`）才尝试绑定。判据（不做自然语言特判）：①收集 reason 中全部显式 PR 引用——完整 `https://github.com/...` URL 用 `parseGitHubPrUrl` 精确解析为 `owner/repo#number`，以及 `#N` / `PR N` / `N合入` 裸编号形式（归入目标仓库命名空间）；②引用集合去重后必须**恰好 1 个且等于目标卡 PR**（多目标引用如「合入 21280；参考 2128」或「合入 #2128 还是 #2225」一律视为歧义不自动绑定）；③reason 须含「合入」且不含「不合入」（排除「暂不合入」等否定表达）。不符合条件的无关/歧义 L2 交棒不占位、不写 `mergeTarget`（**不消耗卡片绑定资格**，后续明确合入事项仍可正常绑定）；回执仅在「含合入意图且引用了目标编号（含多目标歧义）」时提示未绑定与人工补绑方法，纯无关事项不误报。
     - 对指向该卡的交棒，在首个 `await`（`findEntryEvidence`）之前**同步占位**（`boundIds.add`），并发 `Promise.all` 指向同一卡的两条交棒也只有一条能占用；
     - evidence 不匹配时释放占位；`register.execute` 未成功写库而进入 catch 时删除 `boundSourceRef` 占位，允许后续明确重呈重新绑定；事项一旦写库成功（`matterWritten=true`），后续注记生成异常不再释放占位，防重复绑卡。
 - `src/usecases/conversation/yield-entry-commit.ts`：
@@ -115,13 +115,14 @@ intent:
   - `Test Files  5 failed (5)` / `Tests  19 failed | 49 passed (68)`。
   - 19 个失败覆盖：并行 speak+yield 独立交棒、未 speak 普通文本直接交棒、连续两次 yield 不补 speak、speak 失败 yield 不受影响、卡片在 speak 外提醒后 yield、无 speak 时链引擎兜底投递（3 例）、未 speak 的 queue reason 落 metadata、目标换序幂等、无 speak 并发交棒单次落库、新 invoke 无 speak 交棒、房间 user-only yield 幂等与去 speak 绑定。
 - **修复后通过输出**（当前分支 worktree 实测，上述核心文件加 `matter-yield-registration.test.ts`、`dispatch-chain-engine.test.ts`、`dispatch-committed-yield-e2e.test.ts`、`yield-speak-decoupling-e2e.test.ts`、`turn-text-buffer.test.ts`、`durable-speak-yield.test.ts`）：
-  - 11 个测试文件全部经 `test -f` 核对存在后执行，`Test Files 11 passed (11)`、`Tests 228 passed (228)`（`dispatch-committed-yield-e2e` 45、`dispatch-chain-engine` 79、`room-yield` 41、`yield-handoff` 23、`matter-yield-registration` 19、`turn-text-buffer` 7、`speak-yield-race` 5、`dispatch-yield-without-speak` 3、`yield-orphan-text` 2、`yield-speak-decoupling-e2e` 2、`durable-speak-yield` 2）；
+  - 11 个测试文件全部经 `test -f` 核对存在后执行，`Test Files 11 passed (11)`、`Tests 229 passed (229)`（`dispatch-committed-yield-e2e` 45、`dispatch-chain-engine` 79、`room-yield` 41、`yield-handoff` 24、`matter-yield-registration` 19、`turn-text-buffer` 7、`speak-yield-race` 5、`dispatch-yield-without-speak` 3、`yield-orphan-text` 2、`yield-speak-decoupling-e2e` 2、`durable-speak-yield` 2）；
   - 第 3 轮曾把 `yield-speak-decoupling-e2e.test.ts` 以 0 字节空文件提交（Vitest 对空文件报 pass 但贡献 0 用例），本轮已补真实内容（6155 字节、2 例）并实跑验证单文件贡献 2 例；
-  - 另跑 `tests/usecases/conversation/`、`tests/interface-adapters/agent-runtime/tools/`、`tests/frameworks/db/conversation/` 全目录：`Test Files 100 passed | 1 skipped (101)`，`Tests 1355 passed | 1 skipped`；
+  - 另跑 `tests/usecases/conversation/`、`tests/interface-adapters/agent-runtime/tools/`、`tests/frameworks/db/conversation/` 全目录：`Test Files 100 passed | 1 skipped (101)`，`Tests 1356 passed | 1 skipped`；
 - **关键回归测试的修复前失败对照（独立临时 worktree 实测）**：
   - D1 新测试在上一轮目标 head `e9ae84ea` 上运行：`Test Files 1 failed (1)`、`Tests 1 failed | 1 passed (2)`（退出码 1），第 1 例断言失败 `AssertionError: expected '## 链式交棒（followUp 投递）…' to contain '请确定报告日期'`（实际投递正文不含第二棒 reason，即重投旧正文；第 2 例两棒各有 speak 通过）；
   - S2 两个乱序测试（markDispatched 等待点乱序、user-only getActive 等待点乱序）在修复前 `3b305da1` 上运行：退出码 1，`Tests 2 failed | 19 skipped (21)`，均报 `AssertionError: expected null to match object { number: 2128 }`（合入事项的卡片被无关事项抢走）；在本 head 修复后 2 例均通过。
   - S2 边界反例测试（`合入卡归属收紧`：reason 为 `.../pull/21280` 或 `请决定工单 #2128 的报告日期`）在上一轮 head `b17d611f8` 上运行：退出码 1，`Tests 1 failed | 1 passed | 21 skipped (23)`（断言 `expected { host: 'github.com', …(3) } to be null` 失败，无关事项拿到了 `mergeTarget`）；在本 head 收紧 URL 精确解析与合入语义后通过，同文件 23 例全过。
+  - S2 无歧义反例测试（`合入卡无歧义归属`：reason 含 `合入 URL21280；参考 URL2128`、`暂不合入 #2128`、`#2128 还是 #2225`）在上一轮 head `1c7a4f39` 上运行：退出码 1，`Tests 1 failed | 23 skipped (24)`（歧义事项抢到 `mergeTarget` 2128 触发 null 断言失败，日志 `/tmp/spkyl-s2-before-1c7a.log`）；本 head 通过，同文件 24 例全过。
   - `npx tsc --noEmit` 退出码 0，改动文件 `eslint` 0 error（含 complexity ≤ 12），`git diff --check` 无空白告警。
 
 ### 测试改动说明

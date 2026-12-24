@@ -386,17 +386,26 @@ function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType
   return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
 }
 
-/** 交棒 reason 是否明确指向目标 PR：完整同仓同号 PR URL，或带「合入」语义的编号表达（避免把其它 PR URL 前缀或 issue 编号误认作本卡）。 */
-function reasonReferencesMergeTarget(reason: string, target: { number: number; repository: string }): boolean {
-  const n = target.number;
-  const repo = target.repository.toLowerCase();
+/** 提取 reason 中所有显式 PR 引用身份（完整 PR URL 精确解析 + 裸编号形式），统一归一为 repo#number 键。 */
+function collectReasonPrRefs(reason: string, defaultRepo: string): Set<string> {
+  const refs = new Set<string>();
+  const repo = defaultRepo.toLowerCase();
   for (const match of reason.matchAll(/https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi)) {
     const parsed = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ''));
-    if (parsed && parsed.prNumber === n && `${parsed.owner}/${parsed.repo}` === repo) return true;
+    if (parsed) refs.add(`${parsed.owner}/${parsed.repo}#${parsed.prNumber}`);
   }
-  const summaryForm = new RegExp(`(?<!\\d)${n}\\s*合入`);
-  const adjacentMerge = new RegExp(`合入\\s*(?:PR\\s*)?#?${n}(?!\\d)|PR\\s*#?${n}(?!\\d)\\s*合入`, 'i');
-  return summaryForm.test(reason) || adjacentMerge.test(reason);
+  for (const re of [/#(\d+)(?!\d)/g, /\bPR\s*#?(\d+)(?!\d)/gi, /(?<!\d)(\d+)\s*合入/g]) {
+    for (const m of reason.matchAll(re)) refs.add(`${repo}#${Number(m[1])}`);
+  }
+  return refs;
+}
+
+/** 无歧义合入归属：reason 全部显式 PR 引用去重后恰为 1 个且等于目标卡 PR，含「合入」意图且不含否定合入表达。 */
+function reasonReferencesMergeTarget(reason: string, target: { number: number; repository: string }): boolean {
+  if (!reason.includes('合入') || reason.includes('不合入')) return false;
+  const repo = target.repository.toLowerCase();
+  const refs = collectReasonPrRefs(reason, repo);
+  return refs.size === 1 && refs.has(`${repo}#${target.number}`);
 }
 
 /** L2 合入卡目标绑定（可选）：先核对 reason 指向该卡 PR 再同步占位；无关 L2 不占位，未匹配/写库失败释放。 */
@@ -431,9 +440,11 @@ function hasUnboundMergeCard(ctx: ToolContext, speakEntryId: string | undefined,
   if (speakEntryId && ctx.mergeTargetBoundSpeakIds?.has(speakEntryId)) return false;
   const body = readBoundSpeakBody(ctx, speakEntryId) ?? '';
   const hasMergeCard = cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
-  if (!hasMergeCard) return false;
+  if (!hasMergeCard || !reason.includes('合入') || reason.includes('不合入')) return false;
   const target = parseMergePresentationTarget(body);
-  return target ? reasonReferencesMergeTarget(reason, target) : reason.includes('合入');
+  if (!target) return true;
+  const repo = target.repository.toLowerCase();
+  return collectReasonPrRefs(reason, repo).has(`${repo}#${target.number}`);
 }
 
 /** 呈递议程附注（拆出控复杂度，导出供行为单测）：按对话隔离原则，只提出本对话其他待拍板事项

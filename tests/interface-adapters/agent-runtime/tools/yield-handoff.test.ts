@@ -443,6 +443,30 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     }
   });
 
+  it('合入卡无歧义归属：reason 同时引用多个不同 PR 时视为歧义不自动绑定，且不消耗卡片供后续明确合入事项绑定', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    for (const ambiguousReason of [
+      '合入 https://github.com/chenlaicai/otter-buddy/pull/21280；参考 https://github.com/chenlaicai/otter-buddy/pull/2128',
+      '请决定是否暂不合入 #2128，等回归结果',
+      '请合入 #2128 还是 #2225',
+    ]) {
+      const round = await turn();
+      round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+      await round.speak(cardBody);
+      const beforeCount = (await repos.matter.findByConversation('conv')).length;
+      // 无关/歧义事项乱序先登记
+      const other = await round.end({ to: ['user'], expects_partner_decision: true, reason: ambiguousReason });
+      expect(other.isError).toBeFalsy();
+      expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入' })).isError).toBeFalsy();
+      const created = (await repos.matter.findByConversation('conv')).slice(beforeCount);
+      expect(created).toHaveLength(2);
+      expect(created.find(m => m.title === ambiguousReason)?.mergeTarget ?? null).toBeNull();
+      expect(created.find(m => m.title === '2128合入')?.mergeTarget).toMatchObject({ number: 2128 });
+    }
+  });
+
   it('合入卡事项写库失败时释放占位：同一 speak 后续重呈仍可正常绑定', async () => {
     const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
     const cardBody = `请拍板合入 ${url}\n\n` +
