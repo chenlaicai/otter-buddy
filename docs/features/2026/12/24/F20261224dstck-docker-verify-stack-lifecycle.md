@@ -54,7 +54,7 @@ intent:
 - `downManagedGroup(group, { volumes })`：硬权限闸 `project.startsWith('ds-') && group.managed`，不满足拒绝且零 docker 调用。
   - 有现存 compose 文件：执行 `docker compose -p <project> ... down`（`volumes:true` 时加 `-v`）。
   - compose 文件已被删降级路径：仅对组内 `containerIds` 执行 `docker rm`、runningIds `docker stop`；`volumes:true` 时用 `docker volume ls --filter label=com.docker.compose.project=<project>` 精确查该 project 标签的卷再 `docker volume rm`（只动带本 project 标签的卷，绝不按名字猜删外部卷）。
-  - 结束后复核无 running 容器残留、（如需删卷）无本 project 标签卷残留，才算 `ok: true`。
+  - 结束后复核：用 `docker ps -q --filter label=com.docker.compose.project=<project>` 查 running 容器（**不用 `docker inspect` 查已删 ID——真 docker 对已删容器 ID 的 inspect 返回 exit 1，会把成功收栈误判为失败**；若 `docker ps` 本身失败则 fail-closed 返回 `ok:false`）；`volumes:true` 时再核无本 project 标签卷残留，全部干净才算 `ok: true`。
 
 ### 3. 树亡栈灭：`scripts/worktree-cleanup.mjs`（修改）
 - 在已确认可删、备份完成后、`removeDirRobust` 之前执行（孤儿目录分支同样在删除前执行）：
@@ -95,4 +95,5 @@ intent:
 ## 六、风险与回滚
 
 - **风险**：`worktree-cleanup` 收树会删本树托管 `ds-` 栈的私有卷（仅 `ds-` project 标签卷），若某人在 `dev-stack` 起的库里存了想长期保留的手工数据，收树后即被清掉。缓解：仅限 `ds-` 托管验证栈（明确用于本地验证而非持久库），且已有 `--no-docker-clean` 开关可临时跳过。
+- **私有卷磁盘积累提示**：交互 `up` 后若用默认 `down`（不带 `--volumes`）会保留本 project 命名卷供下次复用，长期反复对不同 worktree 执行 `up` 会在 Docker 内累积 `ds-*_` 卷占用磁盘，确认不用时应执行 `down --volumes` 清理。
 - **回滚**：`git revert` 本 PR 即可恢复全部脚本原状；本 PR 不修改任何定时任务 DB 记录或主机配置。

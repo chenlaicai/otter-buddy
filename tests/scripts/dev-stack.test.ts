@@ -39,15 +39,29 @@ if (args[0] === 'volume' && args[1] === 'rm') {
   save();
   process.exit(0);
 }
-if (args[0] === 'ps' && args[1] === '-aq') {
+if (args[0] === 'ps') {
   save();
-  console.log(st.containers.map((c) => c.Id).join('\\n'));
+  if (args.includes('-aq')) {
+    console.log(st.containers.map((c) => c.Id).join('\\n'));
+  } else {
+    const flt = flagVals('--filter')[0] || '';
+    const m = flt.match(/^label=(.+)$/);
+    const list = st.containers.filter((c) => c.State.Running && (!m || Object.entries(c.Config.Labels).some(([k, v]) => k + '=' + v === m[1])));
+    console.log(list.map((c) => c.Id).join('\\n'));
+  }
   process.exit(0);
 }
 if (args[0] === 'inspect') {
   const ids = args.slice(1).filter((a) => !a.startsWith('-'));
+  // 真实 docker 语义：请求的任一 ID 已被删除（不存在）时 docker inspect 返回 exit 1
+  const found = st.containers.filter((c) => ids.includes(c.Id));
+  if (found.length !== ids.length) {
+    save();
+    process.stderr.write('Error: No such container: ' + ids.join(',') + '\\n');
+    process.exit(1);
+  }
   save();
-  console.log(JSON.stringify(st.containers.filter((c) => ids.includes(c.Id))));
+  console.log(JSON.stringify(found));
   process.exit(0);
 }
 if (args[0] === 'stop') {

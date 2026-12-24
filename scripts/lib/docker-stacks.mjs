@@ -115,24 +115,11 @@ export function listComposeGroups() {
   return { ok: true, groups: groupComposeContainers(all) };
 }
 
-/** 查询给定容器中仍处于 running 状态的 ID */
-export function filterStillRunning(ids) {
-  if (!ids || ids.length === 0) return { ok: true, runningIds: [] };
-  const still = [];
-  for (let i = 0; i < ids.length; i += 50) {
-    const ins = runDocker(['inspect', ...ids.slice(i, i + 50)], { timeout: 30000 });
-    if (!ins.ok) return { ok: false, runningIds: [...ids], error: ins.stderr.trim() };
-    try {
-      const arr = JSON.parse(ins.stdout);
-      for (const it of (Array.isArray(arr) ? arr : [])) {
-        const st = (it && it.State) || {};
-        if (st.Running === true || st.Status === 'running') still.push(it.Id);
-      }
-    } catch {
-      return { ok: false, runningIds: [...ids], error: 'inspect parse failed' };
-    }
-  }
-  return { ok: true, runningIds: still };
+/** 查询指定 project 下当前仍处 running 状态的容器（用 docker ps 而非 inspect 已删 ID，避免真 docker exit 1 误判） */
+function listRunningByProject(project) {
+  const r = runDocker(['ps', '-q', '--filter', `label=${PROJECT_LABEL}=${project}`], { timeout: 30000 });
+  if (!r.ok) return { ok: false, runningIds: [], error: r.stderr.trim() || r.error || 'docker ps failed' };
+  return { ok: true, runningIds: r.stdout.split(/\s+/).filter(Boolean) };
 }
 
 /** 找出 compose working_dir / 归属路径落在某 worktree 目录下的分组 */
@@ -175,7 +162,8 @@ export function downManagedGroup(group, opts = {}) {
     const r = runDocker(args, { timeout: 120000 });
     if (!r.ok) return { ok: false, project, mode: 'compose', error: (r.stderr || '').trim() || 'compose down failed' };
   } else {
-    // compose 文件已不存在时的降级路径：仅针对本托管组容器与带本 project 标签的卷
+    // compose 文件已不存在时的降级路径：仅针对本托管组容器与带本 project 标签的卷。
+    // 若 stop 失败，下面不带 -f 的 docker rm 会被真 docker 拒绝（仍在运行的容器不可无 -f 强删），随即返回 ok:false 保树。
     if (group.runningIds && group.runningIds.length) {
       runDocker(['stop', '-t', '10', ...group.runningIds], { timeout: 60000 });
     }
@@ -192,7 +180,10 @@ export function downManagedGroup(group, opts = {}) {
     }
   }
 
-  const still = filterStillRunning(group.runningIds || []);
+  const still = listRunningByProject(project);
+  if (!still.ok) {
+    return { ok: false, project, error: `收栈后复核 docker ps 失败: ${still.error}` };
+  }
   if (still.runningIds.length > 0) {
     return { ok: false, project, error: '收栈后仍有容器处于 running', stillRunning: still.runningIds };
   }
