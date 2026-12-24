@@ -24,6 +24,8 @@ created_at: 2026-12-25
 intent:
   problem: "Dependabot 在 12-17 批次之后又开出 6 个 minor/patch 增量 PR，若逐条合入会反复重排 lockfile；其中三个包（typescript-eslint / js-yaml / playwright）目标版本已越过 #2228 所升版本，需要按最新版本一步到位并整批验证"
   expected_effect: "6 个增量 PR 的版本组合落为一个 PR，用同一组构建、lint、浏览器与全量测试验证；lockfile 只重排一次；hono 与 typescript 不被本批触碰，与在途 #2227（hono 5.0.2）及 typescript 7 独立 PR 的边界在正文写清"
+  verify_by:
+    type: behavior_check
 
 ---
 
@@ -48,14 +50,14 @@ intent:
 - `npx playwright install chromium`：playwright 1.66.1 对应 chromium-headless-shell v1260，本机已装。
 - 全量 `npm test`：658 文件 / 8358 测试，8342 通过 / 14 skipped / 2 failed。
   - 失败 2 条均在 `tests/app/hub-connector-external-mode.test.ts` 与 `tests/frameworks/agent/mcp-oauth.test.ts`（Pixso MCP OAuth 部署逻辑）。
-  - 双向对照归因：main 基线（origin/main 527609061，干净 npm ci）同 shell 环境下同两文件失败 8 条（更多）；升级分支 `env -u OTTER_PIXSO_TRUSTED_LOCAL` 后同两文件 33 条全过。结论：失败由本机环境变量 `OTTER_PIXSO_TRUSTED_LOCAL=1`（12-24 中枢接入 Pixso MCP 后引入）泄入测试进程所致，与本批 6 包无因果。CI 无此变量，不受影响。
+  - 双向对照归因（agent 本地执行）：main 基线（origin/main 527609061，干净 npm ci）带本机 shell 环境时同两文件失败（失败条数随环境波动：作者首跑 8 条，检视獭独立复跑 2 条）；升级分支 `env -u OTTER_PIXSO_TRUSTED_LOCAL` 后同两文件 33 条全过（作者与检视獭两次独立复跑一致）。结论方向一致：失败由本机环境变量 `OTTER_PIXSO_TRUSTED_LOCAL=1`（12-24 中枢接入 Pixso MCP 后引入）泄入测试进程所致，与本批 6 包无因果。CI 无此变量，不受影响。
 - 以上为本地验证；CI 结果以 PR checks 为准（待复验）。
 
 ## 风险（Risks）
 
 - playwright 1.66.1 需要 Chromium 1260；其他运行环境需执行 `npx playwright install chromium` 安装匹配版本。
 - @hono/node-server 2.1.13 本批与 hono 4.13.23 搭配验证；#2227（hono 5.0.2）合入后组合变为 5.0.2 + 2.1.13，该组合未在本批验证（#2227 验证时用的是 2.1.11），建议 #2227 delta 复核时留意。
-- 本批与 #2228 均改 package-lock.json，合入顺序在后者需 rebase 解决 lockfile 小冲突（内容同源，冲突为机械性）。
+- 本批与 #2228 存在三包声明级重叠（同包不同目标版本，gh pr diff 2228 实测）：typescript-eslint（#2228 ^8.75.0 vs 本批 ^8.76.0）、js-yaml（^5.6.0 vs ^5.6.1）、playwright（1.66.0 vs 1.66.1 精确 pin）。合入顺序在后者不只是 lockfile 排版冲突：需按已合入版本核对 package.json 声明差异、以更高目标版本重装并同步 lockfile，然后重跑验证组。
 - npm audit 摘要与 main 基线持平（12 条：1 low / 7 moderate / 4 high），本批不扩大范围执行 `npm audit fix`。
 
 ## 回滚（Rollback）
