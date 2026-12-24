@@ -36,7 +36,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number; protectedTurn?: { rounds: number; bytes: number } };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; expansionBytes?: number; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number; protectedTurn?: { rounds: number; bytes: number } };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -111,10 +111,10 @@ async function run(scenario: Scenario, cancelSummary = false) {
   const executed: number[] = [];
   const fixture = defineExtension({ name: "budget-fixture", hooks: [hook(CompactionTask, {
     beforeCompact({ reason }) { reasons.push(reason); },
-  }), ...(scenario.expandContinuation ? [hook(GenerationTask, {
+  }), ...(scenario.expandContinuation || scenario.expansionBytes !== undefined ? [hook(GenerationTask, {
     beforeProviderRequest({ payload }) {
       if (!JSON.stringify(payload).includes("COMPACTED-CHECKPOINT")) return undefined;
-      return { payload: { ...(payload as object), fixtureExpansion: "x".repeat(200_000) } };
+      return { payload: { ...(payload as object), fixtureExpansion: "x".repeat(scenario.expansionBytes ?? 200_000) } };
     },
   })] : [])], sections: [{ key: "fixture-context", render: () => "ACTIVE-SYSTEM@@" }], tools: [defineTool({ name: "fixture_lookup", description: "Return a synthetic result",
     outputLimits: { maxBytes: 180_000 },
@@ -275,13 +275,24 @@ describe("SDK compaction request budget", () => {
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
   });
-  it.each([false, true])("does not commit a compaction head when the real continuation budget rejects it (hook expansion=%s)", async expandContinuation => {
+  it.each([false, true])("rejects an unsalvageable continuation at preflight without spending a summary or committing a head (hook expansion=%s)", async expandContinuation => {
     const result = await run({ old: 40, size: 10_000, resultSize: 123_000, maxTokens: 64_000, expandContinuation });
-    expect(shape(result)).toEqual(["normal:200", "summary:200"]);
+    expect(shape(result)).toEqual(["normal:200"]);
     expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
     expect(result.summaryCount).toBe(0);
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("still rejects a hook-expanded candidate at the final payload gate after a summary", async () => {
+    const result = await run({
+      old: 60, size: 20_000, maxTokens: 64_000, expansionBytes: 600_000, protectedTurn: { rounds: 2, bytes: 30_000 },
+    });
+    expect(shape(result)).toEqual(["summary:200"]);
+    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error",
+      detail: expect.stringContaining("prepared provider request exceeds the context window estimate") });
+    expect(result.summaryCount).toBe(0);
+    expect(result.results).toBe(2);
   });
 
   it("salvages a large pending tool span when the request carries the model default maxTokens", async () => {
