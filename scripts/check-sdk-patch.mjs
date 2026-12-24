@@ -16,6 +16,7 @@ import {
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 // git apply 的路径语义有两层都会伤到这个校验的真实性：
 // ① 拒绝穿越 symlink（affected file ... is beyond a symbolic link）——worktree 惯例的
@@ -210,6 +211,50 @@ function assertSafeTargetDir(nmRealReal, spec) {
   return pkgDir;
 }
 
+/** 解析 patches/ 下全部补丁文件的目标包与版本（同包多版本或不可解析时抛错，调用方捕获后零写入退出）。 */
+function collectPatchSpecs(cwd) {
+  const patchNames = readdirSync(resolve(cwd, "patches")).filter((n) => n.endsWith(".patch"));
+  const specsByName = new Map();
+  for (const name of patchNames) {
+    const spec = packageSpecFromPatch(name);
+    if (!spec) throw new Error(`补丁文件名无法安全解析包名与版本（${name}）`);
+    const prev = specsByName.get(spec.name);
+    if (prev && prev.version !== spec.version) throw new Error(`同一包出现多个补丁版本（${spec.name}）`);
+    specsByName.set(spec.name, spec);
+  }
+  if (specsByName.size === 0) throw new Error("patches/ 下没有可恢复的补丁包");
+  return { patchNames, specs: [...specsByName.values()] };
+}
+
+/** 读取分支或安装根 lockfile 中与补丁版本一致的 SRI integrity（版本分叉或缺条目时返回 null，不套用其他版本的哈希）。 */
+function readLockfileIntegrity(cwd, nmReal, spec) {
+  const lockPaths = [...new Set([join(cwd, "package-lock.json"), join(dirname(nmReal), "package-lock.json")])];
+  for (const lockPath of lockPaths) {
+    let lock;
+    try {
+      lock = JSON.parse(readFileSync(lockPath, "utf8"));
+    } catch {
+      continue;
+    }
+    const entry = lock?.packages?.[`node_modules/${spec.name}`] ?? lock?.dependencies?.[spec.name];
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.version !== spec.version) return null;
+    return typeof entry.integrity === "string" && entry.integrity.trim() ? entry.integrity.trim() : null;
+  }
+  return null;
+}
+
+/** 按 SRI 格式校验 tarball 实际字节哈希（优先 sha512，兼容 sha1），不支持或缺失算法视为不匹配。 */
+function tarballMatchesIntegrity(tarballPath, integrity) {
+  const tokens = integrity.split(/\s+/).filter(Boolean);
+  const sha512 = tokens.filter((t) => t.startsWith("sha512-"));
+  const sha1 = tokens.filter((t) => t.startsWith("sha1-"));
+  const algo = sha512.length ? "sha512" : sha1.length ? "sha1" : null;
+  if (!algo) return false;
+  const digest = createHash(algo).update(readFileSync(tarballPath)).digest("base64");
+  return (algo === "sha512" ? sha512 : sha1).some((t) => t.slice(algo.length + 1) === digest);
+}
+
 /**
  * 旧版补丁残留兜底（事务式暂存恢复，不跑项目级 npm install）：
  * 1) 解析并预检全部补丁目标目录的真实路径边界与包身份，预检不过则零写入退出；
@@ -220,29 +265,11 @@ function assertSafeTargetDir(nmRealReal, spec) {
  */
 function restorePatchedPackagesStaged(cwd, nmReal, entry) {
   const patchesDir = resolve(cwd, "patches");
-  let patchNames;
+  let patchNames, specs;
   try {
-    patchNames = readdirSync(patchesDir).filter((n) => n.endsWith(".patch"));
+    ({ patchNames, specs } = collectPatchSpecs(cwd));
   } catch (err) {
-    console.error(`[sdk-patch] 读取 patches/ 失败：${err.message}`);
-    return false;
-  }
-  const specsByName = new Map();
-  for (const name of patchNames) {
-    const spec = packageSpecFromPatch(name);
-    if (!spec) {
-      console.error(`[sdk-patch] 补丁文件名无法安全解析包名与版本（${name}），拒绝暂存替换。`);
-      return false;
-    }
-    const prev = specsByName.get(spec.name);
-    if (prev && prev.version !== spec.version) {
-      console.error(`[sdk-patch] 同一包出现多个补丁版本（${spec.name}），拒绝替换。`);
-      return false;
-    }
-    specsByName.set(spec.name, spec);
-  }
-  if (specsByName.size === 0) {
-    console.error("[sdk-patch] patches/ 下没有可恢复的补丁包，拒绝执行目录替换。");
+    console.error(`[sdk-patch] 解析补丁目标失败：${err.message}`);
     return false;
   }
 
@@ -255,7 +282,7 @@ function restorePatchedPackagesStaged(cwd, nmReal, entry) {
   }
 
   const targets = [];
-  for (const spec of specsByName.values()) {
+  for (const spec of specs) {
     try {
       targets.push({ spec, pkgDir: assertSafeTargetDir(nmRealReal, spec) });
     } catch (err) {
@@ -284,7 +311,7 @@ function restorePatchedPackagesStaged(cwd, nmReal, entry) {
 
     const tarDir = join(stagingRoot, "tarballs");
     mkdirSync(tarDir, { recursive: true });
-    for (const spec of specsByName.values()) {
+    for (const spec of specs) {
       const tgzBefore = new Set(readdirSync(tarDir).filter((f) => f.endsWith(".tgz")));
       const pack = spawnSync("npm", [
         "pack", `${spec.name}@${spec.version}`, "--json", "--ignore-scripts", "--no-audit", "--no-fund",
@@ -310,6 +337,16 @@ function restorePatchedPackagesStaged(cwd, nmReal, entry) {
       if (!tarballPath || !tarballPath.startsWith(tarDir + sep) || !existsSync(tarballPath)) {
         console.error(`[sdk-patch] 未能确认 ${spec.name}@${spec.version} tarball 落盘路径，未改动已安装目录。`);
         return false;
+      }
+
+      const lockIntegrity = readLockfileIntegrity(cwd, nmReal, spec);
+      if (lockIntegrity) {
+        if (!tarballMatchesIntegrity(tarballPath, lockIntegrity)) {
+          console.error(`[sdk-patch] ${spec.name}@${spec.version} tarball 与 lockfile integrity 不一致（疑似 registry 换料），未改动已安装目录。`);
+          return false;
+        }
+      } else {
+        console.error(`[sdk-patch] lockfile 无 ${spec.name}@${spec.version} 对应 integrity（缺条目或版本分叉），按补丁版本精确拉取。`);
       }
 
       const stagedPkgDir = join(stagingRoot, "node_modules", ...spec.name.split("/"));
@@ -392,14 +429,24 @@ export function healWithPatchPackage(cwd) {
     console.error("[sdk-patch] 本地 patch-package 缺失，无法自愈；请重跑 npm install。");
     return false;
   }
+  const nmReal = nodeModulesRealPath(cwd);
+  if (!nmReal) {
+    console.error(`[sdk-patch] node_modules 缺失或不可解析（${resolve(cwd, "node_modules")}），拒绝自愈写入。`);
+    return false;
+  }
+
+  // 第一级原地补打也先做与暂存替换一致的真实路径边界与身份预检，防经包目录 symlink 改写外部目录。
+  try {
+    const nmRealReal = realpathSync(nmReal);
+    for (const spec of collectPatchSpecs(cwd).specs) assertSafeTargetDir(nmRealReal, spec);
+  } catch (err) {
+    console.error(`[sdk-patch] 原地补打前安全边界预检未通过，拒绝写入：${err.message}`);
+    return false;
+  }
+
   console.error("[sdk-patch] 校验未过，尝试 patch-package --error-on-fail 自动补打…");
   if (runPatchPackage(entry, cwd) && checkSdkPatch(cwd).length === 0) return true;
 
-  const nmReal = nodeModulesRealPath(cwd);
-  if (!nmReal) {
-    console.error(`[sdk-patch] node_modules 缺失或不可解析（${resolve(cwd, "node_modules")}），无法重装兜底。`);
-    return false;
-  }
   return restorePatchedPackagesStaged(cwd, nmReal, entry);
 }
 

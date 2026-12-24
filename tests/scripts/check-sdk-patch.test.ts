@@ -13,6 +13,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFil
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fork, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as sdkPatch from "../../scripts/check-sdk-patch.mjs";
 import {
   checkSdkPatch,
@@ -384,6 +385,61 @@ describe("patch 文件演进（旧版补丁残留）自愈——#2306", () => {
     expect(shouldHeal(errors)).toBe(false);
   });
 
+  it("直接补打主路径：包目录是指向外部干净包的 symlink 时先预检拒绝，不穿透 symlink 改写外部文件", { timeout: 60000 }, () => {
+    const base = sandbox();
+    const outsidePkg = join(base, "outside-clean-pkg");
+    writePiDurableTree(outsidePkg, "1.0.0");
+
+    const installRoot = sandbox();
+    const nmDir = join(installRoot, "node_modules");
+    mkdirSync(join(nmDir, "@earendil-works"), { recursive: true });
+    symlinkSync(outsidePkg, join(nmDir, "@earendil-works/pi-durable"));
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    expect(shouldHeal(checkSdkPatch(cwd))).toBe(true);
+    expect(healWithPatchPackage(cwd)).toBe(false);
+    expect(readFileSync(join(outsidePkg, "dist/env/data.js"), "utf8")).toBe("line1\nline2\nline3\n");
+  });
+
+  it("暂存取包 integrity 校验：lockfile 锁定版本一致但哈希不符时拒绝替换；哈希匹配时正常恢复", { timeout: 90000 }, async () => {
+    const regEnv = await startPiDurableRegistry(["1.0.0"]);
+    const hostRoot = sandbox();
+    const nmDir = join(hostRoot, "node_modules");
+    const realPkgDir = join(nmDir, "@earendil-works/pi-durable");
+    writePiDurableTree(realPkgDir, "1.0.0");
+    writeFileSync(join(realPkgDir, "dist/env/data.js"), "line1\nline2-OLD-patch\nline3\n");
+    writeKeepPkg(nmDir);
+    linkRealPatchPackage(nmDir);
+    writeFileSync(join(hostRoot, "package.json"), JSON.stringify({ name: "host", version: "1.0.0", dependencies: { "@earendil-works/pi-durable": "1.0.0" } }));
+
+    const lockPath = join(hostRoot, "package-lock.json");
+    const writeLock = (integrity: string) => writeFileSync(lockPath, JSON.stringify({
+      name: "host", version: "1.0.0", lockfileVersion: 3,
+      packages: {
+        "node_modules/@earendil-works/pi-durable": {
+          version: "1.0.0", resolved: `${regEnv.url}/pi-durable-1.0.0.tgz`, integrity,
+        },
+      },
+    }));
+    const wrongIntegrity = "sha512-" + createHash("sha512").update("tampered-or-other-tarball").digest("base64");
+    writeLock(wrongIntegrity);
+
+    const cwd = makeStaleBranchCwd(nmDir);
+    useRegistryEnv(regEnv.url, regEnv.cacheDir);
+
+    expect(healWithPatchPackage(cwd)).toBe(false);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-OLD-patch\nline3\n");
+    expect(readdirSync(nmDir).some((n) => n.startsWith(".sdk-patch-heal-"))).toBe(false);
+
+    writeLock(regEnv.integrityFor("1.0.0"));
+    expect(healWithPatchPackage(cwd)).toBe(true);
+    expect(checkSdkPatch(cwd)).toEqual([]);
+    expect(readFileSync(join(realPkgDir, "dist/env/data.js"), "utf8")).toBe("line1\nline2-NEW-patch\nline3\n");
+    expect(readdirSync(nmDir).some((n) => n.startsWith(".sdk-patch-heal-"))).toBe(false);
+  });
+
   it("packageSpecFromPatch 同时解析包名与严格语义化版本，拒绝非版本号与畸形段", () => {
     const parse = sdkPatch.packageSpecFromPatch as ((name: string) => { name: string; version: string } | null) | undefined;
     expect(typeof parse).toBe("function");
@@ -503,6 +559,10 @@ async function startPiDurableRegistry(versions: string[]) {
     url: `http://127.0.0.1:${port}`,
     cacheDir: join(dir, "npm-cache"),
     setMode: (mode: string) => writeFileSync(stateFile, mode),
+    integrityFor: (version: string) => {
+      const pkg = packages.find((p) => p.version === version)!;
+      return "sha512-" + createHash("sha512").update(readFileSync(pkg.tarballPath)).digest("base64");
+    },
   };
 }
 

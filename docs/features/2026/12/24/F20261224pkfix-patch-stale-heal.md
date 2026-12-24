@@ -48,9 +48,13 @@ intent:
   - 候选②：删除目标包目录后，在真实 `node_modules` 父目录跑项目级 `npm install --ignore-scripts`（首轮实现，`b915a7da`；经首轮独立审视后放弃）。审视指出三个结构性缺陷：scoped 中间目录若为 symlink，字符串前缀检查挡不住 `rmSync` 越出真实安装树（S1）；`dirname(nmReal)` 的宿主清单/lockfile 版本可能与发起分支分叉，`npm install` 会按宿主依赖图装错版本或重写无关包（S2）；先删后装一旦 registry/网络失败，原包目录消失、下次校验变成 `install` 类且 `--fix` 不再尝试恢复（S3）。
   - 候选③：把 `postinstall` 改为 `patch-package --error-on-fail`（被否）。脏补丁现场会让 `npm install` 在启动脚本 `[1/5]` 直接非零退出，反而走不到构建期自愈。
   - 候选④：每次构建全量重装 `node_modules`（被否）。写放大、构建慢，worktree 共享安装面时波及其他在途对话。
+- **两级自愈统一边界与完整性约束**：
+  - 第一级原地 `patch-package` 前先执行与暂存替换同一套目标预检（`collectPatchSpecs` + `assertSafeTargetDir`：真实路径未逃逸 `node_modules`、包目录非 symlink、父目录 realpath 未逃逸、包名/版本一致），任一目标不满足即零写入拒绝自愈；消除「兜底路径严、主路径松」的双重标准。
+  - 暂存 `npm pack` 落盘 tarball 后，读取分支 `cwd/package-lock.json`（缺则回退安装根 `dirname(nmReal)/package-lock.json`）中该包的 `integrity`：**仅当 lockfile 条目版本与补丁版本一致时**，按 SRI（sha512 优先、兼容 sha1）校验 tarball 实际字节哈希，不符即拒绝替换（防 registry 镜像/换料把「恢复」变「换料」）；lockfile 缺该条目或锁定版本与补丁版本分叉（前述 S2 场景，已明确按分支补丁版本恢复）时不拿错误版本的哈希硬套，打印诊断后继续按补丁精确版本拉取。
+
 - **已知代价与残余风险**：
   - 拉干净 tarball 依赖本地 npm 缓存或 registry 可达（带 `--prefer-offline` 优先用缓存）。若离线且缓存无该 tarball，`npm pack` 失败 → 原包目录原样保留、自愈返回失败并退出 1，绝不留下缺包或放行未过校验的构建。
-  - 保守边界：目标包目录本身是 symlink、父目录 symlink 逃逸、包名/版本与补丁不一致、`patches/*.patch` 有解析不了的文件名时一律拒绝替换并返回 `false`（交由人工 `npm install` 处理），不做激进修复。
+  - 保守边界：目标包目录本身是 symlink、父目录 symlink 逃逸、包名/版本与补丁不一致、`patches/*.patch` 有解析不了的文件名时，第一级与第二级均拒绝写入并返回 `false`（交由人工 `npm install` 处理），不做激进修复。lockfile 缺条目或版本分叉时无法绑定 SRI 哈希，残余风险是 registry 与缓存同时被换料（本地已装版本仍经全量补丁复核）。
   - 并发窗口未归零：替换阶段「旧目录 rename 到备份」与「新目录 rename 就位」之间是极短的目录空缺窗口（微秒级，且没有跨进程文件锁）；多个共享同一真实 `node_modules` 的 worktree 若同时跑 `--fix` 并发恢复同一包，仍有理论竞争（已在代码注释与 PR Risks 披露）。相比候选②「先删再跑数十秒项目级 npm install」的暴露面大幅收敛，但不声称已解决跨进程互斥。
 - **负向验收与四栏接管表**（`build` 脚本契约由「纯只读校验」变为「patch 类失败时可写 node_modules 目标包目录」）：
 
@@ -98,6 +102,23 @@ Test Files  1 passed (1)
      Tests  24 passed (24)
 ```
 
+**第三轮（第二轮实现 `be2694c5` 面对 delta 复核 D1/D2 新增用例）**：在未处置 D1/D2 的实现上加入 2 个用例（共 26 个）→ **`Tests 2 failed | 24 passed (26)`**（完整输出 `prefix-r3-d1-d2.txt`）：
+
+```text
+FAIL ... > 直接补打主路径：包目录是指向外部干净包的 symlink 时先预检拒绝，不穿透 symlink 改写外部文件
+  → outside-clean-pkg/dist/env/data.js 被第一级原地 patch-package 穿透 symlink 改成 line2-NEW-patch
+FAIL ... > 暂存取包 integrity 校验：lockfile 锁定版本一致但哈希不符时拒绝替换
+  → lockfile integrity 故意写错哈希，healWithPatchPackage 仍返回 true 并替换进 node_modules
+Tests  2 failed | 24 passed (26)
+```
+
+**第三轮修复后**（当前实现，26 个用例全过，输出 `postfix-r3-test-output.txt`）：
+
+```text
+Test Files  1 passed (1)
+     Tests  26 passed (26)
+```
+
 **夹具与测试改动说明（未删弱任何既有断言）**：首轮新增的集成用例原来用 `file:./tarball` 依赖 + 安装根 `npm install` 搭建，而新机制不再在宿主根跑 `npm install`、改按 `<name>@<version>` 从 registry/cache 取 tarball；因此把该用例及新用例统一改为**本地子进程 mock npm registry**（提供带真实 sha1/sha512 校验值的 packument 与 tarball，隔离临时 `npm_config_cache`、离线可控故障注入）+ 预置真实包目录，原集成用例的全部断言逐字保留并追加宿主 `package.json`/`package-lock.json` 字节不变、无暂存残留断言；其余 18 个既有测试全部原样未动。`测试改动声明` 方向为「收紧」。
 
 ## 验收标准（断言化）
@@ -110,5 +131,7 @@ Test Files  1 passed (1)
 | 负向 S2：真实目录非标准命名且宿主依赖版本分叉 | 对应单测 | 按分支补丁版本 `1.0.0` 恢复成功，宿主 `9.9.9` 声明与 lockfile 不变 |
 | 负向 S3：registry 故障拉不到干净 tarball | 对应单测 | 返回 `false` 且原旧包目录/标记完整，`checkSdkPatch` 仍全为 `patch` 类（不退化 `install`）；恢复 registry 后再次 heal 成功 |
 | 负向 A1：`patches/` 目录缺失 | 对应单测 | `checkSdkPatch` 不抛异常，返回 `env` 类错误，`shouldHeal` 为 `false` |
+| 负向 D1：包目录 symlink 指向外部干净包 | 直接补打主路径单测 | `healWithPatchPackage` 返回 `false`，外部包文件保持未打补丁内容 |
+| 正/负向 D2：lockfile integrity 错/对 | lockfile integrity 单测 | 哈希不符返回 `false` 且原目录不变；写入正确 integrity 后恢复成功、无暂存残留 |
 | 负向：版本不符仍 fail-closed 不写 node_modules | 既有单测「错误版本（含补丁缺失）→ 含 version 类，禁止补打」 | `shouldHeal` 为 `false` |
 | 打包入口接线与健康路径零写入 | `package.json` `build`/`start` 检查 + worktree 实跑 `node scripts/check-sdk-patch.mjs` | 脚本均带 `--fix`；健康实跑退出 0 输出 `verified for @earendil-works/pi-durable@1.10.0` |
