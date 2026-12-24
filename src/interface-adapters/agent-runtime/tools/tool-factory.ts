@@ -386,7 +386,7 @@ function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType
   return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
 }
 
-/** 提取 reason 中所有显式 PR 引用身份（完整 PR URL 精确解析 + 裸编号形式），统一归一为 repo#number 键。 */
+/** 提取 reason 中所有显式 PR 引用身份（完整 PR URL 精确解析 + #N / PR N / N合入 / 合入N 裸编号形式），统一归一为 repo#number 键。 */
 function collectReasonPrRefs(reason: string, defaultRepo: string): Set<string> {
   const refs = new Set<string>();
   const repo = defaultRepo.toLowerCase();
@@ -394,7 +394,7 @@ function collectReasonPrRefs(reason: string, defaultRepo: string): Set<string> {
     const parsed = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ''));
     if (parsed) refs.add(`${parsed.owner}/${parsed.repo}#${parsed.prNumber}`);
   }
-  for (const re of [/#(\d+)(?!\d)/g, /\bPR\s*#?(\d+)(?!\d)/gi, /(?<!\d)(\d+)\s*合入/g]) {
+  for (const re of [/#(\d+)(?!\d)/g, /\bPR\s*#?(\d+)(?!\d)/gi, /(?<!\d)(\d+)\s*合入/g, /合入\s*#?(\d+)(?!\d)/g]) {
     for (const m of reason.matchAll(re)) refs.add(`${repo}#${Number(m[1])}`);
   }
   return refs;
