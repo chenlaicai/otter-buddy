@@ -50,7 +50,7 @@ intent:
 - `npx playwright install chromium`：playwright 1.66.1 对应 chromium-headless-shell v1260，本机已装。
 - 全量 `npm test`：658 文件 / 8358 测试，8342 通过 / 14 skipped / 2 failed。
   - 失败 2 条均在 `tests/app/hub-connector-external-mode.test.ts` 与 `tests/frameworks/agent/mcp-oauth.test.ts`（Pixso MCP OAuth 部署逻辑）。
-  - 双向对照归因（agent 本地执行）：main 基线（origin/main 527609061，干净 npm ci）带本机 shell 环境时同两文件失败（失败条数随环境波动：作者首跑 8 条，检视獭独立复跑 2 条）；升级分支 `env -u OTTER_PIXSO_TRUSTED_LOCAL` 后同两文件 33 条全过（作者与检视獭两次独立复跑一致）。结论方向一致：失败由本机环境变量 `OTTER_PIXSO_TRUSTED_LOCAL=1`（12-24 中枢接入 Pixso MCP 后引入）泄入测试进程所致，与本批 6 包无因果。CI 无此变量，不受影响。
+  - 双向对照归因（agent 本地执行）：main 基线（origin/main 527609061，干净 npm ci）带本机 shell 环境时同两文件失败（两次运行结果不同：作者首跑报 8 条，检视獭独立复跑为同名 2 条，差异原因未核，仅陈述两次结果、不推断成因）；升级分支 `env -u OTTER_PIXSO_TRUSTED_LOCAL` 后同两文件 33 条全过（作者与检视獭两次独立复跑一致）。结论方向一致：失败由本机环境变量 `OTTER_PIXSO_TRUSTED_LOCAL=1`（12-24 中枢接入 Pixso MCP 后引入）泄入测试进程所致，与本批 6 包无因果。CI 无此变量，不受影响。
 - 以上为本地验证；CI 结果以 PR checks 为准（待复验）。
 
 ## 风险（Risks）
