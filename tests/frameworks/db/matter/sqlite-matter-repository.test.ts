@@ -101,6 +101,48 @@ describe('SqliteMatterRepository', () => {
     expect(conv1[0].title).toBe('A 对话事项');
   });
 
+  it('findWaitingOnPartner：默认跨对话全量，传 conversationId 时 SQL 下推只读本对话', async () => {
+    await repo.create(makeMatter({ conversationId: 'conv-1', state: 'WAITING_PARTNER', title: '本对话等待', waitingSince: '2026-10-05T09:00:00.000Z' }));
+    await repo.create(makeMatter({ conversationId: 'conv-1', state: 'DONE_PENDING_CONFIRM', title: '本对话待确认', waitingSince: '2026-10-05T08:00:00.000Z' }));
+    await repo.create(makeMatter({ conversationId: 'conv-1', state: 'OPEN', title: '本对话未等待' }));
+    await repo.create(makeMatter({ conversationId: 'conv-other', state: 'WAITING_PARTNER', title: '他对话等待', waitingSince: '2026-10-05T07:00:00.000Z' }));
+
+    const all = await repo.findWaitingOnPartner();
+    expect(all.map(m => m.title)).toEqual(['他对话等待', '本对话待确认', '本对话等待']);
+
+    // 观察 Statement#all() 交给 JS 的原始行：下推生效时此处不含他对话行；
+    // 若退化为「SQL 全量读取 + 仓储内 JS 过滤」，返回值不变但这里会捕捉到 conv-other。
+    const rawPrepare = db.prepare.bind(db);
+    const matterSelectSql: string[] = [];
+    const rowsHandedToNode: Array<{ conversation_id: string }> = [];
+    db.prepare = ((sql: string) => {
+      const stmt = rawPrepare(sql);
+      if (sql.startsWith('SELECT') && sql.includes('FROM matters')) {
+        matterSelectSql.push(sql);
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = (...args: unknown[]) => {
+          const rows = origAll(...args) as Array<{ conversation_id: string }>;
+          rowsHandedToNode.push(...rows);
+          return rows;
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    let scoped: Awaited<ReturnType<typeof repo.findWaitingOnPartner>>;
+    try {
+      scoped = await repo.findWaitingOnPartner('conv-1');
+    } finally {
+      db.prepare = rawPrepare;
+    }
+
+    expect(matterSelectSql).toHaveLength(1);
+    expect(matterSelectSql[0]).toContain('conversation_id =');
+    expect(rowsHandedToNode.map(r => r.conversation_id)).toEqual(['conv-1', 'conv-1']);
+    expect(scoped.map(m => m.title)).toEqual(['本对话待确认', '本对话等待']);
+    expect(scoped.every(m => m.conversationId === 'conv-1')).toBe(true);
+  });
+
   it('created_at 倒序（最新在前——板上先看到新事项）', async () => {
     await repo.create(makeMatter({ createdAt: '2026-10-01T10:00:00.000Z', updatedAt: '2026-10-01T10:00:00.000Z' }));
     await repo.create(makeMatter({ createdAt: '2026-10-05T10:00:00.000Z', updatedAt: '2026-10-05T10:00:00.000Z' }));
