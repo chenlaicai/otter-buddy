@@ -168,6 +168,24 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     expect(await buildPartnerDecisionAgenda(repo, 'other-id', { conversationId: 'conv-1', forOtterType: 'small' })).toBe('');
   });
 
+  it('议程查询下推 conversationId：仓储仅在收到本对话 ID 时返回数据（否则抛错触发降级）', async () => {
+    const ev = 'ee000061-0000-4000-8000-000000000001';
+    seedEvidence(ev, 'conv-1', 6101);
+    const old = await register.execute({ ...baseInput, title: '本对话旧决策', mergeTarget: target(6101, ev), originMessageId: 'yield-old' });
+    // 模拟 SQL 已按 conversationId 过滤的仓储契约：未传或传错会话 ID 即抛错，议程降级返回空串；
+    // 因此返回非空议程等价于仓储收到正确的 conversationId 并返回了该会话数据。
+    const scopedRepo = {
+      findWaitingOnPartner: async (conversationId?: string) => {
+        if (conversationId !== 'conv-1') throw new Error('missing conversation scope');
+        return [old];
+      },
+    } as unknown as MatterRepository;
+
+    const agenda = await buildPartnerDecisionAgenda(scopedRepo, 'not-this-turn', { conversationId: 'conv-1' });
+    expect(agenda).toContain('本对话旧决策');
+    expect(agenda).not.toContain('其他会话');
+  });
+
   it('仓储查询异常：返回空串不抛错（best-effort 注记，不阻断登记主流程）', async () => {
     const brokenRepo = {
       findWaitingOnPartner: async () => { throw new Error('disk I/O error'); },

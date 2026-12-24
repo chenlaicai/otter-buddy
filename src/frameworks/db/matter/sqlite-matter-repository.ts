@@ -173,14 +173,17 @@ export class SqliteMatterRepository implements MatterRepository {
     return rows.map(rowToMatter);
   }
 
-  /** 跨对话全量等待搭档清单（日报獭数据源；绕开 per-conversation 边界与 50 件截断）。
+  /** 等待搭档清单（日报獭跨对话数据源；绕开 per-conversation 50 件截断）。
+   *  传 conversationId 时把会话过滤下推到 SQL WHERE，避免全库拉出无关会话行再在内存过滤。
    *  排序按有效等待起点升序（COALESCE(waiting_since, created_at)——存量 NULL 行回退登记时间，等最久的在前）。 */
-  async findWaitingOnPartner(): Promise<Matter[]> {
-    const rows = this.db.prepare(
+  async findWaitingOnPartner(conversationId?: string): Promise<Matter[]> {
+    const whereConv = conversationId !== undefined ? ' AND conversation_id = ?' : '';
+    const stmt = this.db.prepare(
       `SELECT * FROM matters
-       WHERE state IN ('WAITING_PARTNER', 'DONE_PENDING_CONFIRM')
+       WHERE state IN ('WAITING_PARTNER', 'DONE_PENDING_CONFIRM')${whereConv}
        ORDER BY COALESCE(waiting_since, created_at) ASC`,
-    ).all() as MatterRow[];
+    );
+    const rows = (conversationId !== undefined ? stmt.all(conversationId) : stmt.all()) as MatterRow[];
     return rows.map(rowToMatter);
   }
 
