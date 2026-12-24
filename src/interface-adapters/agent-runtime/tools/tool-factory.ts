@@ -386,7 +386,7 @@ function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType
   return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
 }
 
-/** 提取 reason 中所有显式 PR 引用身份（完整 PR URL 精确解析 + #N / PR N / N合入 / 合入N 裸编号形式），统一归一为 repo#number 键。 */
+/** 提取 reason 中所有显式 PR 引用身份（完整 PR URL 精确解析，以及井号编号、PR 前缀编号、编号后接合入、合入后接编号四种裸编号形式），统一归一为 repo 加编号键。 */
 function collectReasonPrRefs(reason: string, defaultRepo: string): Set<string> {
   const refs = new Set<string>();
   const repo = defaultRepo.toLowerCase();
