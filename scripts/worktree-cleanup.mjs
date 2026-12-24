@@ -16,6 +16,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Buffer } from 'node:buffer';
+import { listComposeGroups, findWorktreeGroups, downManagedGroup } from './lib/docker-stacks.mjs';
 
 const REMOVE_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -50,7 +51,7 @@ function parseArgs(argv) {
   const cfg = {
     repos: [], minAgeHours: 48, maxUntracked: 100, cleanDirty: false, cleanOrphans: true,
     protect: new Set(), openPrFile: null, backupDir: null, jsonOut: null, dryRun: false,
-    maxRuntimeMinutes: 20, worktreeRoot: null,
+    maxRuntimeMinutes: 20, worktreeRoot: null, dockerClean: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -80,6 +81,7 @@ function parseArgs(argv) {
     else if (a === '--backup-dir') cfg.backupDir = path.resolve(val());
     else if (a === '--json-out') cfg.jsonOut = path.resolve(val());
     else if (a === '--dry-run') cfg.dryRun = true;
+    else if (a === '--no-docker-clean') cfg.dockerClean = false;
     else if (a === '-h' || a === '--help') usage();
     else usage(`未知参数 ${a}`);
   }
@@ -282,7 +284,36 @@ export function cleanRepo(repo, cfg, openPr) {
     repo: repoTop, dryRun: cfg.dryRun, openPrKnown, lsofOk: busyInfo.lsofOk, aborted: null,
     outOfScope, cleaned: [], dirtyCleaned: [], orphansCleaned: [], backupDir: cfg.backupDir,
     protected: [], humanReview: [], failed: [], deferred: [], prunedAdminDirs: 0, remainingOnDisk: 0, remainingRegistered: 0,
+    dockerProbeOk: cfg.dockerClean ? undefined : false, dockerCleaned: [], wouldCleanDocker: [], skippedUnmanagedDocker: [],
   };
+  const dockerSnap = cfg.dockerClean ? listComposeGroups() : { ok: false, groups: [] };
+  if (cfg.dockerClean) out.dockerProbeOk = dockerSnap.ok;
+
+  function prepareDockerForRemove(p) {
+    if (!cfg.dockerClean || !dockerSnap.ok) return true;
+    const groups = findWorktreeGroups(dockerSnap.groups, p).filter((g) => !g.ambiguous);
+    const managed = groups.filter((g) => g.managed && g.project.startsWith('ds-'));
+    const unmanagedRunning = groups.filter((g) => !(g.managed && g.project.startsWith('ds-')) && g.runningIds.length > 0);
+    for (const g of unmanagedRunning) {
+      out.skippedUnmanagedDocker.push({ path: p, project: g.project, runningCount: g.runningIds.length });
+    }
+    if (managed.length === 0) return true;
+    if (cfg.dryRun) {
+      out.wouldCleanDocker.push({ path: p, projects: managed.map((g) => g.project) });
+      return true;
+    }
+    const failed = [];
+    for (const g of managed) {
+      const r = downManagedGroup(g, { volumes: true });
+      if (r.ok) out.dockerCleaned.push({ path: p, project: g.project });
+      else failed.push({ project: g.project, error: r.error });
+    }
+    if (failed.length > 0) {
+      out.humanReview.push({ path: p, reason: 'docker_down_failed', failedProjects: failed });
+      return false;
+    }
+    return true;
+  }
 
   // 占用探针失效时 fail-closed：正式执行不删任何目标（预演仍给参考清单并标 degraded）
   if (!busyInfo.lsofOk && !cfg.dryRun) {
@@ -326,7 +357,12 @@ export function cleanRepo(repo, cfg, openPr) {
 
     if (cls.kind === 'orphan') {
       if (!cfg.cleanOrphans) { out.humanReview.push({ path: p, reason: `orphan(${cls.reason})` }); continue; }
-      if (cfg.dryRun) { out.orphansCleaned.push({ path: p, reason: cls.reason, dryRun: true }); continue; }
+      if (cfg.dryRun) {
+        prepareDockerForRemove(p);
+        out.orphansCleaned.push({ path: p, reason: cls.reason, dryRun: true });
+        continue;
+      }
+      if (!prepareDockerForRemove(p)) continue;
       const r = removeDirRobust(p);
       if (r.ok) out.orphansCleaned.push({ path: p, reason: cls.reason, attempts: r.attempts });
       else out.failed.push({ path: p, error: r.error });
@@ -368,6 +404,7 @@ export function cleanRepo(repo, cfg, openPr) {
     }
 
     if (cfg.dryRun) {
+      prepareDockerForRemove(p);
       out.cleaned.push({ path: p, wouldBackup: hasMod || untracked.length > 0, dryRun: true });
       continue;
     }
@@ -378,6 +415,7 @@ export function cleanRepo(repo, cfg, openPr) {
       if (!ok1 || !ok2) { out.failed.push({ path: p, error: 'backup_failed_abort_remove' }); continue; }
     }
 
+    if (!prepareDockerForRemove(p)) continue;
     const r = removeDirRobust(p);
     if (r.ok) {
       if (hasMod) out.dirtyCleaned.push({ path: p, trackedCount: trackedMod.length + stagedMod.length, attempts: r.attempts });
