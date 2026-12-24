@@ -100,9 +100,9 @@ const RESTRICTED_YIELD_PARAMETERS = {
   required: ["to"],
 };
 
-/** speak 决策卡参考议程注记（提交前附注）：本轮含决策卡（otterCard.submit）时查存量等待清单，
- *  附给獭作同对话相关事项参考（跨对话仅给计数与边界提示，无关事项不并入当前决策卡）。
- *  best-effort：无卡/非 big/查询失败都返回空串。 */
+/** speak 决策卡议程注记（提交前附注）：本轮含决策卡（otterCard.submit）时列出本对话其他待拍板事项，
+ *  供獭在本次呈递中一并提出；跨对话待办完全隔离零出现。
+ *  best-effort：无卡/非 big/无会话 ID/查询失败都返回空串。 */
 async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logger?: Logger): Promise<string> {
   if (!ctx.matterRepo || !cardFenceValues(cleanBody).some(card => card.includes('otterCard.submit'))) return '';
   try {
@@ -199,8 +199,8 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
           logger?.warn?.(`[speak] pr-remind 记录失败（不阻断）: ${err instanceof Error ? err.message : String(err)}`);
         }
 
-        // 呈递议程附注（提交前提示）：本轮含决策卡时在 speak 回执给出同对话参考事项
-        // 与跨对话计数边界提示，跨对话明细默认不注入。
+        // 呈递议程附注（提交前提示）：本轮含决策卡时在 speak 回执提出本对话其他待拍板事项；
+        // 跨对话待办按对话隔离原则完全零出现。
         const agendaNote = await speakDecisionAgendaNote(ctx, cleanBody, logger);
 
         return {
@@ -411,42 +411,28 @@ function hasUnboundMergeCard(ctx: ToolContext): boolean {
   return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
 }
 
-/** 呈递议程附注（拆出控复杂度，导出供行为单测）：按对话边界区分本对话与他对话存量等待事项——
- *  本对话事项最多列前 5 条供参考（未传 conversationId 时保守不列明细），排除刚登记的这件；
- *  跨对话事项默认只给一行计数与边界提示，不泄短锚/标题/PR 号明细，也不诱导并入当前决策卡。
- *  查询失败不阻断登记（best-effort 注记）。 */
+/** 呈递议程附注（拆出控复杂度，导出供行为单测）：按对话隔离原则，只提出本对话其他待拍板事项
+ *  （排除刚登记的这件，全部列出供獭在本次呈请中一并提出给搭档）。
+ *  跨对话待办默认完全隔离：不列明细、不输出计数、不提及跨对话工具——其他对话事项在默认回执里零出现。
+ *  未传 conversationId 无法确认会话边界时返回空串；small 型与查询异常均返回空串（不阻断回执）。 */
 export async function buildPartnerDecisionAgenda(
   repo: MatterRepository,
   justRegisteredId: string,
   opts: { forOtterType?: string; conversationId?: string } = {},
 ): Promise<string> {
-  // 仅 big 型生成：跨对话计数注记仍只给 big（与 list_partner_pending_matters 同口径）。
-  if (opts.forOtterType === 'small') return '';
+  if (opts.forOtterType === 'small' || !opts.conversationId) return '';
   try {
-    const waiting = (await repo.findWaitingOnPartner()).filter(m => m.id !== justRegisteredId);
+    const waiting = (await repo.findWaitingOnPartner()).filter(
+      m => m.conversationId === opts.conversationId && m.id !== justRegisteredId,
+    );
     if (waiting.length === 0) return '';
-    const sameConv = opts.conversationId
-      ? waiting.filter(m => m.conversationId === opts.conversationId)
-      : [];
-    const crossCount = waiting.length - sameConv.length;
-    const parts: string[] = [];
-    if (sameConv.length > 0) {
-      const now = Date.now();
-      const shown = sameConv.slice(0, 5);
-      const lines = shown.map(m => {
-        const since = m.waitingSince ?? m.createdAt;
-        const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
-        return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
-      });
-      const overflow = sameConv.length > shown.length
-        ? `\n…本对话另有 ${sameConv.length - shown.length} 件，查 list_matters。`
-        : '';
-      parts.push(`[聚合呈递] 本对话另有 ${sameConv.length} 件等待事项（仅在与本次呈请相关时参考，无关事项不强行并入）：\n${lines.join('\n')}${overflow}`);
-    }
-    if (crossCount > 0) {
-      parts.push(`[跨对话待办边界] 其他对话另有 ${crossCount} 件等待事项——默认不在本次呈递处理或合并；仅当搭档明确要求或进入跨对话清账场景时，才调用 list_partner_pending_matters 拉取明细。`);
-    }
-    return '\n' + parts.join('\n');
+    const now = Date.now();
+    const lines = waiting.map(m => {
+      const since = m.waitingSince ?? m.createdAt;
+      const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
+      return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
+    });
+    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请在本次呈请中一并提出（给出你的建议与选项按钮），让搭档一次处理本对话事项：\n${lines.join('\n')}`;
   } catch {
     return '';
   }

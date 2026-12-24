@@ -1,9 +1,10 @@
 /**
  * 呈递回执议程附注行为测试。
  *
- * 边界契约：同对话其他存量等待事项可列出供参考（排除本次刚登记件）；
- * 跨对话等待事项默认不列明细（不暴露短锚/标题/PR 号），只给一行计数与边界提示，
- * 且绝不出现诱导并入当前决策卡的指令——跨对话明细只在搭档明确要求或清账场景由獭主动拉取。
+ * 边界契约（对话隔离第一性原则，2026-12-24 搭档裁定）：
+ * - 本对话待办是要提出来的：默认议程主动列出本对话其他待拍板事项（排除本次刚登记件，全部列出），提示一并呈递给搭档；
+ * - 其他对话的待办正常完全不应该出现：不列明细、不给计数行、不提跨对话工具（连「其他对话另有 N 件」也不出现）；
+ * - 未传 conversationId 无法确认会话边界时保守返回空串。
  */
 import Database from 'better-sqlite3';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
@@ -18,7 +19,7 @@ function matterShort(id: string): string {
   return `M-${id.slice(0, 8)}`;
 }
 
-describe('呈递议程附注（同对话参考 + 跨对话默认不注入明细）', () => {
+describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨对话零出现）', () => {
   let db: InstanceType<typeof Database>;
   let repo: MatterRepository;
   let register: RegisterMatter;
@@ -63,97 +64,79 @@ describe('呈递议程附注（同对话参考 + 跨对话默认不注入明细�
     initialState: 'WAITING_PARTNER' as const,
   };
 
-  it('跨对话等待事项：不列短锚/标题/PR 号明细，不含并入诱导，只给计数与边界提示', async () => {
-    const otherEv = 'ee000010-0000-4000-8000-000000000001';
-    seedEvidence(otherEv, 'conv-other', 5001);
-    const cross = await register.execute({
-      ...baseInput, conversationId: 'conv-other',
-      title: '别家对话的历史决策点 5001', mergeTarget: target(5001, otherEv), originMessageId: 'yield-other',
-    });
-    const freshEv = 'ee000010-0000-4000-8000-000000000002';
-    seedEvidence(freshEv, 'conv-1', 5002);
-    const fresh = await register.execute({ ...baseInput, title: '本次呈请 5002', mergeTarget: target(5002, freshEv), originMessageId: 'yield-2' });
+  it('仅有跨对话等待事项：议程为空串，其他对话待办连计数提示都零出现', async () => {
+    for (let j = 0; j < 7; j += 1) {
+      const n = 5001 + j;
+      const ev = `ee00001${String(j).padStart(2, '0')}-0000-4000-8000-000000000001`;
+      seedEvidence(ev, 'conv-other', n);
+      await register.execute({ ...baseInput, conversationId: 'conv-other', title: `别家对话历史决策点_${n}`, mergeTarget: target(n, ev), originMessageId: `yield-other-${j}` });
+    }
+    const freshEv = 'ee000019-0000-4000-8000-000000000001';
+    seedEvidence(freshEv, 'conv-1', 5099);
+    const fresh = await register.execute({ ...baseInput, title: '本次呈请 5099', mergeTarget: target(5099, freshEv), originMessageId: 'yield-2' });
 
     const agenda = await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' });
-    expect(agenda).toContain('跨对话');
-    expect(agenda).toContain('1 件');
-    expect(agenda).toContain('list_partner_pending_matters');
-    expect(agenda).not.toContain(matterShort(cross.id));
-    expect(agenda).not.toContain('别家对话的历史决策点');
-    expect(agenda).not.toContain('5001');
-    expect(agenda).not.toContain('并入本次决策卡');
-    expect(agenda).not.toContain('多事项多按钮');
+    expect(agenda).toBe('');
   });
 
-  it('同对话其他存量等待事项可列出并排除刚登记新件；未传 conversationId 时保守按跨对话处理不列明细', async () => {
-    const sameEv = 'ee000011-0000-4000-8000-000000000001';
-    seedEvidence(sameEv, 'conv-1', 4001);
-    const sameOld = await register.execute({ ...baseInput, title: '本对话旧决策点 4001', mergeTarget: target(4001, sameEv), originMessageId: 'yield-1' });
-    const crossEv = 'ee000011-0000-4000-8000-000000000002';
-    seedEvidence(crossEv, 'conv-other', 4003);
-    await register.execute({ ...baseInput, conversationId: 'conv-other', title: '跨对话决策点 4003', mergeTarget: target(4003, crossEv), originMessageId: 'yield-cross' });
-    const freshEv = 'ee000011-0000-4000-8000-000000000003';
-    seedEvidence(freshEv, 'conv-1', 4002);
-    const fresh = await register.execute({ ...baseInput, title: '本次呈请 4002', mergeTarget: target(4002, freshEv), originMessageId: 'yield-2' });
-
-    const agenda = await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' });
-    expect(agenda).toContain(sameOld.id.slice(0, 8));
-    expect(agenda).toContain('本对话旧决策点 4001');
-    expect(agenda).not.toContain('本次呈请 4002');
-    expect(agenda).not.toContain('跨对话决策点 4003');
-    expect(agenda).not.toContain('4003');
-
-    const noConvAgenda = await buildPartnerDecisionAgenda(repo, fresh.id, {});
-    expect(noConvAgenda).not.toContain('本对话旧决策点 4001');
-    expect(noConvAgenda).not.toContain('跨对话决策点 4003');
-  });
-
-  it('同对话超过 5 条只列前 5 条并给 list_matters 溢出入口，跨对话只计数不混入明细', async () => {
-    for (let i = 0; i < 12; i += 1) {
+  it('本对话与跨对话并存：主动提出全部本对话待办（排除刚登记件），回执不含任何跨对话明细/计数/工具指引', async () => {
+    const crossIds: string[] = [];
+    for (let j = 0; j < 5; j += 1) {
+      const n = 6200 + j;
+      const ev = `ee00002${String(j).padStart(2, '0')}-0000-4000-8000-000000000001`;
+      seedEvidence(ev, 'conv-other', n);
+      const cross = await register.execute({ ...baseInput, conversationId: 'conv-other', title: `他对话待办_${n}`, mergeTarget: target(n, ev), originMessageId: `yield-cross-${j}` });
+      crossIds.push(matterShort(cross.id));
+    }
+    for (let i = 0; i < 8; i += 1) {
       const n = 6100 + i;
-      const ev = `ee00002${String(i).padStart(2, '0')}-0000-4000-8000-000000000001`;
+      const ev = `ee00003${String(i).padStart(2, '0')}-0000-4000-8000-000000000001`;
       seedEvidence(ev, 'conv-1', n);
       await register.execute({ ...baseInput, title: `本对话待办标题_${i}`, mergeTarget: target(n, ev), originMessageId: `yield-same-${i}` });
-    }
-    for (let j = 0; j < 3; j += 1) {
-      const n = 6200 + j;
-      const ev = `ee00003${String(j).padStart(2, '0')}-0000-4000-8000-000000000001`;
-      seedEvidence(ev, 'conv-other', n);
-      await register.execute({ ...baseInput, conversationId: 'conv-other', title: `他对话待办标题_${j}`, mergeTarget: target(n, ev), originMessageId: `yield-cross-${j}` });
     }
     const freshEv = 'ee000039-0000-4000-8000-000000000001';
     seedEvidence(freshEv, 'conv-1', 6299);
     const fresh = await register.execute({ ...baseInput, title: '本次呈请 6299', mergeTarget: target(6299, freshEv), originMessageId: 'yield-fresh' });
 
     const agenda = await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' });
-    const listedSameTitles = Array.from({ length: 12 }, (_, i) => `本对话待办标题_${i}`).filter(t => agenda.includes(t));
     const bulletLines = agenda.split('\n').filter(line => line.startsWith('- M-'));
 
-    expect(bulletLines).toHaveLength(5);
-    expect(listedSameTitles).toHaveLength(5);
-    expect(agenda).toContain('本对话另有 12 件等待事项');
-    expect(agenda).toContain('本对话另有 7 件，查 list_matters');
+    // 本对话 8 条存量全部提出（不设 5 条截断、不写「无关不强行并入」），排除本次刚登记件
+    expect(bulletLines).toHaveLength(8);
+    for (let i = 0; i < 8; i += 1) expect(agenda).toContain(`本对话待办标题_${i}`);
+    expect(agenda).toContain('一并提出');
     expect(agenda).not.toContain('「本次呈请 6299」');
     expect(agenda).not.toContain('PR #6299');
-    expect(agenda).not.toContain('他对话待办标题_');
-    expect(agenda).toContain('其他对话另有 3 件等待事项');
+
+    // 跨对话零出现：明细、计数（5 件 / 跨对话 / 其他对话）、跨对话拉取工具提示均不得出现
+    for (const cid of crossIds) expect(agenda).not.toContain(cid);
+    expect(agenda).not.toContain('他对话待办_');
     expect(agenda).not.toContain('6200');
-    expect(agenda).not.toContain('6201');
-    expect(agenda).not.toContain('6202');
+    expect(agenda).not.toContain('6204');
+    expect(agenda).not.toContain('5 件');
+    expect(agenda).not.toContain('跨对话');
+    expect(agenda).not.toContain('其他对话');
+    expect(agenda).not.toContain('list_partner_pending_matters');
     expect(agenda).not.toContain('并入本次决策卡');
+
+    // 未传 conversationId 无法确认隔离边界：保守返回空串
+    expect(await buildPartnerDecisionAgenda(repo, fresh.id, {})).toBe('');
   });
 
-  it('无其他等待事项：议程为空串（不产生噪音注记）', async () => {
-    const ev = 'ee000012-0000-4000-8000-000000000001';
+  it('无本对话其他等待事项（即使跨对话有存量）：议程为空串（不产生噪音注记）', async () => {
+    const crossEv = 'ee000040-0000-4000-8000-000000000001';
+    seedEvidence(crossEv, 'conv-other', 4300);
+    await register.execute({ ...baseInput, conversationId: 'conv-other', mergeTarget: target(4300, crossEv), originMessageId: 'yield-cross' });
+    const ev = 'ee000041-0000-4000-8000-000000000001';
     seedEvidence(ev, 'conv-1', 4101);
     const only = await register.execute({ ...baseInput, mergeTarget: target(4101, ev), originMessageId: 'yield-1' });
     expect(await buildPartnerDecisionAgenda(repo, only.id, { conversationId: 'conv-1' })).toBe('');
   });
 
-  it('small 型不生成跨对话计数议程（权限闸保持）', async () => {
+  it('small 型不生成议程（权限闸保持）', async () => {
     const ev = 'ee000013-0000-4000-8000-000000000001';
-    seedEvidence(ev, 'conv-other', 4201);
-    await register.execute({ ...baseInput, conversationId: 'conv-other', mergeTarget: target(4201, ev), originMessageId: 'yield-1' });
+    seedEvidence(ev, 'conv-1', 4201);
+    await register.execute({ ...baseInput, mergeTarget: target(4201, ev), originMessageId: 'yield-1' });
     expect(await buildPartnerDecisionAgenda(repo, 'other-id', { conversationId: 'conv-1', forOtterType: 'small' })).toBe('');
   });
 
