@@ -110,7 +110,35 @@ describe('SqliteMatterRepository', () => {
     const all = await repo.findWaitingOnPartner();
     expect(all.map(m => m.title)).toEqual(['他对话等待', '本对话待确认', '本对话等待']);
 
-    const scoped = await repo.findWaitingOnPartner('conv-1');
+    // 观察 Statement#all() 交给 JS 的原始行：下推生效时此处不含他对话行；
+    // 若退化为「SQL 全量读取 + 仓储内 JS 过滤」，返回值不变但这里会捕捉到 conv-other。
+    const rawPrepare = db.prepare.bind(db);
+    const matterSelectSql: string[] = [];
+    const rowsHandedToNode: Array<{ conversation_id: string }> = [];
+    db.prepare = ((sql: string) => {
+      const stmt = rawPrepare(sql);
+      if (sql.startsWith('SELECT') && sql.includes('FROM matters')) {
+        matterSelectSql.push(sql);
+        const origAll = stmt.all.bind(stmt);
+        stmt.all = (...args: unknown[]) => {
+          const rows = origAll(...args) as Array<{ conversation_id: string }>;
+          rowsHandedToNode.push(...rows);
+          return rows;
+        };
+      }
+      return stmt;
+    }) as typeof db.prepare;
+
+    let scoped: Awaited<ReturnType<typeof repo.findWaitingOnPartner>>;
+    try {
+      scoped = await repo.findWaitingOnPartner('conv-1');
+    } finally {
+      db.prepare = rawPrepare;
+    }
+
+    expect(matterSelectSql).toHaveLength(1);
+    expect(matterSelectSql[0]).toContain('conversation_id =');
+    expect(rowsHandedToNode.map(r => r.conversation_id)).toEqual(['conv-1', 'conv-1']);
     expect(scoped.map(m => m.title)).toEqual(['本对话待确认', '本对话等待']);
     expect(scoped.every(m => m.conversationId === 'conv-1')).toBe(true);
   });
