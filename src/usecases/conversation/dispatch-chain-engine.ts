@@ -538,14 +538,18 @@ export class DispatchChainEngine {
 
   private renderYieldWithoutSpeech(entry: CommittedYieldRow, target: string, fromOtterId: string): string {
     const mode = entry.metadata?.yieldMode === "interrupt" ? "steer 打断" : "followUp 投递";
-    const reason = typeof entry.metadata?.yieldReason === "string" && entry.metadata.yieldReason.trim()
-      ? entry.metadata.yieldReason.trim()
+    const safeReason = typeof entry.metadata?.yieldReason === "string"
+      ? entry.metadata.yieldReason.replace(/\s*\n+\s*/g, " / ").trim().slice(0, 200)
+      : "";
+    const interruptLabel = mode === "steer 打断" && safeReason ? `\n打断理由：${safeReason}` : "";
+    const body = safeReason
+      ? (mode === "steer 打断" ? "（本次交棒未附带 speak 正文，背景请查看对话上下文。）" : safeReason)
       : "（本次交棒未附带 speak 正文，背景请查看对话上下文。）";
     const replyWorkId = this.replyWorkId(entry);
     const guidance = replyWorkId
       ? `工作号：${replyWorkId}（原派工）\n关联回执（不是新派工，无需再回执）`
       : `工作号：${entry.id}（此处与交棒 ID 相同）\n若这是需要交结果的新派工，replyToYield 填本次交棒 ID。`;
-    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${fromOtterId}；接收者：${target}。\n${guidance}\n\n${reason}`;
+    return `## 链式交棒（${mode}）\n交棒 ID：${entry.id}；来源：${fromOtterId}；接收者：${target}。${interruptLabel}\n${guidance}\n\n${body}`;
   }
 
   private async readCommittedYield(conversationId: string, event: Extract<ChainEvent, { type: "yield" }>): Promise<CommittedYieldRow | undefined> {

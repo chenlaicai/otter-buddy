@@ -30,7 +30,7 @@ function makeEngineDeps() {
   const delivered: LiveYieldInput[] = [];
   const admitCommittedYield = vi.fn(async (input: LiveYieldInput) => {
     delivered.push(input);
-    return { disposition: "delivered" } as never;
+    return { state: "accepted", holderInvokeId: "holder-1" } as never;
   });
   return { commits, deps: { conversationRepo, queryOtter, logger, entryRepo, invokeRepo, admitCommittedYield }, delivered };
 }
@@ -74,5 +74,24 @@ describe("链引擎对无 speak 交棒的投递（yield 不强制绑 speak）", 
     expect(delivered[0].otterId).toBe("otter-lead");
     expect(delivered[0].text).toContain("请直接接着排查缓存层");
     expect(delivered[0].text).not.toContain("本次交棒未附带 speak 正文");
+  });
+
+  it("interrupt 兜底投递把多行超长 reason 单行化截断至 200 字并标记打断理由", async () => {
+    const { commits, deps, delivered } = makeEngineDeps();
+    const longReason = "第一行原因\n" + "长".repeat(260);
+    await new DispatchChainEngine(deps).executeChain({
+      conversationId: "conv-1", userMessageContent: "开始", senderId: "otter-lead", initialTargets: ["otter-worker"],
+      invokeFn: async params => {
+        if (params.otterId === "otter-worker") {
+          commits.publish(params, "inv-worker", ["otter-lead"], undefined, { yieldReason: longReason, yieldMode: "interrupt" });
+        }
+        return { messageId: `m-${params.otterId}` };
+      },
+    });
+    expect(delivered.length).toBeGreaterThan(0);
+    expect(delivered[0].text).toContain("打断理由：第一行原因 / ");
+    expect(delivered[0].text).not.toContain("\n长");
+    const reasonLine = delivered[0].text.split("\n").find(l => l.startsWith("打断理由："))!;
+    expect(reasonLine.slice("打断理由：".length)).toHaveLength(200);
   });
 });

@@ -44,6 +44,8 @@ function routingBindings(yieldEntry: Entry) {
     targets: targets.length ? JSON.stringify(targets) : null,
     role,
     externalAllowed: targets.length === 1 && targets[0] === 'user' && !role ? 1 : 0,
+    yieldReason: yieldEntry.metadata?.yieldReason ?? null,
+    yieldReply: yieldEntry.metadata?.replyToYield ?? null,
   };
 }
 
@@ -56,9 +58,11 @@ const YIELD_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @convers
         WHERE prev.conversation_id = i.conversation_id AND prev.invoke_id = i.id
           AND prev.entry_type = 'yield'
           AND COALESCE(prev.yield_targets, '') = COALESCE(@targets, '')
+          AND COALESCE(json_extract(prev.metadata, '$.yieldReason'), '') = COALESCE(@yieldReason, '')
+          AND COALESCE(json_extract(prev.metadata, '$.replyToYield'), '') = COALESCE(@yieldReply, '')
           AND NOT EXISTS (
             SELECT 1 FROM entries later WHERE later.conversation_id = i.conversation_id AND later.invoke_id = i.id
-              AND later.sequence_num > prev.sequence_num
+              AND later.sequence_num > prev.sequence_num AND later.entry_type <> 'invoke_end'
           )
       )`;
 

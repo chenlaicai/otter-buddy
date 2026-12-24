@@ -6,8 +6,6 @@ import { initRepositories } from '../../../../src/bootstrap/repositories';
 import { buildOtterToolClient } from '../../../../src/bootstrap/clients';
 import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
-// '@usecases/conversation/dispatch-chain-engine';
-// '@usecases/otter/query-otter';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import type { ToolContext } from '@usecases/ports/agent-tools';
 
@@ -23,6 +21,7 @@ const approvalCardWithResidual = [
 ].join('\n');
 
  
+// eslint-disable-next-line max-lines-per-function
 describe('yield：只指定收件人，等待态由待办承载', () => {
   let db: Database.Database;
   let repos: ReturnType<typeof initRepositories>;
@@ -264,6 +263,49 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     const big = await turn('big');
     // 完整档不动：双模式语义原样保留（旗舰模型实测可驾驭）
     expect(big.description).toContain('默认不终结回合');
+  });
+
+  it('同一 invoke 并发同目标交棒只落账一次（无 speak 亦幂等）', async () => {
+    const round = await turn();
+    const results = await Promise.all([round.end({ to: ['小獭'] }), round.end({ to: ['小獭'] })]);
+    expect(results.filter(r => !r.isError)).toHaveLength(1);
+    const entries = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].yieldTargets).toEqual(['small']);
+  });
+
+  it('未 speak 的 queue 交棒把 reason 落入持久化 metadata 供接收方读取', async () => {
+    const round = await turn();
+    const result = await round.end({ to: ['小獭'], reason: '请接着核对结果' });
+    expect(result.isError).toBeFalsy();
+    const [entry] = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    expect(entry.metadata?.yieldReason).toBe('请接着核对结果');
+  });
+
+  it('同一目标集合仅换排列的紧邻重复交棒命中同一幂等键被拒绝', async () => {
+    const round = await turn();
+    expect((await round.end({ to: ['user', '小獭'] })).isError).toBeFalsy();
+    expect((await round.end({ to: ['小獭', 'user'] })).isError).toBe(true);
+    expect(await sendEntry.getEntries('conv', { entryType: 'yield' })).toHaveLength(1);
+  });
+
+  it('合入卡只绑定一次：同 speak 后另一件 L2 事项不串绑旧 PR 且不误报未绑定', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    const round = await turn();
+    round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    await round.speak(cardBody);
+    expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入' })).isError).toBeFalsy();
+    // 不再 speak，就另一件完全无关的 L2 事项请求拍板
+    expect((await round.end({ to: ['user'], expects_partner_decision: true, reason: '请决定报告日期' })).isError).toBeFalsy();
+
+    const matters = await repos.matter.findByConversation('conv');
+    expect(matters).toHaveLength(2);
+    const mergeMatter = matters.find(m => m.title === '2128合入');
+    const dateMatter = matters.find(m => m.title === '请决定报告日期');
+    expect(mergeMatter?.mergeTarget).toMatchObject({ number: 2128 });
+    expect(dateMatter?.mergeTarget ?? null).toBeNull();
   });
 
 });

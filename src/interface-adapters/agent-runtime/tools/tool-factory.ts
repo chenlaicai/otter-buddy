@@ -377,25 +377,33 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
   }
 }
 
-/** L2 合入卡目标绑定（可选）：仅有对应 speak entry 时才取同源正文比对，不阻断交棒。 */
+function markMergeTargetBound(ctx: ToolContext, sourceRef: string): void {
+  (ctx.mergeTargetBoundSpeakIds ??= new Set<string>()).add(sourceRef);
+}
+
+function readBoundSpeakBody(ctx: ToolContext, speakEntryId?: string): string | undefined {
+  return speakEntryId ? ctx.speakBodyById?.get(speakEntryId) ?? ctx.speakBodiesThisTurn?.at(-1) : undefined;
+}
+
+/** L2 合入卡目标绑定（可选）：仅有对应 speak entry 时才取同源正文比对，同一 speak 只绑定一次，不阻断交棒。 */
 async function resolveYieldMergeTarget(
   ctx: ToolContext,
   sourceRef?: string,
 ): Promise<MatterMergeTarget | null> {
-  if (!sourceRef) return null;
-  const body = ctx.speakBodyById?.get(sourceRef) ?? ctx.speakBodiesThisTurn?.at(-1);
+  if (!sourceRef || ctx.mergeTargetBoundSpeakIds?.has(sourceRef)) return null;
+  const body = readBoundSpeakBody(ctx, sourceRef);
   if (!body || !ctx.matterRepo) return null;
   const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
-  if (!evidence || evidence.conversationId !== ctx.conversationId
-    || evidence.entryType !== 'speak' || evidence.body !== body) return null;
+  if (evidence?.conversationId !== ctx.conversationId || evidence.entryType !== 'speak' || evidence.body !== body) return null;
   // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
   const target = parseMergePresentationTarget(body);
+  if (target) markMergeTargetBound(ctx, sourceRef);
   return target ? { ...target, sourceRef } : null;
 }
 
 function hasUnboundMergeCard(ctx: ToolContext, speakEntryId?: string): boolean {
-  if (!speakEntryId) return false;
-  const body = ctx.speakBodyById?.get(speakEntryId) ?? ctx.speakBodiesThisTurn?.at(-1) ?? '';
+  if (speakEntryId && ctx.mergeTargetBoundSpeakIds?.has(speakEntryId)) return false;
+  const body = readBoundSpeakBody(ctx, speakEntryId) ?? '';
   return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
 }
 
@@ -526,8 +534,9 @@ async function publishYieldPresentation(
   origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId?: string; logger?: Logger },
 ): Promise<string> {
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
-  try { origin.onYieldCommitted?.(result.yieldEntry.id, origin.speakEntryId); } catch (err) { report(err); }
-  const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent };
+  try { origin.onYieldCommitted?.(result.yieldEntry.id, undefined); } catch (err) { report(err); }
+  const mergeTargetBoundSpeakIds = ctx.mergeTargetBoundSpeakIds ?? (ctx.mergeTargetBoundSpeakIds = new Set<string>());
+  const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent, mergeTargetBoundSpeakIds };
   const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
   await emitYieldEvent(committedCtx, result, targets).catch(report);
   return note ?? "";
@@ -629,8 +638,10 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       const { currentInvokeId: invokeId, lastSpeakMessageId: speakEntryId, conversationId, otterId, emitEvent, onYieldCommitted, isHostAborted } = ctx;
 
       const active = await ctx.client.conversation.participant.getActive(conversationId);
-      const { resolvedIds, error } = validateAndResolve(recipients, active);
+      const { resolvedIds: rawResolvedIds, error } = validateAndResolve(recipients, active);
       if (error) return errorResponse(error);
+      // 目标集合排序规范化：逻辑目标相同仅排列不同的重复交棒命中同一幂等键
+      const resolvedIds = [...rawResolvedIds].sort();
 
       if (!invokeId) {
         return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法交棒。");
@@ -644,10 +655,11 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
           ...(replyToYield && { replyToYield }),
           ...(params.terminate === true && { terminate: true }),
+          // speakEntryId 仅作参考锚点落库（不作交棒前置条件，mergeTarget 另有单次绑定去重）
           conversationId, invokeId, otterId, ...(speakEntryId && { speakEntryId }), yieldTargets: resolvedIds,
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
           yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
-          yieldReason: params.mode === "interrupt" ? (params.reason as string) : undefined,
+          yieldReason: typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined,
         }, signal, isHostAborted);
       } catch (err) {
         return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);

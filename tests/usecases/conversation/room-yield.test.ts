@@ -58,6 +58,16 @@ it("anchors multiple room handoffs to separate fresh speeches in the same invoke
   } finally { f.db.close(); }
 });
 
+it("retries of a user-only room yield with no intervening progress stay idempotent despite terminal invoke_end", async () => {
+  const f = fixture();
+  try {
+    await f.send.createYieldEntry({ ...src, yieldTargets: ["user"] });
+    await expect(f.send.createYieldEntry({ ...src, yieldTargets: ["user"] })).rejects.toThrow("重复提交已拦截");
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'yield'").get()).toEqual({ n: 1 });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE entry_type = 'invoke_end'").get()).toEqual({ n: 1 });
+  } finally { f.db.close(); }
+});
+
 it("keeps user-only room yields on the ordinary terminal path without requiring a latest or fresh speak", async () => {
   const f = fixture();
   try {
