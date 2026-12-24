@@ -45,6 +45,8 @@ intent:
 ## 验证
 
 - `tsc --noEmit` 通过；`eslint src tests` 除一处 main 既有 warning（circuit-breaker-helpers.ts，本分支未触碰）外干净。
-- 定向套件全绿：yield-teams-checkpoint（24 场景×2 模式）、room-dispatch-integration、otter-retirement-race、dispatch-chain-engine（共 120 用例）。
+- Modification-Class：`deletion`（修法决策树③删除机制——整体删除回执机制与配套硬闸，无新增机制）。
+- 定向套件全绿（独立复核）：4 个核心套件（yield-teams-checkpoint 24 例、room-dispatch-integration、otter-retirement-race、dispatch-chain-engine）共 129 用例，加上游首屏区分相关 2 套件（yield-handoff、yield-agenda）50 用例，合计 6 个测试文件 179 用例通过。
+- 负向契约变更：模型侧不再提供 `replyToYield` 参数；旧 `metadata.replyToYield` 仅作历史只读记录保留，不再驱动提交路由、终态结项或退场消账。回滚方式：合入后在 main 上 `git revert <squash合并提交>`（单父普通提交，直接 revert 无需 `-m`）。
 - 全量 `npm test`：8296 通过；rebase 后基线 `ff1d213e0` 上 hub-connector-external-mode / mcp-oauth 同样失败（基线 8 例，本分支 2 例，均为既有/环境性）；早期 base `f30cb9c36` 的 13 例失败同样与基线一致——非本变更引入。
 - 测试面同步重写：回执探针场景（wrong-reply/wrong-work/wrong-invoke 依赖被拆闸的）移除；「回执」场景改为普通交棒路由断言；退场 race 测试改用 roomTeamDispatchContext 的普通派工路径。

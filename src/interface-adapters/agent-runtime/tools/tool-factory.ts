@@ -676,7 +676,7 @@ const FULL_YIELD_PARAMETERS = {
     to: {
       type: "array",
       items: { type: "string" },
-      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
+      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象。需要谁接着干活就填谁；给自己是实际排队续跑，不是收尾。",
     },
     reason: {
       type: "string",
@@ -703,7 +703,7 @@ const ROUTED_YIELD_PARAMETERS = {
   ...FULL_YIELD_PARAMETERS,
   properties: {
     ...FULL_YIELD_PARAMETERS.properties,
-    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。子任务交回召唤者，检视按流程回传；真需搭档答复或审批时用 expects_partner_decision 打 L2 标。" },
+    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。需要谁接着干活就填谁；真需搭档答复或审批时用 expects_partner_decision 打 L2 标。" },
   },
 };
 
@@ -727,8 +727,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
     description: legacyUserReturn
       ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。只负责路由交棒，不强制先 speak。可多次使用；交棒后还有事就继续做。"
       : routedOnly
-        ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。speak 用来回答问题、说结论——内容留在对话里，谁需要谁看，不需要额外交回谁；yield 用来指定接下来让谁干活（to 填下一个干活的獭，或 user）——谁该接着干由当前任务决定。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']（可在 reason 写一句「无需你操作」的说明展示在交棒条目上；列表状态仍由待办与未读负责），仅告知结果的事项干完直接闭环，不要挂「待确认收尾」。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。",
+        ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。需要谁接着干活就把 to 填谁。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。speak 用来回答问题、说结论——内容留在对话里，谁需要谁看，不需要额外交回谁；yield 用来指定接下来让谁干活（to 填下一个干活的獭，或 user）——谁该接着干由当前任务决定。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']（可在 reason 写一句「无需你操作」的说明展示在交棒条目上；列表状态仍由待办与未读负责），仅告知结果的事项干完直接闭环，不要挂「待确认收尾」。需要谁接着干活就把 to 填谁；不确定名册先查 get_active_participants。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
