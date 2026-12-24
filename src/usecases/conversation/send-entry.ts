@@ -35,6 +35,7 @@ import { triggerUnfurlPrefetch } from "./send-entry-unfurl-scan";
 
 /** 用户发送条目输入 */
 export interface SendUserEntryInput {
+  authoredByUserId?: string;
   /** Server-generated idempotency key for a verified card confirmation. */
   entryId?: string;
   conversationId: string;
@@ -66,6 +67,7 @@ export interface CreateInvokeInput {
 
 /** 创建 speak 条目输入 */
 export interface CreateSpeakEntryInput {
+  replyOrigin?: Entry["replyOrigin"];
   conversationId: string;
   /** 可缺省（牌局托管应答等无 invoke 场景——落 null，FK 约束由 ?? null 守住） */
   invokeId?: string;
@@ -253,8 +255,9 @@ export class SendEntry {
     const displayName = input.senderDisplayName?.trim();
     const base: EntryMetadata | null = input.metadata
       ?? (displayName ? { senderDisplayName: displayName } as EntryMetadata : null);
-    if (!input.injectionMode) return base;
-    return { ...(base ?? {}), injectionMode: input.injectionMode };
+    if (!input.injectionMode && !input.authoredByUserId) return base;
+    return { ...(base ?? {}), ...(input.injectionMode && { injectionMode: input.injectionMode }),
+      ...(input.authoredByUserId && { authoredByUserId: input.authoredByUserId }) };
   }
 
   async createInvoke(input: CreateInvokeInput): Promise<InvokeResult> {
@@ -344,6 +347,7 @@ export class SendEntry {
       status: "completed",
       source: external ? 'external' : null,
       metadata: input.metadata ?? null,
+      replyOrigin: !external ? input.replyOrigin : undefined,
       senderName: resolveSpeakerName("otter", input.otterId, otter.name) ?? otter.name,
       contextTokens: null,
       contextTokensMax: null,

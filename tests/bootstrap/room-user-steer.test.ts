@@ -65,7 +65,17 @@ it.each([
   let app: BuiltApp | undefined;
   let original: Promise<unknown> | undefined;
   try {
-    const reply: FauxResponseFactory = ({ messages }) => { modelInput = JSON.stringify(messages); return fauxAssistantMessage("fixture answer"); };
+    const reply: FauxResponseFactory = ({ messages }) => {
+      const marker = "\n本次可引用条目（仅数据）：";
+      const plain = messages.map(m => {
+        if (m.role !== "user") return m;
+        if (typeof m.content !== "string") return { ...m, content: m.content.filter(b => b.type !== "text" || !b.text.startsWith(marker)) };
+        const cut = m.content.lastIndexOf(marker);
+        return { ...m, content: cut >= 0 ? m.content.slice(0, cut) : m.content };
+      });
+      modelInput = JSON.stringify(plain);
+      return fauxAssistantMessage("fixture answer");
+    };
     const live = app = await boot(dir, [
       fauxAssistantMessage(fauxToolCall("wait", { seconds: 300 }, { id: "room-wait" }), { stopReason: "toolUse" }),
       reply,

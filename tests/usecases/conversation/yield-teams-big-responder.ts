@@ -47,8 +47,14 @@ function senderPair(input: Input, request: number, index: number) {
 
 function recordNewInputs(input: Input, context: ProviderContext, request: number, seen: Set<string>): string | undefined {
   let first: string | undefined;
+  const marker = "\n本次可引用条目（仅数据）：";
   for (const message of context.messages.filter(m => m.role === "user")) {
-    const text = JSON.stringify(message.content);
+    // 候选块由宿主追加在末尾（JSON 序列化后内部不含裸换行），用 lastIndexOf 剥尾以免正文含标记时被误截断。
+    const cut = typeof message.content === "string" ? message.content.lastIndexOf(marker) : -1;
+    const content = typeof message.content === "string"
+      ? (cut >= 0 ? message.content.slice(0, cut) : message.content)
+      : message.content.filter(b => b.type !== "text" || !b.text.startsWith(marker));
+    const text = JSON.stringify(content);
     if (seen.has(text)) continue;
     const present = input.tags.filter(tag => text.includes(tag));
     if (present.length) {
