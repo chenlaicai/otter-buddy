@@ -52,7 +52,9 @@ const SYNTHESIS_CAPABILITY_CATALOGS: ReadonlyArray<{
 /** F1：解析合成模型的真实 thinkingLevelMap。
  *  - 模型已带非空能力表 → undefined（不覆盖既有声明）；
  *  - baseUrl host 命中注册表且目录存在同 id 模型 → 返回目录能力表副本；
- *  - 其余（未知 host / 目录无此 id / baseUrl 不可解析）→ undefined（不猜能力，
+ *  - host 命中注册表但目录尚未收录该新模型 id（如 k3.2-flash，#2346）→ 回退取该 host
+ *    目录首个可用能力表（端点档位约束同源，避免空表回落 off → effort:none 400）；
+ *  - 其余（未知 host / 目录无能力表 / baseUrl 不可解析）→ undefined（不猜能力，
  *    传输兼容性由 F3 兜底层接住）。
  *  幂等纯函数（目录动态 import 有模块缓存，无重复 IO）。 */
 export async function resolveSynthesisThinkingLevelMap(
@@ -75,8 +77,10 @@ export async function resolveSynthesisThinkingLevelMap(
   const hit = Object.values(dict).find(
     m => (m as { id?: string }).id === model.id,
   ) as { thinkingLevelMap?: ThinkingLevelMap } | undefined;
-  if (!hit?.thinkingLevelMap) return undefined;
-  return { ...hit.thinkingLevelMap };
+  const map = hit?.thinkingLevelMap
+    ?? (Object.values(dict) as Array<{ thinkingLevelMap?: ThinkingLevelMap }>).find(m => m.thinkingLevelMap)?.thinkingLevelMap;
+  if (!map) return undefined;
+  return { ...map };
 }
 
 /** F1：按能力表选合成请求档位。

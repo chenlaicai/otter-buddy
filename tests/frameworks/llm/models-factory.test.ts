@@ -400,3 +400,41 @@ describe("initModels — model pool", () => {
     expect(createProviderCalls[1][0].id).toBe("powerful");
   });
 });
+
+describe("initModels — kimi custom model thinkingLevelMap (#2346)", () => {
+  it("api.kimi.com 未收录模型（k3.2-flash）responses 路径声明非空能力表：off:null 且档位值均为 kimi 实测支持值", async () => {
+    await initModels(makeLlm({ alias: "k3.2-flash", model: "k3.2-flash", apiKey: "sk-kimi", apiBaseUrl: "https://api.kimi.com/coding/v1" }));
+
+    const providerInput = mockCreateProvider.mock.calls[0][0] as { models: Array<Record<string, unknown>> };
+    const injected = providerInput.models.find(m => m.id === "k3.2-flash");
+    expect(injected).toBeDefined();
+    expect(injected?.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: null,
+      max: "max",
+    });
+  });
+
+  it("api.kimi.com 未收录模型 chat（completions）路径继承 kimi-coding completions 能力表（off:null）", async () => {
+    await initModels(makeLlm({ alias: "k3.2-flash", model: "k3.2-flash", apiKey: "sk-kimi", apiBaseUrl: "https://api.kimi.com/coding/v1", apiFormat: "chat" }));
+
+    const providerInput = mockCreateProvider.mock.calls[0][0] as { models: Array<Record<string, unknown>> };
+    const injected = providerInput.models.find(m => m.id === "k3.2-flash");
+    const map = injected?.thinkingLevelMap as Record<string, string | null> | undefined;
+    expect(map).toBeDefined();
+    expect(Object.keys(map ?? {}).length).toBeGreaterThan(0);
+    expect(map?.off).toBeNull();
+  });
+
+  it("未知第三方网关未收录模型仍保持空 thinkingLevelMap（不猜端点能力）", async () => {
+    await initModels(makeLlm({ alias: "other", model: "unknown-model-x", apiKey: "sk-x", apiBaseUrl: "https://proxy.example.com/v1" }));
+
+    const providerInput = mockCreateProvider.mock.calls[0][0] as { models: Array<Record<string, unknown>> };
+    const injected = providerInput.models.find(m => m.id === "unknown-model-x");
+    expect(injected?.thinkingLevelMap).toEqual({});
+  });
+});
