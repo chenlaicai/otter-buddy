@@ -1,5 +1,5 @@
 /**
- * D3 回归：正文被卡片投影剥除或不在最终 prompt 中的定向条目不得记入 deliveredEntryIds 交付凭证。
+ * 卡片投影回归：正文被剥除或不在最终 prompt 中的定向条目不得记入 deliveredEntryIds 交付凭证。
  */
 import { expect, it } from "vitest";
 import Database from "better-sqlite3";

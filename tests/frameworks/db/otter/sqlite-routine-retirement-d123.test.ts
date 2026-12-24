@@ -1,5 +1,5 @@
 /**
- * D1/D2 归因回归：旧 speak 正文或 speak ID 不得替未来 yield 消账；仅入队的 followUp 不得随宿主终态消账。
+ * 归因回归：旧 speak 正文或 speak ID 不得替未来 yield 消账；仅入队的 followUp 不得随宿主终态消账。
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import Database from "better-sqlite3";
