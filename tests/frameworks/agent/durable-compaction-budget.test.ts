@@ -306,6 +306,15 @@ describe("SDK compaction request budget", () => {
     expect(result.calls.at(-1)?.request.max_tokens).toBe(128_000);
   });
 
+  it("shrinks the planning reserve with pi-ai's input-aware output clamp when model maxTokens equals the window", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144 });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
+    expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+  });
+
   it("reuses an already committed candidate after a transient continuation failure", { timeout: 20_000 }, async () => {
     const result = await run({ old: 61, size: 10_000, resultSize: 30_000, retryContinuation: true });
     expect(shape(result)).toEqual(["normal:200", "summary:200", "normal:500", "normal:200"]);

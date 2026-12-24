@@ -53,7 +53,7 @@ index 02d9e3d..2771c7e 100644
  export declare function summarizedMessages(view: ContextView, cut: number): Message[];
  /**
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
-index a3b43df..b55287f 100644
+index a3b43df..52a0677 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 @@ -1,6 +1,9 @@
@@ -329,7 +329,7 @@ index a3b43df..b55287f 100644
  }
  /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
  export function summarizedMessages(view, cut) {
-@@ -325,9 +387,124 @@ function summaryFailure(message) {
+@@ -325,9 +387,141 @@ function summaryFailure(message) {
      return "Summarization produced no text";
  }
  /** The summarizer's user message: the serialized conversation, the prompt, and any instructions. */
@@ -383,11 +383,28 @@ index a3b43df..b55287f 100644
 +        return metadata;
 +    }) };
 +}
++function planningOutputReserve(model, contextMessages, reserve) {
++    if (model.contextWindow <= 0) return Math.max(1, reserve);
++    // Mirror pi-ai clampMaxTokensToContext on a deterministic character-based input estimate (no usage anchor),
++    // because a compaction summary invalidates the retained prefix's last-assistant usage.
++    let input = 0;
++    for (const message of contextMessages) input += estimateMessageTokens(message);
++    const margin = Math.max(4096, Math.ceil(input * 0.15));
++    let room = model.contextWindow - input - margin;
++    if (room < 32768) room = Math.min(32768, model.contextWindow - input - 4096);
++    return Math.min(reserve, Math.max(1, room));
++}
 +export function fitsContinuation(model, full, kept, reserve, summary) {
 +    const system = getCurrentSystemMessage(full);
-+    const content = kept.filter(message => message.role !== "system").map(planningMessage);
-+    if (summary !== undefined) content.unshift({ role: "user", content: `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}` });
-+    return fitsJson(model, { system, messages: content }, reserve);
++    const estimateMessages = kept.filter(message => message.role !== "system");
++    const content = estimateMessages.map(planningMessage);
++    if (summary !== undefined) {
++        const summaryMessage = { role: "user", content: `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}` };
++        estimateMessages.unshift(summaryMessage);
++        content.unshift(summaryMessage);
++    }
++    const outputReserve = planningOutputReserve(model, system ? [system, ...estimateMessages] : estimateMessages, reserve);
++    return fitsJson(model, { system, messages: content }, outputReserve);
 +}
 +export function isRequestBudgetError(text) {
 +    return typeof text === "string" && text.includes(BUDGET_ERROR);
@@ -456,7 +473,7 @@ index a3b43df..b55287f 100644
  }
  /**
   * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
-@@ -387,21 +564,24 @@ async function place(runtime, firstKept, summary, context) {
+@@ -387,21 +581,24 @@ async function place(runtime, firstKept, summary, context) {
   * idle, otherwise at the next boundary, or settled `stale`.
   * REMINDER: nothing else may append to a busy conversation, so every non-blocking summary goes through admission.
   */
@@ -491,7 +508,7 @@ index a3b43df..b55287f 100644
  }
  /** Remove the status and complete without a summary. */
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
-index e456da6..f5875ff 100644
+index e456da6..28127eb 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 @@ -2,10 +2,11 @@ import { copyJson } from "@earendil-works/chord/json";
@@ -648,7 +665,7 @@ index e456da6..f5875ff 100644
 +                    const final = await providerPayload(runtime, model, payload, context);
 +                    if (candidate !== undefined) {
 +                        const policy = compactionPolicy(runtime.settings, ref, (await runtime.agent(context)).compaction);
-+                        assertPayloadBudget(model, final, streamOptions.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : policy.reserveTokens));
++                        assertPayloadBudget(model, final, ordinaryPlanningReserve(model, streamOptions, policy));
 +                        runtime.signal.throwIfAborted();
 +                        await runtime.commit(async (tx) => {
 +                            committedCutoff = await commitCompactionCandidate(tx, runtime, compacted, candidate, candidate.system, { cutoff, head: view.head?.id ?? null });
