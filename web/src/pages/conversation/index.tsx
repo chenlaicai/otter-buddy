@@ -572,7 +572,7 @@ export default function ConversationPage() {
           sn: d.senderName || undefined,
           ...(d.attachments && d.attachments.length > 0 && { atts: d.attachments }),
         }
-        // #2323：统一走 upsertUserEntryMessage——即使真 entry 已先由快照/另一通道插入，也顺带清掉同内容残留 tmp
+        // 统一走 upsertUserEntryMessage——即使真 entry 已先由快照/另一通道插入，也顺带清掉同内容残留 tmp
         batchUpdateMessages(activeId!, (current) => upsertUserEntryMessage(current, userMsg))
       },
       'entry.speak': (data) => {
