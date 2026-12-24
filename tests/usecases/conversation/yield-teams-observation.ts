@@ -1,5 +1,6 @@
 import { vi } from "vitest";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import type { Conversation } from "@earendil-works/pi-durable";
 import { DurableSession } from "../../../src/frameworks/agent/durable-session";
 
 type Gate = { promise: Promise<void>; resolve: () => void };
@@ -8,24 +9,21 @@ export function installTeamObservation(scenario: string, bigProvider: ReturnType
   const followUp = vi.spyOn(DurableSession.prototype, "followUp");
   const steer = vi.spyOn(DurableSession.prototype, "steer");
   const legacyLive = DurableSession.prototype.admitLegacyTeamInput;
-  const roomLive = DurableSession.prototype.admitHotRoomAssignment;
+  const sdkAdmissions: Array<Parameters<Conversation["admit"]>[1]> = [];
+  const observed = new WeakSet<Conversation>();
   const readBack = vi.spyOn(DurableSession.prototype, "readCommittedTeamInput");
   const legacyAdmission = vi.spyOn(DurableSession.prototype, "admitLegacyTeamInput").mockImplementation(async function (this: DurableSession, ...args) {
+    const conversation = (this as unknown as { conversation: Conversation }).conversation;
+    if (!observed.has(conversation)) {
+      observed.add(conversation);
+      const admit = conversation.admit.bind(conversation);
+      vi.spyOn(conversation, "admit").mockImplementation((tx, input) => {
+        if (input.requestId?.startsWith("otter.team:")) sdkAdmissions.push(input);
+        return admit(tx, input);
+      });
+    }
     await legacyLive.apply(this, args);
     if (scenario === "unknown" && args[0].mode === "interrupt") throw new Error("synthetic lost response after SDK commit");
-  });
-  const hotAdmission = vi.spyOn(DurableSession.prototype, "admitHotRoomAssignment").mockImplementation(async function (this: DurableSession, ...args) {
-    const result = await roomLive.apply(this, args);
-    if (scenario === "unknown" && args[0].mode === "interrupt") throw new Error("synthetic lost response after SDK commit");
-    return result;
-  });
-  const roomWork = vi.spyOn(DurableSession.prototype, "acceptRoomAssignment");
-  const baseSettle = DurableSession.prototype.settleRoomAssignment;
-  const observedRoomResults: Array<{key: string; projectedSpeech?: string; resultEntry?: string}> = [];
-  vi.spyOn(DurableSession.prototype, "settleRoomAssignment").mockImplementation(async function (this: DurableSession, ...args) {
-    const result = await baseSettle.apply(this, args);
-    observedRoomResults.push({ key: args[0], projectedSpeech: args[1]?.entryId, resultEntry: result ? String(result.entryId) : undefined });
-    return result;
   });
   let lastBigPrompt = 0;
   const basePrompt = DurableSession.prototype.prompt;
@@ -38,5 +36,5 @@ export function installTeamObservation(scenario: string, bigProvider: ReturnType
     }
     return result;
   });
-  return { followUp, steer, readBack, legacyAdmission, hotAdmission, roomWork, observedRoomResults };
+  return { followUp, steer, readBack, legacyAdmission, sdkAdmissions };
 }

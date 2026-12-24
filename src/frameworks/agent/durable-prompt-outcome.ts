@@ -1,8 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, Harness, SettledSubmissionRecord } from "@earendil-works/pi-durable";
 import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
-import type { Logger } from "@usecases/ports/logger";
-import type { DurablePromptOptions } from "./durable-session-types";
 import type { RoomSessionAttachment } from "./room-runtime";
 import type { RoomUserAttemptObserver } from "./room-user-attempt-observer";
 import { hasNaturalAnswer } from "./room-task-commit";
@@ -75,37 +73,4 @@ export async function settleDurablePromptOutcome(input: OutcomeInput): Promise<{
     ? input.observer?.explicit(input.settled)
     : await input.observer?.natural(input.settled).catch(() => undefined);
   return { roomTeamNaturalEnd, roomUserAttempt };
-}
-
-type FailureInput = {
-  key?: string;
-  settled: SettledSubmissionRecord;
-  options?: DurablePromptOptions;
-  room?: RoomSessionAttachment;
-  uninterrupted: () => boolean;
-  logger: Logger;
-  context: Context;
-};
-
-function exactFormalFailure({ key, options, settled }: FailureInput) {
-  // Admission with a matching fresh yield ID rejects existing attempts; this prompt cannot adopt another receipt.
-  const yieldEntryId = options?.roomRecovery?.yieldEntryId ?? options?.teamSourceId;
-  if (key && yieldEntryId && settled.type === "input" && settled.status === "unanswered" && settled.reason === "model_error") {
-    return { key, yieldEntryId, submissionId: settled.id };
-  }
-}
-
-/** Preserve the SDK failure even if the host cannot prove or commit its room bookkeeping. */
-export async function settleFormalModelFailure(input: FailureInput): Promise<void> {
-  const { options, room, uninterrupted, context, logger } = input;
-  const owns = options?.ownsRoomFailureSettlement;
-  const failure = exactFormalFailure(input);
-  if (!room || !owns || !failure) return;
-  const current = () => uninterrupted() && owns();
-  if (!current()) return;
-  try {
-    await room.settleModelFailure(failure, current, context);
-  } catch (cause) {
-    logger.warn("Room model failure settlement not committed", { key: failure.key, error: String(cause) });
-  }
 }

@@ -27,11 +27,6 @@ export interface YieldCommit {
   yieldEntry: Entry;
 }
 
-export type RoomYieldReservation = YieldCommit & { key: string; endEntry: Entry };
-export type RoomYieldFence = RoomYieldReservation & { instruction: string };
-export type RoomAssignmentReceipt = { key: string; taskId: string; entryId: string; target: string };
-export type RoomYieldReceipt = { key: string; assignments: RoomAssignmentReceipt[] };
-export type RoomYieldProjection = { invoke: Invoke; invokeEndEntry?: Entry; yieldEntry: Entry };
 
 export interface GetEntriesOptions {
   limit?: number;
@@ -63,8 +58,6 @@ export interface EntryRepository {
   createEntryAtomic(entry: Entry, options?: CreateEntryOptions): Promise<Entry>;
   /** 原子序号批量插入（事务内逐条 MAX+1，天然连续递增）；返回携带真实序号的 Entry 列表 */
   createEntriesAtomic(entries: Entry[]): Promise<Entry[]>;
-  reserveRoomYield?(input: RoomYieldReservation): Promise<RoomYieldFence | null>;
-  projectRoomYield?(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection>;
   /** 交棒与目标原子提交；仅房间同时写结束条目。 */
   commitYieldAtomic(input: YieldCommit): Promise<{ invoke: Invoke; invokeEndEntry?: Entry; yieldEntry: Entry } | null>;
   /** 普通回合自然退出：在同一事务中查交棒、更新 running 并写结束条目。 */

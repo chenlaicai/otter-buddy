@@ -27,10 +27,10 @@ import { measureInvocationUsage as measureUsage, promptInput as buildPromptInput
 import type { RoomSessionAttachment } from "./room-runtime";
 import type { YieldExitWitness } from "./yield-exit-evidence";
 import { executeDurableYield } from "./durable-yield-execution";
-import { settleDurablePromptOutcome, settleFormalModelFailure } from "./durable-prompt-outcome";
+import { settleDurablePromptOutcome } from "./durable-prompt-outcome";
 import { admitPrompt as admitDurablePrompt } from "./durable-prompt-admission";
-import { admitHotRoomAssignment as admitHotTeamInput, admitLegacyTeamInput as admitLegacyInput, isLiveTeamTool as isLiveTeamInput, isLiveTool as isLiveInput, readCommittedTeamInput as readCommittedInput, verifyPlacedTeamInput as verifyPlacedInput } from "./durable-team-input";
-import { RoomWorkflowTask, type RoomAssignment, type RoomResult } from "./room-task-commit";
+import { admitLegacyTeamInput as admitLegacyInput, isLiveTeamTool as isLiveTeamInput, isLiveTool as isLiveInput, readCommittedTeamInput as readCommittedInput, verifyPlacedTeamInput as verifyPlacedInput } from "./durable-team-input";
+import { RoomWorkflowTask } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 import { buildAgentChange } from "./durable-agent-change";
 
@@ -48,7 +48,7 @@ type PromptPreparation = {
 
 /** One per-otter store/writer. Never share a conversation across otters. */
 export class DurableSession {
-  private activePrompt?: { finished: Promise<RoomUserAttempt | undefined>; hostAborted: boolean; interrupted: boolean };
+  private activePrompt?: { finished: Promise<RoomUserAttempt | undefined>; hostAborted: boolean };
   private aborting = 0;
   private harness!: Harness;
   private conversation!: Conversation;
@@ -62,7 +62,6 @@ export class DurableSession {
   private ordinaryRoomDispatch = false;
   roomTeamNaturalEnd?: string;
   private currentTeamInputs?: Map<string, { requestId: string; holder: string }>;
-  private teamInputsForSettlement?: Map<string, { requestId: string; holder: string }>;
 
   async verifyPlacedTeamInput(yieldId: string, invokeId: string): Promise<boolean> {
     return verifyPlacedInput(this.teamInputDeps(), yieldId, invokeId, this.currentInvokeId);
@@ -258,11 +257,10 @@ export class DurableSession {
     return () => { this.listeners.delete(listener); };
   }
 
-  updateOptions(next: { currentInvokeId?: string; renderedPrompt?: string; roomAssignmentKey?: string }): void {
+  updateOptions(next: { currentInvokeId?: string; renderedPrompt?: string }): void {
     this.currentInvokeId = next.currentInvokeId;
     this.hasBoundInvoke = true;
     if (next.renderedPrompt !== undefined) this.renderedPrompt = next.renderedPrompt;
-    this.options.roomAssignmentKey = next.roomAssignmentKey;
   }
 
   get mcpInstructions(): string {
@@ -285,20 +283,19 @@ export class DurableSession {
     const waitSteer = new DurableWaitSteer(readInbox, this.options.logger);
     this.waitSteer = waitSteer;
     this.currentTeamInputs = new Map();
-    this.teamInputsForSettlement = undefined;
     this.teamAttempt = randomUUID();
     this.explicitYieldExits = [];
     this.ordinaryRoomDispatch = !!options?.ordinaryRoomDispatch;
     this.roomTeamNaturalEnd = undefined;
-    const observer = options?.observeRoomUserAttempt && this.roomAttachment && !this.options.roomAssignmentKey
+    const observer = options?.observeRoomUserAttempt && this.roomAttachment
       ? new RoomUserAttemptObserver(invokeId, this.harness, this.conversation, context) : undefined;
     return { invokeId, scope, before, watch, waitSteer, observer };
   }
 
   private teamRequest(options: DurablePromptOptions | undefined, observer?: RoomUserAttemptObserver): string | undefined {
-    const sourceId = options?.teamSourceId;
+    const sourceId = options?.serialYieldId ?? options?.teamSourceId;
     if (!sourceId) return observer?.requestId;
-    const request = this.options.roomAssignmentKey ? `otter.formal:${this.options.roomAssignmentKey}` : `otter.team:${sourceId}:${this.conversation.id}`;
+    const request = `otter.team:${sourceId}:${this.conversation.id}`;
     return observer?.requestId ?? request;
   }
 
@@ -308,8 +305,6 @@ export class DurableSession {
     this.roomUserObserver = observer;
     const sourceId = options?.teamSourceId;
     const teamRequest = this.teamRequest(options, observer);
-    const assignmentKey = this.options.roomAssignmentKey;
-    const active = this.activePrompt;
     if (sourceId && teamRequest) this.currentTeamInputs!.set(sourceId, { holder: invokeId, requestId: teamRequest });
     const submission = await this.admitPrompt(buildPromptInput(text, options), context, options, teamRequest);
     const settled = await submission.wait(context);
@@ -324,8 +319,6 @@ export class DurableSession {
     if (scope) scope.currentToolCallId = undefined;
     this.invocationTokens = measureUsage(before, await this.usage(BACKGROUND_CONTEXT), this.totalTokens);
     if (settled.status === "unanswered") {
-      const uninterrupted = () => this.activePrompt === active && active?.interrupted === false && !this.closeRequested;
-      await settleFormalModelFailure({ key: assignmentKey, settled, options, room: this.roomAttachment, uninterrupted, logger: this.options.logger, context });
       throw new Error(`Durable turn unanswered: ${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`);
     }
     const outcome = await settleDurablePromptOutcome({
@@ -334,7 +327,6 @@ export class DurableSession {
       currentTeamInputs: this.currentTeamInputs!, ordinaryRoomDispatch: this.ordinaryRoomDispatch, teamAttempt: this.teamAttempt,
     });
     this.roomTeamNaturalEnd = outcome.roomTeamNaturalEnd;
-    this.teamInputsForSettlement = new Map(this.currentTeamInputs!);
     return outcome.roomUserAttempt;
   }
 
@@ -357,7 +349,7 @@ export class DurableSession {
   // A turn owns watch, admission, settlement and usage accounting as one boundary.
   async prompt(text: string, options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<RoomUserAttempt | undefined> {
     const prepared = await this.preparePrompt(options, stream, context);
-    const active = { finished: this.submitPrompt(text, options, prepared, context), hostAborted: false, interrupted: false };
+    const active = { finished: this.submitPrompt(text, options, prepared, context), hostAborted: false };
     this.activePrompt = active;
     try { return await active.finished; }
     finally {
@@ -368,14 +360,14 @@ export class DurableSession {
 
   private async admitPrompt(input: UserInput, context: Context, options?: DurablePromptOptions, requestId?: string) {
     return admitDurablePrompt({
-      harness: this.harness, conversation: this.conversation, roomAttachment: this.roomAttachment,
-      roomAssignmentKey: this.options.roomAssignmentKey, logger: this.options.logger, invokeId: this.currentInvokeId,
+      harness: this.harness, conversation: this.conversation, logger: this.options.logger, invokeId: this.currentInvokeId,
     }, input, context, options, requestId);
   }
 
   private teamInputDeps() {
     return {
-      harness: this.harness, conversation: this.conversation, roomAttachment: this.roomAttachment,
+      harness: this.harness, conversation: this.conversation,
+      isCurrentRoom: this.roomAttachment?.isCurrent,
       teamInputs: () => this.currentTeamInputs,
       writeInBinding: <T>(run: () => Promise<T>) => this.writeInBinding(run),
     };
@@ -385,36 +377,8 @@ export class DurableSession {
     return admitLegacyInput(this.teamInputDeps(), input, owns);
   }
 
-  async readCommittedTeamInput(input: { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; roomAssignmentKey?: string }): Promise<string | undefined> {
-    return readCommittedInput(this.teamInputDeps(), input);
-  }
-
-  async admitHotRoomAssignment(input: Parameters<RoomSessionAttachment["admitHot"]>[0], owns: () => boolean): Promise<string> {
-    return admitHotTeamInput(this.teamInputDeps(), input, owns);
-  }
-
-  async acceptRoomAssignment(assignment: Omit<RoomAssignment, "from">, context: Context = BACKGROUND_CONTEXT) {
-    if (!this.roomAttachment) throw new Error("Not attached to a room"); return this.roomAttachment.accept(assignment, context);
-  }
-
-  async recordRoomProgress(key: string, text: string, context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    if (!this.roomAttachment) throw new Error("Not attached to a room"); await this.roomAttachment.progress(key, text, context);
-  }
-
-  async settleRoomAssignment(key: string, projection: { entryId: string; text: string } | undefined, context: Context = BACKGROUND_CONTEXT, requireReceipt = false, expectedHotInvokeId?: string): Promise<RoomResult | undefined> {
-    if (!this.roomAttachment) throw new Error("Not attached to a room");
-    return this.roomAttachment.settle(key, projection, context, requireReceipt, expectedHotInvokeId);
-  }
-
-  async settleHotRoomAssignments(projection: (yieldEntryId: string) => { entryId: string; text: string } | undefined): Promise<RoomResult[]> {
-    const results: RoomResult[] = [];
-    for (const [yieldEntryId, binding] of this.teamInputsForSettlement ?? []) {
-      if (!binding.requestId.startsWith("otter.formal:")) continue;
-      const key = binding.requestId.slice("otter.formal:".length);
-      const result = await this.settleRoomAssignment(key, projection(yieldEntryId), BACKGROUND_CONTEXT, true, this.currentInvokeId);
-      if (result) results.push(result);
-    }
-    return results;
+  async readCommittedTeamInput(yieldEntryId: string): Promise<string | undefined> {
+    return readCommittedInput(this.teamInputDeps(), yieldEntryId);
   }
 
   get roomConversationId(): ConversationId | undefined { return this.roomAttachment?.conversation.id; }
@@ -439,13 +403,21 @@ export class DurableSession {
     return true;
   }
 
-  async followUp(text: string, context: Context): Promise<"queued"> {
-    await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" }, context));
+  async followUp(text: string, context: Context, owns?: () => boolean): Promise<"queued"> {
+    const input = { type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" } as const;
+    const room = this.roomAttachment;
+    if (room) {
+      const eligible = () => room.isCurrent() && owns?.() !== false;
+      await this.harness.commit(async tx => {
+        if (!eligible()) throw new Error("Room actor changed before followUp admission");
+        await this.conversation.admit(tx, input);
+        if (!eligible()) throw new Error("Room actor changed during followUp admission");
+      }, context);
+    } else await this.writeInBinding(() => this.conversation.submit(input, context));
     return "queued";
   }
 
   async abort(context: Context = BACKGROUND_CONTEXT): Promise<void> {
-    if (this.activePrompt) this.activePrompt.interrupted = true;
     this.closeRequested = false;
     // Stop optional wakes before the SDK withdraws inputs and propagates the real abort.
     this.waitSteer?.clear();
@@ -504,7 +476,6 @@ export class DurableSession {
   }
 
   async close(context: Context): Promise<void> {
-    if (this.activePrompt) this.activePrompt.interrupted = true;
     if (this.closeRequested) return;
     this.closeRequested = true;
     if (this.isStreaming) await this.abort(context).catch(() => undefined);

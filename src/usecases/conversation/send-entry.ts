@@ -24,8 +24,7 @@ import type {
   InvokeEvent,
   InvokeEventType,
 } from "@entities/conversation/invoke";
-import type { EntryRepository, RoomYieldFence, RoomYieldReceipt } from "./entry-repository";
-import { isRoomInvoke } from "@entities/conversation/execution-mode";
+import type { EntryRepository } from "./entry-repository";
 import type { ExactInvokeOwnership, InvokeRepository } from "./invoke-repository";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
 import type { ConversationRepository } from "./conversation-repository";
@@ -145,8 +144,6 @@ export class SendEntry {
      *  两个钩子均为非阻断语义：失败仅 warn，持久 pending 由启动与巡检兜底。 */
     private readonly aux: {
       logger: Logger;
-      acceptRoomYield?: (fence: RoomYieldFence) => Promise<RoomYieldReceipt>;
-      recordRoomProgress?: (input: { invokeId: string; entryId: string; text: string }) => Promise<void>;
       resolveDeps?: ResolveTargetsDeps;
       onEntryProjectionEnqueued?: (entryId: string) => void;
       unfurlPrefetch?: (urls: string[]) => void;
@@ -365,29 +362,13 @@ export class SendEntry {
     });
 
     this.triggerEntryProjection(created.id);
-    await this.recordRoomSpeakProgress(sourceInvoke, created.id, input.body);
 
     return { entry: created };
   }
 
-  private async recordRoomSpeakProgress(
-    invoke: Awaited<ReturnType<InvokeRepository["getInvokeById"]>>,
-    entryId: string,
-    text: string,
-  ): Promise<void> {
-    if (!invoke || !isRoomInvoke(invoke) || !this.aux.recordRoomProgress) return;
-    if (typeof invoke.metadata?.roomAssignmentKey !== 'string') return;
-    await this.aux.recordRoomProgress({ invokeId: invoke.id, entryId, text }).catch(error => {
-      this.aux.logger.warn('Room progress commit failed after the speak projection', {
-        invokeId: invoke.id, entryId, error: error instanceof Error ? error.message : String(error),
-      });
-    });
-  }
-
   /** 普通 yield 只交棒；保留受保护房间路径的既有执行权边界。 */
   async createYieldEntry(input: CreateYieldEntryInput, signal?: AbortSignal, isHostAborted?: () => boolean): Promise<YieldEntryResult> {
-    return commitYieldEntry({ entryRepo: this.entryRepo, invokeRepo: this.invokeRepo, otterRepo: this.otterRepo,
-      acceptRoomYield: this.aux.acceptRoomYield }, input, signal, isHostAborted);
+    return commitYieldEntry({ entryRepo: this.entryRepo, invokeRepo: this.invokeRepo, otterRepo: this.otterRepo }, input, signal, isHostAborted);
   }
 
   markRoomUserEndUnconfirmed(input: Pick<CreateInvokeEndEntryInput,'invokeId'|'otterId'|'conversationId'>, body: string) {
