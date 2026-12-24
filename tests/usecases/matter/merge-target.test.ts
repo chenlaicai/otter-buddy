@@ -141,6 +141,26 @@ describe('Matter merge_target 证据与写路径', () => {
     expect(parseMergePresentationTarget('PR #2128')).toBeNull();
   });
 
+  it('卡面 issue 引用号不制造第二个 PR 号：含「关闭 #2306」的合入卡确认不误拦', () => {
+    const card = ['```html-card', '<div>关闭 #2306，无残留</div>',
+      '<button onclick="otterCard.submit({ summary: \'2352合入\', data: { pr: 2352 } })">合入</button>', '```'].join('\n');
+    const body = `https://github.com/chenlaicai/otter-buddy/pull/2352\n${card}`;
+    expect(parseMergeConfirmationTarget(body, 0)).toEqual({ number: 2352, repository: 'chenlaicai/otter-buddy' });
+  });
+
+  it('卡内出现两个不同的明确 PR 号仍拒判，裸井号只在零强来源时唯一采纳', () => {
+    const twoPrs = ['```html-card', '<div>修 PR 2128，关联 PR 2352</div>',
+      '<button onclick="otterCard.submit({ summary: \'2352合入\', data: { pr: 2352 } })">合入</button>', '```'].join('\n');
+    expect(parseMergeConfirmationTarget(twoPrs, 0)).toBeNull();
+    // 零强来源 + 唯一裸井号：采纳弱来源（目标号清晰可辨）
+    const bareOnly = '```html-card\n<div>关闭 #2306</div>\n<button>合入</button>\n```';
+    expect(parseMergeConfirmationTarget(bareOnly, 0)).toEqual({ number: 2306 });
+    const bareTwo = '```html-card\n<div>关闭 #2306 与 #2307</div>\n<button>合入</button>\n```';
+    expect(parseMergeConfirmationTarget(bareTwo, 0)).toBeNull();
+    // presentation 无 PR URL 仓库来源时静默不绑（返回 null），绝不猜测仓库
+    expect(parseMergePresentationTarget('关闭 #2306，见仓库 issue')).toBeNull();
+  });
+
   it('并发补证后，基于旧关联的同态补救与真实迁移都冲突且不覆写新关联', async () => {
     seedEvidence();
     const staleRepo = new StaleReadMatterRepository(db);

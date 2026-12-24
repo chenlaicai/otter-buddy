@@ -8,10 +8,10 @@
  *   - 后闸：merge_pr 工具执行前 fail-closed 调用（合入点物理拦截）
  *   - 前闸：CI 在 pull_request 时调用（断环在呈拍板前即红，不等到合入才爆炸）
  *
- * GitHub 原生 APPROVED 优先；共享 GitHub 账号的异体海獭用检视评论回执兼容，
- * 不要求固定段名或签名格式。最新独立检视若要求修改，不沿用之前的通过。
+ * GitHub 原生 APPROVED / 检视评论回执双路径判定，不要求固定段名或签名格式；
+ * 最新检视若要求修改或回执无明确结论，均不沿用之前的通过（fail-closed）。
  * docs-only 豁免不变：仅在文件清单能证明整个 diff 都是文档时生效。
- * 同账号评论只能证明回执存在，异体检视身份仍须由对话派工记录核实。
+ * 共享 GitHub 账号下脚本不依赖登录名判异体——异体由编排层（独立检视獭 + 异模型）保证。
  *
  * 退出码：0 闭环（含 docs-only 豁免）/ 1 断环 / 2 拒判（数据不足或查询失败——fail-closed 同态）。
  * 用法：
@@ -30,7 +30,20 @@ import { fileURLToPath } from "node:url";
 
 const RECEIPT_GUIDE = "请由独立检视者复核当前 head，并在 GitHub 提交通过 review；共享账号时可用注明检视身份与结论的 review 评论。";
 const REVIEW_ROLE_RE = /(?:检视獭|审查者|审视者|复核人|\breviewer\b)/i;
-const NOT_PASS_RE = /(?:需要修改|未\s*通过|没有\s*通过|不\s*通过|无法\s*通过|尚未\s*通过|暂不\s*通过)/;
+// 否定形态宽匹配：否定词与「通过」间允许夹 0-4 字（不能/未予/未能通过…），
+// 以及「通过不了/通过条件不满足」「待处置/存在问题」等含「通过」字样的拒收表达。
+const NOT_PASS_RE = new RegExp([
+  '需要修改',
+  '(?:不|未|没|无|勿|莫|难)[^\\s。；，]{0,4}通过',
+  '通过\\s*(?:不了|不满足|不成立)',
+  '通过条件[^。；]{0,12}(?:不满足|不成立)',
+  '待处置',
+  '存在[^。；]{0,12}问题',
+  '未予采纳',
+  '否决',
+  '不予放行',
+  '暂缓',
+].join('|'));
 
 /** docs-only 豁免集合（与 check-pr-evidence isDocOnlyPath 同源） */
 export function isDocOnlyPath(p) {
@@ -65,7 +78,6 @@ function commentVerdict(body) {
 /** 判定当前 head 的最后一份有效检视结论。REST reviews 按时间升序返回。 */
 export function checkReviewClosure(pr) {
   const headRefOid = pr?.headRefOid;
-  const author = pr?.author?.login?.toLowerCase();
   const reviews = pr?.reviews;
   if (!headRefOid || !Array.isArray(reviews)) {
     return { ok: false, status: "undeterminable", reasons: ["无法取得 PR head 或 review 列表（数据不完整）"] };
@@ -75,14 +87,23 @@ export function checkReviewClosure(pr) {
   for (const r of [...reviews].reverse()) {
     if (r?.commit?.oid !== headRefOid) continue;
     covered = true;
-    const login = r.author?.login?.toLowerCase();
-    // 共享账号只靠编排证明异体，评论不依赖登录名；多账号的原生 review 排除作者。
-    const verdict = r.state === "COMMENTED" ? commentVerdict(r.body ?? "")
-      : login && author && login !== author && r.state === "APPROVED" ? "pass"
-      : login && author && login !== author && r.state === "CHANGES_REQUESTED" ? "changes" : null;
-    if (verdict === "pass") return { ok: true, status: "closed", reasons: [] };
-    if (verdict === "changes") {
-      return { ok: false, status: "needs_changes", reasons: ["缺当前 head 的独立通过 review：最新检视要求修改"] };
+    // 共享账号只靠编排证明异体（独立检视獭 + 异模型），脚本不依赖登录名；
+    // 原生 APPROVED / CHANGES_REQUESTED 状态是 GitHub 的客观判定，同一账号提交也照算。
+    if (r.state === "APPROVED") return { ok: true, status: "closed", reasons: [] };
+    if (r.state === "CHANGES_REQUESTED") {
+      return { ok: false, status: "needs_changes", reasons: ["缺当前 head 的独立通过 review：最新原生 review 要求修改"] };
+    }
+    if (r.state === "COMMENTED") {
+      const body = r.body ?? "";
+      // 普通讨论评论（无检视身份）不参与判定，继续找更早的回执。
+      if (!REVIEW_ROLE_RE.test(body)) continue;
+      const verdict = commentVerdict(body);
+      if (verdict === "pass") return { ok: true, status: "closed", reasons: [] };
+      if (verdict === "changes") {
+        return { ok: false, status: "needs_changes", reasons: ["缺当前 head 的独立通过 review：最新检视要求修改"] };
+      }
+      // 带检视身份但读不出明确结论：fail-closed，绝不沿用更早的通过（防旧证书覆盖新否决）。
+      return { ok: false, status: "unclear_verdict", reasons: ["缺当前 head 的独立通过 review：最新检视回执无明确结论，不沿用更早的通过"] };
     }
   }
   const status = reviews.length === 0 ? "no_review" : !covered ? "head_not_covered" : "no_pass";

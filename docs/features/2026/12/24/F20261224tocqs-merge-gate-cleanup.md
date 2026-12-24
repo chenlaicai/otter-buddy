@@ -53,3 +53,13 @@ intent:
 ## 负面向验收
 
 移除整条发言裸链接唯一性、固定按钮字面量/属性顺序、唯一提交数、待办关联窄补丁及回执词法、短授权的长度档位、跨日标题强制更新和检视段名/签名规范。不移除真实搭档授权和目标仓核验，不把标签升级为凭证。
+
+## 缺陷修复前后对照（首轮检视三严重项）
+
+| 缺陷 | 修复前（commit cab35d118 实测） | 修复后（行为测试锚定） |
+| --- | --- | --- |
+| 夹字否定结论被拒判为通过 | 回执写「不能通过/未予通过/通过不了/通过条件不满足」时 checkReviewClosure 返回 ok:true fail-open | NOT_PASS_RE 宽匹配否定夹字与「待处置/存在问题」等表达，均 needs_changes（tests/scripts/check-pr-review-closure.test.ts 夹字否定用例） |
+| 最新回执无结论时回退旧通过；共享账号原生 CHANGES_REQUESTED 被跳过 | 同 head 先通过后原生 CR（同 login）仍 ok:true；「待处置（仅建议发现）」回执沿用旧通过 | 原生 APPROVED/CHANGES_REQUESTED 不再按 login 过滤；带检视身份但无明确结论的回执 fail-closed（status unclear_verdict），普通讨论评论不参与判定 |
+| 卡面 issue 引用号误拦点卡 | 卡内含「关闭 #2306」时确认解析返回 null，正常点击 409 | 编号分层：PR URL/pr 声明/summary/PR 前缀标签为强来源，裸井号只作弱来源；强来源唯一即放行，零强来源且唯一裸井号才采纳（tests/usecases/matter/merge-target.test.ts issue 引用号用例） |
+
+附带收窄：「N合入」标签分支不再跨行匹配（`\s` 改 `[ \t]`），避免卡面段落拼接把 issue 号误认成合入声明。
