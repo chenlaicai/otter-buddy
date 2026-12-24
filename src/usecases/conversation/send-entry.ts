@@ -80,7 +80,8 @@ export interface CreateYieldEntryInput {
   conversationId: string;
   invokeId: string;
   otterId: string;
-  speakEntryId: string;
+  /** 可选：交棒时顺带记录的最近 speak 参考 ID（仅写入 metadata，不作准入条件） */
+  speakEntryId?: string;
   yieldTargets: string[];
   replyToYield?: string;
   terminate?: true;
