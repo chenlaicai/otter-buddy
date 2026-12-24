@@ -85,19 +85,18 @@ export class DissolveOtter {
     if (!this.deps?.routineRetirement) {
       throw new DomainError(`例行退场依赖未注入，无法解散 ${otterId}`, "validation");
     }
-    // ① 先停执行体（abort 运行中会话 + evict 池 + 删内存态/配置），再写 DB。
-    // destroy 无任何业务/运行闸，也不依赖 handoffWriteFence 装配：无论目标是否
-    // 在流式执行，本步都是确定性终态（解散即终止执行）。失败如实上抛且
-    // DB 完全未动——不存在「已落库但执行体仍在跑」的半解散态，也不需要重试路径。
-    try { await this.agentGateway.destroy(otterId); }
+    // ① 仅停内存运行体（abort/evict/映射），不碰任何数据库删除——删库动作
+    //    （会话映射 + 配置行）由②的解散事务统一原子提交，回滚时配置不丢，
+    //    彻底消灭「配置已删、事务回滚」的半解散态。stopRuntime 未实现时降级 destroy（兼容 mock）。
+    try { await (this.agentGateway.stopRuntime?.(otterId) ?? this.agentGateway.destroy(otterId)); }
     catch (error) {
       throw new DomainError(`解散 ${otterId} 中止：执行体停止失败（${error instanceof Error ? error.message : String(error)}），未发生任何解散写入`, "conflict");
     }
-    // ② DB 原子提交（归档 + 退场 + 状态；resetChannel=normal 作为写栅栏存在时的
-    // 双保险，执行体已停后不会触发）。
+    // ② DB 原子提交：归档 + 退场 + 状态 + 会话映射/配置删除（wipe），全部同一事务。
+    //    resetChannel=normal 作为写栅栏存在时的双保险，执行体已停后不会触发。
     await this.deps.routineRetirement.commit(scope);
     // ③ 账面清账钩子（派工/信号/待办）——失败仅日志（既有设计：台账是记账面不是控制面）。
-    // 主失败面已前移到 ①，提交后不再有任何可抛错步骤。
+    //    cleanupDissolved 内的 destroy 此时是幂等 no-op（运行体已停、库行已删）。
     await this.cleanupDissolved(otterId);
     return [];
   }

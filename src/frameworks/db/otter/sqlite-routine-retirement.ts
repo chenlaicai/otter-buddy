@@ -8,7 +8,10 @@ import {
  * caller owns it in this conversation and nowhere else — anything else is a real
  * verification failure, not a business veto. Unfinished work never blocks dissolution. */
 export class SqliteRoutineRetirement implements RoutineRetirementStore {
-  constructor(private readonly db: Database.Database) {}
+  /** wipe：解散事务内的宿主绑定删除（agent_sessions 映射 + otter 配置行）。可选——
+   *  未注入时仅归档/退场/状态三表（测试桩用法）。删除动作与三表更新同事务原子提交，
+   *  回滚时配置不丢——这是三审发现的「配置已删、事务回滚」半态的根治。 */
+  constructor(private readonly db: Database.Database, private readonly wipe?: (otterId: string) => void) {}
 
   inspect(scope: RoutineRetirementScope): RetirementSnapshot {
     return this.db.transaction(() => this.read(scope))();
@@ -24,6 +27,7 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
         retirementConflict(scope.otterId, "会话在读回后发生变化（乐观并发冲突），未执行解散");
       }
       this.archiveAndLeave(scope, read.generation, at);
+      this.wipe?.(scope.otterId);
     }).immediate();
   }
 

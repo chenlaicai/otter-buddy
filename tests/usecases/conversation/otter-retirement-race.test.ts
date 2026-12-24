@@ -5,6 +5,8 @@ import type { UseCases } from "../../../src/bootstrap/types";
 import { ROOM_EXECUTION_MODE } from "@entities/conversation/execution-mode";
 import { SqliteRoutineRetirement } from "@frameworks/db/otter/sqlite-routine-retirement";
 import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
+import { createAgentSessionStore } from "@frameworks/agent/agent-session-store";
+import { SqliteOtterConfigProvider } from "@frameworks/db/otter/sqlite-otter-config-provider";
 import { teamReplyContext } from "@usecases/conversation/room-user-attempt-context";
 import { ManageParticipant } from "@usecases/conversation/manage-participant";
 import { SendEntry } from "@usecases/conversation/send-entry";
@@ -60,12 +62,19 @@ function fixture(mode: Mode) {
 
   const reset = vi.fn<AgentGateway["reset"]>(async () => {});
   const destroy = vi.fn<AgentGateway["destroy"]>(async () => {});
-  const gateway: AgentGateway = { create: async () => {}, reset, destroy };
+  const stopRuntime = vi.fn<AgentGateway["destroy"]>(async () => {});
+  const gateway: AgentGateway = { create: async () => {}, reset, destroy, stopRuntime };
   const memoryLayer = { updateLayer: vi.fn(async () => {}) };
   const sessions = new ManageSession(repos.otter, gateway, { getIdsByOtterId: async () => [conversationId] }, memoryLayer, logger);
   // commit 前同步注入点（快照重读竞争的确定性复现）
   const hooks: { beforeCommit?: () => void } = {};
-  const retirementStore = new SqliteRoutineRetirement(db);
+  // 真实 wipe：agent_sessions 映射 + otter 配置行随解散事务原子删除（与 bootstrap/app.ts 同源构造）。
+  const sessionStore = createAgentSessionStore(db);
+  const otterConfigProvider = new SqliteOtterConfigProvider(db);
+  const retirementStore = new SqliteRoutineRetirement(db, (otterId) => {
+    sessionStore.delete(otterId);
+    otterConfigProvider.deleteConfig(otterId);
+  });
   const channels: Array<string | undefined> = [];
   const routineRetirement = new RoutineRetirement({
     inspect: (scope) => retirementStore.inspect(scope),
@@ -82,7 +91,7 @@ function fixture(mode: Mode) {
   const manageParticipant = new ManageParticipant(repos.conversation, repos.otter, { entryRepo: repos.entry, invokeRepo: repos.invoke });
   const client = buildOtterToolClient({ dissolveOtter, manageParticipant } as UseCases);
   const tool = createTools({ client, otterId: source, conversationId, currentMessageId: "parent" }).find(t => t.name === "dissolve_otter")!;
-  return { db, repos, send, makeDispatch, reset, destroy, memoryLayer, manageParticipant, hooks, channels,
+  return { db, repos, send, makeDispatch, reset, destroy, stopRuntime, memoryLayer, manageParticipant, hooks, channels, sessionStore, otterConfigProvider,
     retire: () => tool.execute("retire", { otterId: target }), close: () => db.close(),
   };
 }
@@ -96,7 +105,10 @@ async function expectDissolved(f: ReturnType<typeof fixture>) {
   expect(await f.repos.otter.getById(target)).toMatchObject({ status: "dissolved" });
   expect(await f.repos.otter.getActiveSession(target)).toBeNull();
   expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toEqual([source]);
-  expect(f.destroy).toHaveBeenCalled();
+  expect(f.stopRuntime).toHaveBeenCalled();
+  // 宿主绑定已随事务原子删除：会话映射与配置行不留残骸。
+  expect(f.sessionStore.get(target)).toBeNull();
+  expect(f.otterConfigProvider.getConfig(target)).toBeNull();
 }
 
 async function expectPreserved(f: ReturnType<typeof fixture>) {
@@ -161,21 +173,35 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     expect(f.channels).toEqual(["normal"]);
   }));
 
-  it("destroy 失败在落库前中止：真实报错且 DB 完全未动（无半解散态）", () => withFixture("legacy", async f => {
+  it("执行体停止失败在落库前中止：真实报错且 DB 完全未动（无半解散态）", () => withFixture("legacy", async f => {
     await deliver(f, "legacy");
-    f.destroy.mockRejectedValueOnce(new Error("lock acquire timeout"));
+    f.stopRuntime.mockRejectedValueOnce(new Error("lock acquire timeout"));
     const result = await f.retire();
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("未发生任何解散写入");
     await expectPreserved(f);
   }));
 
-  it("执行体停止先于 DB 提交：destroy 在 commit 前（无 fence 也不存在半解散态）", () => withFixture("legacy", async f => {
+  it("执行体停止先于 DB 提交：stopRuntime（仅内存）在 commit 前，删库动作并进原子事务", () => withFixture("legacy", async f => {
     const order: string[] = [];
-    f.destroy.mockImplementationOnce(async () => { order.push("destroy"); });
+    f.stopRuntime.mockImplementationOnce(async () => { order.push("stop"); });
     f.hooks.beforeCommit = () => { order.push("commit"); };
     expect((await f.retire()).isError).not.toBe(true);
-    expect(order).toEqual(["destroy", "commit"]);
+    expect(order).toEqual(["stop", "commit"]);
+  }));
+
+  it("真实数据库回滚回归：事务失败时配置与会话映射不丢（无半态根治钉死）", () => withFixture("legacy", async f => {
+    await deliver(f, "legacy");
+    // 预置宿主绑定行（与真机 destroy/创建链路写入的表一致）。
+    f.sessionStore.set(target, "pi-session-under-test");
+    f.otterConfigProvider.setConfig(target, { systemPrompt: "测试配置", otterType: "small" });
+    f.db.exec(`CREATE TRIGGER keep_participant BEFORE UPDATE ON conversation_participants
+      WHEN NEW.status='left' BEGIN SELECT RAISE(ABORT, 'fixture participant write failure'); END`);
+    await expect(f.retire()).rejects.toThrow("fixture participant write failure");
+    // 全量回滚：配置与会话映射仍在，小獭完好——「配置已删、事务回滚」的半态不可能再发生。
+    expect(f.otterConfigProvider.getConfig(target)).toMatchObject({ otterType: "small" });
+    expect(f.sessionStore.get(target)).toBe("pi-session-under-test");
+    await expectPreserved(f);
   }));
 
   it.each(["user", "scheduler", "invoke", "participant", "archive", "generation"] as const)("已有退场终态：拒绝迟到的 %s 写入", async kind => withFixture("legacy", async f => {
@@ -280,7 +306,7 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     await deliver(f, mode);
     const stopping = latch<void>();
     const finish = latch<void>();
-    f.destroy.mockImplementationOnce(async () => { stopping.release(); await finish.wait; });
+    f.stopRuntime.mockImplementationOnce(async () => { stopping.release(); await finish.wait; });
     const retirement = f.retire();
     try {
       // destroy 阻塞期间（执行体停止中、DB 未写）：派工照常入账——无业务闸，
