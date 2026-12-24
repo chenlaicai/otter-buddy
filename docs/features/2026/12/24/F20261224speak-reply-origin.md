@@ -1,10 +1,10 @@
 ---
-id: F20261215speak
+id: F20261224speak
 title: 回复引用与我的发言回看
 summary: 保留聊天时间线，在海獭发言中添加可验证的引用，也让用户从自己的原话查相关后续。标签区分明确回复、当次输入与接棒来源。
 doc_type: feature
 change_type: feature
-created_at: 2026-12-15
+created_at: 2026-12-24
 causal_links:
   from:
     - F20261215rcvbt
