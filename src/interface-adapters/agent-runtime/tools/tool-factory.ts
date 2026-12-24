@@ -461,8 +461,11 @@ export async function buildPartnerDecisionAgenda(
 ): Promise<string> {
   if (opts.forOtterType === 'small' || !opts.conversationId) return '';
   try {
+    // 只列本对话的 WAITING_PARTNER：DPC 是交付收尾确认，不是待拍板决策点，不进「并入本次决策卡」议程
+    // （SQL 保留 DPC 属左栏「等待中」合法口径，但拍板议程必须只含真拍板项；会话过滤由
+    // findWaitingOnPartner 的 SQL 下推承担，此处再按 conversationId 收敛一次兜底）
     const waiting = (await repo.findWaitingOnPartner(opts.conversationId)).filter(
-      m => m.conversationId === opts.conversationId && m.id !== justRegisteredId,
+      m => m.conversationId === opts.conversationId && m.id !== justRegisteredId && m.state === 'WAITING_PARTNER',
     );
     if (waiting.length === 0) return '';
     const now = Date.now();
@@ -544,26 +547,74 @@ async function buildTaggedMatterNote(
 }
 
 
+type YieldEntryEventResult = {
+  yieldEntry: { id: string; sequenceNum?: number; createdAt?: string };
+  invokeEndEntry?: { id: string };
+};
+type YieldPresentation = { handoffNote?: string; expectsPartnerDecision?: boolean };
+
+/** 面向搭档的展示字段（数据边界）：handoffNote/expectsPartnerDecision 仅限交棒给搭档
+ *  （resolvedIds 含 'user'）且非 interrupt——獭间 reason 是内部语境，不进用户可取的元数据。
+ *  落库（execute）与 SSE（publishYieldPresentation）同源此 helper，避免两处逻辑漂移。
+ *  交棒条目只表达本条交棒自身携带的事实（是否拍板 + 交棒说明），会话待办由左栏状态
+ *  与右侧待办面板承载——不把会话级事项清单混进单条历史交棒。 */
+function extractHandoffNote(params: Record<string, unknown>): string | undefined {
+  const raw = typeof params.reason === 'string' ? params.reason.trim() : '';
+  return raw ? raw.slice(0, 300) : undefined;
+}
+
+function buildYieldPresentation(params: Record<string, unknown>, resolvedIds: string[]): YieldPresentation {
+  const toPartner = resolvedIds.includes('user') && params.mode !== 'interrupt';
+  if (!toPartner) return {};
+  const note = extractHandoffNote(params);
+  return {
+    ...(note && { handoffNote: note }),
+    ...(params.expects_partner_decision === true && { expectsPartnerDecision: true }),
+  };
+}
+
+/** 可选展示字段映射（落库与 SSE 同源 presentation 的投影） */
+function applyYieldPresentation(data: Record<string, unknown>, presentation: YieldPresentation | undefined): void {
+  if (presentation?.handoffNote) data.handoffNote = presentation.handoffNote;
+  if (presentation?.expectsPartnerDecision) data.expectsPartnerDecision = true;
+}
+
+function buildYieldEventData(
+  ctx: ToolContext,
+  yieldResult: YieldEntryEventResult,
+  resolvedIds: string[],
+  presentation: YieldPresentation | undefined,
+  yieldOtter: { name?: string; type?: string; color?: string | null } | null,
+): Record<string, unknown> {
+  const data: Record<string, unknown> = {
+    entryId: yieldResult.yieldEntry.id,
+    entryType: "yield",
+    sequenceNum: yieldResult.yieldEntry.sequenceNum,
+    createdAt: yieldResult.yieldEntry.createdAt || new Date().toISOString(),
+    invokeId: ctx.currentInvokeId!,
+    otterId: ctx.otterId,
+    otterName: yieldOtter?.name || ctx.otterId,
+    // 实体在手直透出生色（大獭 color=null，前端 type 判定品牌棕）
+    otterType: yieldOtter?.type,
+    otterColor: yieldOtter?.color ?? null,
+    yieldTargets: resolvedIds,
+  };
+  applyYieldPresentation(data, presentation);
+  if (yieldResult.invokeEndEntry) data.invokeEndEntryId = yieldResult.invokeEndEntry.id;
+  return data;
+}
+
 /** SSE entry.yield 发射（前端时间线 yield 条目依赖此事件；拆出控 createYieldTool 行数） */
 async function emitYieldEvent(
   ctx: ToolContext,
-  yieldResult: { yieldEntry: { id: string }; invokeEndEntry?: { id: string } },
+  yieldResult: YieldEntryEventResult,
   resolvedIds: string[],
+  presentation?: YieldPresentation,
 ): Promise<void> {
   const yieldOtter = await ctx.client.otter.getById(ctx.otterId).catch(() => null);
   ctx.emitEvent?.({
     event: "entry.yield",
-    data: {
-      entryId: yieldResult.yieldEntry.id,
-      invokeId: ctx.currentInvokeId!,
-      otterId: ctx.otterId,
-      otterName: yieldOtter?.name ?? ctx.otterId,
-      // 实体在手直透出生色（大獭 color=null，前端 type 判定品牌棕）
-      otterType: yieldOtter?.type,
-      otterColor: yieldOtter?.color ?? null,
-      yieldTargets: resolvedIds,
-      ...(yieldResult.invokeEndEntry && { invokeEndEntryId: yieldResult.invokeEndEntry.id }),
-    },
+    data: buildYieldEventData(ctx, yieldResult, resolvedIds, presentation, yieldOtter),
   });
 }
 
@@ -590,14 +641,16 @@ async function publishYieldPresentation(
   params: Record<string, unknown>,
   targets: string[],
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
-  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId?: string; logger?: Logger },
+  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & {
+    invokeId: string; speakEntryId?: string; logger?: Logger; presentation: YieldPresentation;
+  },
 ): Promise<string> {
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
   try { origin.onYieldCommitted?.(result.yieldEntry.id, undefined); } catch (err) { report(err); }
   const mergeTargetBoundSpeakIds = ctx.mergeTargetBoundSpeakIds ?? (ctx.mergeTargetBoundSpeakIds = new Set<string>());
   const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent, mergeTargetBoundSpeakIds };
   const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
-  await emitYieldEvent(committedCtx, result, targets).catch(report);
+  await emitYieldEvent(committedCtx, result, targets, origin.presentation).catch(report);
   return note ?? "";
 }
 
@@ -636,7 +689,7 @@ const FULL_YIELD_PARAMETERS = {
     },
     reason: {
       type: "string",
-      description: "给 user 接棒时建议填写：交给搭档的是什么（不会作为用户气泡展示，需在 speak 正文说清）。mode=interrupt 时必填：作为打断理由注入接收獭上下文。",
+      description: "交棒给搭档（to 含 'user'）时建议填写 reason：一句话写明本次是「仅告知/无需你操作」还是「需要搭档做什么、怎么回复（含非 L2 补充信息）」。它会原样显示在时间线交棒条目上。若不填，条目只显示中性提示让搭档看上方汇报正文，不替你做无需操作的保证；拍板事项可另设 expects_partner_decision: true。纯告知的事项干完直接用 transition_matter 到 CLOSED。mode=interrupt 时必填：作为打断理由注入接收獭上下文。",
     },
     mode: {
       type: "string", enum: ["queue", "interrupt"],
@@ -685,7 +738,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。只负责路由交棒，不强制先 speak。可多次使用；交棒后还有事就继续做。"
       : routedOnly
         ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。yield 指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。yield 指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']（可在 reason 写一句「无需你操作」的说明展示在交棒条目上；列表状态仍由待办与未读负责），仅告知结果的事项干完直接闭环，不要挂「待确认收尾」。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -705,6 +758,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       if (!invokeId) {
         return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法交棒。");
       }
+      // presentation 构建一次后复用：createYieldEntry 落库与 SSE 同源同对象
+      const presentation = buildYieldPresentation(params, resolvedIds);
       let yieldResult;
       try {
         const replyToYield = params.replyToYield as string | undefined;
@@ -719,12 +774,14 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
           yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
           yieldReason: typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined,
+          handoffNote: presentation.handoffNote,
+          expectsPartnerDecision: presentation.expectsPartnerDecision,
         }, signal, isHostAborted);
       } catch (err) {
         return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);
       }
       const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, {
-        invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger,
+        invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger, presentation,
       });
       if (params.terminate === true && !yieldResult.roomHandover) {
         return { ...textResponse(`[系统控制信号] 交棒已提交，已请求结束当前调用。${matterNote}`), terminate: true };

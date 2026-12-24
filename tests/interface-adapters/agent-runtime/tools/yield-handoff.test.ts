@@ -8,6 +8,7 @@ import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factor
 import { TransitionMatter } from '@usecases/matter/transition-matter';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import type { ToolContext } from '@usecases/ports/agent-tools';
+import type { Matter } from '@entities/matter/matter';
 
 vi.setConfig({ testTimeout: 20_000 });
 
@@ -491,4 +492,118 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     }
   });
 
+
+  it('仅告知交棒给搭档：非 interrupt 的 reason 落 metadata.handoffNote 并透传 SSE，不占 steer 字段、不登记拍板待办', async () => {
+    const round = await turn('big');
+    await round.speak('本次验证已跑完，给你汇报结果');
+    await round.end({ to: ['user'], reason: '本地验证已完成，无需你操作' });
+    const entries = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    const ye = entries[0]!;
+    expect(ye.metadata?.handoffNote).toBe('本地验证已完成，无需你操作');
+    // 交棒/speak 解耦后 reason 同时落 yieldReason（接收通道语义），面向搭档的 handoffNote 并行不悖
+    expect(ye.metadata?.yieldReason).toBe('本地验证已完成，无需你操作');
+    expect(ye.metadata?.expectsPartnerDecision).toBeUndefined();
+    const ev = events.find(e => (e as { event?: string }).event === 'entry.yield') as { data: Record<string, unknown> };
+    expect(ev.data).toMatchObject({ entryType: 'yield', yieldTargets: ['user'], handoffNote: '本地验证已完成，无需你操作' });
+    expect(ev.data.expectsPartnerDecision).toBeUndefined();
+    const matters = await repos.matter.findByConversation('conv');
+    expect(matters.filter(m => m.state === 'WAITING_PARTNER')).toHaveLength(0);
+  });
+
+  it('S4（F20261224yvisx）：装配层 createYieldEntry 返回真 sequenceNum/createdAt，SSE 透传持久化值', async () => {
+    await reply('时序对照');
+    const round = await turn('big');
+    await round.speak('交棒');
+    await round.end({ to: ['user'], reason: '看一眼' });
+    const entries = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    const ye = entries[0]!;
+    expect(typeof ye.sequenceNum).toBe('number');
+    // SSE 事件携带持久化序号与创建时间（不再 undefined / 发射时间顶替）
+    const ev = events.find(e => (e as { event?: string }).event === 'entry.yield') as { data: { sequenceNum?: number; createdAt?: string } };
+    expect(ev.data.sequenceNum).toBe(ye.sequenceNum);
+    expect(ev.data.createdAt).toBe(ye.createdAt);
+    // 装配层（buildOtterToolClient）返回值同样携带真值——reviewer 在此层抓到过 undefined
+    const { invoke } = await sendEntry.createInvoke({ conversationId: 'conv', otterId: 'big' });
+    const speak = await sendEntry.createSpeakEntry({ conversationId: 'conv', invokeId: invoke.id, otterId: 'big', body: '装配层对照' });
+    const client = buildOtterToolClient({ sendEntry } as never);
+    client.otter.getById = id => repos.otter.getById(id);
+    const result = await client.conversation.entry.createYieldEntry({
+      conversationId: 'conv', invokeId: invoke.id, otterId: 'big', speakEntryId: speak.entry.id, yieldTargets: ['user'],
+    });
+    expect(typeof result.yieldEntry.sequenceNum).toBe('number');
+    expect(typeof result.yieldEntry.createdAt).toBe('string');
+    expect(result.yieldEntry.sequenceNum).toBeGreaterThan(0);
+  });
+
+  function makeMatter(overrides: Partial<Matter> = {}): Matter {
+    return {
+      id: '22222222-3333-4444-5555-666666666666', conversationId: 'conv', title: '呈 PR #9001 终审拍板',
+      originMessageId: null, ownerOtterId: 'big', level: 'L2', closureKind: null, carrierKind: null,
+      carrierRef: null, mergeTarget: null, state: 'WAITING_PARTNER', waitingOn: 'partner',
+      waitingFor: '合入授权', payload: null, resolution: null, resolvedBy: null, waitingSince: null,
+      createdAt: '2026-12-24T00:00:00.000Z', updatedAt: '2026-12-24T00:00:00.000Z', closedAt: null,
+      ...overrides,
+    } as Matter;
+  }
+
+  it('交棒条目只携带本条交棒自身事实：会话里已有待拍板/待确认事项时，普通无 reason 交棒的 metadata 与 SSE 均不含事项清单字段', async () => {
+    await repos.matter.create(makeMatter());
+    await repos.matter.create(makeMatter({ id: '22222222-3333-4444-5555-666666666667', state: 'DONE_PENDING_CONFIRM', title: '选择方案 B', resolution: '已完成本地验证报告' }));
+    await reply('现场');
+    const round = await turn('big');
+    await round.speak('交棒');
+    await round.end({ to: ['user'] });
+    const ye = (await sendEntry.getEntries('conv', { entryType: 'yield' }))[0]!;
+    expect(ye.metadata?.partnerWaitingTitles).toBeUndefined();
+    expect(ye.metadata?.partnerConfirmLabels).toBeUndefined();
+    expect(ye.metadata?.handoffNote).toBeUndefined();
+    const ev = events.find(e => (e as { event?: string }).event === 'entry.yield') as { data: Record<string, unknown> };
+    expect(ev.data.partnerWaitingTitles).toBeUndefined();
+    expect(ev.data.partnerConfirmLabels).toBeUndefined();
+  });
+
+  it('有 reason 的交棒：handoffNote 原样进 metadata 与 SSE（ trim 截 300 字）', async () => {
+    await reply('现场');
+    const round = await turn('big');
+    await round.speak('交棒');
+    await round.end({ to: ['user'], reason: '帮忙确认第 2 节的表述' });
+    const ye = (await sendEntry.getEntries('conv', { entryType: 'yield' }))[0]!;
+    expect(ye.metadata?.handoffNote).toBe('帮忙确认第 2 节的表述');
+    const ev = events.find(e => (e as { event?: string }).event === 'entry.yield') as { data: Record<string, unknown> };
+    expect(ev.data.handoffNote).toBe('帮忙确认第 2 节的表述');
+  });
+
+  it('A1（F20261224yvisx）：獭间交棒（to=獭名）带 reason 不产生 handoffNote（落库与 SSE 均隔离）', async () => {
+    await reply('派工现场');
+    const round = await turn('big');
+    await round.speak('派个小活');
+    await round.end({ to: ['小獭'], reason: '帮忙查一下这条链路' });
+    const entries = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    expect(entries[0]!.metadata?.handoffNote).toBeUndefined();
+    expect(entries[0]!.metadata?.expectsPartnerDecision).toBeUndefined();
+    const ev = events.find(e => (e as { event?: string }).event === 'entry.yield') as { data: Record<string, unknown> };
+    expect(ev.data.handoffNote).toBeUndefined();
+    expect(ev.data.expectsPartnerDecision).toBeUndefined();
+  });
+
+  it('显式请拍板交棒：落 metadata.expectsPartnerDecision=true 并透传 SSE', async () => {
+    const round = await turn('big');
+    await round.speak('方案已整理好，请拍板');
+    await round.end({ to: ['user'], expects_partner_decision: true, reason: '点下方按钮授权合入' });
+    const entries = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    expect(entries[0]!.metadata?.expectsPartnerDecision).toBe(true);
+    expect(entries[0]!.metadata?.handoffNote).toBe('点下方按钮授权合入');
+    const ev = events.find(e => (e as { event?: string }).event === 'entry.yield') as { data: Record<string, unknown> };
+    expect(ev.data).toMatchObject({ expectsPartnerDecision: true, handoffNote: '点下方按钮授权合入' });
+  });
+
+  it('interrupt 打断獭：reason 仍走 yieldReason，不混入面向搭档的 handoffNote', async () => {
+    const round = await turn('big');
+    await round.speak('先停一下');
+    const res = await round.end({ to: ['小獭'], mode: 'interrupt', reason: '方案改了先别写' });
+    expect(res.isError).not.toBe(true);
+    const entries = await sendEntry.getEntries('conv', { entryType: 'yield' });
+    expect(entries[0]!.metadata?.yieldReason).toBe('方案改了先别写');
+    expect(entries[0]!.metadata?.handoffNote).toBeUndefined();
+  });
 });

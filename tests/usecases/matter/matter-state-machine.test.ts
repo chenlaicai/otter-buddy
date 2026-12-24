@@ -95,7 +95,43 @@ describe('matter 状态机：合法迁移矩阵（§2 全量）', () => {
     expect(updated.state).toBe('WAITING_PARTNER');
   });
 
-  it('WAITING_OTTER → DONE_PENDING_CONFIRM（owner 宣称完成）', async () => {
+  it('OPEN → CLOSED（已办结直接一步闭环，waiting_on 清空，不挂待确认）', async () => {
+    await repo.create(makeMatter({ state: 'OPEN', waitingOn: 'partner' }));
+    const updated = await transition.execute({
+      conversationId: 'conv-1', matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '已交付并附证据',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.waitingOn).toBeNull();
+  });
+
+  it('WAITING_OTTER → CLOSED（獭完成交付直接闭环，无需二次确认）', async () => {
+    await repo.create(makeMatter({ state: 'WAITING_OTTER', waitingOn: `otter:${OWNER}` }));
+    const updated = await transition.execute({
+      conversationId: 'conv-1', matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '验证完成，无需搭档确认',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.waitingOn).toBeNull();
+  });
+
+  it('S5（F20261224yvisx）：CLOSED 强制清空 waitingOn——显式传 waitingOn 字符串也忽略', async () => {
+    await repo.create(makeMatter({ state: 'OPEN', waitingOn: 'partner' }));
+    const updated = await transition.execute({
+      conversationId: 'conv-1', matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '已交付并附证据', waitingOn: 'partner',
+    });
+    expect(updated.state).toBe('CLOSED');
+    expect(updated.waitingOn).toBeNull();
+    await repo.create(makeMatter({ id: '11111111-1111-4111-8111-111111111111', state: 'WAITING_OTTER', waitingOn: `otter:${OWNER}` }));
+    const updated2 = await transition.execute({
+      conversationId: 'conv-1', matterId: '11111111-1111-4111-8111-111111111111', to: 'CLOSED', actor: OWNER,
+      resolution: '验证完成', waitingOn: 'partner',
+    });
+    expect(updated2.waitingOn).toBeNull();
+  });
+
+  it('WAITING_OTTER → DONE_PENDING_CONFIRM（窄场景：搭档已拍板后收尾确认）', async () => {
     await seedMatter('WAITING_OTTER');
     const updated = await transition.execute({
       conversationId: 'conv-1',
@@ -240,11 +276,11 @@ describe('matter 状态机：非法迁移拒绝', () => {
     ['CLOSED', 'WAITING_OTTER'],
     ['CLOSED', 'DONE_PENDING_CONFIRM'],
     ['SUPERSEDED', 'OPEN'],          // 终态不可逆
-    ['OPEN', 'CLOSED'],              // 无 DONE_PENDING_CONFIRM 直达闭环
     ['OPEN', 'DONE_PENDING_CONFIRM'],
     ['WAITING_PARTNER', 'OPEN'],     // 无此迁移（打回走 WAITING_OTTER）
     ['WAITING_OTTER', 'OPEN'],       // 无反向迁移
-    ['WAITING_OTTER', 'CLOSED'],     // 跳过 DONE_PENDING_CONFIRM
+    ['ABANDONED', 'CLOSED'],         // 废弃终态不可直接转已关闭
+    ['SUPERSEDED', 'CLOSED'],
     ['DONE_PENDING_CONFIRM', 'WAITING_PARTNER'], // 无反向迁移
   ] as Array<[MatterState, MatterState]>)('%s → %s 非法拒绝', async (from, to) => {
     await seedAndExpectIllegal(from, to, 'partner');
