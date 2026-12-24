@@ -20,6 +20,11 @@
  * resolver 独立构造，不调用本方法）。configured 定为 getter：动态写入后
  * 后续判定能看到新锚（构造期快照会固住 false）。
  */
+/** Web 端消息 senderId 恒值（web/src 硬编码同源约定）——本机登录态即搭档本人。
+ *  一切代表「web 端搭档本人」落 entry 的路径都必须用这个值（普通消息、卡片回执），
+ *  不得改用 session 身份的 userId（那是审计身份，归 metadata——事故锚）。 */
+export const WEB_USER_SENDER_ID = 'user';
+
 export class PartnerResolver {
   /** 任一渠道 ID 已配置——未配置时消费方走降级路径（动态推断/不拦截） */
   get configured(): boolean {
@@ -57,8 +62,8 @@ export class PartnerResolver {
   }
 
   isPartner(senderId: string): boolean {
-    // Web 端 senderId 恒为 'user'（web/src 硬编码）——本机即搭档本人，恒真
-    if (senderId === 'user') return true;
+    // Web 端 senderId 恒为 WEB_USER_SENDER_ID（web/src 硬编码）——本机即搭档本人，恒真
+    if (senderId === WEB_USER_SENDER_ID) return true;
     if (!this.configured) return false;
     return this.partnerIds.has(senderId.trim());
   }
