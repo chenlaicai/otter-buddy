@@ -36,7 +36,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number; protectedTurn?: { rounds: number; bytes: number } };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -140,8 +140,19 @@ async function run(scenario: Scenario, cancelSummary = false) {
         await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(stuck(i, scenario.errorSize ?? scenario.size))] });
         await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [errorAnswer()] });
       }
+      if (scenario.protectedTurn) {
+        await tx.appendEntry(conv.id, { kind: UserEntry.kind, model: [user(CURRENT)] });
+        for (let i = 0; i < scenario.protectedTurn.rounds; i++) {
+          const id = `seed_call_${i}`;
+          await tx.appendEntry(conv.id, { kind: AssistantEntry.kind, model: [{ ...answer(), stopReason: "toolUse",
+            content: [{ type: "toolCall", id, name: "fixture_lookup", arguments: { i } }] }] });
+          await tx.appendEntry(conv.id, { kind: ToolResultEntry.kind, model: [{ role: "toolResult", toolCallId: id,
+            toolName: "fixture_lookup", content: [text(`SEEDED-${i}:`.padEnd(scenario.protectedTurn.bytes, "z"))],
+            isError: false, timestamp: i }] });
+        }
+      }
     }, ctx);
-    const sub = await conv.submit({ type: "input", content: CURRENT }, ctx);
+    const sub = await conv.submit(scenario.protectedTurn ? { type: "continue" } : { type: "input", content: CURRENT }, ctx);
     const settledWait = sub.wait(ctx);
     if (cancelSummary) {
       const started = await Promise.race([summaryStarted.then(() => true), settledWait.then(() => false)]);
@@ -271,6 +282,17 @@ describe("SDK compaction request budget", () => {
     expect(result.summaryCount).toBe(0);
     expect(result.results).toBe(5);
     expect([...result.executed].sort()).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("salvages a large pending tool span when the request carries the model default maxTokens", async () => {
+    const result = await run({
+      old: 40, size: 10_000, maxTokens: 128_000,
+      protectedTurn: { rounds: 14, bytes: 36_000 },
+    });
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(1);
+    expect(result.calls.at(-1)?.body).toContain("COMPACTED-CHECKPOINT");
+    expect(result.calls.at(-1)?.request.max_tokens).toBe(128_000);
   });
 
   it("reuses an already committed candidate after a transient continuation failure", { timeout: 20_000 }, async () => {

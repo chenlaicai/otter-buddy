@@ -53,7 +53,7 @@ index 02d9e3d..2771c7e 100644
  export declare function summarizedMessages(view: ContextView, cut: number): Message[];
  /**
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
-index a3b43df..26351a8 100644
+index a3b43df..b55287f 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 @@ -1,6 +1,9 @@
@@ -370,7 +370,7 @@ index a3b43df..26351a8 100644
 +        Math.ceil(jsonBytes(value) / BYTES_PER_TOKEN) + REQUEST_RESERVE_TOKENS + reserve <= model.contextWindow;
 +}
 +export function ordinaryPlanningReserve(model, options, policy) {
-+    return Math.min(options?.maxTokens ?? Infinity, model.maxTokens > 0 ? model.maxTokens : Infinity, policy.reserveTokens);
++    return options?.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : policy.reserveTokens);
 +}
 +function planningMessage(message) {
 +    const requested = requestMessage(message);
