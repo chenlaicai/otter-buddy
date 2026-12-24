@@ -32,32 +32,39 @@ intent:
 
 ### 3. 「卡片写在 speak 正文外」硬拒卡死
 
-`validateSpeakBody` 原实现在 `turnAssistantText` 中检测到卡片围栏（`hasCardFences`，基于 remark AST 只认 `lang` 为 `html-card` 或 `html-card-play` 的围栏节点，不含散文/行内代码/`html-card-reply`/纯 `html` 代码块）且 `cleanBody` 不含卡片节点时返回错误。模型在工具参数里只改了 `body`、改不了自己已经流出的助手消息文本（`turnAssistantText` 只增不减、随会话累积），于是重发多少次 `speak(body)` 都还是命中同一个 `hasCardFences` 硬拒——典型死循环。且助手正文举例时写出的 `html-card` 示例围栏也会被当作「漏发的卡」提示。
+`validateSpeakBody` 原实现在 `turnAssistantText` 中检测到卡片围栏（`hasCardFences`，基于 remark AST 只认 `lang` 为 `html-card` 或 `html-card-play` 的围栏节点，不含散文/行内代码/`html-card-reply`/纯 `html` 代码块）且 `cleanBody` 不含卡片节点时返回错误。模型在工具参数里只改了 `body`、改不了自己已经流出的助手消息文本（`turnText` 在同一 invoke 内跨助手消息累积（invoke 入口才重置）），于是重发多少次 `speak(body)` 都还是命中同一个 `hasCardFences` 硬拒——典型死循环。且助手正文举例时写出的 `html-card` 示例围栏也会被当作「漏发的卡」提示。
 
 ## 方案设计
 
-### A. 在途 speak 集合 + 发起顺序择优，打通并行与连续交棒
+### A. 在途 speak 集合 + 最新发起序号判定 + 正文按 ID 索引，打通并行与连续交棒
 
 - `src/usecases/ports/agent-tools.ts` 与 `src/frameworks/agent/tool-builder.ts`：
-  - `ToolContext` / `InvokeRegister` 维护 `pendingSpeakTasks: Set<Promise<void>>`（在途 speak 落账 Promise 集合）与 `speakCommitOrder: { nextSeq: number; bestCommittedSeq: number }`（发起序号与当前最佳成功落账序号）。二者都在 `createInvokeRegister` 与 `resetInvokeRegister` 中按 invoke 初始化，并在 `createToolContext` 以 getter 暴露。
-  - `createTrackedSpeakEntry`（`tool-factory.ts`，供 `speak` 的 `execute` 调用）在首个 `await` 之前同步执行：
-    1. 从 `speakCommitOrder` 取递增发起序号 `seq`，并将 `bestCommittedSeq` 与 `ctx.lastSpeakMessageId` **重置为空/0**——新发言一发起，旧的发言不再具备作为本次交棒目标的资格（防止「A 已落账，B 在途，yield 错交 A」）。
-    2. 创建内部永不 reject 的 `ready` Promise 加入 `pendingSpeakTasks` 集合。
-    3. 落库成功后在 `markSpeakCommitted` 中仅当 `seq >= bestCommittedSeq` 时写入 `ctx.lastSpeakMessageId = entry.id` 并更新 `bestCommittedSeq`（并行多条乱序完成时保持发起顺序最新者，不倒退）；`speakBodiesThisTurn` 照常 push。
-    4. `finally` 中先从集合 `delete(ready)` 再 `resolveSpeakReady()`，保证无论落库成功或抛错都在放行的那一刻清理集合，不死等、不漏等。
-  - `validateYieldExecution` 开头不再判断 `!lastSpeakMessageId`（因为旧值可能是未消费的上一条发言），而是只要 `ctx.pendingSpeakTasks` 非空就循环 `await Promise.all(Array.from(set))` 直到集合清空，随后再执行原有 `validateMessageHasContent` 等校验。等待结束后读到的是最新落账成功的 `lastSpeakMessageId`；若最新一次 speak 落库失败且未把旧 ID 留下，则明确报错指引补 `speak(body)`，绝不回退错交旧发言。
+  - `ToolContext` / `InvokeRegister` 维护三项 invoke 级状态（在 `createInvokeRegister` 与 `resetInvokeRegister` 初始化，`createToolContext` 以 getter 暴露）：
+    - `pendingSpeakTasks: Set<Promise<void>>`：在途 speak 落账 Promise 集合；
+    - `speakCommitOrder: { nextSeq: number }`：speak 发起序号计数器；
+    - `speakBodyById: Map<string, string>`：成功落库的 `entry.id -> cleanBody` 映射，供下游按交棒 `speakEntryId` 精确取同源正文。
+  - 同时 `createTools` 入口调用 `ensureSpeakSyncFields(ctx)` 同步兜底初始化这三件套——即使外部手写 `ToolContext` 漏传可选字段也一次性补齐普通实例（生产 getter 返回非空实例时不赋值），杜绝因可选字段缺失导致等待/顺序保护静默失效。
+  - `createTrackedSpeakEntry`（供 `speak` 的 `execute` 调用）在首个 `await` 之前同步执行：
+    1. `seq = ++ctx.speakCommitOrder.nextSeq`，并将 `ctx.lastSpeakMessageId` 重置为 `undefined`——新发言发起即作废旧的待交棒标记。
+    2. 创建内部永不 reject 的 `ready` Promise 加入 `pendingSpeakTasks`。
+    3. 落库成功后 `markSpeakCommitted` 总是把正文写入 `speakBodyById` 并 push `speakBodiesThisTurn`；**仅当 `ctx.speakCommitOrder.nextSeq === seq`（本条仍是当前最新发起的那次 speak）才写入 `lastSpeakMessageId`**。
+       - 并发 A、B 均成功：B 发起更晚（nextSeq=2），无论 B 先完成还是 A 后完成，`lastSpeakMessageId` 最终都是 B（A 完成时 `1 !== nextSeq` 不覆盖）。
+       - 最新发起的 B 落库失败（无论 A 已落账还是 A 仍在途随后落库成功）：B 不写且作废了旧 ID，A 因 `seqA !== nextSeq` 也不回退写入 → `lastSpeakMessageId` 保持空 → yield 明确报错而不回退错交 A。
+    4. `finally` 先从集合 `delete(ready)` 再 `resolveSpeakReady()`，不死等、不放行未结算的在途任务。
+  - `validateYieldExecution` 只要发现 `ctx.pendingSpeakTasks` 非空就循环 `await Promise.all(Array.from(set))` 直到集合清空，再执行原校验。
+  - 下游 L2 `merge_target` 绑定与未绑定提醒（`resolveYieldMergeTarget` / `hasUnboundMergeCard`）改用本次交棒的 `sourceRef`（即 `speakEntryId`）从 `speakBodyById` 取正文（测试手工构造无 Map 记录时回退数组尾项），保证交棒 ID 与用于校验 PR URL/卡片字面量的正文是同一条 speak，不再各自按不同顺序取记录。
 
 ### B. 二次 yield 的准确错误指引
 
-`validateMessageHasContent` 中：`ctx.lastSpeakMessageId` 非空时直接通过；为空但 `ctx.speakBodiesThisTurn.length > 0` 时（说明本 invoke 已有落账 speak 但已被上一次交棒消费，或新发言未落账成功），返回 `valid: false` 文案：
+`validateMessageHasContent` 中：`ctx.lastSpeakMessageId` 非空时直接通过；为空但 `ctx.speakBodiesThisTurn` 非空时（可能是已被上一次交棒消费，也可能是最近一次 speak 落库失败，使用不声称已提交的中性表述），返回 `valid: false` 文案：
 
-> 本轮上一条发言已随交棒提交（每次交棒对应一条新的 speak 记录）。如需再交棒（或交给其他对象），请再调用一次 speak(body) 说明本次交棒内容，然后立即 yield；不要排查工具。
+> 当前没有已就绪的新交棒发言（每次交棒对应一条新的 speak 记录）：可能是上一条发言已随交棒提交，也可能是最近一次 speak 尚未成功落库。请再调用一次 speak(body) 说明本次要交棒的内容，然后立即 yield（若刚收到 speak 报错回执，按其原因调整后重发即可）。
 
 普通文本草稿判断保留给 `speakBodiesThisTurn.length === 0` 的分支（本轮完全没调用过 speak、只写了普通文本的场景）。领域依据：`roomYieldKey(conversationId, invokeId, speakEntryId)`（`src/entities/message/message.ts` 与 `idx_message_room_yield_key` 唯一索引）决定一次 speak 只授权一次交棒，因此不能静默复用旧 speakEntryId。
 
 ### C. 卡片在 speak 外：硬拒 → 落账 + 回执提醒，并修正 Durable 文本缓冲边界
 
-- `tool-helpers.ts`：`validateSpeakBody` 只保留空 body、卡数超预算、单卡超体积、base64 内嵌资源四项校验（`turnAssistantText` 参数以 `void turnAssistantText` 保留兼容签名，不再有卡片位置硬拒）。新增导出 `hasCardOutsideSpeak(turnAssistantText, cleanBody)`：`cleanBody` 含卡片节点返回 false；否则用 `hasCardFences(turnAssistantText)`（同样走 remark AST 的 `collectCardFenceNodes` 计数，只认 `html-card` / `html-card-play` 围栏）判定。
+- `tool-helpers.ts`：`validateSpeakBody` 只保留空 body、卡数超预算、单卡超体积、base64 内嵌资源四项校验（`turnText` 在同一 invoke 内跨助手消息累积，invoke 入口才重置）。新增导出 `hasCardOutsideSpeak(turnAssistantText, cleanBody)`：`cleanBody` 含卡片节点返回 false；否则用 `hasCardFences(turnAssistantText)`（同样走 remark AST 的 `collectCardFenceNodes` 计数，只认 `html-card` / `html-card-play` 围栏）判定。
 - `tool-factory.ts`：`buildSpeakSuccessResponse` 在落账成功后计算 `hasCardOutsideSpeak(ctx.getTurnAssistantText?.(), cleanBody)`，为真时在回执文本追加非阻断提示（告知搭档只看到文字没看到卡片，请用 `speak` 的 body 围栏补发；同时说明「只想发纯文字或围栏只是代码示例/引用说明可忽略」）。
 - **文本缓冲按助手消息隔离的修复**：`getTurnAssistantText` 读取 `InvokeRegister.turnText.text`，本意是「当前这条助手消息的文本」（`agent-event-utils.ts` 的 `updateTurnText` 在 `message_start` 且 `role === 'assistant'` 时清零）。但 Durable 路径 `DurableEventStream.applyAssistant` 原实现发出的 `message_start` 只含 `{ type: 'message_start' }` 不带 `message`/`role`，导致同一 invoke 内后续助手消息开始时缓冲未清零，已补发的卡片残留下来污染后续纯文字 `speak` 的回执提醒。修复：
   - `durable-event-stream.ts`：`applyAssistant` 的 `message_start` 事件携带完整 `message: { ...message, role: 'assistant' }`（该流中只有 assistant 消息发 `message_start`，toolResult 不发）。
@@ -90,4 +97,4 @@ intent:
 
 `tests/frameworks/agent/turn-text-buffer.test.ts` 新增 Durable 事件流集成测试：真实 `DurableEventStream` + `createEventHandler` 串起 `updateTurnText`——第一条助手消息含外层卡收到提醒 → 第二条助手消息补发完整卡无提醒 → 第三条助手消息纯文字 `speak` 不再收到旧卡提醒（回归严重 2）。
 
-验证结果：上述相关测试 39 个文件 523 个测试全部通过，`npx tsc --noEmit` 与改动文件 eslint（0 error）通过。`mcp-oauth` 等子进程测试在本 worktree 报 `Error: build` 属缺独立构建产物环境差异（主仓基线同跑亦不依赖本改动代码），留 CI 全量环境复核。
+验证结果：上述相关测试 39 个文件 525 个测试全部通过（新增第 8 例「A、B 同时在途 B 先失败 A 后成功不回退交 A」与 `matter-yield-registration.test.ts` 乱序落库 L2 merge_target 一致性用例），`npx tsc --noEmit` 与改动文件 eslint（0 error）通过。`mcp-oauth` 等子进程测试在本 worktree 报 `Error: build` 属缺独立构建产物环境差异（主仓基线同跑亦不依赖本改动代码），留 CI 全量环境复核。

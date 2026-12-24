@@ -19,7 +19,8 @@ function makeCtx(opts: {
     speakBodies: [] as string[],
     turnText: opts.turnText ?? "",
     pendingSpeakTasks: new Set<Promise<void>>(),
-    speakCommitOrder: { nextSeq: 0, bestCommittedSeq: 0 },
+    speakCommitOrder: { nextSeq: 0 },
+    speakBodyById: new Map<string, string>(),
     createSpeakEntry: vi.fn(async ({ body }: { body: string }) => {
       if (opts.createSpeakImpl) return opts.createSpeakImpl({ body });
       if (opts.speakDelayMs) await new Promise(r => setTimeout(r, opts.speakDelayMs));
@@ -50,6 +51,7 @@ function makeCtx(opts: {
     get speakBodiesThisTurn() { return state.speakBodies; },
     get pendingSpeakTasks() { return state.pendingSpeakTasks; },
     get speakCommitOrder() { return state.speakCommitOrder; },
+    get speakBodyById() { return state.speakBodyById; },
   };
   return { ctx, state };
 }
@@ -208,5 +210,32 @@ describe("#2317 speak/yield 校验误报修复", () => {
     expect(yr.isError).toBeFalsy();
     const yieldInput = (state.createYieldEntry as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls[0]?.[0];
     expect(yieldInput?.speakEntryId).toBe("entry-later");
+  });
+
+  it("A、B 同时在途而最新发起的 B 失败、较早的 A 随后落库成功：yield 报错绝不回退交 A", async () => {
+    const aGate = deferred<{ id: string; entryType: string; sequenceNum: number; createdAt: string }>();
+    const bGate = deferred<{ id: string; entryType: string; sequenceNum: number; createdAt: string }>();
+    const { ctx, state } = makeCtx({
+      turnText: "普通文本",
+      createSpeakImpl: ({ body }) => body.startsWith("A") ? aGate.promise : bGate.promise,
+    });
+    const tools = createTools(ctx);
+    const speak = tools.find(t => t.name === "speak")!;
+    const yieldTool = tools.find(t => t.name === "yield")!;
+
+    const sA = speak.execute("sA", { body: "A 较早发起" });
+    const sB = speak.execute("sB", { body: "B 最新发起" });
+    const y = yieldTool.execute("y", { to: ["user"] });
+    bGate.reject(new Error("B 落库失败"));
+    await sB;
+    aGate.resolve({ id: "entry-A-late", entryType: "speak", sequenceNum: 1, createdAt: "2026-12-24T03:00:02.000Z" });
+    await sA;
+    const yr = await y;
+    expect(yr.isError).toBe(true);
+    expect(state.createYieldEntry.mock.calls.length).toBe(0);
+    expect(state.pendingSpeakTasks.size).toBe(0);
+    const errText = yr.content[0]?.text ?? "";
+    expect(errText).not.toContain("已随交棒提交（");
+    expect(errText).toContain("speak(body)");
   });
 });

@@ -207,9 +207,11 @@ export interface ToolContext {
   /** 当前 invoke 尚未完成的全部 speak 落账 Promise 集合（invoke 入口重置）。
    * 同一工具块并行调用 speak+yield 时，yield 在判定前先等集合内任务全部结算。 */
   pendingSpeakTasks?: Set<Promise<void>>;
-  /** speak 发起序号与成功落账最佳序号（invoke 入口重置）：新 speak 发起时作废旧的待交棒标记，
-   * 落库成功时仅更新更高发起序号的记录，避免并行落库乱序导致交棒绑定旧发言。 */
-  speakCommitOrder?: { nextSeq: number; bestCommittedSeq: number };
+  /** speak 发起序号计数器（invoke 入口重置）：新 speak 发起时递增并作废旧的待交棒标记，
+   * 落库成功时仅当本条仍是最新发起序号才写入 lastSpeakMessageId（更新发起的 speak 失败时不回退旧发言）。 */
+  speakCommitOrder?: { nextSeq: number };
+  /** 本 invoke 成功落库的 speak 正文映射（entry.id -> body，invoke 入口重置）：供交棒后处理按交棒的 speakEntryId 精确取正文 */
+  speakBodyById?: Map<string, string>;
   /** 由 session 档案注入；夜审受限类型不使用常规收尾协议。 */
   otterType?: string;
 

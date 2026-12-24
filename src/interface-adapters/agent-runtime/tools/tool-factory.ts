@@ -113,14 +113,13 @@ async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logg
 
 function markSpeakCommitted(ctx: ToolContext, seq: number, entryId: string, cleanBody: string): void {
   const order = ctx.speakCommitOrder;
-  // 并行多条落库完成顺序不确定：只允许发起序号更大（更新发起）的发言更新当前可交棒标记
-  if (order && seq >= order.bestCommittedSeq) {
-    order.bestCommittedSeq = seq;
-    ctx.lastSpeakMessageId = entryId;
-  } else if (!order) {
+  ctx.speakBodyById?.set(entryId, cleanBody);
+  ctx.speakBodiesThisTurn?.push(cleanBody);
+  // 仅当本条仍是「最新发起」的 speak 时才更新当前可交棒标记：若更新发起的 speak 已失败，
+  // 较早发起的 speak 即使在途后落库成功也不回退绑定（lastSpeakMessageId 保持空，yield 明确报错指引重发）。
+  if (!order || order.nextSeq === seq) {
     ctx.lastSpeakMessageId = entryId;
   }
-  ctx.speakBodiesThisTurn?.push(cleanBody);
 }
 
 async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Promise<{
@@ -133,7 +132,6 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
   // 避免「旧 lastSpeakMessageId 残留导致交棒错绑旧发言」或「单槽覆盖丢在途任务」。
   const order = ctx.speakCommitOrder;
   const seq = order ? ++order.nextSeq : 0;
-  if (order) order.bestCommittedSeq = 0;
   ctx.lastSpeakMessageId = undefined;
   let resolveSpeakReady: () => void = () => {};
   const ready = new Promise<void>((resolve) => { resolveSpeakReady = resolve; });
@@ -402,7 +400,7 @@ function validateMessageHasContent(ctx: ToolContext): string | null {
   // 本 invoke 已有落账 speak 但 lastSpeakMessageId 为空（已被上一次 yield 消费，或新发言未落账）：
   // 明确提示需重新 speak，不再甩锅给「普通文本草稿」。
   if ((ctx.speakBodiesThisTurn?.length ?? 0) > 0) {
-    return "[错误] 本轮上一条发言已随交棒提交（每次交棒对应一条新的 speak 记录）。如需再交棒（或交给其他对象），请再调用一次 speak(body) 说明本次交棒内容，然后立即 yield；不要排查工具。";
+    return "[错误] 当前没有已就绪的新交棒发言（每次交棒对应一条新的 speak 记录）：可能是上一条发言已随交棒提交，也可能是最近一次 speak 尚未成功落库。请再调用一次 speak(body) 说明本次要交棒的内容，然后立即 yield（若刚收到 speak 报错回执，按其原因调整后重发即可）。";
   }
   if (ctx.getTurnAssistantText?.().trim()) {
     return "[错误] 你刚才输出的是普通文本草稿，只有你自己能看到，搭档和其他海獭看不到。请把结论通过 speak(body) 工具正式重发，再调用 yield 交棒。";
@@ -423,7 +421,7 @@ async function resolveYieldMergeTarget(
   ctx: ToolContext,
   sourceRef: string,
 ): Promise<MatterMergeTarget | null> {
-  const body = ctx.speakBodiesThisTurn?.at(-1);
+  const body = ctx.speakBodyById?.get(sourceRef) ?? ctx.speakBodiesThisTurn?.at(-1);
   if (!body || !ctx.matterRepo) return null;
   const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
   if (!evidence || evidence.conversationId !== ctx.conversationId
@@ -433,8 +431,8 @@ async function resolveYieldMergeTarget(
   return target ? { ...target, sourceRef } : null;
 }
 
-function hasUnboundMergeCard(ctx: ToolContext): boolean {
-  const body = ctx.speakBodiesThisTurn?.at(-1) ?? '';
+function hasUnboundMergeCard(ctx: ToolContext, speakEntryId: string): boolean {
+  const body = ctx.speakBodyById?.get(speakEntryId) ?? ctx.speakBodiesThisTurn?.at(-1) ?? '';
   return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
 }
 
@@ -500,7 +498,7 @@ async function registerMatterOnTaggedYield(
     });
     const binding = mergeTarget
       ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
-      : hasUnboundMergeCard(ctx)
+      : hasUnboundMergeCard(ctx, sourceRef)
         ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
     // 联合呈递议程（搭档 2026-12-23 裁定「呈我时把挂在待办上的也一并呈我」）：
@@ -2565,11 +2563,18 @@ function appendScheduledTaskTools(tools: AgentTool[], ctx: ToolContext, deps?: S
   }
 }
 
+/** 兜底确保交棒同步状态三件套存在：即使外部手写 ctx 漏传可选字段，也绝不让并行等待/顺序保护静默失效。
+ *  生产 InvokeRegister 已注入非空实例（getter 返回值非空，不触发赋值）；手写普通对象在此一次性补齐。 */
+function ensureSpeakSyncFields(ctx: ToolContext): void {
+  if (!ctx.pendingSpeakTasks) ctx.pendingSpeakTasks = new Set<Promise<void>>();
+  if (!ctx.speakCommitOrder) ctx.speakCommitOrder = { nextSeq: 0 };
+  if (!ctx.speakBodyById) ctx.speakBodyById = new Map<string, string>();
+}
+
 // eslint-disable-next-line max-lines-per-function -- 工具注册表天然长（belief 四件并入后超限）
 export function createTools(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger, actionRunner?: ActionRunner, scheduledTaskDeps?: ScheduledTaskToolDeps): AgentTool[] {
-  const signalRepo = ctx.signalRepo;
-  // matter 仓库经 ToolContext.matterRepo 注入（同 signalRepo 模式）
-  const matterRepo = ctx.matterRepo;
+  ensureSpeakSyncFields(ctx);
+  const signalRepo = ctx.signalRepo, matterRepo = ctx.matterRepo;
   const tools: AgentTool[] = [
     createSpeakTool(ctx, healingRepo, logger),
     createYieldTool(ctx, healingRepo, logger),

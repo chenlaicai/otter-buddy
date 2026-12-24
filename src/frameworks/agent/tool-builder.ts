@@ -53,8 +53,10 @@ export interface InvokeRegister {
   lastSpeakEntryId?: string;
   /** 当前 invoke 所有在途 speak 落账 Promise 集合（并行 speak+yield 时供 yield 等待全部结算；invoke 入口重置） */
   pendingSpeakTasks: Set<Promise<void>>;
-  /** speak 发起序号与当前最佳成功落账序号（防止并行落库完成乱序时 lastSpeakMessageId 倒退） */
-  speakCommitOrder: { nextSeq: number; bestCommittedSeq: number };
+  /** speak 发起序号计数器（仅最新发起序号且成功落库的 speak 才作为当前交棒目标） */
+  speakCommitOrder: { nextSeq: number };
+  /** speak 落账正文按 entry.id 索引（L2 merge_target 等下游按交棒 speakEntryId 取同源正文） */
+  speakBodyById: Map<string, string>;
   /** PR 呈递三件套提醒：本回合 speak 出现的 PR URL（强/弱信号分层） */
   turnPrUrls?: { strong: string[]; weak: string[]; registered: string[] };
   /** 本回合 speak body 累计（yield 自动绑定 matter 的判定面；invoke 入口重置） */
@@ -71,7 +73,8 @@ export function createInvokeRegister(): InvokeRegister {
     emitEvent: undefined,
     lastSpeakEntryId: undefined,
     pendingSpeakTasks: new Set(),
-    speakCommitOrder: { nextSeq: 0, bestCommittedSeq: 0 },
+    speakCommitOrder: { nextSeq: 0 },
+    speakBodyById: new Map(),
     turnPrUrls: undefined,
     speakBodies: [],
   };
@@ -92,7 +95,8 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.isHostAborted = invokeDeps?.isHostAborted;
   reg.lastSpeakEntryId = undefined;
   reg.pendingSpeakTasks = new Set();
-  reg.speakCommitOrder = { nextSeq: 0, bestCommittedSeq: 0 };
+  reg.speakCommitOrder = { nextSeq: 0 };
+  reg.speakBodyById = new Map();
   reg.turnPrUrls = undefined;
   reg.speakBodies = [];
 }
@@ -198,6 +202,7 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
     get pendingSpeakTasks() { return register.pendingSpeakTasks; },
     get speakCommitOrder() { return register.speakCommitOrder; },
+    get speakBodyById() { return register.speakBodyById; },
     ...prGuardAccessors(register),
     get speakBodiesThisTurn() { return register.speakBodies; },
     isOtterRunning, checkWaitProbeCommand,
