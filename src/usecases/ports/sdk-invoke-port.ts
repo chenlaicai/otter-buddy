@@ -7,7 +7,7 @@
  * 该 re-export 仅为兼容保留；类型自有化缓到 pi-coding-agent 退役时收编（见 docs/designs/runtime-contract.md）。
  */
 
-import type { RoomRecoveryAdmission, YieldCommitted } from "@usecases/ports/yield-routing";
+import type { YieldCommitted } from "@usecases/ports/yield-routing";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import type { ScheduledExecutionEvidenceHandle } from '@entities/execution/scheduled-evidence';
 
@@ -114,17 +114,14 @@ export interface InvokeOptions {
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  serialYieldId?: string;
   yieldHolderExcluded?: boolean;
-  /** 发出獭决定的忙碌时投递方式（yield 参数透传）：interrupt=steer 打断，缺省=followUp 排队。
-   *  仅作用于 room 正式认领的原子 admit。 */
   yieldMode?: "interrupt";
   /** 彻底切换：SSE 发射通道（invoke 级注入，工具层发 entry.yield 等事件用） */
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
   /** Host-issued assignment from a committed room yield. */
-  roomAssignmentKey?: string;
   teamSourceId?: string;
-  roomRecovery?: RoomRecoveryAdmission;
   /** 宿主按本 invoke 记录的取消；SDK signal 可能尚未同步。 */
   isHostAborted?: () => boolean;
 }

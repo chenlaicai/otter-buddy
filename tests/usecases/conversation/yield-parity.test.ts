@@ -74,8 +74,7 @@ it.each(["legacy", "room"] as const)("%s: one invoke dispatches multiple separat
   registerModelSource(modelPool, models);
   const configProvider = new SqliteOtterConfigProvider(db);
   const sendEntry = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, {
-    logger, acceptRoomYield: fence => factory.acceptRoomYield(fence),
-    recordRoomProgress: input => factory.recordRoomProgress(input),
+    logger,
   });
   const scopes: Array<[string, string | undefined, boolean]> = [];
   const originalSpeak = sendEntry.createSpeakEntry.bind(sendEntry);
@@ -108,7 +107,6 @@ it.each(["legacy", "room"] as const)("%s: one invoke dispatches multiple separat
     );
     const engine = new DispatchChainEngine({
       conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
-      isRoom: conversationId => factory.getExecutionRoute(conversationId) !== undefined,
       admitCommittedYield: input => factory.admitCommittedYield(input),
       followUp: (id, text, options) => factory.followUp(id, text, { ...options, delegated: true as const }),
     });

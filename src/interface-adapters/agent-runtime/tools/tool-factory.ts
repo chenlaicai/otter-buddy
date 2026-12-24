@@ -265,7 +265,7 @@ function parseCardMetaTitle(meta: string | null | undefined): string | null {
 function validateYieldMode(params: Record<string, unknown>): string | null {
   const { mode, reason, to } = params;
   if (mode !== undefined && mode !== "queue" && mode !== "interrupt") {
-    return "[错误] mode 仅支持 queue（默认，排队消化）或 interrupt（标急打断）。";
+    return "[错误] mode 仅支持 queue（默认，followUp 投递）或 interrupt（标急打断）。";
   }
   if (mode === "interrupt" && (typeof reason !== "string" || !reason.trim())) {
     return "[错误] mode=interrupt（标急打断）必须填 reason 说明打断理由——打断会插进对方正在做的事，理由是接收獭判断如何处置的唯一依据。";
@@ -584,7 +584,7 @@ const FULL_YIELD_PARAMETERS = {
     },
     mode: {
       type: "string", enum: ["queue", "interrupt"],
-      description: "目标獭忙碌时的投递方式：queue（默认）= 排进对方任务队列，跑完当前任务自动消化；interrupt = 标急打断，立即插话（必须同时填 reason 说明打断理由——理由是接收獭判断如何处置的唯一依据，慎用）。目标空闲时两者等价（直接开工）。",
+      description: "目标獭忙碌时的投递方式：queue（默认，兼容旧参数名）= harness 原生 followUp，随接收会话消化，不经独立任务队列，也不由海獭跨重启重放；interrupt = harness 原生 steer，立即插话（必须同时填 reason 说明打断理由——理由是接收獭判断如何处置的唯一依据，慎用）。目标空闲时两者等价（直接开工）。",
     },
     assignmentRole: {
       type: "string", enum: ["reviewer"],
@@ -630,8 +630,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
     description: legacyUserReturn
       ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。回合收尾动作序列：先 speak，再 yield，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次；交棒后还有事就继续做。"
       : routedOnly
-        ? "路由工具——指定回合交给谁（to）。回合收尾动作序列：先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。消化排队派工时：每消化完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        ? "路由工具——指定回合交给谁（to）。回合收尾动作序列：先 speak 说结论，再 yield 指定接球方，然后停止调用任何工具即结束。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。先 speak 再 yield。yield 只做一件事：指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。若提示尚未落账 speak，就补一次 speak，不要排查工具。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -1811,7 +1811,6 @@ function createDissolveOtterTool(ctx: ToolContext): AgentTool {
 }
 
 /** restart_otter 工具。小獭只能重启自己，大獭可重启任意 otter。 */
-// eslint-disable-next-line max-lines-per-function -- synthesizePast 参数 +3 行（61/60）
 function createRestartOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "restart_otter",

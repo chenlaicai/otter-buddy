@@ -205,7 +205,7 @@ it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender", "w
   const notice = vi.fn(async () => undefined);
   const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
   const messages: string[] = [];
-  await new DispatchChainEngine({ ...m, admitCommittedYield: admit, isRoom: () => scope === "room-without-markers", systemEntryRepo: { createSystemEntry: notice } }).executeChain({
+  await new DispatchChainEngine({ ...m, admitCommittedYield: admit, systemEntryRepo: { createSystemEntry: notice } }).executeChain({
     conversationId: "conv-1", userMessageContent: "原轮的独立任务", senderId: "user", initialTargets: ["worker"],
     invokeFn: async params => {
       if (params.otterId === "worker") {
@@ -221,9 +221,10 @@ it.each(["valid", "foreign-conversation", "foreign-invoke", "foreign-sender", "w
     },
   });
   if (scope === "room-without-markers") {
-    expect(admit).not.toHaveBeenCalled();
-    expect(messages[0]).not.toContain("## 链式交棒");
-    expect(messages[0]).toContain("原轮的独立任务");
+    expect(admit).toHaveBeenCalledOnce();
+    expect(messages[0]).toContain("## 链式交棒");
+    expect(messages[0]).toContain("本条报告");
+    expect(messages[0]).not.toContain("原轮的独立任务");
     return;
   }
   if (scope === "serial-rejection") {
@@ -257,7 +258,7 @@ it('回执按原工作号进入活跃派工方，不把新回执 ID 当成原任
     expect(input.conversationId).toBe('conv-1');
     return { state: 'accepted', holderInvokeId: 'owner-live' } as const;
   });
-  await new DispatchChainEngine({ ...m, isRoom: () => true, admitCommittedYield: admit }).executeChain({
+  await new DispatchChainEngine({ ...m, admitCommittedYield: admit }).executeChain({
     conversationId: 'conv-1', userMessageContent: '房间原任务', senderId: 'owner-otter', initialTargets: ['otter-worker'],
     invokeFn: async params => {
       m.commits.publish(params, 'worker-invoke', ['owner-otter'], undefined,
@@ -296,25 +297,32 @@ describe("executeChain 同目标 pending 合并：普通回执合并，派工与
     expect(calls[2]!.yieldEntryId).toBe(published[2]);
   });
 
-  it("房间内忙碌接收者保留两份独立回执归因，即使交棒通知没有可选标记", async () => {
+  it("忙碌接收者保留两份有独立发言锚的原生交棒", async () => {
     const m = makeMocks();
     const attributions: Array<string | undefined> = [];
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
-    const admit = vi.fn(async () => ({ state: "not-accepted" } as const));
-    await new DispatchChainEngine({ ...m, isRoom: () => true, admitCommittedYield: admit }).executeChain({
+    const admit = vi.fn<(input: LiveYieldInput) => Promise<{ state: "not-accepted" }>>(async () => ({ state: "not-accepted" }));
+    const getEntry = m.entryRepo.getEntryById.bind(m.entryRepo);
+    vi.mocked(m.entryRepo.getEntryById).mockImplementation(async id => {
+      if (id.startsWith("speech-")) return { id, entryType: "speak", status: "completed", senderType: "otter", senderId: "otter-worker",
+        conversationId: "conv-1", invokeId: id.slice("speech-".length), sequenceNum: 1, body: id } as never;
+      const entry = await m.commits.entry(id) ?? await getEntry(id);
+      return entry ? { ...entry, sequenceNum: 2 } as never : null;
+    });
+    await new DispatchChainEngine({ ...m, admitCommittedYield: admit }).executeChain({
       conversationId: "conv-1", userMessageContent: "房间原任务", senderId: "owner-otter", initialTargets: ["owner-otter", "otter-worker"],
       invokeFn: async params => {
         if (params.otterId === "owner-otter") { attributions.push(params.yieldEntryId); await blocked; }
         else {
-          m.commits.publish(params, "room-worker-first", ["owner-otter"]);
-          m.commits.publish(params, "room-worker-second", ["owner-otter"]);
+          m.commits.publish(params, "room-worker-first", ["owner-otter"], undefined, { yieldSpeakEntryId: "speech-room-worker-first" });
+          m.commits.publish(params, "room-worker-second", ["owner-otter"], undefined, { yieldSpeakEntryId: "speech-room-worker-second" });
           release();
         }
         return { messageId: "room-result" };
       },
     });
-    expect(admit).not.toHaveBeenCalled();
+    expect(admit.mock.calls.map(([input]) => input.yieldEntryId)).toEqual(["yield-fixture-1", "yield-fixture-2"]);
     expect(attributions).toEqual([undefined, "yield-fixture-1", "yield-fixture-2"]);
   });
 

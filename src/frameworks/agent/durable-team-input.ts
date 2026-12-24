@@ -1,14 +1,13 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ConversationIdle, LiveDoc, type Conversation, type Harness } from "@earendil-works/pi-durable";
 import type { DurableToolIdentity } from "./durable-tool-registry";
-import type { RoomSessionAttachment } from "./room-runtime";
 
 type TeamInputs = Map<string, { requestId: string; holder: string }>;
-type TeamInput = { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; invokeId?: string; roomAssignmentKey?: string };
+type TeamInput = { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; invokeId?: string };
 type Deps = {
   harness: Harness;
   conversation: Conversation;
-  roomAttachment?: RoomSessionAttachment;
+  isCurrentRoom?: () => boolean;
   teamInputs(): TeamInputs | undefined;
   writeInBinding<T>(run: () => Promise<T>): Promise<T>;
 };
@@ -41,35 +40,24 @@ export async function admitLegacyTeamInput(deps: Deps, input: TeamInput & { invo
   if (!scope) throw new ConversationIdle(deps.conversation.id);
   const requestId = `otter.team:${input.yieldEntryId}:${deps.conversation.id}`;
   await deps.writeInBinding(() => deps.harness.commit(async tx => {
-    if (scope !== deps.teamInputs() || !owns()) throw new Error("Active prompt changed before admission");
+    const isCurrent = () => scope === deps.teamInputs() && owns() && deps.isCurrentRoom?.() !== false;
+    if (!isCurrent()) throw new Error("Active prompt changed before admission");
     if (await tx.submissionByRequest(deps.conversation.id, requestId)) {
       if (scope.get(input.yieldEntryId)?.requestId === requestId) return;
       throw new Error("Work has a prior submission of unverified ownership");
     }
     await deps.conversation.admit(tx, { type: "input", content: input.text, requestId,
       whenBusy: input.mode === "interrupt" ? "steer" : "followUp", whenIdle: "reject" });
+    if (deps.isCurrentRoom && !isCurrent()) throw new Error("Room actor changed during admission");
   }, BACKGROUND_CONTEXT));
   scope.set(input.yieldEntryId, { requestId, holder: input.invokeId });
 }
 
-export async function readCommittedTeamInput(deps: Deps, input: TeamInput): Promise<string | undefined> {
-  if (input.roomAssignmentKey) {
-    if (!deps.roomAttachment) throw new Error("Room work is not bound to this SDK conversation");
-    return deps.roomAttachment.readHot({ ...input, key: input.roomAssignmentKey }, BACKGROUND_CONTEXT);
-  }
-  const requestId = `otter.team:${input.yieldEntryId}:${deps.conversation.id}`;
+export async function readCommittedTeamInput(deps: Deps, yieldEntryId: string): Promise<string | undefined> {
+  const requestId = `otter.team:${yieldEntryId}:${deps.conversation.id}`;
   const record = await deps.harness.commit(tx => tx.submissionByRequest(deps.conversation.id, requestId), BACKGROUND_CONTEXT);
   if (!record) return;
-  const binding = deps.teamInputs()?.get(input.yieldEntryId);
+  const binding = deps.teamInputs()?.get(yieldEntryId);
   if (!binding || binding.requestId !== record.requestId) throw new Error("Prior SDK submission has no verified owner");
   return binding.holder;
-}
-
-export async function admitHotRoomAssignment(deps: Deps, input: Parameters<RoomSessionAttachment["admitHot"]>[0], owns: () => boolean): Promise<string> {
-  if (!deps.roomAttachment) throw new Error("Not attached to a room");
-  const scope = deps.teamInputs();
-  if (!scope) throw new ConversationIdle(deps.conversation.id);
-  const owner = await deps.roomAttachment.admitHot(input, () => scope === deps.teamInputs() && owns(), BACKGROUND_CONTEXT);
-  if (owner === input.invokeId) scope.set(input.yieldEntryId, { requestId: `otter.formal:${input.key}`, holder: owner });
-  return owner;
 }

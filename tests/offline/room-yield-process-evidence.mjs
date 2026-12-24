@@ -17,7 +17,8 @@ import { obj } from '@earendil-works/pi-schema';
 import { Harness, createRegistry, defineExtension, defineTool } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { openExistingDurableStorageReadOnly } from '../../dist/src/frameworks/agent/durable-slice-source.js';
-import { RoomWorkflowTask, RoomWorkflows, acceptRoomAssignment, claimRoomAssignment, admitHotRoomAssignment } from '../../dist/src/frameworks/agent/room-task-commit.js';
+import { RoomWorkflowTask, RoomWorkflows } from '../../dist/src/frameworks/agent/room-task-commit.js';
+import { acceptRoomAssignment, claimRoomAssignment, admitHotRoomAssignment } from '../../dist/tests/helpers/legacy-room-ledger.js';
 
 const [phase, dir, mode = "room"] = process.argv.slice(2);
 const source = (key, actor) => ({ key, actor, yieldEntryId: `yield-${key}`, invokeId: `holder-${actor}`, mode: 'queue', text: `work-${key}` });

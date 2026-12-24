@@ -12,7 +12,7 @@
 
 import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
-import { MissingYieldPublisherError, type RoomRecoveryAdmission, type YieldCommitted } from "@usecases/ports/yield-routing";
+import { MissingYieldPublisherError, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
 import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries, KEEP_SPEAK_COUNT } from "@frameworks/agent/session-slicer";
 import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
@@ -31,16 +31,6 @@ import { runWithTrace, getTraceContext, newTraceId } from "@usecases/ports/trace
 /** invoke 创建时的确定性 metadata（traceId + source）。
  *  只取 trace scope 内的稳定字段（不携业务对象）——与 PinoLogger 的 traceLogFields 同源。
  *  工作账本归属链：work_item_traces.trace_id ← invokes.metadata.traceId（JSON_EXTRACT 派生）。 */
-function committedRoomAssignmentKey(receipts: unknown, otterId: string): string | undefined {
-  if (!Array.isArray(receipts)) return undefined;
-  for (const receipt of receipts) {
-    if (typeof receipt !== 'object' || receipt === null) continue;
-    const candidate = receipt as { target?: unknown; key?: unknown };
-    if (candidate.target === otterId && typeof candidate.key === 'string') return candidate.key;
-  }
-  return undefined;
-}
-
 function buildInvokeCreationMetadata(assignmentRole?: "reviewer"): Record<string, unknown> | null {
   const trace = getTraceContext();
   if (trace.traceId === undefined && trace.source === undefined && !assignmentRole) return null;
@@ -598,28 +588,17 @@ export class AgentInvoker implements AgentTurnPort {
     const roomRoute = externalProfile ? undefined : this.agentInvoke.getExecutionRoute?.(conversationId);
     const sourceYield = params.yieldEntryId ? await this.sendEntry?.getEntryById(params.yieldEntryId) : undefined;
     const sourceInvoke = sourceYield?.invokeId ? await this.invokeRepo?.getInvokeById(sourceYield.invokeId) : undefined;
-    const receivedAssignmentId = sourceYield?.entryType === "yield" && sourceYield.status === "completed" &&
-      sourceYield.conversationId === conversationId && sourceInvoke?.conversationId === conversationId && sourceInvoke.otterId !== otterId &&
-      !!sourceYield.invokeId && sourceYield.yieldTargets?.includes(otterId) && !sourceYield.metadata?.replyToYield &&
+    const committedSource = sourceYield?.entryType === "yield" && sourceYield.status === "completed" &&
+      sourceYield.conversationId === conversationId && sourceInvoke?.conversationId === conversationId &&
+      !!sourceYield.invokeId && sourceYield.yieldTargets?.includes(otterId);
+    if (roomRoute && params.yieldEntryId && !committedSource) {
+      throw new DomainError('房间交棒缺少与当前接收方匹配的提交条目。', 'validation');
+    }
+    const receivedAssignmentId = committedSource && sourceInvoke.otterId !== otterId && !sourceYield.metadata?.replyToYield &&
       !externalProfile && !exactHandoff && !signalClaim ? sourceYield.id : undefined;
+    const serialYieldId = roomRoute && params.serialYield && committedSource && sourceInvoke.otterId !== otterId ? sourceYield.id : undefined;
     const protectedAssignment = !!(sourceYield?.metadata?.assignmentRole || params.assignmentRole || params.requiredExecutionMachineIds?.length);
     const genuineTeamSource = protectedAssignment ? undefined : receivedAssignmentId;
-    const roomReceipts = sourceYield?.metadata?.roomAssignments;
-    // Why: Pi accept can commit before the application yield projection. Only that
-    // cold-recovery gap may use the key carried from Pi; an existing projection must agree.
-    const assignedRoomKey = roomRoute && params.yieldEntryId
-      ? sourceYield ? committedRoomAssignmentKey(roomReceipts, otterId) : params.roomAssignmentKey
-      : undefined;
-    if (params.roomRecovery && (!assignedRoomKey || params.roomRecovery.yieldEntryId !== params.yieldEntryId)) {
-      throw new DomainError('房间冷恢复缺少原派工绑定，拒绝执行。', 'validation');
-    }
-    if (roomRoute && params.roomAssignmentKey && params.roomAssignmentKey !== assignedRoomKey) {
-      throw new DomainError('房间派工恢复键与业务投影 receipt 不一致，拒绝执行。', 'validation');
-    }
-    if (roomRoute && params.yieldEntryId && !assignedRoomKey && !sourceYield?.metadata?.replyToYield) {
-      throw new DomainError('房间派工缺少已提交的 assignment receipt，拒绝走未入账执行。', 'validation');
-    }
-
     // 彻底切换：不再创建 streaming 主 message（messages 表停写 UI 消息）。
     // invoke 开始 = createInvoke + invoke_start entry + invoke.start SSE（唯一路径，失败硬抛）
     // traceId/trigger 证据随创建落 metadata——工作账本归属的确定性数据底座
@@ -637,7 +616,6 @@ export class AgentInvoker implements AgentTurnPort {
         ...(externalProfile ? { externalProfile } : {}),
         ...(params.requiredExecutionMachineIds?.length ? { requiredExecutionMachineIds: params.requiredExecutionMachineIds } : {}),
         ...(roomRoute ? { executionMode: ROOM_EXECUTION_MODE, roomEpoch: roomRoute.epoch } : {}),
-        ...(assignedRoomKey ? { roomAssignmentKey: assignedRoomKey } : {}),
       },
     }).catch(error => {
       if (error instanceof ExactWatermarkPermissionDenied) this.onHandoffSignalsReady?.();
@@ -669,8 +647,8 @@ export class AgentInvoker implements AgentTurnPort {
 
       // 创建 AttemptDriver 和 TurnCallbacks
       const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, scheduledEvidence: params.scheduledEvidence, serialYield: params.serialYield, yieldMode: params.yieldMode, yieldHolderExcluded,
-        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), roomAssignmentKey: assignedRoomKey, teamSourceId: genuineTeamSource,
-        markExactSdkEntry, roomRecovery: params.roomRecovery,
+        onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), teamSourceId: genuineTeamSource, serialYieldId,
+        markExactSdkEntry,
       });
       // 彻底切换：invoke 态回调（无 failMessage→abort SDK 联动——handleAutoRetry 同 invoke 重试不再杀 session）
       const callbacks = this.createTurnCallbacks(emitEvent, otterId);
@@ -796,7 +774,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; roomAssignmentKey?: string; teamSourceId?: string; roomRecovery?: RoomRecoveryAdmission; markExactSdkEntry?: (() => void) | null },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; teamSourceId?: string; serialYieldId?: string; markExactSdkEntry?: (() => void) | null },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -823,9 +801,7 @@ export class AgentInvoker implements AgentTurnPort {
           yieldHolderExcluded: opts.yieldHolderExcluded,
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
-          roomAssignmentKey: opts.roomAssignmentKey,
-          teamSourceId: opts.teamSourceId,
-          roomRecovery: opts.roomRecovery,
+          teamSourceId: opts.teamSourceId, serialYieldId: opts.serialYieldId,
           isHostAborted: () => this.userAbortedMessages.has(input.invokeId),
           ...(opts?.images && { images: opts.images }),
           batchMaxSeq: opts?.batchMaxSeq,

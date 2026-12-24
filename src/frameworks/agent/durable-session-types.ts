@@ -2,7 +2,6 @@ import type { Context } from "@earendil-works/chord/context";
 import type { AgentChange, HarnessOptions, ToolHooks, ToolRegistration } from "@earendil-works/pi-durable";
 import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import type { ExecutionMachinePoolSnapshot, ExecutionMachineResolver } from "@usecases/ports/execution-machine";
-import type { RoomRecoveryAdmission } from "@usecases/ports/yield-routing";
 import type { Logger } from "@usecases/ports/logger";
 import type { InvokeRegister } from "./tool-builder";
 import type { toDurableTool } from "./durable-tool-registry";
@@ -14,12 +13,8 @@ export interface DurablePromptOptions {
   beforeSubmit?: () => void;
   observeRoomUserAttempt?: boolean;
   teamSourceId?: string;
-  roomRecovery?: RoomRecoveryAdmission;
+  serialYieldId?: string;
   ordinaryRoomDispatch?: boolean;
-  ownsRoomFailureSettlement?: () => boolean;
-  /** 发出獭决定的忙碌时投递方式（yield 参数逐层透传）：interrupt=steer 打断，缺省=followUp 排队。
-   *  仅作用于 room 正式认领的原子 admit；忙闲判定由 SDK 原子语义接管，宿主不预检。 */
-  roomYieldMode?: "interrupt";
 }
 export type DurableSessionState = "running" | "idle" | "failed" | "closed";
 
@@ -59,6 +54,4 @@ export interface DurableSessionOptions {
       context: Context;
     }): Promise<RoomSessionAttachment>;
   };
-  /** Stable assignment issued by the committed room yield for this invoke. */
-  roomAssignmentKey?: string;
 }

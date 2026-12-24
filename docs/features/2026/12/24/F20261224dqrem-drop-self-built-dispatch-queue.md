@@ -81,3 +81,34 @@ intent:
 4. **回棒关联正常**：B 用 `replyToYield` 回给 A → 文本以「关联回执（不是新派工）」格式投递给 A，不经账本。
 5. `npx tsc --noEmit` rc=0；变更 TS 文件 eslint rc=0；`tests/frameworks/agent/room-*`、`tests/usecases/conversation/*yield*`、`tests/capability/matter-loop/*` 等相关测试套件全绿。
 6. 所有因语义变化而改写的测试断言，逐条在特性文档「测试调整理由」登记（锁旧账本行为 → 改锁无账本原生投递行为），不得静默删测试。
+
+## 实现核对
+
+- 应用库在同一事务验证房间在场状态、活跃参与者与发言新鲜度，再提交 yield；不写房间 ledger 或预留。用于旧库的读兼容判断保留。正常发给獭的交棒不即时截断原 invoke；只发给搭档仍走原终态路径。
+- 房间热投递沿用普通模式的 `otter.team:<yieldId>:<sdkConversationId>`；闲时独立接棒和受保护的独立 invoke 也用该 SDK 标识，保护路径不借用忙碌 holder 的执行权限。回执自身的交棒 ID 用于投递去重，原任务 ID 用于关联回执，不互换。
+- 启动既不扫描并派送旧 room assignment，也不从通用 invoke 恢复队列补派已提交的 room 交棒或其接收轮次；原有普通 room 用户轮次恢复仍保留。已进入 SDK 的输入沿用既有 SDK 与房间冷开安全策略；本变更不承诺任意崩溃窗口中的输入都会完成。已发出但未进入 SDK 的交棒只能根据应用时间线人工确认，不会自动补投。冷开仍可能为历史失代记录追加退役审计，不创建新派工。回滚若恢复旧版代码，会重新启用旧扫描行为，不能把简单回滚当成无重放操作。
+
+## 测试调整理由
+
+| 文件 / 用例 | 原断言 → 新断言 / 替代证据及理由 |
+|---|---|
+| `room-yield.test.ts` / `commits the room assignment before exposing yield and replays only the lost receipt` | 接纳先于投影、重试返回原 receipt、即时收轮 → 应用条目立即原子提交、不写 fence/receipt、不收轮，复用发言锚被拒；再以插入故障验证路由更新随事务回滚。旧二阶段事务已删除。 |
+| `room-yield.test.ts` / `replaces an already projected fence for a later assignment in the same invoke` | 每轮替换 formal fence → 每条新发言独立锚定交棒，能发出两条，搭档终态单独验证。 |
+| `room-yield.test.ts` / 旧发言与搭档终态用例 | 保留发言新鲜度、单一 `invoke_end` 与房间 user 完成；去掉无意义的 accept mock。新增启动核对：源轮、接收轮、旧键轮均不入通用恢复，未交棒普通轮仍恢复；旧 pending 即使先前被标作 eligible 也不认领。 |
+| `room-dispatch-integration.test.ts` / `dispatches and replies by work id without ending the sender early or bouncing the reply` | assignment/progress/result 各一条与热投递方法的调用次数 → 实际投递与回棒、发件人自然完成、模型会话回执标识、零历史账本条目/任务/doc/元数据。既检查应用提交也检查 SDK 房间文件。 |
+| `room-dispatch-integration.test.ts` / `cold contract: recover Pi-accepted work after a restart only after actor/request isolation is available` | 旧启动重派一次 → `room-runtime.test.ts` 的 `same-generation`：同代未 claim 的历史数据原样保留、无 SDK submission 与模型调用，随后能接新消息。 |
+| 同文件 / `cold recovery does not count a real occupied formal slot as a dispatched assignment` | 旧 slot 内的恢复认领与计数 → `room-runtime.test.ts` 的失败矩阵预置历史 slot，断言新原生输入不占用旧 slot、历史 slot 不挡新投递。 |
+| 同文件 / `cold recovery defers a running invoke already registered for the original key` | 重派器识别 active invoke 并返回 deferred → `room-yield.test.ts` 启动核对：历史 key 的 running invoke 标记失败但不入通用恢复。 |
+| 同文件 / `cold recovery preserves unclaimed work when receiving permission is revoked` | 重派才检查权限 → `room-runtime.test.ts` 保证旧单不认领；`otter-retirement-race.test.ts` 保证新交棒在应用事务检查接收方仍在场。 |
+| 同文件 / `cold recovery waits for the current room turn and claims the original work once` | 旧单等待 holder 并 formal claim → `yield-teams-checkpoint.test.ts` 的 room `busy-pair`、`unknown`：新交棒由实际 SDK admit followUp/steer，借原 holder；接纳响应丢失按 requestId 回读，不再派一次。 |
+| 同文件 / `cold recovery preserves the original assignment and does not send a followUp on lock timeout` | 旧恢复 lock timeout 有专属通知且不偷发 followUp → 旧单无重派入口（同代 reopen 测试）；新单在 room `idle-race` 下不冒充已接纳，走一次独立 invoke，机权/审视走保护串行路径。 |
+| 同文件 / `cold recovery counts the formal claim separately from a rejected return hop` | 旧恢复统计 claim 与下游拒绝 → 同文件生产接棒/回棒及 `yield-teams-checkpoint.test.ts` 的 `wrong-reply`、`wrong-work`：有效回执路由、越权回执拒绝；不再存在旧 claim 指标。 |
+| 同文件 / `allows a new formal claim after model failure without replaying the failed assignment` | 失败 formal attempt 持久结项后再 claim → `room-runtime.test.ts` 失败矩阵：不写旧账本、保留冷开安全痕迹，新原生派工可运行。 |
+| `room-runtime.test.ts` / `runs independent actor conversations in one room store and discovers only unclaimed work after reopen` | reopen 列出未领取项 → 同代 reopen 验证演员隔离、历史项保持 accepted/unclaimed、无重派及新输入可运行。 |
+| 同文件 / `filters and tombstones assignments bound to a stale generation`、`tombstones a claimed-but-orphaned assignment once its binding goes stale`、`re-sweeps stale bindings when a new generation attaches while the room stays resident` | 不读取 recovery 候选列表，改为 table case `stale-unclaimed`、`stale-claimed`、`resident`，直接断言旧记录变为审计 hold、未提交旧输入、未创建新 assignment。 |
+| 同文件 / `keeps the original formal slot when settlement cannot prove safety` | 原 formal failure settlement 的保护与新 claim → 使用旧 slot 夹具，验证 cold-task/cold-queued/cold-placed/live-task/live-inbox/permission/generation/route/abort/shutdown 下旧账本不写结项，新原生输入不建账本；`lost-lock` 的 formal settlement 专属 callback 随实现移除，holder 边界由 `idle-race` 与 room actor 检查覆盖。 |
+| `dispatch-chain-engine.test.ts` / `room-without-markers` 及两条独立归因用例 | room 无 assignment 标记跳过原生投递 → 以应用发言锚校验原文与两个交棒 ID；不拿原任务或其他发言替代。 |
+| `dispatch-chain-delegation.test.ts` / 多委托、interrupt、idle+running；`dispatch-chain-drain-e2e.test.ts` / 续轮转派 | 「排队消化／标急打断／排队派发」→ 「followUp 投递／steer 打断／通过 followUp 投递」；委托去向、理由、原链继续处理的断言保留。 |
+| `otter-retirement-race.test.ts` / 房间先持久接纳未投影、房间旧预留精确重试、房间任务不再挡退场、退场先成立 | 改验证应用提交后待投递保护（room/legacy 共测）、在提交前退场不能写、确认精确交付后才可退场、退场先赢不能追加交棒。旧 pre-projection 窗口和重试预留已不存在。热接棒不另建接收 invoke，替代证据为原派工的精确显式回执及其接收运行终态；无精确终态仍保留。 |
+| `yield-teams-checkpoint.test.ts`、`yield-teams-observation.ts`、`yield-teams-outcome.ts` / idle、idle-reply、sender-pair、explicit-end、mixed-end、busy-pair、lost、unknown、wrong-reply、user-first、wrong-work、wrong-invoke、reviewer、machine、idle-race | 两模式以同一 native 接纳与最终归属证据验证；移除 room ledger 写入/结项计数，新增实际 SDK 的 `whenBusy` 与 requestId、回执联系及 yield 零账本 metadata。 |
+| `yield-parity.test.ts`、`room-task-commit.test.ts`、`tests/offline/room-yield-process-evidence.mjs` | 前者移除不再存在的注入接口，无预期改动；后二者通过测试夹具保留构造旧库及历史提交语义，不再从生产模块导出旧写入 API。 |
