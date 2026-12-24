@@ -151,8 +151,12 @@ async function resolveFallbackThinkingLevelMap(
     return {};
   }
   if (host !== "api.kimi.com") return {};
-  if (modelApi !== "openai-completions") {
+  if (modelApi === "openai-responses") {
     return { ...KIMI_RESPONSES_THINKING_LEVEL_MAP };
+  }
+  if (modelApi !== "openai-completions") {
+    // anthropic-messages（modelApi undefined）等其他协议未经本表实测，保持空表原语义
+    return {};
   }
   const modelsMod = await import("@earendil-works/pi-ai/providers/kimi-coding.models");
   const dict = modelsMod.KIMI_CODING_MODELS as unknown as Record<string, { id?: string; thinkingLevelMap?: Record<string, string | null> }>;

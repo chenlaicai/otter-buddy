@@ -40,7 +40,8 @@ intent:
 
 1. `src/frameworks/llm/models-factory.ts`：
    - 新增内部函数 `resolveFallbackThinkingLevelMap(modelApi, apiBaseUrl, modelId)`，仅对 `apiBaseUrl` host 为 `api.kimi.com` 的目录未收录模型返回非空能力表，其余 host 仍返回 `{}`（不猜未知端点能力）。
-   - `openai-responses` 协议返回 `KIMI_RESPONSES_THINKING_LEVEL_MAP`：`{ off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: "max" }`。
+   - 仅 `openai-responses` 协议返回 `KIMI_RESPONSES_THINKING_LEVEL_MAP`：`{ off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: "max" }`。
+   - `modelApi === undefined` 的非 OpenAI 协议（`providerType` 为 `anthropic` / `kimi-coding`，走 `anthropic-messages`）保持返回 `{}`：本表词汇仅经 responses 端点实测，不冒然改变这些协议下的 `off` 关思考语义。
    - `openai-completions`（`apiFormat: "chat"`）协议动态加载 `kimi-coding.models`，优先取同 `modelId` 目录项的 `thinkingLevelMap`，未收录时取目录首个可用项（completions 协议词汇表口径，`off: null` 保留）。
    - 注入模型的 warn 日志同步区分 `host-matched` / `empty` `thinkingLevelMap`，避免日志与行为不符。
 2. `src/frameworks/agent/synthesis-thinking-capability.ts`：
@@ -72,7 +73,7 @@ intent:
 
 - Golden Gate: disabled by repository policy（`node scripts/golden-gate-policy.mjs` 输出 `disabled`）。
 - 类型与静态检查：`npm run check`（build + eslint 全仓 + lint:schema + smoke:boot + 脚本测试）通过，退出码 0；4 个改动文件单独 `npx eslint` 退出码 0。
-- 相关测试回归：`npx vitest run tests/frameworks/llm/ tests/frameworks/agent/compaction-synthesis-shadow.test.ts tests/frameworks/agent/synthesis-model-wire.test.ts tests/frameworks/agent/synthesis-thinking-capability.test.ts tests/frameworks/agent/model-runtime-registry.test.ts` → 7 个文件 84 用例全部 PASS。
+- 相关测试回归：`npx vitest run tests/frameworks/llm/ tests/frameworks/agent/compaction-synthesis-shadow.test.ts tests/frameworks/agent/synthesis-model-wire.test.ts tests/frameworks/agent/synthesis-thinking-capability.test.ts tests/frameworks/agent/model-runtime-registry.test.ts` → 7 个文件 85 用例全部 PASS（含新增「api.kimi.com 非 OpenAI 协议 modelApi=undefined 保持空表」用例）。
 
 ### 失败用例证据（bugfix）
 
@@ -109,5 +110,6 @@ intent:
 | `k3.2-flash` 自定义模型 responses 主路径不再发 `none` | `npx vitest run tests/frameworks/llm/models-factory.test.ts -t "kimi custom model"` | PASS：注入模型 `thinkingLevelMap.off === null`、`low/medium/high/max` 均为实测可用字符串，`minimal` 为 `null` |
 | `k3.2-flash` completions 路径继承目录能力表 | 同上文件 `-t "completions"` | PASS：注入 `thinkingLevelMap` 非空且 `off === null` |
 | 未知第三方网关不猜能力 | 同上文件 `-t "未知第三方网关"` | PASS：`thinkingLevelMap` 仍为 `{}` |
+| `api.kimi.com` 非 OpenAI 协议（anthropic-messages）不套用 responses 表 | 同上文件 `-t "modelApi=undefined"` | PASS：注入 `thinkingLevelMap` 仍为 `{}`，`off` 语义不变 |
 | 合成路径对未收录 `k3.2-flash` 选 `low` | `npx vitest run tests/frameworks/agent/synthesis-thinking-capability.test.ts` | 全文件 8 用例 PASS（含未收录 id 兜底返回非空表且 `pickSynthesisThinkingLevel` 为 `'low'`，未知 host 反例保持 `off`） |
 | 真实线缆序列化行为对照 | 用 pi-ai `openAIResponsesApi().streamSimple` + `onPayload` 截获 `reasoning` | `reasoning=undefined` 时 `reasoning` 字段省略；`off`/`minimal` 时下发 `{ effort: "low" }`，无任何分支产生 `effort: "none"` |

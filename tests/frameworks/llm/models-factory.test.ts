@@ -430,6 +430,15 @@ describe("initModels — kimi custom model thinkingLevelMap (#2346)", () => {
     expect(map?.off).toBeNull();
   });
 
+  it("api.kimi.com 非 OpenAI 协议（providerType=kimi-coding，modelApi=undefined）未收录模型保持空表，不改 off 语义", async () => {
+    await initModels(makeLlm({ provider: "kimi-coding", alias: "k32c", model: "k3.2-flash", apiKey: "sk-kimi", apiBaseUrl: "https://api.kimi.com/coding" }));
+
+    const providerInput = mockCreateProvider.mock.calls[0][0] as { models: Array<Record<string, unknown>> };
+    const injected = providerInput.models.find(m => m.id === "k3.2-flash");
+    expect(injected).toBeDefined();
+    expect(injected?.thinkingLevelMap).toEqual({});
+  });
+
   it("未知第三方网关未收录模型仍保持空 thinkingLevelMap（不猜端点能力）", async () => {
     await initModels(makeLlm({ alias: "other", model: "unknown-model-x", apiKey: "sk-x", apiBaseUrl: "https://proxy.example.com/v1" }));
 
