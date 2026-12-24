@@ -73,7 +73,8 @@ export class DurableEventStream {
     const message = entry.model?.[0] as unknown as { content?: Array<Record<string, unknown>>; usage?: Usage; stopReason?: string };
     this.lastMessage = message;
     this.accumulateUsage(message.usage);
-    this.emit({ type: "message_start" });
+    // message_start 携带完整 assistant message：下游 updateTurnText 依赖 role=assistant 识别新助手消息并清空文本缓冲
+    this.emit({ type: "message_start", message: { ...message, role: "assistant" } } as AgentEvent);
     for (const block of message.content ?? []) this.applyBlock(block);
     this.emit({ type: "message_end", message });
   }

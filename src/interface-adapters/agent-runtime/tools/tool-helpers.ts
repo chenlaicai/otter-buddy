@@ -120,7 +120,7 @@ export function stripToolCallSerializationLeak(body: string): { body: string; le
 /**
  * speak body 校验：返回错误文案（null 表示通过）。
  * 只拦空 body / 卡数超限 / 单卡超体积 / base64 内嵌资源。
- * 「卡片写在 speak 外」自 #2317 起不再硬拒（避免反复误拒把模型卡在无法交棒的死循环），
+ * 「卡片写在 speak 外」不再硬拒（避免反复误拒把模型卡在无法交棒的死循环），
  * 由 hasCardOutsideSpeak 在成功回执里附非阻断提醒。
  */
 export function validateSpeakBody(turnAssistantText: string | undefined, cleanBody: string): string | null {
@@ -159,7 +159,7 @@ export function validateSpeakBody(turnAssistantText: string | undefined, cleanBo
   return null;
 }
 
-/** 是否疑似「卡片写在 speak 外」（#2317 起仅作 speak 回执的非阻断提醒，不再硬拒发言）。
+/** 是否疑似「卡片写在 speak 外」（仅作 speak 回执的非阻断提醒，不硬拒发言）。
  *  保留 remark 口径：散文/行内代码里提到 html-card 字样不算真卡围栏。 */
 export function hasCardOutsideSpeak(turnAssistantText: string | undefined, cleanBody: string): boolean {
   if (!turnAssistantText) return false;

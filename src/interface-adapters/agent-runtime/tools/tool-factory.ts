@@ -111,6 +111,52 @@ async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logg
   }
 }
 
+function markSpeakCommitted(ctx: ToolContext, seq: number, entryId: string, cleanBody: string): void {
+  const order = ctx.speakCommitOrder;
+  // 并行多条落库完成顺序不确定：只允许发起序号更大（更新发起）的发言更新当前可交棒标记
+  if (order && seq >= order.bestCommittedSeq) {
+    order.bestCommittedSeq = seq;
+    ctx.lastSpeakMessageId = entryId;
+  } else if (!order) {
+    ctx.lastSpeakMessageId = entryId;
+  }
+  ctx.speakBodiesThisTurn?.push(cleanBody);
+}
+
+async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Promise<{
+  entry?: { id: string; entryType: string; sequenceNum: number; createdAt: string };
+  error?: string;
+}> {
+  const invokeId = ctx.currentInvokeId;
+  if (!invokeId) return { error: "[错误] 系统错误：当前 invoke ID 未设置，无法发言。" };
+  // 在途 Promise 入集合供 yield 全部等待；新发言发起即作废旧待交棒标记，落库成功按发起序号择优记录，
+  // 避免「旧 lastSpeakMessageId 残留导致交棒错绑旧发言」或「单槽覆盖丢在途任务」。
+  const order = ctx.speakCommitOrder;
+  const seq = order ? ++order.nextSeq : 0;
+  if (order) order.bestCommittedSeq = 0;
+  ctx.lastSpeakMessageId = undefined;
+  let resolveSpeakReady: () => void = () => {};
+  const ready = new Promise<void>((resolve) => { resolveSpeakReady = resolve; });
+  ctx.pendingSpeakTasks?.add(ready);
+  try {
+    const entry = await ctx.client.conversation.entry.createSpeakEntry({
+      conversationId: ctx.conversationId,
+      invokeId,
+      otterId: ctx.otterId,
+      body: cleanBody,
+      // 含 html-card 的条目写入 schemaVersion（保留字段）
+      ...(hasCardFences(cleanBody) ? { metadata: { cardSchemaVersion: CARD_SCHEMA_VERSION } } : {}),
+    });
+    markSpeakCommitted(ctx, seq, entry.id, cleanBody);
+    return { entry };
+  } catch (err) {
+    return { error: `[错误] 发言落库失败：${err instanceof Error ? err.message : String(err)}。请重试。` };
+  } finally {
+    ctx.pendingSpeakTasks?.delete(ready);
+    resolveSpeakReady();
+  }
+}
+
 async function buildSpeakSuccessResponse(
   ctx: ToolContext,
   speakEntry: { id: string; entryType: string; sequenceNum: number; createdAt: string },
@@ -128,7 +174,7 @@ async function buildSpeakSuccessResponse(
   }
   const agendaNote = await speakDecisionAgendaNote(ctx, cleanBody, logger);
   const cardOutsideHint = hasCardOutsideSpeak(ctx.getTurnAssistantText?.(), cleanBody)
-    ? "提示：你本轮的文本输出里含有 html-card 围栏，但本次 speak body 未包含卡片（搭档只看到文字未看到卡片）。若本意发卡片，请再用一次 speak(body) 发出完整 ```html-card 围栏；只想发纯文字可忽略。"
+    ? "提示：你当前这条助手消息文本里含有 html-card 围栏，但本次 speak body 未包含卡片（搭档只看到文字未看到卡片）。若本意发卡片，请再用一次 speak(body) 发出完整 ```html-card 围栏；若只想发纯文字或该围栏只是代码示例/引用说明，可忽略本提示。"
     : "";
   return {
     ...textResponse(`[系统控制信号] 已记录发言，继续工作。${cardOutsideHint}${agendaNote}`),
@@ -187,30 +233,9 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       const bodyError = runSpeakBodyChecks(ctx.getTurnAssistantText?.(), cleanBody);
       if (bodyError) return errorResponse(bodyError);
 
-      // 并行 speak+yield 保护（#2317）：同一工具块里 yield 可能在 createSpeakEntry 完成前进入校验，
-      // 挂出落账 Promise 供 yield 先 await 再判定，避免误报「尚未落账 speak / 普通文本草稿」。
-      let resolveSpeakReady: () => void = () => {};
-      ctx.pendingSpeakTask = new Promise<void>((resolve) => { resolveSpeakReady = resolve; });
-      try {
-        const speakEntry = await ctx.client.conversation.entry.createSpeakEntry({
-          conversationId: ctx.conversationId,
-          invokeId: ctx.currentInvokeId,
-          otterId: ctx.otterId,
-          body: cleanBody,
-          // 含 html-card 的条目写入 schemaVersion（保留字段）
-          ...(hasCardFences(cleanBody) ? { metadata: { cardSchemaVersion: CARD_SCHEMA_VERSION } } : {}),
-        });
-        // 已发言标记（validateMessageHasContent 短路「已发言」判定；yield 后重置）。
-        // 复用 lastSpeakMessageId 字段存 entry id。
-        ctx.lastSpeakMessageId = speakEntry.id;
-        if (ctx.speakBodiesThisTurn) ctx.speakBodiesThisTurn.push(cleanBody);
-        return await buildSpeakSuccessResponse(ctx, speakEntry, cleanBody, restricted, logger);
-      } catch (err) {
-        return errorResponse(`[错误] 发言落库失败：${err instanceof Error ? err.message : String(err)}。请重试。`);
-      } finally {
-        // 无论落库成功或抛错都放行可能在等待的并行 yield（失败时走原有「未落账 speak」指引，不死等）
-        resolveSpeakReady();
-      }
+      const tracked = await createTrackedSpeakEntry(ctx, cleanBody);
+      if (!tracked.entry) return errorResponse(tracked.error ?? "[错误] 发言落库失败，请重试。");
+      return buildSpeakSuccessResponse(ctx, tracked.entry, cleanBody, restricted, logger);
     },
   };
 }
@@ -374,8 +399,8 @@ async function updateDispatchLedgerOnYield(ctx: ToolContext, resolvedIds: string
 function validateMessageHasContent(ctx: ToolContext): string | null {
   if (!ctx.currentInvokeId) return "[错误] 系统错误：当前 invoke ID 未设置，无法交棒。";
   if (ctx.lastSpeakMessageId) return null;
-  // 本 invoke 已有落账 speak（已被上一次 yield 消费清空）：明确提示「每次交棒需新 speak」，
-  // 不再甩锅给「普通文本草稿」或「尚未落账」（#2317 实证 speak→yield(otter)→yield(user) 误报）。
+  // 本 invoke 已有落账 speak 但 lastSpeakMessageId 为空（已被上一次 yield 消费，或新发言未落账）：
+  // 明确提示需重新 speak，不再甩锅给「普通文本草稿」。
   if ((ctx.speakBodiesThisTurn?.length ?? 0) > 0) {
     return "[错误] 本轮上一条发言已随交棒提交（每次交棒对应一条新的 speak 记录）。如需再交棒（或交给其他对象），请再调用一次 speak(body) 说明本次交棒内容，然后立即 yield；不要排查工具。";
   }
@@ -612,9 +637,9 @@ const ROUTED_YIELD_PARAMETERS = {
 };
 
 async function validateYieldExecution(ctx: ToolContext, params: Record<string, unknown>, legacyUserReturn: boolean, logger?: Logger): Promise<{ error?: ToolResponse; prRemind: string }> {
-  // 并行 speak+yield：若同块 speak 正在落账，先等其完成（#2317），再检查本轮是否已有可交棒发言
-  if (!ctx.lastSpeakMessageId && ctx.pendingSpeakTask) {
-    await ctx.pendingSpeakTask.catch(() => {});
+  // 并行 speak+yield：只要当前仍有在途 speak 落账（无论 lastSpeakMessageId 是否残留旧值），先等全部在途任务结算再校验
+  while (ctx.pendingSpeakTasks && ctx.pendingSpeakTasks.size > 0) {
+    await Promise.all(Array.from(ctx.pendingSpeakTasks));
   }
   const msgError = validateMessageHasContent(ctx);
   if (msgError) return { error: errorResponse(msgError), prRemind: "" };

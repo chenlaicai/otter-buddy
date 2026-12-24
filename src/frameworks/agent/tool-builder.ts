@@ -51,8 +51,10 @@ export interface InvokeRegister {
   /** 当前打开的 speak entry ID（speak/yield 检测「本轮已发言」用；
    *  新 invoke 重置为 undefined） */
   lastSpeakEntryId?: string;
-  /** 当前 invoke 未完成的 speak 落账 Promise（并行 speak+yield 时供 yield 等待；invoke 入口重置） */
-  pendingSpeakTask?: Promise<void>;
+  /** 当前 invoke 所有在途 speak 落账 Promise 集合（并行 speak+yield 时供 yield 等待全部结算；invoke 入口重置） */
+  pendingSpeakTasks: Set<Promise<void>>;
+  /** speak 发起序号与当前最佳成功落账序号（防止并行落库完成乱序时 lastSpeakMessageId 倒退） */
+  speakCommitOrder: { nextSeq: number; bestCommittedSeq: number };
   /** PR 呈递三件套提醒：本回合 speak 出现的 PR URL（强/弱信号分层） */
   turnPrUrls?: { strong: string[]; weak: string[]; registered: string[] };
   /** 本回合 speak body 累计（yield 自动绑定 matter 的判定面；invoke 入口重置） */
@@ -68,7 +70,8 @@ export function createInvokeRegister(): InvokeRegister {
     currentInvokeId: undefined,
     emitEvent: undefined,
     lastSpeakEntryId: undefined,
-    pendingSpeakTask: undefined,
+    pendingSpeakTasks: new Set(),
+    speakCommitOrder: { nextSeq: 0, bestCommittedSeq: 0 },
     turnPrUrls: undefined,
     speakBodies: [],
   };
@@ -88,7 +91,8 @@ export function resetInvokeRegister(reg: InvokeRegister, messageId?: string, inv
   reg.onYieldCommitted = invokeDeps?.onYieldCommitted;
   reg.isHostAborted = invokeDeps?.isHostAborted;
   reg.lastSpeakEntryId = undefined;
-  reg.pendingSpeakTask = undefined;
+  reg.pendingSpeakTasks = new Set();
+  reg.speakCommitOrder = { nextSeq: 0, bestCommittedSeq: 0 };
   reg.turnPrUrls = undefined;
   reg.speakBodies = [];
 }
@@ -192,8 +196,8 @@ export function buildCustomTools(params: BuildCustomToolsParams): BuildCustomToo
     get isHostAborted() { return register.isHostAborted; },
     get lastSpeakMessageId() { return register.lastSpeakEntryId; },
     set lastSpeakMessageId(v: string | undefined) { register.lastSpeakEntryId = v; },
-    get pendingSpeakTask() { return register.pendingSpeakTask; },
-    set pendingSpeakTask(v: Promise<void> | undefined) { register.pendingSpeakTask = v; },
+    get pendingSpeakTasks() { return register.pendingSpeakTasks; },
+    get speakCommitOrder() { return register.speakCommitOrder; },
     ...prGuardAccessors(register),
     get speakBodiesThisTurn() { return register.speakBodies; },
     isOtterRunning, checkWaitProbeCommand,

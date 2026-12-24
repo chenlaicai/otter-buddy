@@ -7,27 +7,32 @@ import type { OtterToolClient } from "@usecases/ports/otter-tool-client";
  *  speak 落账写入 lastSpeakMessageId 并累计 speakBodiesThisTurn；
  *  yield 提交后宿主清空 lastSpeakMessageId（模拟 publishYieldPresentation 的消费语义）。
  */
-function makeCtx(opts: { turnText?: string; speakDelayMs?: number; failSpeak?: boolean } = {}) {
+function makeCtx(opts: {
+  turnText?: string;
+  speakDelayMs?: number;
+  failSpeak?: boolean;
+  createSpeakImpl?: (input: { body: string }) => Promise<{ id: string; entryType: string; sequenceNum: number; createdAt: string }>;
+} = {}) {
+  let autoSeq = 0;
   const state = {
     lastSpeakMessageId: undefined as string | undefined,
     speakBodies: [] as string[],
     turnText: opts.turnText ?? "",
+    pendingSpeakTasks: new Set<Promise<void>>(),
+    speakCommitOrder: { nextSeq: 0, bestCommittedSeq: 0 },
     createSpeakEntry: vi.fn(async ({ body }: { body: string }) => {
+      if (opts.createSpeakImpl) return opts.createSpeakImpl({ body });
       if (opts.speakDelayMs) await new Promise(r => setTimeout(r, opts.speakDelayMs));
       if (opts.failSpeak) throw new Error("simulated db failure");
-      return { id: "speak-entry-1", entryType: "speak", sequenceNum: 11, createdAt: "2026-12-24T03:00:00.000Z", body };
+      autoSeq += 1;
+      return { id: `speak-entry-${autoSeq}`, entryType: "speak", sequenceNum: 10 + autoSeq, createdAt: "2026-12-24T03:00:00.000Z" };
     }),
-    createYieldEntry: vi.fn(async () => ({ yieldEntry: { id: "yield-1", sequenceNum: 12 }, roomHandover: false })),
+    createYieldEntry: vi.fn(async () => ({ yieldEntry: { id: "yield-1", sequenceNum: 20 }, roomHandover: false })),
   };
   const client = {
     conversation: {
       entry: {
-        createSpeakEntry: async (input: { body: string }) => {
-          const entry = await state.createSpeakEntry(input);
-          // speakBodiesThisTurn 由被测 speak 工具内部 push（共享同一数组引用）
-          state.lastSpeakMessageId = entry.id;
-          return entry;
-        },
+        createSpeakEntry: state.createSpeakEntry,
         createYieldEntry: state.createYieldEntry,
       },
       participant: { getActive: async () => [{ otterId: "user", otterName: "user", id: "user" }] },
@@ -43,11 +48,17 @@ function makeCtx(opts: { turnText?: string; speakDelayMs?: number; failSpeak?: b
     get lastSpeakMessageId() { return state.lastSpeakMessageId; },
     set lastSpeakMessageId(v: string | undefined) { state.lastSpeakMessageId = v; },
     get speakBodiesThisTurn() { return state.speakBodies; },
-    get pendingSpeakTask() { return (ctx as { _pst?: Promise<void> })._pst; },
-    set pendingSpeakTask(v: Promise<void> | undefined) { (ctx as { _pst?: Promise<void> })._pst = v; },
+    get pendingSpeakTasks() { return state.pendingSpeakTasks; },
+    get speakCommitOrder() { return state.speakCommitOrder; },
   };
-  // publishYieldPresentation 真实语义在内部清 ctx.lastSpeakMessageId（经 ctx setter 写回 state）
   return { ctx, state };
+}
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
 }
 
 describe("#2317 speak/yield 校验误报修复", () => {
@@ -118,5 +129,84 @@ describe("#2317 speak/yield 校验误报修复", () => {
     expect(sr.isError).toBe(true);
     expect(yr.isError).toBe(true);
     expect(yr.content[0].text).toContain("普通文本草稿");
+  });
+
+  it("已有旧发言 A 落账时新发言 B 在途：yield 必须等待 B 并绑定 B，不错交 A", async () => {
+    const bGate = deferred<{ id: string; entryType: string; sequenceNum: number; createdAt: string }>();
+    const { ctx, state } = makeCtx({
+      turnText: "第二段交棒内容",
+      createSpeakImpl: ({ body }) => body === "旧发言A"
+        ? Promise.resolve({ id: "entry-A", entryType: "speak", sequenceNum: 1, createdAt: "2026-12-24T03:00:00.000Z" })
+        : bGate.promise,
+    });
+    const tools = createTools(ctx);
+    const speak = tools.find(t => t.name === "speak")!;
+    const yieldTool = tools.find(t => t.name === "yield")!;
+
+    await speak.execute("sA", { body: "旧发言A" });
+    expect(ctx.lastSpeakMessageId).toBe("entry-A");
+
+    const sB = speak.execute("sB", { body: "新发言B" });
+    const y = yieldTool.execute("yB", { to: ["user"] });
+    // 给微任务推进机会：B 未落库前 yield 不得提交交棒
+    await new Promise(r => setTimeout(r, 10));
+    expect(state.createYieldEntry.mock.calls.length).toBe(0);
+
+    bGate.resolve({ id: "entry-B", entryType: "speak", sequenceNum: 2, createdAt: "2026-12-24T03:00:01.000Z" });
+    await sB;
+    const yr = await y;
+    expect(yr.isError).toBeFalsy();
+    const yieldInput = (state.createYieldEntry as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls[0]?.[0];
+    expect(yieldInput?.speakEntryId).toBe("entry-B");
+    expect(state.pendingSpeakTasks.size).toBe(0);
+  });
+
+  it("已有旧发言 A 时新发言 B 落库失败：yield 报错且不提交，绝不回退绑定旧 A", async () => {
+    const bGate = deferred<{ id: string; entryType: string; sequenceNum: number; createdAt: string }>();
+    const { ctx, state } = makeCtx({
+      turnText: "普通同步文字",
+      createSpeakImpl: ({ body }) => body === "旧发言A"
+        ? Promise.resolve({ id: "entry-A", entryType: "speak", sequenceNum: 1, createdAt: "2026-12-24T03:00:00.000Z" })
+        : bGate.promise,
+    });
+    const tools = createTools(ctx);
+    const speak = tools.find(t => t.name === "speak")!;
+    const yieldTool = tools.find(t => t.name === "yield")!;
+
+    await speak.execute("sA", { body: "旧发言A" });
+    const sB = speak.execute("sB", { body: "会失败的新发言B" });
+    const y = yieldTool.execute("yB", { to: ["user"] });
+    bGate.reject(new Error("db down"));
+    const srB = await sB;
+    const yr = await y;
+    expect(srB.isError).toBe(true);
+    expect(yr.isError).toBe(true);
+    expect(state.createYieldEntry.mock.calls.length).toBe(0);
+    expect(state.pendingSpeakTasks.size).toBe(0);
+  });
+
+  it("并行两条 speak 乱序落库：交棒绑定发起顺序最新的成功发言，不被后完成的先发 speak 倒退覆盖", async () => {
+    const aGate = deferred<{ id: string; entryType: string; sequenceNum: number; createdAt: string }>();
+    const { ctx, state } = makeCtx({
+      turnText: "并行两条发言",
+      createSpeakImpl: ({ body }) => body === "先发A"
+        ? aGate.promise
+        : Promise.resolve({ id: "entry-later", entryType: "speak", sequenceNum: 2, createdAt: "2026-12-24T03:00:01.000Z" }),
+    });
+    const tools = createTools(ctx);
+    const speak = tools.find(t => t.name === "speak")!;
+    const yieldTool = tools.find(t => t.name === "yield")!;
+
+    const sA = speak.execute("sA", { body: "先发A" });
+    const sB = speak.execute("sB", { body: "后发B" });
+    const y = yieldTool.execute("y", { to: ["user"] });
+    // 后发 B 先落库，先发 A 延迟落库
+    await sB;
+    aGate.resolve({ id: "entry-first", entryType: "speak", sequenceNum: 1, createdAt: "2026-12-24T03:00:00.500Z" });
+    await sA;
+    const yr = await y;
+    expect(yr.isError).toBeFalsy();
+    const yieldInput = (state.createYieldEntry as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls[0]?.[0];
+    expect(yieldInput?.speakEntryId).toBe("entry-later");
   });
 });
