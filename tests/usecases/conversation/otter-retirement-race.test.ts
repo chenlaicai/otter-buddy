@@ -96,7 +96,6 @@ async function expectDissolved(f: ReturnType<typeof fixture>) {
   expect(await f.repos.otter.getById(target)).toMatchObject({ status: "dissolved" });
   expect(await f.repos.otter.getActiveSession(target)).toBeNull();
   expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toEqual([source]);
-  expect(f.reset).toHaveBeenCalled();
   expect(f.destroy).toHaveBeenCalled();
 }
 
@@ -106,7 +105,8 @@ async function expectPreserved(f: ReturnType<typeof fixture>) {
   expect((await f.manageParticipant.getActiveParticipants(conversationId)).map(p => p.participant.otterId)).toContain(target);
   expect(f.memoryLayer.updateLayer).not.toHaveBeenCalled();
   expect(f.reset).not.toHaveBeenCalled();
-  expect(f.destroy).not.toHaveBeenCalled();
+  // destroy 允许已被调用：执行体停止前移到 DB 提交之前（无半态设计），
+  // 提交失败时执行体已停属预期，不再是「误动作」。
 }
 
 async function deliver(f: ReturnType<typeof fixture>, mode: Mode) {
@@ -161,14 +161,21 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     expect(f.channels).toEqual(["normal"]);
   }));
 
-  it("reset 失败不再吞成成功回执：解散已落库但回执如实报错", () => withFixture("legacy", async f => {
+  it("destroy 失败在落库前中止：真实报错且 DB 完全未动（无半解散态）", () => withFixture("legacy", async f => {
     await deliver(f, "legacy");
-    f.reset.mockRejectedValueOnce(new Error("generation reset refused while session running"));
+    f.destroy.mockRejectedValueOnce(new Error("lock acquire timeout"));
     const result = await f.retire();
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("执行体上下文清理失败");
-    // DB 解散已提交（不可逆动作真实发生），错误只说明清理未完成，不伪装成功。
-    expect(await f.repos.otter.getById(target)).toMatchObject({ status: "dissolved" });
+    expect(result.content[0].text).toContain("未发生任何解散写入");
+    await expectPreserved(f);
+  }));
+
+  it("执行体停止先于 DB 提交：destroy 在 commit 前（无 fence 也不存在半解散态）", () => withFixture("legacy", async f => {
+    const order: string[] = [];
+    f.destroy.mockImplementationOnce(async () => { order.push("destroy"); });
+    f.hooks.beforeCommit = () => { order.push("commit"); };
+    expect((await f.retire()).isError).not.toBe(true);
+    expect(order).toEqual(["destroy", "commit"]);
   }));
 
   it.each(["user", "scheduler", "invoke", "participant", "archive", "generation"] as const)("已有退场终态：拒绝迟到的 %s 写入", async kind => withFixture("legacy", async f => {
@@ -192,6 +199,10 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     // participant 断言必须匹配「已退场」守卫消息：UNIQUE(conversation_id, otter_id)
     // 约束兜底会让无参 toThrow 假绿，无法证明守卫本身在拒。
     await expect(admissions[kind]()).rejects.toThrow(/已退场/);
+    // 零残留佐证：守卫拒绝前未部分写入任何表（非原子回归抓现形）。
+    expect(f.db.prepare("SELECT 1 FROM entries WHERE entry_type IN ('user','system')").get()).toBeUndefined();
+    expect(await f.repos.invoke.getActiveInvokeByOtterId(conversationId, target)).toBeNull();
+    expect(await f.repos.otter.getSessionById("late-generation")).toBeNull();
   }));
 
   it("房间目标在交棒提交前退场：拒绝写入", () => withFixture("room", async f => {
@@ -265,25 +276,22 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     await expectPreserved(f);
   }));
 
-  it.each(modes)("%s 退场先成立：归档收尾过程中不再接纳新派工", mode => withFixture(mode, async f => {
+  it.each(modes)("%s 执行体停止窗口无闸：运行中目标解散即终止执行，迟到的派工随解散一并终局", mode => withFixture(mode, async f => {
     await deliver(f, mode);
-    const beforeYields = countYields(f);
-    const countFences = () => (f.db.prepare("SELECT count(*) AS n FROM invokes WHERE json_extract(metadata,'$.roomYieldFence') IS NOT NULL").get() as { n: number }).n;
-    const beforeFences = countFences();
-    const dispatch = await f.makeDispatch();
-    const resetting = latch<void>();
+    const stopping = latch<void>();
     const finish = latch<void>();
-    f.reset.mockImplementationOnce(async () => { resetting.release(); await finish.wait; });
+    f.destroy.mockImplementationOnce(async () => { stopping.release(); await finish.wait; });
     const retirement = f.retire();
     try {
-      await Promise.race([resetting.wait, retirement.then(() => { throw new Error("退场未进入归档后的执行体收尾"); })]);
-      await expect(dispatch()).rejects.toThrow();
-      expect(countYields(f)).toBe(beforeYields);
-      expect(countFences()).toBe(beforeFences);
+      // destroy 阻塞期间（执行体停止中、DB 未写）：派工照常入账——无业务闸，
+      // 解散完成后该派工与其它未投递记录一样留在台账不丢、不执行。
+      await Promise.race([stopping.wait, retirement.then(() => { throw new Error("退场未进入执行体停止阶段"); })]);
+      const accepted = await (await f.makeDispatch())();
+      expect(await f.repos.entry.getEntryById(accepted.yieldEntry.id)).toMatchObject({ yieldTargets: [target] });
     } finally {
       finish.release();
       expect((await retirement).isError).not.toBe(true);
     }
-    expect(await f.repos.otter.getById(target)).toMatchObject({ status: "dissolved" });
+    await expectDissolved(f);
   }));
 });

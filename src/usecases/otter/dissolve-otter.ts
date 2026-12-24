@@ -85,21 +85,20 @@ export class DissolveOtter {
     if (!this.deps?.routineRetirement) {
       throw new DomainError(`例行退场依赖未注入，无法解散 ${otterId}`, "validation");
     }
+    // ① 先停执行体（abort 运行中会话 + evict 池 + 删内存态/配置），再写 DB。
+    // destroy 无任何业务/运行闸，也不依赖 handoffWriteFence 装配：无论目标是否
+    // 在流式执行，本步都是确定性终态（解散即终止执行）。失败如实上抛且
+    // DB 完全未动——不存在「已落库但执行体仍在跑」的半解散态，也不需要重试路径。
+    try { await this.agentGateway.destroy(otterId); }
+    catch (error) {
+      throw new DomainError(`解散 ${otterId} 中止：执行体停止失败（${error instanceof Error ? error.message : String(error)}），未发生任何解散写入`, "conflict");
+    }
+    // ② DB 原子提交（归档 + 退场 + 状态；resetChannel=normal 作为写栅栏存在时的
+    // 双保险，执行体已停后不会触发）。
     await this.deps.routineRetirement.commit(scope);
-    // Host archive + participant departure + non-admittable status are committed.
-    // Do not change the whole conversation's memory layer for a single temporary actor.
-    // reset 失败如实上抛（不再吞成警告）：解散已落库，但执行体上下文未清理是真实异常，
-    // 回执必须说明实际状态（已解散、清理未完成），不能伪装成干净成功。
-    try { await this.agentGateway.reset(otterId); }
-    catch (error) {
-      this.deps.logger?.warn("Routine retirement reset failed after archive", { otterId, error: String(error) });
-      throw new DomainError(`解散 ${otterId} 已落库，但执行体上下文清理失败：${error instanceof Error ? error.message : String(error)}（执行体可能仍占用资源，需人工核查）`, "conflict");
-    }
-    try { await this.cleanupDissolved(otterId); }
-    catch (error) {
-      this.deps.logger?.warn("Routine retirement cleanup failed after archive", { otterId, error: String(error) });
-      throw new DomainError(`解散 ${otterId} 已落库，但执行体回收失败：${error instanceof Error ? error.message : String(error)}（执行体可能仍占用资源，需人工核查）`, "conflict");
-    }
+    // ③ 账面清账钩子（派工/信号/待办）——失败仅日志（既有设计：台账是记账面不是控制面）。
+    // 主失败面已前移到 ①，提交后不再有任何可抛错步骤。
+    await this.cleanupDissolved(otterId);
     return [];
   }
 
