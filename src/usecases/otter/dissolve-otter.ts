@@ -3,7 +3,7 @@ import { DomainError } from "@entities/errors";
 import type { OtterRepository } from "./otter-repository";
 import type { AgentGateway } from "./agent-gateway";
 import type { ManageSession, ArchiveSessionInput } from "./manage-session";
-import { preserveOtter, type RoutineRetirement, type RoutineRetirementScope } from "./routine-retirement";
+import { type RoutineRetirement, type RoutineRetirementScope } from "./routine-retirement";
 
 export class DissolveOtter {
   constructor(
@@ -82,7 +82,9 @@ export class DissolveOtter {
   /** The tool uses only this path; explicit administrative operations retain execute(). */
   async retireRoutine(scope: RoutineRetirementScope): Promise<string[]> {
     const { otterId } = scope;
-    if (!this.deps?.routineRetirement) preserveOtter(otterId, "例行退场的运行时证明不可用");
+    if (!this.deps?.routineRetirement) {
+      throw new DomainError(`例行退场依赖未注入，无法解散 ${otterId}`, "validation");
+    }
     await this.deps.routineRetirement.commit(scope);
     // Host archive + participant departure + non-admittable status are committed.
     // Do not change the whole conversation's memory layer for a single temporary actor.

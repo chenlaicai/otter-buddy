@@ -8,11 +8,6 @@ export interface RoutineRetirementScope {
 
 export interface RetirementSnapshot {
   generation: string;
-  roomEpoch: number | null;
-  roomKeys: readonly string[];
-  deliveryEntryId: string;
-  roomDeliveryKey: string | null;
-  lastInvoke: string | null;
 }
 
 export interface RoutineRetirementStore {
@@ -21,24 +16,23 @@ export interface RoutineRetirementStore {
 }
 
 export interface RetirementRuntime {
-  isRunning(otterId: string): boolean;
   withGenerationWrite<T>(otterId: string, run: () => Promise<T>): Promise<T>;
-}
-
-export function preserveOtter(otterId: string, reason: string): never {
-  throw new DomainError(`保留小獭 ${otterId}：${reason}。未执行退场`, "conflict");
 }
 
 export class RoutineRetirement {
   constructor(private readonly store: RoutineRetirementStore, private readonly runtime: RetirementRuntime) {}
 
   async commit(scope: RoutineRetirementScope): Promise<void> {
-    const { otterId } = scope;
-    await this.runtime.withGenerationWrite(otterId, async () => {
+    await this.runtime.withGenerationWrite(scope.otterId, async () => {
       const read = this.store.inspect(scope);
-      // No await from the live-owner check through the synchronous host transaction.
-      if (this.runtime.isRunning(otterId)) preserveOtter(otterId, "执行体仍在运行");
+      // No await from the snapshot read through the synchronous host transaction.
       this.store.commit(scope, read, new Date().toISOString());
     });
   }
+}
+
+/** 解散链路的报错一律是真实异常（目标不可核实 / 乐观并发冲突 / 事务未按预期生效），
+ *  不再有「业务闸式保留」。每条错误都说明实际发生了什么，由调用方如实呈递。 */
+export function retirementConflict(otterId: string, detail: string): never {
+  throw new DomainError(`解散 ${otterId} 中止：${detail}`, "conflict");
 }
