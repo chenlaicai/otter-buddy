@@ -530,16 +530,27 @@ export class SchedulerService {
     return repaired;
   }
 
-  /** 找出「已结算但账面仍 running」的执行（收紧）：只认 settled_at——
-   *  settleExecution 原子写 status+settled_at，running+settled_at 非空理论上不存在，
-   *  本分支是防御性残留（旧版本混合写历史）；invoke_end 不再构成完成依据
-   *  （重启丢结算的执行一律走 stale fail+reconcile_stale，正向证明缺失不得翻 completed）。 */
+  /** 找出「已结算但账面仍 running」的执行——按是否绑定分流：
+   *  settled_at 非空恒认完成（防御性残留：旧版本混合写历史，理论上原子写后不存在）；
+   *  未绑定旧运行维持旧对账语义——invoke_end 落账即补记 completed；
+   *  绑定运行只认 settled_at——重启丢结算的一律走 stale fail+reconcile_stale，
+   *  正向证明缺失不得翻 completed（invoke_end 不构成完成依据）。 */
   private async findCompletedRunningExecutions(): Promise<Array<{ id: string; messageId: string | null }>> {
     const running = await this.taskRepo.getRunningExecutions();
     const completed: Array<{ id: string; messageId: string | null }> = [];
     for (const execution of running) {
-      if (!execution.settledAt) continue;
-      completed.push({ id: execution.id, messageId: execution.messageId });
+      if (execution.settledAt) {
+        completed.push({ id: execution.id, messageId: execution.messageId });
+        continue;
+      }
+      const task = await this.taskRepo.getById(execution.taskId);
+      if (!task) continue;
+      if (task.targetMachineId) continue; // 绑定运行：无 settled_at 不翻 completed
+      // 未绑定旧运行：invoke_end 落账维持旧补记语义
+      const anchorId = await this.resolveExecutionAnchor(execution, task);
+      if (!anchorId) continue;
+      const hasEnd = await this.hasInvokeEndAfter(anchorId);
+      if (hasEnd) completed.push({ id: execution.id, messageId: anchorId });
     }
     return completed;
   }

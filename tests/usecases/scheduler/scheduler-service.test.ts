@@ -3650,7 +3650,7 @@ describe('#775 S4a: scheduler 换轨', () => {
     expect(taskRepo.failAllRunningExecutions.mock.calls).toHaveLength(1);
   });
 
-  it('#1510 对账分级（语义修订）：invoke_end 已落账但无 settled_at 的 running 行 → stale fail + reconcile_stale', async () => {
+  it('#1510 对账分级：未绑定运行 invoke_end 已落账（无 settled_at）→ 补记 completed（存量旧语义不变）', async () => {
     const taskRepo = createMockTaskRepo();
     const entryRepo = createMockEntryRepo();
     taskRepo._store.set('task-1510', makeTask({
@@ -3680,9 +3680,43 @@ describe('#775 S4a: scheduler 换轨', () => {
     });
     await service.start();
     const exec = taskRepo._executions.get('exec-21aef3fc');
-    // 语义修订：完成只认结算记录（status+settled_at 联合）——invoke_end 不再构成完成依据；
-    // 重启丢结算的 running 行一律 stale fail + reconcile_stale。「invoke 已收尾回补 completed」
-    // 只适用于历史 failed 遗留行（failure_reason 空），见下一条用例。
+    // 未绑定旧运行维持旧对账语义：invoke_end 落账即补记 completed（锚点回写 messageId）
+    expect(exec?.status).toBe('completed');
+    expect(exec?.messageId).toBe('anchor-1');
+  });
+
+  it('#1510 对账分级（绑定对照）：绑定运行 invoke_end 已落账但无 settled_at → stale fail + reconcile_stale', async () => {
+    const taskRepo = createMockTaskRepo();
+    const entryRepo = createMockEntryRepo();
+    taskRepo._store.set('task-1510', makeTask({
+      id: 'task-1510', name: '每日补丁清单回看', conversationId: 'conv-1',
+      targetMachineId: 'connector-abcd1234',
+    }));
+    taskRepo._executions.set('exec-21aef3fc', {
+      id: 'exec-21aef3fc', taskId: 'task-1510',
+      triggeredAt: '2026-10-22T00:00:00.000Z',
+      completedAt: null, status: 'running', errorMessage: null, messageId: '',
+    });
+    entryRepo._addEntry({
+      id: 'anchor-1', entryType: 'system', senderName: 'scheduler:每日补丁清单回看',
+      createdAt: '2026-10-22T00:00:01.000Z',
+    });
+    entryRepo._addEntry({ id: 'is-1', entryType: 'invoke_start', invokeId: 'inv-1', senderId: 'otter-1' });
+    entryRepo._addEntry({ id: 'ie-1', entryType: 'invoke_end', invokeId: 'inv-1', senderId: 'otter-1' });
+
+    const service = new SchedulerService({
+      taskRepo: taskRepo as unknown as ScheduledTaskRepository,
+      convRepo: createMockConvRepo() as unknown as ConversationRepository,
+      sendEntry: createMockSendEntry() as unknown as SendEntry,
+      entryRepo: entryRepo as unknown as EntryRepository,
+      agentInvokePort: createMockAgentInvoke() as unknown as AgentTurnPort,
+      cronParser: createMockCronParser(new Date('2026-10-22T00:40:00.000Z')) as unknown as CronParser,
+      logger: mockLogger,
+    });
+    await service.start();
+    const exec = taskRepo._executions.get('exec-21aef3fc');
+    // 绑定运行：完成只认结算记录（status+settled_at 联合）——invoke_end 不构成完成依据；
+    // 重启丢结算的 running 行 stale fail + reconcile_stale（正向证明缺失不得翻 completed）
     expect(exec?.status).toBe('failed');
     expect(exec?.failureReason).toBe('reconcile_stale');
     expect(exec?.settledAt).toBeTruthy();

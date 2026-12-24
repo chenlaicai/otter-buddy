@@ -111,3 +111,9 @@ delta 复核（第五轮）：
 |---|---|
 | R5-1 error 携带前驱失守（非 Error 拒绝值挂不上属性；冻结 Error 严格模式赋值抛 TypeError 掩盖原错——两者丢前驱转「最新 finished」历史猜测，等待窗内独立成功 B 可被拿去授权 A 的重跑） | 触发层结构化失败上下文（TriggerFailureContext 盒子随 options 传入 triggerTask，外层 catch 入口同步填写，handler 二炸也已反映真相）；三分流：确知未发起（established=false）→守卫查最新 finished 合法；已开始+id 在场→只锚定本笔；已开始+id 缺失（内部不变量破坏）→fail-closed 禁跑（不等同未发起）。不再向来路不明的抛出值写属性 |
 | R5-1 验证缺口（exec-ghost 只证查空，不证 ID 传递） | 真实 timer/catch 路径回归×3（scheduleNext→setTimeout→triggerTask→catch→重试链）：已开始后非 Error 拒绝+独立 B 后结算（守卫拦下无第三笔）、已开始后冻结 Error（原错不掩盖、errorMessage 保留原信息）、确知未发起对照（重试照常放行+正向证明删除） |
+
+delta 复核（第六轮）：
+
+| 严重 | 处置 |
+|---|---|
+| R6-1 对账收紧误伤存量：所有运行统一要求 settled_at 才算完成，未绑定旧运行有 invoke_end 重启后被误标 failed（方案要求存量非约束行维持旧对账语义；首轮曾以改测试断言适应新行为，属拿改测试掩盖行为漂移） | findCompletedRunningExecutions 按是否绑定分流：settled_at 非空恒认完成（防御残留）；未绑定旧运行恢复 invoke_end 落账补记 completed（resolveExecutionAnchor+hasInvokeEndAfter 旧路径原样归还）；仅绑定运行（task.targetMachineId 非空）要求 settled_at，缺失走 stale fail+reconcile_stale。#1510 恢复原断言（未绑定→completed+锚点回写），新增绑定对照（绑定+invoke_end+无 settled_at→failed+reconcile_stale） |
