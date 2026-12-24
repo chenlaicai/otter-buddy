@@ -466,3 +466,39 @@ it("剥离后为空串（整段都是泄漏）→ 由 validateSpeakBody 空检�
     expect(r.body).toBe(body);
   });
 });
+
+describe('validateSpeakBody 合入卡预检（#2331）', () => {
+  const url = (pr: number) => `https://github.com/chenlaicai/otter-buddy/pull/${pr}`;
+  const mergeCard = (pr: number, summary = `${pr}合入`, dataPr = `${pr}`) => [
+    '```html-card title="合入决策"',
+    '<div>无残留</div>',
+    `<button onclick="otterCard.submit({ summary: '${summary}', data: { pr: ${dataPr} } })">授权</button>`,
+    '```',
+  ].join('\n');
+
+  it('同 speak 两张不同 PR 合入卡、各自带 hold 非合入按钮 → 通过', () => {
+    const holdCard = (pr: number) => mergeCard(pr).replace('</div>', `</div><button onclick="otterCard.submit({ summary: '先不合入' })">先不合入</button>`);
+    const body = `${url(101)}\n\n${url(102)}\n\n${holdCard(101)}\n\n${holdCard(102)}`;
+    expect(validateSpeakBody(undefined, body)).toBeNull();
+  });
+
+  it('合入卡 summary 与 data.pr 矛盾或无对应 canonical URL → speak 落库前打回并给出原因', () => {
+    const mismatch = `${url(101)}\n\n` + mergeCard(101, '101合入', '999');
+    const mismatchErr = validateSpeakBody(undefined, mismatch);
+    expect(mismatchErr).toContain('合入');
+    expect(mismatchErr).not.toBeNull();
+
+    const noUrl = `没有 URL 只有编号\n\n` + mergeCard(555);
+    expect(validateSpeakBody(undefined, noUrl)).toContain('合入');
+  });
+
+  it('纯非合入选项卡（summary 不含编号合入格式）不受预检拦截', () => {
+    const card = [
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '方案 A', data: { choice: 'A' } })">A</button>`,
+      `<button onclick="otterCard.submit({ summary: '先不合入' })">先不合入</button>`,
+      '```',
+    ].join('\n');
+    expect(validateSpeakBody(undefined, card)).toBeNull();
+  });
+});

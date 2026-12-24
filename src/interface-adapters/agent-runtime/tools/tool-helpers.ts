@@ -7,6 +7,7 @@
 
 /** 前后端共享常量，单一真相源在 @contract/api/html-card */
 import { CARD_MAX_PER_MESSAGE, CARD_MAX_BYTES } from "@contract/api/html-card";
+import { validateMergeCardsForSpeak } from "@usecases/matter/merge-target";
 import { remark } from "remark";
 import remarkGfm from "remark-gfm";
 import type { Code, Nodes, Paragraph, Root } from "mdast";
@@ -122,6 +123,25 @@ export function stripToolCallSerializationLeak(body: string): { body: string; le
  * 除空 body 外，还检测"卡片写在 speak 外"——assistant 文本不持久化，
  * 写在里面的 html-card 搭档根本看不到，必须拒绝并指导模型把围栏移入 body 重试。
  */
+/** 单卡体积 + base64 内嵌资源校验（拆出控 validateSpeakBody 圈复杂度）。 */
+function validateCardPayloads(cardNodes: Code[]): string | null {
+  const cardSizes = cardNodes.map((n) => new TextEncoder().encode(n.value ?? "").length);
+  for (let i = 0; i < cardSizes.length; i++) {
+    if (cardSizes[i]! > CARD_MAX_BYTES) {
+      const kb = (cardSizes[i]! / 1024).toFixed(1);
+      const limit = CARD_MAX_BYTES / 1024;
+      return `[错误] 第 ${i + 1} 张 html-card 卡片内容为 ${kb}KB，超出 ${limit}KB 体积限制。请精简卡片内容，或把全文转为文类产物（写文件 + create_linked_resource 登记，卡片只留摘要）后重试。注意：不要往卡片里塞 JS 库或 base64 图片——图形需求用内联 SVG（见契约图类卡节）或 diagram skill。`;
+    }
+  }
+  /** 只匹配 data: URI 形态——纯文字讨论 base64 或脚本字符串含 ";base64," 子串均不误伤。 */
+  for (let i = 0; i < cardNodes.length; i++) {
+    if (/data:[\w.+-]+\/[\w.+-]+;base64,/i.test(cardNodes[i]!.value ?? "")) {
+      return `[错误] 第 ${i + 1} 张 html-card 卡片含 base64 内嵌资源（;base64,）——契约禁止。技术图解请用内联 SVG（见契约图类卡节），图片/全文转文类产物（写文件 + create_linked_resource 登记）。`;
+    }
+  }
+  return null;
+}
+
 export function validateSpeakBody(turnAssistantText: string | undefined, cleanBody: string): string | null {
   if (!cleanBody || cleanBody.trim().length === 0) return "[错误] body 不能为空。请提供你的最终答复内容，然后重新调用 speak。";
 
@@ -134,31 +154,19 @@ export function validateSpeakBody(turnAssistantText: string | undefined, cleanBo
     return `[错误] 检测到 ${cardCount} 张 html-card 卡片，但单消息最多支持 ${CARD_MAX_PER_MESSAGE} 张（第 ${CARD_MAX_PER_MESSAGE + 1} 张起用户会看到降级的源码块，不可读）。请将内容合并为 ${CARD_MAX_PER_MESSAGE} 张卡片，或分多次 speak 输出。`;
   }
 
-  /** 校验单卡体积（只量围栏内 HTML，不量正文散文） */
-  const cardSizes = cardNodes.map((n) => new TextEncoder().encode(n.value ?? "").length);
-  for (let i = 0; i < cardSizes.length; i++) {
-    if (cardSizes[i] > CARD_MAX_BYTES) {
-      const kb = (cardSizes[i] / 1024).toFixed(1);
-      const limit = CARD_MAX_BYTES / 1024;
-      return `[错误] 第 ${i + 1} 张 html-card 卡片内容为 ${kb}KB，超出 ${limit}KB 体积限制。请精简卡片内容，或把全文转为文类产物（写文件 + create_linked_resource 登记，卡片只留摘要）后重试。注意：不要往卡片里塞 JS 库或 base64 图片——图形需求用内联 SVG（见契约图类卡节）或 diagram skill。`;
-    }
-  }
-
-  /** base64 内嵌资源机械拦截（体积上限放宽后防护语义不削弱：更大预算可容纳小库/base64，
-   *  契约禁用清单与机械闸对齐——技术图解走内联 SVG，全文/图片转文类产物）。
-   *  只匹配 data: URI 形态（data:<type>/<subtype>;base64,）——纯文字讨论 base64、
-   *  <pre> 示例、脚本字符串含 ";base64," 子串均不误伤（禁内嵌资源，不禁提及）。 */
-  for (let i = 0; i < cardNodes.length; i++) {
-    if (/data:[\w.+-]+\/[\w.+-]+;base64,/i.test(cardNodes[i].value ?? "")) {
-      return `[错误] 第 ${i + 1} 张 html-card 卡片含 base64 内嵌资源（;base64,）——契约禁止。技术图解请用内联 SVG（见契约图类卡节），图片/全文转文类产物（写文件 + create_linked_resource 登记）。`;
-    }
-  }
+  const payloadError = validateCardPayloads(cardNodes);
+  if (payloadError) return payloadError;
 
   /** + 「卡片写在 speak 外」检测改 hasCardFences（remark 口径），
    *  与计数/体积同源；body 侧复用 cardCount === 0，避免对 cleanBody 二次解析。 */
   if (turnAssistantText !== undefined && hasCardFences(turnAssistantText) && cardCount === 0) {
     return "[错误] 检测到你把 ```html-card 卡片写在了 speak 之外的文本里——那段文本不会进入消息，搭档根本看不到卡片。请把完整的 ```html-card 围栏（含全部 HTML）原样移入本次 speak 的 body 参数，重新调用 speak。";
   }
+
+  /** 合入卡发卡预检：落库前用与点击确认完全同一套核验规则拦截必死卡，
+   *  避免错误卡呈给搭档后点击必报 409。非合入选项卡/无合入按钮卡直接放行。 */
+  const mergeCardError = validateMergeCardsForSpeak(cleanBody);
+  if (mergeCardError) return `[错误] ${mergeCardError}`;
   return null;
 }
 

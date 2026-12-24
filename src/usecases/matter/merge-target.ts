@@ -12,8 +12,12 @@ const ONCLICK_RE = /(?:^|\s)onclick\s*=\s*(["'])([\s\S]*?)\1/i;
 const SCRIPT_RE = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi;
 const BUTTON_DISPLAY_RE = /<!--[\s\S]*?-->|<(code|pre|textarea|script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const SCRIPT_DISPLAY_RE = /<!--[\s\S]*?-->|<(code|pre|textarea|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
-const BUTTON_SUBMIT_RE = /^\s*otterCard\.submit\s*\(\s*\{\s*summary\s*:\s*(['"`])([^'"`]*?)\1\s*,\s*data\s*:\s*\{([^}]*)\}\s*,?\s*\}\s*\)\s*;?\s*$/;
-const SCRIPT_SUBMIT_RE = /^otterCard\.submit\s*\(\s*\{\s*summary\s*:\s*(['"`])([^'"`]*?)\1\s*,\s*data\s*:\s*\{([^}]*)\}\s*,?\s*\}\s*\)\s*;?/;
+const MERGE_SUMMARY_RE = /^(?:PR\s*)?#?(\d+)\s*合入$/i;
+const SCRIPT_SUBMIT_RE = /^(otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?)/;
+const OBJECT_ARG_RE = /otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?/;
+const DATA_OBJECT_RE = /(?:^|,)\s*data\s*:\s*\{([^}]*)\}/;
+const PR_FIELD_RE = /(?:^|,)\s*pr\s*:\s*(\d+)\s*(?=,|$)/g;
+const SUMMARY_LITERAL_RE = /(?:^|,)\s*summary\s*:\s*(['"`])([^'"`]*)\1/;
 
 interface SubmissionScan {
   numbers: number[];
@@ -91,15 +95,30 @@ function matchedGroup(source: string, pattern: RegExp, group = 1): string | null
   return source.match(pattern)?.[group] ?? null;
 }
 
-/** number=合入提交；undefined=非合入选项；null=合入意图存在但载荷不完整或矛盾。 */
-function submissionNumber(source: string, pattern: RegExp): number | null | undefined {
-  const submit = source.match(pattern);
-  if (!submit) return source.includes('合入') ? null : undefined;
-  const summaryNumber = matchedGroup(submit[2] ?? '', /^(?:PR\s*)?#?(\d+)\s*合入$/i);
+/** 非字面量对象参数（如 otterCard.submit(payload)）的保守分类：只拦带合入意图的。 */
+function classifyNonLiteralCall(source: string): number | null | undefined {
+  const nearby = source.slice(0, 200);
+  const summaryLiteral = nearby.match(SUMMARY_LITERAL_RE)?.[2];
+  if (summaryLiteral !== undefined && MERGE_SUMMARY_RE.test(summaryLiteral.trim())) return null;
+  return /\bpr\s*:\s*\d+/.test(nearby) ? null : undefined;
+}
+
+function submissionFromObjectBody(body: string): number | null | undefined {
+  const summaryText = body.match(SUMMARY_LITERAL_RE)?.[2];
+  if (summaryText === undefined) return /合入|\bpr\s*:/.test(body) ? null : undefined;
+  const summaryNumber = summaryText.trim().match(MERGE_SUMMARY_RE)?.[1];
+  // 与前端 mergeConfirmationNumber 同口径：summary 非「<PR号>合入」固定格式即普通卡回执，不是合入确认。
   if (!summaryNumber) return undefined;
-  const prMatches = [...(submit[3] ?? '').matchAll(/(?:^|,)\s*pr\s*:\s*(\d+)\s*(?=,|$)/g)];
+  const dataBody = body.match(DATA_OBJECT_RE)?.[1] ?? '';
+  const prMatches = [...dataBody.matchAll(PR_FIELD_RE)];
   if (prMatches.length !== 1 || prMatches[0]?.[1] !== summaryNumber) return null;
   return Number(summaryNumber);
+}
+
+/** number=合入提交；undefined=非合入选项；null=合入意图存在但载荷不完整或矛盾。 */
+function submissionNumber(source: string): number | null | undefined {
+  const objectBody = source.match(OBJECT_ARG_RE)?.[1];
+  return objectBody !== undefined ? submissionFromObjectBody(objectBody) : classifyNonLiteralCall(source);
 }
 
 function recordSubmission(scan: SubmissionScan, submission: number | null | undefined): void {
@@ -142,14 +161,9 @@ function scanScriptCalls(source: string, scan: SubmissionScan): void {
     }
     if (source.startsWith('otterCard.submit', index) && !/[\w$.]/.test(source[index - 1] ?? '')) {
       const rest = source.slice(index);
-      const call = rest.match(SCRIPT_SUBMIT_RE)?.[0];
-      if (!call) {
-        if (rest.slice(0, 300).includes('合入')) scan.invalid = true;
-        index += 'otterCard.submit'.length;
-        continue;
-      }
-      recordSubmission(scan, submissionNumber(call, SCRIPT_SUBMIT_RE));
-      index += call.length;
+      const call = rest.match(SCRIPT_SUBMIT_RE)?.[1];
+      recordSubmission(scan, submissionNumber(call ?? rest));
+      index += call ? call.length : 'otterCard.submit'.length;
       continue;
     }
     index++;
@@ -163,7 +177,7 @@ function scanButtonSubmissions(cards: string[]): SubmissionScan {
       const onclick = matchedGroup(button[1] ?? '', ONCLICK_RE, 2);
       if (!onclick) continue;
       const source = decodeOnclick(onclick);
-      if (source.includes('otterCard.submit')) recordSubmission(scan, submissionNumber(source, BUTTON_SUBMIT_RE));
+      if (source.includes('otterCard.submit')) recordSubmission(scan, submissionNumber(source));
     }
   }
   return scan;
@@ -183,6 +197,81 @@ function mergeSubmissionNumbers(cards: string[]): number[] | null {
   const buttons = scanButtonSubmissions(cards);
   const scripts = scanScriptSubmissions(cards);
   return buttons.invalid || scripts.invalid ? null : [...buttons.numbers, ...scripts.numbers];
+}
+
+function canonicalTargetsForNumber(text: string, prNumber: number): Map<string, MatterMergeTargetIdentity> {
+  const targets = new Map<string, MatterMergeTargetIdentity>();
+  for (const match of text.matchAll(PR_URL_RE)) {
+    const identity = parseGitHubPrUrl(match[0].replace(/[.!;:！？；：]+$/u, ''));
+    if (!identity || identity.prNumber !== prNumber) continue;
+    const repository = `${identity.owner}/${identity.repo}`.toLowerCase();
+    targets.set(`${repository}/${identity.prNumber}`, { host: 'github.com', repository, number: identity.prNumber });
+  }
+  return targets;
+}
+
+export type MergeConfirmationVerification =
+  | { ok: true; target: MatterMergeTargetIdentity }
+  | { ok: false; code: 'card_merge_fence_invalid' | 'card_merge_submission_invalid' | 'card_merge_pr_mismatch' | 'card_merge_repo_unresolved'; error: string };
+
+/**
+ * 单卡合入确认核验：只要求被点那张卡内的合入提交唯一且与请求 PR 一致，
+ * 仓库从「该 PR 编号对应的 canonical GitHub PR URL」唯一解析（卡内优先、正文兜底），
+ * 不再被同一条 speak 里其他 PR 的卡或裸链接毒化。
+ */
+export function verifyMergeConfirmationTarget(
+  body: string,
+  index: number,
+  expectedPr?: number,
+): MergeConfirmationVerification {
+  const fence = defaultCardFenceEntries(body)[index];
+  if (!fence || fence.language !== 'html-card') {
+    return { ok: false, code: 'card_merge_fence_invalid', error: '确认卡定位无效：该位置不是已落库的 html-card 卡片，请刷新后重试' };
+  }
+  const submissions = mergeSubmissionNumbers([fence.content]);
+  if (!submissions) {
+    return { ok: false, code: 'card_merge_submission_invalid', error: '卡内合入按钮格式无效：须为字面量 otterCard.submit({ summary: \'<PR号>合入\', data: { pr: <PR号数字> } })，且 summary 编号与 data.pr 一致' };
+  }
+  const numbers = [...new Set(submissions)];
+  if (numbers.length === 0) {
+    return { ok: false, code: 'card_merge_submission_invalid', error: '该卡片不含合入确认按钮（含「合入」字样的非合入选项不会触发合入授权），不能作为合入授权来源' };
+  }
+  if (numbers.length > 1) {
+    return { ok: false, code: 'card_merge_submission_invalid', error: `同一张卡包含多个不同 PR 的合入提交（${numbers.join('、')}），请按「一卡一 PR」拆分呈递` };
+  }
+  const number = numbers[0]!;
+  if (expectedPr !== undefined && number !== expectedPr) {
+    return { ok: false, code: 'card_merge_pr_mismatch', error: `卡内合入目标与请求不一致：被点卡为 PR #${number}，请求提交 PR #${expectedPr}` };
+  }
+  return resolveMergeRepoForNumber(body, fence.content, number);
+}
+
+function resolveMergeRepoForNumber(body: string, fenceContent: string, number: number): MergeConfirmationVerification {
+  const inFence = canonicalTargetsForNumber(fenceContent, number);
+  const chosen = inFence.size === 1 ? inFence : canonicalTargetsForNumber(body, number);
+  if (inFence.size > 1 || chosen.size > 1) {
+    return { ok: false, code: 'card_merge_repo_unresolved', error: `存在多个不同仓库的 PR #${number} canonical 链接，无法唯一确定合入仓库` };
+  }
+  if (chosen.size !== 1) {
+    return { ok: false, code: 'card_merge_repo_unresolved', error: `缺少与被点卡编号一致的 canonical GitHub PR 链接（https://github.com/<owner>/<repo>/pull/${number}），无法确认合入仓库` };
+  }
+  return { ok: true, target: [...chosen.values()][0]! };
+}
+
+/** speak 落库前预检：只拦截「含合入意图但必死/多义」的卡，普通卡与纯非合入选项卡直接放行。 */
+export function validateMergeCardsForSpeak(body: string): string | null {
+  const fences = defaultCardFenceEntries(body);
+  for (let index = 0; index < fences.length; index++) {
+    const fence = fences[index]!;
+    if (fence.language !== 'html-card') continue;
+    const submissions = mergeSubmissionNumbers([fence.content]);
+    if (submissions && submissions.length === 0) continue;
+    const verdict = verifyMergeConfirmationTarget(body, index);
+    if (!verdict.ok) {
+      return `合入卡预检未通过（第 ${index + 1} 张 html-card）：${verdict.error}。请按「一卡一 PR」并在正文或卡内保留该 PR 的唯一 canonical 链接后重新 speak`;
+    }
+  }
+  return null;
 }
 
 /** 同一 speak 的唯一 canonical PR 与唯一固定字面量合入提交必须同号。 */
@@ -206,8 +295,8 @@ export function parseCardLocation(cardId: string): { originalEntryId: string; fe
 
 /** Verify the selected fence, not some other card in the same speak. */
 export function parseMergeConfirmationTarget(body: string, index: number): MatterMergeTargetIdentity | null {
-  const fence = defaultCardFenceEntries(body)[index];
-  return fence?.language === 'html-card' ? parseMergePresentationTarget(body, [fence.content]) : null;
+  const verdict = verifyMergeConfirmationTarget(body, index);
+  return verdict.ok ? verdict.target : null;
 }
 
 function parseReceiptPr(source: string): number | null {

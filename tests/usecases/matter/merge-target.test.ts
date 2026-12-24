@@ -5,6 +5,7 @@ import type { Matter, MatterMergeTarget } from '@entities/matter/matter';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
 import { RegisterMatter } from '@usecases/matter/register-matter';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
+import { parseMergeConfirmationTarget, parseMergePresentationTarget, verifyMergeConfirmationTarget } from '@usecases/matter/merge-target';
 import { SendEntry } from '@usecases/conversation/send-entry';
 import { SqliteEntryRepository } from '@frameworks/db/conversation/sqlite-entry-repository';
 import type { Logger } from '@usecases/ports/logger';
@@ -461,5 +462,91 @@ describe('Matter merge_target 权限与并发边界', () => {
       actor: 'otter-owner', mergeTarget: null,
     })).rejects.toThrow(/清空/);
     expect((await repo.findById(original.id))!.mergeTarget).toEqual(target());
+  });
+});
+
+describe('parseMergeConfirmationTarget 单卡确认解析（#2331）', () => {
+  const URL_27 = 'https://github.com/chenlaicai/otter-buddy/pull/2327';
+  const URL_28 = 'https://github.com/chenlaicai/otter-buddy/pull/2328';
+  function cardFor(pr: number, extra = ''): string {
+    return [
+      `\`\`\`html-card title="PR ${pr}"`,
+      '<div>无残留</div>',
+      extra,
+      `<button onclick="otterCard.submit({ summary: '${pr}合入', data: { pr: ${pr} } })">授权合入</button>`,
+      '```',
+    ].join('\n');
+  }
+
+  it('同一 speak 两张不同 PR 的卡各自可解析到被点卡的 PR 与仓库', () => {
+    const body = `两张卡\n\n${URL_27}\n\n${URL_28}\n\n${cardFor(2327)}\n\n${cardFor(2328)}`;
+    expect(parseMergeConfirmationTarget(body, 0)).toEqual({ host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2327 });
+    expect(parseMergeConfirmationTarget(body, 1)).toEqual({ host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2328 });
+    // 整条 speak 自动绑定口径不变：多 PR 仍不自动绑定单一待办目标
+    expect(parseMergePresentationTarget(body)).toBeNull();
+  });
+
+  it('卡内「先不合入」等含合入字样的非合入选项（无 data）不影响唯一合入提交', () => {
+    const hold = `<button onclick="otterCard.submit({ summary: '先不合入' })">先不合入</button>\n`;
+    const body = `${URL_28}\n\n` + cardFor(2328, hold);
+    expect(parseMergeConfirmationTarget(body, 0)?.number).toBe(2328);
+    const scriptHold = `<script>function holdIt() { otterCard.submit({ summary: "先不合入" }); }</script>`;
+    const body2 = `${URL_28}\n\n` + cardFor(2328, scriptHold);
+    expect(parseMergeConfirmationTarget(body2, 0)?.number).toBe(2328);
+  });
+
+  it('正文顺带引用另一个 PR URL 不毒化当前卡，但卡内编号无对应 canonical URL 时仍拒绝', () => {
+    const body = `顺带参考 ${URL_27}\n\n主呈递 ${URL_28}\n\n${cardFor(2328)}`;
+    expect(parseMergeConfirmationTarget(body, 0)?.number).toBe(2328);
+    const badBody = `只有 ${URL_27}\n\n` + cardFor(2329);
+    expect(parseMergeConfirmationTarget(badBody, 0)).toBeNull();
+  });
+
+  it('负向保护：summary 与 data.pr 矛盾、一张卡多个合入提交、跨仓同编号歧义仍拒绝', () => {
+    const mismatch = `${URL_27}\n\n` + [
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '2327合入', data: { pr: 999 } })">x</button>`,
+      '```',
+    ].join('\n');
+    expect(parseMergeConfirmationTarget(mismatch, 0)).toBeNull();
+    const twoMerges = `${URL_27}\n${URL_28}\n\n` + [
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '2327合入', data: { pr: 2327 } })">a</button>`,
+      `<button onclick="otterCard.submit({ summary: '2328合入', data: { pr: 2328 } })">b</button>`,
+      '```',
+    ].join('\n');
+    expect(parseMergeConfirmationTarget(twoMerges, 0)).toBeNull();
+    const crossRepo = 'https://github.com/a/r1/pull/99\nhttps://github.com/b/r2/pull/99\n\n' + cardFor(99);
+    expect(parseMergeConfirmationTarget(crossRepo, 0)).toBeNull();
+    expect(verifyMergeConfirmationTarget(crossRepo, 0, 99)).toMatchObject({ ok: false, error: expect.any(String) });
+  });
+});
+
+describe('单卡核验补充边界（#2331）', () => {
+  it('合入按钮省略 data → 返回 card_merge_submission_invalid，预检同步拦截', async () => {
+    const { validateMergeCardsForSpeak } = await import('@usecases/matter/merge-target');
+    const body = [
+      'https://github.com/o/r/pull/77',
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '77合入' })">合入</button>`,
+      '```',
+    ].join('\n');
+    expect(verifyMergeConfirmationTarget(body, 0, 77)).toMatchObject({ ok: false, code: 'card_merge_submission_invalid' });
+    expect(validateMergeCardsForSpeak(body)).toContain('合入卡预检未通过（第 1 张 html-card）');
+  });
+
+  it('卡内自带 canonical URL 时优先于正文同编号异仓参考链接；无卡内 URL 时正文同号异仓仍拒', () => {
+    const card = [
+      '```html-card',
+      '<div>仓库 https://github.com/ownerA/r/pull/88</div>',
+      `<button onclick="otterCard.submit({ summary: '88合入', data: { pr: 88 } })">合入</button>`,
+      '```',
+    ].join('\n');
+    const body = `顺带看 ${'https://github.com/ownerB/other/pull/88'}\n\n${card}`;
+    expect(parseMergeConfirmationTarget(body, 0)).toEqual({ host: 'github.com', repository: 'ownera/r', number: 88 });
+    const noFenceUrl = body.replace('<div>仓库 https://github.com/ownerA/r/pull/88</div>', '');
+    expect(parseMergeConfirmationTarget(noFenceUrl, 0)).toEqual({ host: 'github.com', repository: 'ownerb/other', number: 88 });
+    const bothInBody = noFenceUrl + '\nhttps://github.com/ownerA/r/pull/88';
+    expect(parseMergeConfirmationTarget(bothInBody, 0)).toBeNull();
   });
 });

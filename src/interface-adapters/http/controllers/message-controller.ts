@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { parseCardLocation, parseMergeConfirmationTarget } from "@usecases/matter/merge-target";
+import { parseCardLocation, verifyMergeConfirmationTarget } from "@usecases/matter/merge-target";
 import type { Entry, EntryMetadata } from "@entities/conversation/entry";
 import type { Identity } from "../identity-middleware";
 import type { Context } from "hono";
@@ -232,8 +232,12 @@ export class MessageController {
       if (!isOriginalCard(original, conversationId)) {
         return c.json({ error: 'Card not found in this conversation' }, 404);
       }
-      const target = parseMergeConfirmationTarget(original.body ?? '', location.fenceIndex);
-      if (!target || target.number !== request.pr) return c.json({ error: 'Card target changed or cannot be verified; request a new card' }, 409);
+      const verdict = verifyMergeConfirmationTarget(
+        original.body ?? '', location.fenceIndex,
+        typeof request.pr === 'number' && Number.isSafeInteger(request.pr) ? request.pr : undefined,
+      );
+      if (!verdict.ok) return c.json({ code: verdict.code, error: verdict.error }, 409);
+      const target = verdict.target;
       const cardId = `${original.id}:${location.fenceIndex}`;
       const metadata: EntryMetadata = { verifiedMergeCard: { ...target, cardId, actorId: actor.userId } };
       const key = createHash('sha256').update(JSON.stringify([conversationId, cardId, original.body, actor.userId])).digest('hex');

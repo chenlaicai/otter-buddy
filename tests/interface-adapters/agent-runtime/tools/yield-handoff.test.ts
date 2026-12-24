@@ -18,7 +18,7 @@ const approvalCardWithResidual = [
   '```html-card title="PR 9001 决策"',
   '<div>无残留</div>',
   '<button onclick="grant()">授权</button>',
-  "<script>function grant() { otterCard.submit({ summary: '9001合入' }); }</script>",
+  "<script>function grant() { otterCard.submit({ summary: '9001合入', data: { pr: 9001 } }); }</script>",
   '```',
 ].join('\n');
 
@@ -121,7 +121,7 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
 
   it('L2 与无关回复/答疑独立，旧卡不必重发，由事项迁移解除', async () => {
     const first = await turn();
-    await first.speak('PR #9001 可以合入。\n' + approvalCardWithResidual);
+    await first.speak('https://github.com/chenlaicai/otter-buddy/pull/9001\n\nPR #9001 可以合入。\n' + approvalCardWithResidual);
     expect((await first.end({ to: ['user'], expects_partner_decision: true, reason: '决定是否授权合入' })).terminate).toBeUndefined();
     const [matter] = await repos.matter.findByConversation('conv');
     expect(matter).toMatchObject({ state: 'WAITING_PARTNER' });

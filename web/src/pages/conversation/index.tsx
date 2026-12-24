@@ -36,6 +36,9 @@ async function loadInitialData(): Promise<{
   return { conversations: items.map(mapConversationDTO) }
 }
 
+/** 非 2xx 分支已弹具体错误 toast，外层 catch 据此跳过重复弹「发送失败」 */
+class ToastAlreadyShownError extends Error {}
+
 export default function ConversationPage() {
   const { id: urlConvId } = useParams<{ id: string }>()
   const navigate = useNavigate()
@@ -985,7 +988,18 @@ export default function ConversationPage() {
       })
       /** 修复：失败 rethrow 给调用方（ChatView）——此前失败只 toast 不抛出，
        *  ChatView 的 clearAll 无法区分成败，会在失败时也清空中转区、附件 blob 被 revoke、用户无法重试。 */
-      if (!response.ok) { removeTmpMsg(); showToast(confirmation ? '卡片确认未被受理，请刷新或让海獭重呈' : '发送失败', 'error'); throw new Error('sendMessage failed') }
+      if (!response.ok) {
+        removeTmpMsg()
+        const payload = await response.clone().json().catch(() => null) as { error?: unknown } | null
+        const detail = typeof payload?.error === 'string' ? payload.error.trim() : ''
+        showToast(
+          confirmation
+            ? (detail ? `卡片确认未被受理：${detail}（也可直接文字回复 ${confirmation.pr}合入）` : `卡片确认未被受理，请刷新或让海獭重呈（或文字回复 ${confirmation.pr}合入）`)
+            : (detail || '发送失败'),
+          'error',
+        )
+        throw new ToastAlreadyShownError()
+      }
 
       // test12：Magic Word「停下」全场急停——后端 202 { status: 'halted', halted }
       //（不落库不点火）；前端移除 tmp 气泡 + 提示，被停 invoke 的终态条目经常驻通道到达
@@ -1177,7 +1191,8 @@ export default function ConversationPage() {
     } catch (err) {
       console.error('Failed to send message:', err)
       removeTmpMsg()
-      showToast('发送失败', 'error')
+      if (err instanceof ToastAlreadyShownError) throw err
+      showToast(confirmation ? '卡片确认请求失败：网络异常或服务不可达，请稍后重试' : '发送失败', 'error')
       throw err // 失败信号传出，ChatView 据此跳过 clearAll、保留附件供重试
     }
   }, [activeId, ackActiveRead, refreshMessages, batchUpdateMessages, upsertOtterIfAbsent, syncInvokeStatesFromServer])

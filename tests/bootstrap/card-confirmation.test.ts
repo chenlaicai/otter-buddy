@@ -86,3 +86,62 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('confirms each card of a multi-PR speak and returns machine-readable reason on invalid cards', async () => {
+  const dir = fs.mkdtempSync(`${os.tmpdir()}/card-confirmation-multi-`);
+  vi.stubEnv('OTTER_EMBEDDING', 'off');
+  const app = await boot(dir, []);
+  try {
+    app.db.exec("INSERT INTO conversations(id,title) VALUES ('conv','fixture')");
+    const mergeCard = (pr: number) => [
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '先不合入' })">先不合入</button>`,
+      `<button onclick="otterCard.submit({ summary: '${pr}合入', data: { pr: ${pr} } })">授权合入</button>`,
+      '```',
+    ].join('\n');
+    const multiBody = [
+      '呈递两个 PR',
+      'https://github.com/sample/target/pull/101',
+      'https://github.com/sample/target/pull/102',
+      mergeCard(101),
+      mergeCard(102),
+    ].join('\n\n');
+    const brokenBody = [
+      '只有 101 的链接 https://github.com/sample/target/pull/101',
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '999合入', data: { pr: 999 } })">授权</button>`,
+      '```',
+    ].join('\n\n');
+    const insert = app.db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,sender_type,sender_id,body,status,created_at)
+      VALUES (?,?,?,'speak','otter','author',?,'completed',datetime('now'))`);
+    insert.run('multi-card', 'conv', 1, multiBody);
+    insert.run('broken-card', 'conv', 2, brokenBody);
+
+    const http = new Hono();
+    http.use('/api/*', identityMiddleware(cookie => cookie === 'fixture-session' ? { userId: OWNER_SESSION_USER_ID, role: 'admin' } : null));
+    http.post('/api/conversations/:id/card-confirmations', c => app.controllers.message.confirmCard(c));
+    const send = (cardId: string, pr: number) => http.request('/api/conversations/conv/card-confirmations', {
+      method: 'POST', headers: { cookie: `${SESSION_COOKIE_NAME}=fixture-session`, 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: JSON.stringify({ cardId, pr }),
+    });
+
+    const r1 = await send('multi-card:0', 101);
+    const r1Text = await r1.clone().text();
+    expect(r1.status, r1Text).toBe(200);
+    await r1.text();
+
+    const r2 = await send('multi-card:1', 102);
+    expect(r2.status, await r2.clone().text()).toBe(200);
+    await r2.text();
+
+    const bad = await send('broken-card:0', 999);
+    expect(bad.status).toBe(409);
+    const payload = await bad.json() as { code?: string; error?: string };
+    expect(payload.code).toBe('card_merge_repo_unresolved');
+    expect(typeof payload.error === 'string' && payload.error.length > 0).toBe(true);
+  } finally {
+    await app.dispose();
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
