@@ -12,6 +12,7 @@ import { initSchema } from '@frameworks/db/schema';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
 import { RegisterMatter } from '@usecases/matter/register-matter';
 import { buildPartnerDecisionAgenda } from '@interface-adapters/agent-runtime/tools/tool-factory';
+import { parseMergeConfirmationTarget, parseMergePresentationTarget } from '@usecases/matter/merge-target';
 import type { MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterMergeTarget } from '@entities/matter/matter';
 
@@ -131,6 +132,34 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     seedEvidence(ev, 'conv-1', 4101);
     const only = await register.execute({ ...baseInput, mergeTarget: target(4101, ev), originMessageId: 'yield-1' });
     expect(await buildPartnerDecisionAgenda(repo, only.id, { conversationId: 'conv-1' })).toBe('');
+  });
+
+  it('多件待授权 PR 并存：议程全列议题且明确要求各 PR 独立消息授权（不破坏唯一 PR 合入证据绑定）', async () => {
+    const evA = 'ee000051-0000-4000-8000-000000000001';
+    const evB = 'ee000052-0000-4000-8000-000000000001';
+    const urlA = 'https://github.com/chenlaicai/otter-buddy/pull/7001';
+    const urlB = 'https://github.com/chenlaicai/otter-buddy/pull/7002';
+    seedEvidence(evA, 'conv-1', 7001);
+    seedEvidence(evB, 'conv-1', 7002);
+    await register.execute({ ...baseInput, title: '授权合入 7001', mergeTarget: target(7001, evA), originMessageId: 'yield-a' });
+    await register.execute({ ...baseInput, title: '授权合入 7002', mergeTarget: target(7002, evB), originMessageId: 'yield-b' });
+
+    const agenda = await buildPartnerDecisionAgenda(repo, 'not-this-turn', { conversationId: 'conv-1' });
+    expect(agenda).toContain('授权合入 7001');
+    expect(agenda).toContain('授权合入 7002');
+    expect(agenda).toContain('各自单独一条消息呈递');
+    expect(agenda).toContain('一条消息只含一个 PR 链接');
+
+    // 生产授权证据解析器实证：两条独立消息各自可绑定；塞进同一条消息后即便点其中一张卡也无法绑定
+    const bodyA = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evA) as { body: string }).body;
+    const bodyB = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evB) as { body: string }).body;
+    expect(parseMergePresentationTarget(bodyA)?.number).toBe(7001);
+    expect(parseMergePresentationTarget(bodyB)?.number).toBe(7002);
+
+    const combined = `${urlA}\n${urlB}\n\n` + bodyA.slice(bodyA.indexOf('```html-card')) + '\n\n' + bodyB.slice(bodyB.indexOf('```html-card'));
+    expect(parseMergePresentationTarget(combined)).toBeNull();
+    expect(parseMergeConfirmationTarget(combined, 0)).toBeNull();
+    expect(parseMergeConfirmationTarget(combined, 1)).toBeNull();
   });
 
   it('small 型不生成议程（权限闸保持）', async () => {

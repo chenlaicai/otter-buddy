@@ -37,11 +37,13 @@ intent:
 1. **`buildPartnerDecisionAgenda` 严格按当前会话过滤**：
    - 先校验 `opts.conversationId`：未传（无法确认会话隔离边界）或 `forOtterType === 'small'` 直接返回空串，不输出任何事项。
    - 在查询结果中仅保留 `m.conversationId === opts.conversationId` 且 `m.id !== justRegisteredId` 的事项；若为空返回 `''`（无本对话存量时回执零附注）。
-   - 有本对话存量时全部列出（不做 5 条截断——同一对话内待拍板事项属于该对话边界内，数量截断会漏提本对话欠账），附注文案明确「请在本次呈请中一并提出（给出你的建议与选项按钮），让搭档一次处理本对话事项」。
+   - 有本对话存量时全部列出（不做 5 条截断——同一对话内待拍板事项属于该对话边界内，数量截断会漏提本对话欠账），附注文案明确「请连同本次呈请一并提出（在正文逐条列出并附建议），让搭档一次看清本对话欠账」。
+   - **议题总览 ≠ 合并授权**：检视发现（`merge-target.ts` 要求原始 `speak` 只含唯一 canonical PR，即使点其中一张卡，补证也按整条原始消息判唯一性），若把多个 PR 链接和合入按钮塞进同一条 `speak` 会导致授权证据无法绑定。因此附注与 `BIG_OTTER.md` 明确：本对话议题可一并列出附建议，但**每个需授权合入的 PR 仍须各自单独一条消息呈递（一条消息只含一个 PR 链接与一个对应该 PR 的合入按钮）**，不合并授权、不突破单次卡片预算。新增第 6 条单测用生产 `parseMergePresentationTarget` / `parseMergeConfirmationTarget` 实证：独立消息可绑定、合并消息后两张卡均返回 `null`。
    - **跨对话零出现**：不计算 `crossCount`、不输出「跨对话/其他对话」字样、不输出 `list_partner_pending_matters` 工具名。跨对话信息仅当搭档明确要求打开或接手其他对话事项时，由海獭根据工具自身描述主动调用 `list_partner_pending_matters` 拉取。
+   - **数据读取层说明**：当前仍调用既有仓储 `findWaitingOnPartner()` 后在内存按 `conversationId` 过滤（输出层严格隔离，非 SQL 层下推）。该读取层下推留作后续优化，不影响本对话的模型上下文隔离。
    - 保留仓储异常捕获返回空串（best-effort，不阻断发言与交棒）。
 2. **两个调用点**（`speakDecisionAgendaNote` 与 `registerMatterOnTaggedYield`）均传入 `conversationId: ctx.conversationId`。
-3. **`prompts/identity/BIG_OTTER.md`** 待办裁决纪律末句改为：「呈搭档裁决时，回执附注里的本对话待办要一并提出供搭档一次拍板。跨对话待办默认隔离不出现；仅搭档明确要求打开或接手其他对话事项时，才查 list_partner_pending_matters。」（文件体积 8066B ≤ 8597B ratchet）。
+3. **`prompts/identity/BIG_OTTER.md`** 待办裁决纪律末句改为：「呈搭档裁决时，回执附注里的本对话待办要一并提出（逐条附建议）；但需授权合入的 PR 仍各自用独立消息与按钮呈递（一条消息只放一个 PR 链接），不合并授权。跨对话待办默认隔离不出现；仅搭档明确要求打开或接手其他对话事项时，才查 list_partner_pending_matters。」（文件体积 8191B ≤ 8597B ratchet）。
 
 **不做什么（非目标）**：不改 `list_partner_pending_matters` 工具本身（显式拉取通道保留，其描述已限定搭档明确要求/全局清账场景）；不改 `matter_sweep` 跨对话巡检职责；不新增配置开关或数据库 schema。
 
@@ -70,11 +72,11 @@ intent:
     - `本对话与跨对话并存` 失败：`expected [ …(5) ] to have a length of 8 but got 5`（本对话 8 条被 5 条上限截断）；
     - `无本对话其他等待事项（即使跨对话有存量）` 失败：同样因返回 `其他对话另有 1 件` 而非 `''` 失败。
 - **最终修复后通过输出**：
-  - `npx vitest run tests/interface-adapters/agent-runtime/tools/yield-agenda.test.ts` → `Test Files 1 passed (1)`，`Tests 5 passed (5)`；
+  - `npx vitest run tests/interface-adapters/agent-runtime/tools/yield-agenda.test.ts` → `Test Files 1 passed (1)`，`Tests 6 passed (6)`；
   - 先 `npx tsc && npx tsc-alias -f` 编译 dist，再 `npx vitest run --config vitest.capability.config.ts tests/capability/matter-dialog-confirm-scope.capability.test.ts` → `Test Files 1 passed (1)`，`Tests 2 passed | 1 skipped (3)`（脚本驱动用例同时覆盖 speak 决策卡回执与 `expects_partner_decision: true` 的 L2 yield 登记回执两条 tool_result wire，断言二者均含本对话旧件短锚，且不含他对话短锚/标题、`跨对话`、`其他对话`、`list_partner_pending_matters` 或并入诱导；跳过项为未配置 LLM 端点的采样用例，与 CI 口径一致）；
-  - `node scripts/lint-prompt-size.mjs` → `0 超预算或协议冲突`（BIG_OTTER 8066B ≤ 8597B ratchet）。
+  - `node scripts/lint-prompt-size.mjs` → `0 超预算或协议冲突`（BIG_OTTER 8191B ≤ 8597B ratchet）。
 
 ### 机器锚点与 agent 陈述分层
 
 - 机器锚点：本 PR diff、CI 各 job 结果（见 PR Checks，同 head 以 Checks 页为准）。
-- agent 陈述（本地运行结果，未经独立第三方复验）：上述单测 5/5、capability 脚本驱动 2/2 已在作者 worktree 实跑通过；完整结果以同 head GitHub CI 为准。
+- agent 陈述（本地运行结果，未经独立第三方复验）：上述单测 6/6、capability 脚本驱动 2/2 已在作者 worktree 实跑通过；完整结果以同 head GitHub CI 为准。

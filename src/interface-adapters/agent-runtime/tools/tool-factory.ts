@@ -432,7 +432,7 @@ export async function buildPartnerDecisionAgenda(
       const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
       return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
     });
-    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请在本次呈请中一并提出（给出你的建议与选项按钮），让搭档一次处理本对话事项：\n${lines.join('\n')}`;
+    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请连同本次呈请一并提出（在正文逐条列出并附建议），让搭档一次看清本对话欠账。注意：议题总览不等于合并授权——其中每个需授权合入的 PR 仍须各自单独一条消息呈递（一条消息只含一个 PR 链接与一个对应该 PR 的合入按钮，不突破单次卡片预算），不要把多个 PR 链接或合入按钮放进同一条消息：\n${lines.join('\n')}`;
   } catch {
     return '';
   }
@@ -472,7 +472,7 @@ async function registerMatterOnTaggedYield(
       : hasUnboundMergeCard(ctx)
         ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
         : '';
-    // 呈递议程附注：同对话事项供参考，跨对话默认只给计数边界提示；
+    // 呈递议程附注：只列出本对话其他待拍板事项供一并提出（跨对话零出现）；
     // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
     const agenda = await buildPartnerDecisionAgenda(ctx.matterRepo, matter.id, { forOtterType: ctx.otterType, conversationId: ctx.conversationId });
     return `\n[待办] 已登记 ${matterShortAnchor(matter.id)}（state=WAITING_PARTNER，板上待你裁决）。${binding}${agenda}`;
