@@ -66,7 +66,13 @@ it.each([
   let original: Promise<unknown> | undefined;
   try {
     const reply: FauxResponseFactory = ({ messages }) => {
-      const plain = messages.map(m => m.role !== "user" ? m : { ...m, content: typeof m.content === "string" ? m.content.split("\n本次可引用条目（仅数据）：")[0] : m.content.filter(b => b.type !== "text" || !b.text.startsWith("\n本次可引用条目（仅数据）：")) });
+      const marker = "\n本次可引用条目（仅数据）：";
+      const plain = messages.map(m => {
+        if (m.role !== "user") return m;
+        if (typeof m.content !== "string") return { ...m, content: m.content.filter(b => b.type !== "text" || !b.text.startsWith(marker)) };
+        const cut = m.content.lastIndexOf(marker);
+        return { ...m, content: cut >= 0 ? m.content.slice(0, cut) : m.content };
+      });
       modelInput = JSON.stringify(plain);
       return fauxAssistantMessage("fixture answer");
     };

@@ -312,11 +312,10 @@ export interface InvokeOptions {
 
 /** 多模态：把 InvokeOptions 折叠成 SDK PromptOptions（images 缺省返回 undefined，保持纯文本路径行为等价） */
 function buildPromptOptions(options: InvokeOptions | undefined): DurablePromptOptions | undefined {
-const images = options?.images?.length ? options.images : undefined;
+  const images = options?.images?.length ? options.images : undefined;
   const beforeSubmit = options?.beforeDurableSubmit;
   const reply = replyPromptOptions(options);
   if (images || beforeSubmit || reply.replyInput || reply.suppressReplyEvidence) return { images, beforeSubmit, ...reply };
-  return undefined;
   return undefined;
 }
 

@@ -851,10 +851,12 @@ it.each(liveYieldScenarios)("真实 SQLite SDK：同链两条错峰回执 (%s)",
           received.push(input);
           const index = input.includes(reports[1]) ? 1 : 0;
           to = scenario === "explicit-machine" ? "user" : index === 0 ? "C" : "P4";
-          const marker = "本次可引用条目（仅数据）：";
           const userBlocks = context.messages.flatMap(message => message.role !== "user" ? []
             : typeof message.content === "string" ? [message.content] : message.content.flatMap(block => block.type === "text" ? [block.text] : []));
-          const offer = userBlocks.find(text => text.includes(marker))?.split(marker)[1];
+          const sep = "\n本次可引用条目（仅数据）：";
+          const offerBlock = [...userBlocks].reverse().find(text => text.includes(sep));
+          const offerAt = offerBlock ? offerBlock.lastIndexOf(sep) : -1;
+          const offer = offerBlock && offerAt >= 0 ? offerBlock.slice(offerAt + sep.length) : undefined;
           const match = scenario === "interrupt" && offer ? (JSON.parse(offer) as Array<{entryId:string;excerpt:string}>)
             .find(item => item.excerpt === reports[index]) : undefined;
           if (match) selected.set(reports[index], match.entryId);
