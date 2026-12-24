@@ -1,10 +1,12 @@
+import { DurableReplyEvidence, appendReplyCandidates, beginDurableReplyCapture } from "./durable-reply-evidence";
+import { chooseReplyOrigin, SPEAK_REPLY_ORIGIN, type ReplyInput } from "@usecases/ports/reply-origin";
 import { HostShutdownInterruption } from "@usecases/ports/host-shutdown-interruption";
 import type { RoomUserAttempt } from '@usecases/conversation/entry-repository';
 import { RoomUserAttemptObserver } from './room-user-attempt-observer';
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { ConversationId, UserInput } from "@earendil-works/pi-durable";
+import type { ConversationId, SubmissionId, UserInput } from "@earendil-works/pi-durable";
 import {
   Harness, GenerationTask, InboxDoc, LiveDoc, ToolTask, UsageDoc, createRegistry,
   defineExtension, hook, section, type AgentChange, type Conversation,
@@ -83,6 +85,7 @@ export class DurableSession {
   private readonly otterExtension: ReturnType<typeof defineExtension>;
   private toolSearchExtension?: ReturnType<typeof defineExtension>;
   private currentInvokeId?: string;
+  private readonly replyEvidence = new DurableReplyEvidence();
   private hasBoundInvoke = false;
   private renderedPrompt = "";
   private extraTools: ToolRegistration[] = [];
@@ -105,7 +108,13 @@ export class DurableSession {
         beforeTool: (call) => this.beforeTool(call),
         ...(options.afterTool ? { afterTool: options.afterTool } : {}),
       }), hook(GenerationTask, {
-        beforeRequest: ({ messages }, api, context) => projectBeforeRequest(messages, api, context, () => this.conversation.context(context)),
+beforeRequest: async ({ messages }, api, context) => {
+          const projected = await projectBeforeRequest(messages, api, context, () => this.conversation.context(context));
+          const base = projected?.messages ?? messages;
+          const proof = await this.replyEvidence.capture(this.harness, this.conversation, api, context);
+          if (proof) return { messages: appendReplyCandidates(base, proof) };
+          return projected;
+        },
       })],
     });
     this.codingTools = options.machinePool
@@ -202,7 +211,12 @@ export class DurableSession {
         const scope = this.waitSteer;
         return scope ? scope.run(waitSignal => tool.execute(id, args, waitSignal), signal, args.until) : tool.execute(id, args, signal);
       },
-    }));
+    }, tool.name === "speak" ? async (args, api, context) => {
+      const proof = await this.replyEvidence.lookup(this.harness, this.conversation, api, context);
+      const selection = args.replyToEntryId;
+      const origin = chooseReplyOrigin(proof?.inputs ?? [], proof?.allKnown ?? false, selection);
+      return { ...args, [SPEAK_REPLY_ORIGIN]: { origin, unsupportedSelection: selection != null && !origin } };
+    } : undefined));
   }
 
   private executeYieldTool(tool: LegacyTool, identity: DurableToolIdentity, args: Record<string, unknown>, signal?: AbortSignal): ReturnType<LegacyTool["execute"]> {
@@ -289,24 +303,28 @@ export class DurableSession {
     this.roomTeamNaturalEnd = undefined;
     const observer = options?.observeRoomUserAttempt && this.roomAttachment
       ? new RoomUserAttemptObserver(invokeId, this.harness, this.conversation, context) : undefined;
+    beginDurableReplyCapture(this.replyEvidence, invokeId, !options?.suppressReplyEvidence && !this.options.tools.readOnly, this.roomAttachment, () => this.currentInvokeId === invokeId && this.conversation === this.roomAttachment?.conversation);
     return { invokeId, scope, before, watch, waitSteer, observer };
+  }
+
+  private registerCurrentTeamInput(options: DurablePromptOptions | undefined, observer: RoomUserAttemptObserver | undefined, invokeId: string): void {
+    const sourceId = options?.teamSourceId, teamRequest = this.teamRequest(options, observer);
+    if (sourceId && teamRequest) this.currentTeamInputs!.set(sourceId, { holder: invokeId, requestId: teamRequest });
   }
 
   private teamRequest(options: DurablePromptOptions | undefined, observer?: RoomUserAttemptObserver): string | undefined {
     const sourceId = options?.serialYieldId ?? options?.teamSourceId;
-    if (!sourceId) return observer?.requestId;
-    const request = `otter.team:${sourceId}:${this.conversation.id}`;
-    return observer?.requestId ?? request;
+    return !sourceId ? observer?.requestId : (observer?.requestId ?? `otter.team:${sourceId}:${this.conversation.id}`);
   }
 
   private async submitPrompt(text: string, options: DurablePromptOptions | undefined, prepared: PromptPreparation, context: Context): Promise<RoomUserAttempt | undefined> {
     const { invokeId, scope, before, watch, observer } = prepared;
     await observer?.start();
     this.roomUserObserver = observer;
-    const sourceId = options?.teamSourceId;
+    this.registerCurrentTeamInput(options, observer, invokeId);
     const teamRequest = this.teamRequest(options, observer);
-    if (sourceId && teamRequest) this.currentTeamInputs!.set(sourceId, { holder: invokeId, requestId: teamRequest });
     const submission = await this.admitPrompt(buildPromptInput(text, options), context, options, teamRequest);
+    this.replyEvidence.bind(invokeId, submission, options?.replyInput);
     const settled = await submission.wait(context);
     if (this.activePrompt?.hostAborted && settled.status === "unanswered" && settled.reason === "aborted") {
       throw new HostShutdownInterruption();
@@ -331,6 +349,7 @@ export class DurableSession {
   }
 
   private cleanupPrompt(prepared: PromptPreparation): void {
+    this.replyEvidence.end(prepared.invokeId);
     const { scope, waitSteer, observer } = prepared;
     observer?.close();
     if (this.roomUserObserver === observer) this.roomUserObserver = undefined;
@@ -373,8 +392,9 @@ export class DurableSession {
     };
   }
 
-  async admitLegacyTeamInput(input: { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; invokeId: string }, owns: () => boolean): Promise<void> {
-    return admitLegacyInput(this.teamInputDeps(), input, owns);
+  async admitLegacyTeamInput(input: { yieldEntryId: string; mode: "queue" | "interrupt"; text: string; invokeId: string; replyInput?: ReplyInput }, owns: () => boolean): Promise<void> {
+    const onAdmitted = (submissionId: SubmissionId) => this.replyEvidence.bindAdmitted(this.harness, BACKGROUND_CONTEXT, { owner: input.invokeId, submissionId, source: input.replyInput, stillCurrent: () => owns() && this.currentInvokeId === input.invokeId });
+    return admitLegacyInput(this.teamInputDeps(), input, owns, input.replyInput ? onAdmitted : undefined);
   }
 
   async readCommittedTeamInput(yieldEntryId: string): Promise<string | undefined> {
@@ -388,32 +408,43 @@ export class DurableSession {
     return fence ? fence.write(this.options.file, run) : run();
   }
 
-  async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean }): Promise<void> {
-    const scope = options?.wakeWait ? this.waitSteer : undefined;
+  async steer(text: string, context: Context = BACKGROUND_CONTEXT, options?: { wakeWait?: boolean; replyInput?: ReplyInput }): Promise<void> {
+    const owner = this.currentInvokeId, scope = options?.wakeWait ? this.waitSteer : undefined;
     const admission = await this.writeInBinding(() => this.conversation.submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, context));
     if (scope && scope === this.waitSteer) scope.accepted(admission.id);
+    this.replyEvidence.bind(owner, admission, options?.replyInput);
   }
 
-  async steerRoomUser(text: string, owns: () => boolean): Promise<boolean> {
+  async steerRoomUser(text: string, owns: () => boolean, replyInput?: ReplyInput): Promise<boolean> {
     const scope = this.waitSteer;
     if (!scope || !this.roomAttachment) return false;
     const accepted = await this.roomAttachment.steerUser(text, () => scope === this.waitSteer && owns(), BACKGROUND_CONTEXT);
     if (accepted === undefined) return false;
     if (scope === this.waitSteer && owns()) scope.accepted(accepted);
+    await this.replyEvidence.bindAdmitted(this.harness, BACKGROUND_CONTEXT, { owner: this.currentInvokeId ?? "", submissionId: accepted, source: replyInput, stillCurrent: () => scope === this.waitSteer && owns() });
     return true;
   }
 
-  async followUp(text: string, context: Context, owns?: () => boolean): Promise<"queued"> {
+  private async admitRoomFollowUp(input: { type: "input"; content: string; whenBusy: "followUp"; whenIdle: "reject" }, eligible: () => boolean, context: Context) {
+    return this.harness.commit(async tx => {
+      if (!eligible()) throw new Error("Room actor changed before followUp admission");
+      const id = await this.conversation.admit(tx, input);
+      if (!eligible()) throw new Error("Room actor changed during followUp admission");
+      return id;
+    }, context);
+  }
+
+  async followUp(text: string, context: Context, owns?: () => boolean, replyInput?: ReplyInput): Promise<"queued"> {
     const input = { type: "input", content: text, whenBusy: "followUp", whenIdle: "reject" } as const;
     const room = this.roomAttachment;
-    if (room) {
-      const eligible = () => room.isCurrent() && owns?.() !== false;
-      await this.harness.commit(async tx => {
-        if (!eligible()) throw new Error("Room actor changed before followUp admission");
-        await this.conversation.admit(tx, input);
-        if (!eligible()) throw new Error("Room actor changed during followUp admission");
-      }, context);
-    } else await this.writeInBinding(() => this.conversation.submit(input, context));
+    if (!room) {
+      const admission = await this.writeInBinding(() => this.conversation.submit(input, context));
+      this.replyEvidence.bind(this.currentInvokeId, admission, replyInput);
+      return "queued";
+    }
+    const eligible = () => room.isCurrent() && owns?.() !== false;
+    const submissionId = await this.admitRoomFollowUp(input, eligible, context);
+    await this.replyEvidence.bindAdmitted(this.harness, context, { owner: this.currentInvokeId ?? "", submissionId, source: replyInput, stillCurrent: () => room.isCurrent() });
     return "queued";
   }
 

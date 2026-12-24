@@ -1,3 +1,4 @@
+import { persistEntryReplyOrigin, readReplyPage, readReplyTargets } from "./entry-reply-sql";
 import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
 import { bindRoomUserAttempt as bindRoomUserAttemptWrite, completeRoomUserAttempt as completeRoomUserAttemptWrite, markRoomUserEndUnconfirmed as markRoomUserEndUnconfirmedWrite } from "./sqlite-room-user-writes";
 import { failInFlightEntries as failInFlightEntriesWrite } from "./sqlite-inflight-writes";
@@ -114,6 +115,7 @@ export class SqliteEntryRepository implements EntryRepository {
       entry.conversationId,
     );
     if (!inserted.changes) throw new Error("条目未插入，拒绝提交事务");
+    persistEntryReplyOrigin(this.db, entry);
     this.indexCreatedEntry(entry, options);
   }
 
@@ -319,6 +321,14 @@ export class SqliteEntryRepository implements EntryRepository {
       conditions.push(`${column} = ?`);
       params.push(value);
     }
+  }
+
+  async getReplyReaderTargets(conversationId: string, ids: string[]): Promise<Entry[]> {
+    return this.hydrateEntries(readReplyTargets(this.db, conversationId, ids));
+  }
+
+  async getReplyReaderPage(conversationId: string, filter: { owner: string } | { target: string }, cursor: number | undefined, limit: number): Promise<Entry[]> {
+    return this.hydrateEntries(readReplyPage(this.db, conversationId, filter, cursor, limit));
   }
 
   async getEntriesBefore(entryId: string, count: number): Promise<Entry[]> {

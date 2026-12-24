@@ -1,3 +1,4 @@
+import type { ReplyOrigin } from "./reply-origin";
 /**
  * OtterToolClient 端口（自 interface-adapters/agent-runtime/otter-tool-client.ts
  * 整体上移）——usecase 门面：agent 工具经此访问对话/记忆/文档领域查询，bootstrap/clients.ts
@@ -70,12 +71,13 @@ export interface OtterToolClient {
     entry: {
       /** 创建 speak 条目 */
       createSpeakEntry(params: {
+        replyOrigin?: ReplyOrigin;
         conversationId: string;
         invokeId: string;
         otterId: string;
         body: string;
         metadata?: Record<string, unknown>;
-      }): Promise<{ id: string; entryType: string; body: string; sequenceNum: number; createdAt: string }>;
+      }): Promise<{ id: string; entryType: string; body: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin }>;
       /** 提交 yield 与目标；仅房间移交附带 invoke_end */
       createYieldEntry(params: {
         conversationId: string;

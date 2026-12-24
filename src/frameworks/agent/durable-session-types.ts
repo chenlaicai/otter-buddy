@@ -8,7 +8,11 @@ import type { toDurableTool } from "./durable-tool-registry";
 import type { HandoffWriteFence } from "./handoff-write-fence";
 import type { RoomSessionAttachment } from "./room-runtime";
 
+import type { ReplyInput } from "@usecases/ports/reply-origin";
+
 export interface DurablePromptOptions {
+  replyInput?: ReplyInput;
+  suppressReplyEvidence?: boolean;
   images?: Array<{ type: "image"; data: string; mimeType: string }>;
   beforeSubmit?: () => void;
   observeRoomUserAttempt?: boolean;

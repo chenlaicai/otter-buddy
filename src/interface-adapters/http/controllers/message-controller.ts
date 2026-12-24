@@ -289,6 +289,7 @@ export class MessageController {
         conversationId,
         senderId: body.senderId,
         body: body.body,
+        authoredByUserId: readWebAuthor(c, source),
         source,
         talkingStonePassedTo: body.talkingStonePassedTo ?? [],
         ...(body.mode && { injectionMode: body.mode }),
@@ -516,4 +517,8 @@ export class MessageController {
     }
   }
 
+}
+
+function readWebAuthor(c: Context, source: string): string | undefined {
+  return source === "web" ? (c.get("identity" as never) as Identity | undefined)?.userId : undefined;
 }

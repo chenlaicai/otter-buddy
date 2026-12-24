@@ -42,7 +42,7 @@ async function runRoomChain() {
   db.prepare("INSERT INTO conversation_runtime_routes(conversation_id,mode,epoch) VALUES ('conv','room',1)").run();
   for (const [id, name, type] of [["big", "大獭", "big"], ["small", "小獭", "small"]] as const) {
     db.prepare("INSERT INTO otters(id,name,type,status,created_at) VALUES (?,?,?,'active',?)").run(id, name, type, now);
-    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id,status,created_at) VALUES (?, 'conv', ?, 'active', ?)").run(`p-${id}`, id, now);
+    db.prepare("INSERT INTO conversation_participants(id,conversation_id,otter_id,status,created_at,last_read_seq) VALUES (?, 'conv', ?, 'active', ?, 0)").run(`p-${id}`, id, now);
     db.prepare("INSERT INTO otter_sessions(id,otter_id,status,started_at) VALUES (?,?,'active',?)").run(`generation-${id}`, id, now);
   }
   const bigProvider = fauxProvider({ provider: "production-big" });

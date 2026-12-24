@@ -1,3 +1,4 @@
+import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { defineTool, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { ToolResponse } from "@usecases/ports/agent-tools";
@@ -15,7 +16,7 @@ export type LegacyTool = {
 };
 
 /** Every Otter/MCP side effect is unsafe to replay. A fresh invoke is explicit. */
-export function toDurableTool(tool: LegacyTool): ToolRegistration<any> {
+export function toDurableTool(tool: LegacyTool, constrainArgs?: (args: Record<string, unknown>, api: ToolExecutionApi, context: Context) => Promise<Record<string, unknown>>): ToolRegistration<any> {
   return defineTool<any>({
     name: tool.name,
     description: tool.description,
@@ -23,9 +24,10 @@ export function toDurableTool(tool: LegacyTool): ToolRegistration<any> {
     replay: "unsafe",
     prepareArguments: tool.prepareArguments,
     execute: async (args, api: ToolExecutionApi, context) => {
+      const finalArgs = constrainArgs ? await constrainArgs(args, api, context) : args;
       const response = await (tool.executeWithDurableIdentity
-        ? tool.executeWithDurableIdentity({ taskId: api.taskId, conversationId: api.conversationId, callId: api.callId }, args, context.abortSignal)
-        : tool.execute(api.callId, args, context.abortSignal));
+        ? tool.executeWithDurableIdentity({ taskId: api.taskId, conversationId: api.conversationId, callId: api.callId }, finalArgs, context.abortSignal)
+        : tool.execute(api.callId, finalArgs, context.abortSignal));
       return {
         output: response.content,
         details: response.details as never,

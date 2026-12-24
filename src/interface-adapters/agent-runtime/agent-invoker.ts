@@ -1,3 +1,5 @@
+import type { ReplyOriginDTO } from "@contract/api/entry";
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 /* eslint-disable max-lines -- 新增触发链路；后续可拆分为 handoff-support.ts */
 /**
  * AgentInvoker - SDK 调用适配器
@@ -646,7 +648,7 @@ export class AgentInvoker implements AgentTurnPort {
       let pendingSelfRestart: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean } | undefined;
 
       // 创建 AttemptDriver 和 TurnCallbacks
-      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, scheduledEvidence: params.scheduledEvidence, serialYield: params.serialYield, yieldMode: params.yieldMode, yieldHolderExcluded,
+      const driver = this.createAttemptDriver(otterId, conversationId, dynamicContext, emitEvent, { otterName: otter?.name, otterType: otter?.type, otterColor: otter?.color ?? null, onSelfRestart: (signal) => { pendingSelfRestart = signal; }, images, batchMaxSeq, currentInvokeId, externalProfile, requiredExecutionMachineIds: params.requiredExecutionMachineIds, scheduledEvidence: params.scheduledEvidence, serialYield: params.serialYield, yieldMode: params.yieldMode, yieldHolderExcluded, replyInput: params.replyInput, suppressReplyEvidence: params.suppressReplyEvidence,
         onYieldCommitted: publish && ((entryId, speakEntryId) => publish(entryId, currentInvokeId, speakEntryId)), teamSourceId: genuineTeamSource, serialYieldId,
         markExactSdkEntry,
       });
@@ -774,7 +776,7 @@ export class AgentInvoker implements AgentTurnPort {
     conversationId: string,
     dynamicContext: DynamicContext,
     emitEvent: (event: SSEEvent) => void,
-    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; onYieldCommitted?: YieldCommitted; teamSourceId?: string; serialYieldId?: string; markExactSdkEntry?: (() => void) | null },
+    opts: { otterName?: string; otterType?: string; otterColor?: string | null; onSelfRestart?: (signal: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean }) => void; images?: Array<{ type: "image"; data: string; mimeType: string }>; batchMaxSeq?: number; currentInvokeId: string; externalProfile?: 'restricted'; requiredExecutionMachineIds?: string[]; scheduledEvidence?: ScheduledExecutionEvidenceHandle; serialYield?: boolean; yieldMode?: "interrupt"; yieldHolderExcluded?: boolean; replyInput?: ReplyInput; suppressReplyEvidence?: boolean; onYieldCommitted?: YieldCommitted; teamSourceId?: string; serialYieldId?: string; markExactSdkEntry?: (() => void) | null },
   ): AttemptDriver {
     /** ctxTokens 旁路盒——TurnResult 不带 ctxTokens，闭包直改
      *  外部 let 不可行，driver 对象生命周期覆盖整个 turn，invokeConversationInner 收尾处
@@ -799,6 +801,8 @@ export class AgentInvoker implements AgentTurnPort {
           serialYield: opts.serialYield,
           yieldMode: opts.yieldMode,
           yieldHolderExcluded: opts.yieldHolderExcluded,
+          replyInput: opts.replyInput,
+          suppressReplyEvidence: opts.suppressReplyEvidence,
           emitEvent,
           onYieldCommitted: opts.onYieldCommitted,
           teamSourceId: opts.teamSourceId, serialYieldId: opts.serialYieldId,
@@ -1097,12 +1101,13 @@ export class AgentInvoker implements AgentTurnPort {
         // 契约收口：sequenceNum/createdAt 必含——已读游标与排序数据源（缺席即红点僵死）
         const sequenceNum = (speakDetails as { sequenceNum?: number }).sequenceNum;
         const createdAt = (speakDetails as { createdAt?: string }).createdAt;
+        const replyOrigin = (speakDetails as { replyOrigin?: ReplyOriginDTO }).replyOrigin;
         // attachments 透传——speak 工具暂无附件写入源，details 无此字段时缺席；
         // IM 出站通道见 data.attachments 缺失即按 entryId 补拉（entry 读出链自带投影，见双通道实现）。
         // -运行时闸防畸形穿透（接入前 details 恒无此字段，闸为未来接入者驻守）
         const rawAttachments = (speakDetails as { attachments?: unknown }).attachments;
         const speakAttachments = Array.isArray(rawAttachments) ? (rawAttachments as Array<Record<string, unknown>>) : undefined;
-        emitEvent({ event: "entry.speak", data: { entryId, invokeId: opts.currentInvokeId, otterId, body, otterName: resolvedName, otterType: opts.otterType, otterColor: opts.otterColor ?? null, ...(sequenceNum != null && { sequenceNum }), ...(createdAt && { createdAt }), ...(speakAttachments && speakAttachments.length > 0 && { attachments: speakAttachments }) } });
+        emitEvent({ event: "entry.speak", data: { entryId, invokeId: opts.currentInvokeId, otterId, body, otterName: resolvedName, otterType: opts.otterType, otterColor: opts.otterColor ?? null, ...(sequenceNum != null && { sequenceNum }), ...(createdAt && { createdAt }), ...(replyOrigin && { replyOrigin }), ...(speakAttachments && speakAttachments.length > 0 && { attachments: speakAttachments }) } });
       }
     }
     // 彻底切换：流式过程唯一存储 = invoke_events（message_events 停写）

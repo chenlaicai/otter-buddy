@@ -1,3 +1,4 @@
+import { SPEAK_REPLY_ORIGIN, type ReplyOrigin, type SpeakReplyProof } from "@usecases/ports/reply-origin";
 /* eslint-disable max-lines -- 合并 main 分支 contentType + recruiting createdAfter 后行数增加 */
 import type { MemoryContentType } from "@entities/memory/memory-entry";
 import type { EdgeType } from "@entities/memory/memory-edge";
@@ -118,8 +119,8 @@ function recordSpeakCommitted(ctx: ToolContext, entryId: string, cleanBody: stri
   ctx.speakBodiesThisTurn?.push(cleanBody);
 }
 
-async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Promise<{
-  entry?: { id: string; entryType: string; sequenceNum: number; createdAt: string };
+async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string, replyOrigin?: ReplyOrigin): Promise<{
+  entry?: { id: string; entryType: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin };
   error?: string;
 }> {
   const invokeId = ctx.currentInvokeId;
@@ -130,6 +131,7 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
       invokeId,
       otterId: ctx.otterId,
       body: cleanBody,
+        ...(replyOrigin && { replyOrigin }),
       // 含 html-card 的条目写入 schemaVersion（保留字段）
       ...(hasCardFences(cleanBody) ? { metadata: { cardSchemaVersion: CARD_SCHEMA_VERSION } } : {}),
     });
@@ -142,11 +144,12 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
 
 async function buildSpeakSuccessResponse(
   ctx: ToolContext,
-  speakEntry: { id: string; entryType: string; sequenceNum: number; createdAt: string },
+  speakEntry: { id: string; entryType: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin },
   cleanBody: string,
   restricted: boolean,
-  logger?: Logger,
+  extra?: { logger?: Logger; unsupportedSelection?: boolean },
 ): Promise<ReturnType<typeof textResponse> & { terminate: boolean; details: Record<string, unknown> }> {
+  const { logger, unsupportedSelection } = extra ?? {};
   await (restricted ? Promise.resolve() : autoRegisterPlayableCards(ctx, cleanBody, speakEntry.id)).catch((err) =>
     logger?.warn?.(`playable-card register failed: ${err instanceof Error ? err.message : String(err)}`),
   );
@@ -160,12 +163,11 @@ async function buildSpeakSuccessResponse(
     ? "提示：你当前这条助手消息文本里含有 html-card 围栏，但本次 speak body 未包含卡片（搭档只看到文字未看到卡片）。若本意发卡片，请再用一次 speak(body) 发出完整 ```html-card 围栏；若只想发纯文字或该围栏只是代码示例/引用说明，可忽略本提示。"
     : "";
   return {
-    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${cardOutsideHint}${agendaNote}`),
+    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${unsupportedSelection ? "（所选来源未验证，未挂引用。）" : ""}${cardOutsideHint}${agendaNote}`),
     terminate: false,
-    details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt },
+    details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt, ...(speakEntry.replyOrigin && { replyOrigin: speakEntry.replyOrigin }) },
   };
 }
-
 function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话标记（invoke 级，来自 session 工厂） */
   const restricted = ctx.externalRestricted === true;
@@ -179,6 +181,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       type: "object",
       properties: {
         body: { type: "string", description: "发言内容（进展/结论，会即时呈现给搭档）" },
+        replyToEntryId: { description: "可选：只能选本次列出的可引用条目 ID；null 不挂引用。" },
         healing: SPEAK_HEALING_PARAM_SCHEMA,
         signal: SPEAK_SIGNAL_PARAM_SCHEMA,
       },
@@ -189,7 +192,6 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
     execute: async (_id: string, params: Record<string, unknown>) => {
       if (!ctx.currentInvokeId) return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法发言。");
 
-      const rawBody = params.body as string;
       // 受限外部会话的 speak 参数面收窄——healing/signal 是内部台账，
       // 落库后会在后续全权档轮次被当提醒回注（跳会话污染），外部档机械拒。
       if (restricted) {
@@ -203,7 +205,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       // 剥离 body 末尾混入的工具调用序列化泄漏（模型在
       // 「speak 后紧跟 yield」时把第二个调用写进本参数）。剥离而非拒绝——正文已完整，
       // 截断保留正文即可正常落账，避免模型重试死循环。
-      const { body: cleanBody, leaked } = stripToolCallSerializationLeak(rawBody);
+      const { body: cleanBody, leaked } = stripToolCallSerializationLeak(params.body as string);
       if (leaked) logger?.warn?.(`[speak] 工具调用序列化泄漏已剥离（invoke=${ctx.currentInvokeId}）`);
       // 受限外部会话禁活类卡——
       // ①它会被 autoRegisterPlayableCards 自动登记进全局产物库并写记忆索引（绕过 send-entry 的外部判断）；
@@ -216,9 +218,10 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       const bodyError = runSpeakBodyChecks(ctx.getTurnAssistantText?.(), cleanBody);
       if (bodyError) return errorResponse(bodyError);
 
-      const tracked = await createTrackedSpeakEntry(ctx, cleanBody);
+      const proof = !restricted && (params as { [SPEAK_REPLY_ORIGIN]?: SpeakReplyProof })[SPEAK_REPLY_ORIGIN] || undefined;
+      const tracked = await createTrackedSpeakEntry(ctx, cleanBody, proof?.origin);
       if (!tracked.entry) return errorResponse(tracked.error ?? "[错误] 发言落库失败，请重试。");
-      return buildSpeakSuccessResponse(ctx, tracked.entry, cleanBody, restricted, logger);
+      return buildSpeakSuccessResponse(ctx, tracked.entry, cleanBody, restricted, { logger, unsupportedSelection: proof?.unsupportedSelection });
     },
   };
 }
