@@ -314,6 +314,7 @@ describe("SDK compaction request budget", () => {
     expect(result.summaryCount).toBe(0);
     expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
     expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + result.calls[0].request.max_tokens).toBeLessThanOrEqual(ctxLimit);
   });
 
   it.each([50_000, 52_000, 54_000])("does not preflight-reject a %d-byte ASCII input accepted by pi-ai clamp and the final budget", async extraLength => {
@@ -323,6 +324,24 @@ describe("SDK compaction request budget", () => {
     expect(result.summaryCount).toBe(0);
     expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
     expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + result.calls[0].request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+  });
+
+  it("caps an unsalvageable 630k-character input to its fitting wire budget and verifies it before sending", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, userText: `${CURRENT} ${"r".repeat(630_000)}` });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
+    expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+    expect(Math.ceil(Buffer.byteLength(result.calls[0].body) / 2.8) + 512 + result.calls[0].request.max_tokens).toBeLessThanOrEqual(ctxLimit);
+  });
+
+  it("rejects a 700k-character protected input locally without sending a request", async () => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, userText: `${CURRENT} ${"r".repeat(700_000)}` });
+    expect(shape(result)).toEqual([]);
+    expect(result.settled).toMatchObject({ status: "unanswered", reason: "model_error", detail: expect.stringContaining("[context-budget]") });
+    expect(result.summaryCount).toBe(0);
   });
 
   it("reuses an already committed candidate after a transient continuation failure", { timeout: 20_000 }, async () => {
