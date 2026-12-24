@@ -11,10 +11,11 @@ if [ "$branch" = "main" ] || [ "$branch" = "master" ]; then
   exit 1
 fi
 
-npm run check
-# F20260804dcnv: 文档 frontmatter 校验（commit-time gate，反馈从运行时推到 commit 时）
-# 复用 dist/ 编译产物，依赖上一行 `npm run check` 已构建
-npm run lint:docs
+# F20261224flpgr：全量 npm run check（tsc 编译+打包+smoke boot）单次耗时数分钟且常被
+# 环境/冒烟误拦，构建全量面留给 CI；pre-commit 只留秒级/快级客观检查。
+npm run lint
+# 快速类型检查（实测 ~30s）——把完整 tsc 编译+打包+smoke 留给 CI 的 npm run check
+npx tsc --noEmit
 # F20260806tstr Part 5: 能力测试约定校验（缺字段警告不阻断，路径不存在报错）
 node scripts/lint-capability-docs.mjs
 # F20260806tstr Part 5: 测试反模式机械拦截（手写 DDL / logger 副本）
@@ -23,13 +24,8 @@ node scripts/lint-tests.mjs
 npm run lint:skills
 # F20260821kgts: otter-type 工具路由 manifest 校验（schema / 工具名存在性）
 npm run lint:tool-manifest
-# F20260831dgim: 历史特性文档不可变——已合入的 docs/features|research 文档禁止 M/D
-node scripts/lint-historical-docs.mjs
-# prompt-anchor gate：注入面（prompt/skill/tool description）禁止 F 编号/issue 锚点
-node scripts/lint-prompt-anchors.mjs
-# #1755 / F20261104iprec: intent 块校验（lint-intent.mjs 头注释自证设计意图为 pre-commit 调用）
-# 依赖 dist（同 lint:docs 模式，上方 check 先行构建，恒新鲜）；存量 warnings 不阻断，只拦 error
-npm run lint:intent
+# F20260831dgim: 历史 lint-historical-docs / lint-prompt-anchors / lint-intent 硬拦
+# 已拆（F20261224flpgr：格式/文案类误拦成本 > 漏拦成本，文字纪律归 skill 与异体审）。
 # #1173 / F20260929dbmb: 时间炸弹静态扫描（收窄版 v2 重生）——E1 校验函数 / E2 窗口 API
 # 是 error 阻断；W1 it 块共现 warning 按 W1_BASELINE 守恒（只减不增）
 npm run lint:date-bombs

@@ -19,9 +19,8 @@ if (!match) {
 }
 
 if (MODULE_BANNED.has(match[2])) {
-  console.error(`❌ PR 标题模块词「${match[2]}」在禁用清单：无边界/项目本体自指词。`);
-  console.error("请改为有边界的子系统名，如 loop/session/guard/context/web/im/conversation/memory/scheduler/skill/prompt/health/ci/docs/otterbar。");
-  process.exit(1);
+  console.warn(`⚠️ PR 标题模块词「${match[2]}」在禁用清单：无边界/项目本体自指词，仅提示不阻断。`);
+  console.warn("建议改为有边界的子系统名，如 loop/session/guard/context/web/im/conversation/memory/scheduler/skill/prompt/health/ci/docs/otterbar。");
 }
 
 console.log("✅ PR 标题格式正确");

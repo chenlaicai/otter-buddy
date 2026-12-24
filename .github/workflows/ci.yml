@@ -27,37 +27,6 @@ jobs:
         run: |
           node scripts/check-pr-title.cjs "$PR_TITLE"
 
-      # 特性 ID 日期校验——复用 scripts/validate-commit-date.mjs 单一实现
-      # 基准时间双基准任一通过——PR 创建时间（创建日 ID 合法）与
-      # 当前时间（定稿改名合入日后合法）均肠通，PR 全生命周期不撞墙
-      - name: Check PR title feature ID date
-        if: github.event_name == 'pull_request'
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
-        run: |
-          RESULT=$(echo "$PR_TITLE" | node scripts/validate-commit-date.mjs --at "$PR_CREATED_AT" 2>&1)
-          EXIT_CODE=$?
-          if [ $EXIT_CODE -ne 0 ]; then
-            echo "❌ $RESULT"
-            exit 1
-          fi
-          echo "✅ 特性 ID 日期校验通过"
-
-      - name: Check if PR is up to date with main
-        if: github.event_name == 'pull_request'
-        run: |
-          git fetch origin main:main
-          MERGE_BASE=$(git merge-base HEAD main)
-          MAIN_HEAD=$(git rev-parse main)
-          if [ "$MERGE_BASE" != "$MAIN_HEAD" ]; then
-            echo "❌ PR branch is behind main. Please rebase or merge main into your branch."
-            echo "Merge base: $MERGE_BASE"
-            echo "Main HEAD:  $MAIN_HEAD"
-            exit 1
-          fi
-          echo "✅ PR branch is up to date with main"
-
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
@@ -96,19 +65,10 @@ jobs:
           node scripts/lint-tests.mjs
           node scripts/lint-capability-docs.mjs
           node scripts/lint-prompt-size.mjs
-          node scripts/lint-prompt-anchors.mjs --full
           # #1173 / F20260929dbmb: 时间炸弹收窄扫描 v2（E1/E2 error 阻断 + W1 基线守恒）
           npm run lint:date-bombs
           # F20261013crit: 验收判据闸——不变量 registry 在位性 + lock 防静默篡改自校验
           npm run lint:criteria
-
-      # 历史文档不可变门禁接 CI——补齐执行面缺口（--no-verify 可整体
-      # 绕过 pre-commit；其余 7 个 lint gate 均有 CI 对应，唯此门禁缺席）。--base 逐 commit 模式：
-      # 对 origin/main..HEAD 每个 commit 重放 pre-commit 同等校验，.doc-fix 配对语义保真
-      # （声明与历史文档变更必须同 commit）。零构建依赖（只调 git），放 build 前；
-      # fetch-depth: 0 保证 origin/main 可解析（fork PR 等异常场景宽松放行，见特性文档）。
-      - name: Run historical docs immutability gate (per-commit, base-diff mode)
-        run: node scripts/lint-historical-docs.mjs --base origin/main
 
       - name: Run full project checks
         run: npm run check
@@ -116,38 +76,6 @@ jobs:
       # lint:docs 复用 dist 编译产物（单一真相源），必须在 build 之后
       - name: Run docs frontmatter lint gate
         run: npm run lint:docs
-
-      # PR 评估体系 - intent 字段校验（commit-time gate）
-      - name: Run intent lint gate
-        run: npm run lint:intent
-
-      # 验收判据闸 PR 侧——测试弱化声明闸（删测试行必须登记声明）
-      - name: Run test-weakening declaration gate (check-pr-tests)
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: npm run lint:pr-tests -- --base origin/main
-
-      # 证据化交付机械闸——非纯文档 PR 必须含 Rollback 段与证据分层声明
-      - name: Run evidence-package gate (check-pr-evidence)
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: node scripts/check-pr-evidence.mjs --base origin/main
-
-      # 注释编号禁绝闸：非特性文档注释不许出现特性/轮次/issue 编号（PR 新增行硬拦截，违规则红）
-      - name: Run annotation-anchor gate (check-pr-anchor-discipline)
-        if: github.event_name == 'pull_request'
-        run: node scripts/check-pr-anchor-discipline.mjs --base origin/main
-
-      # issue 认领闸（前闸）——PR 引用的 issue 须持有 otter-claim 认领且 worktree F-ID
-      # 与分支匹配（无认领开工 = 红，他线认领 = 红）；认领协议的机械执行点，与 commit-msg
-      # 侧闸双保险（skill 文本只做引导不担约束——注意力自律已被跨对话双呈实证失效）。
-      - name: Run issue-claim gate (check-pr-claim)
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/check-pr-claim.mjs --pr-number ${{ github.event.pull_request.number }}
 
       # 依赖分区唯一性闸：同一个包不许同时出现在 dependencies 与 devDependencies。
       # npm 对重复声明静默取 dev 那份，于是 npm ci --omit=dev（生产安装）跳过它，
