@@ -1,3 +1,4 @@
+import { acceptRoomAssignment, claimRoomAssignment } from "../../helpers/legacy-room-ledger";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { Harness, createRegistry, defineExtension, defineTool } from "@earendil-
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { afterEach, expect, it, vi } from "vitest";
 import { bindRoomSession } from "../../../src/frameworks/agent/room-session-binding";
-import { acceptRoomAssignment, claimRoomAssignment, RoomFormalSlot, RoomWorkflowTask } from "../../../src/frameworks/agent/room-task-commit";
+import { RoomFormalSlot, RoomWorkflowTask } from "../../../src/frameworks/agent/room-task-commit";
 
 vi.setConfig({ testTimeout: 20_000 });
 const dirs = new Set<string>();

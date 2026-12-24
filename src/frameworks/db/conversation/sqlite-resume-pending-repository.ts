@@ -43,6 +43,12 @@ function rowToPendingResume(row: PendingResumeRow): PendingResume {
   };
 }
 
+// Room routing must not be replayed through the generic restart queue.
+const ROOM_TEAM_REPLAY = `(json_extract(i.metadata,'$.roomAssignmentKey') IS NOT NULL
+  OR json_extract(i.metadata,'$.roomYieldFence') IS NOT NULL OR json_extract(i.metadata,'$.roomTeamAttempt') IS NOT NULL
+  OR EXISTS (SELECT 1 FROM entries y WHERE y.conversation_id=i.conversation_id AND y.entry_type='yield' AND y.status='completed'
+    AND (y.invoke_id=i.id OR y.id=i.trigger_entry_id OR y.id=json_extract(i.metadata,'$.yieldEntryId'))))`;
+
 /** restart_pending_resumes 表 sqlite 实现（invoke 模型重建版） */
 export class SqliteResumePendingRepository implements ResumePendingRepository {
   constructor(private readonly db: Database.Database) {}
@@ -128,7 +134,7 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
     const source=this.db.prepare(`SELECT i.status,i.conversation_id,i.otter_id,
       json_extract(i.metadata,'$.roomOrdinaryRestartEligible') AS eligible,
       json_extract(i.metadata,'$.roomRestartReviewReason') AS held,
-      json_extract(i.metadata,'$.roomUserYieldCommitted') AS routed
+      (COALESCE(json_extract(i.metadata,'$.roomUserYieldCommitted'),0)=1 OR ${ROOM_TEAM_REPLAY}) AS routed
       FROM invokes i JOIN restart_pending_resumes p ON p.invoke_id=i.id
       WHERE i.id=? AND p.status='pending' AND i.conversation_id=p.conversation_id AND i.otter_id=p.otter_id
         AND json_extract(i.metadata,'$.executionMode')=?`).get(invokeId,ROOM_EXECUTION_MODE) as
@@ -172,7 +178,7 @@ export class SqliteResumePendingRepository implements ResumePendingRepository {
         JOIN restart_pending_resumes p ON p.invoke_id=i.id
         WHERE i.id=? AND (json_extract(i.metadata,'$.roomUserYieldCommitted')=1 OR
           (json_extract(i.metadata,'$.executionMode')=? AND NOT (
-            i.status='failed' AND COALESCE(json_extract(i.metadata,'$.roomOrdinaryRestartEligible'),0)=1
+            NOT ${ROOM_TEAM_REPLAY} AND i.status='failed' AND COALESCE(json_extract(i.metadata,'$.roomOrdinaryRestartEligible'),0)=1
             AND i.conversation_id=p.conversation_id AND i.otter_id=p.otter_id)))`).get(invokeId,ROOM_EXECUTION_MODE);
   }
 

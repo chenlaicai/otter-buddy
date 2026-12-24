@@ -118,8 +118,7 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
   registerModelSource(modelPool, models);
   const configProvider = new SqliteOtterConfigProvider(db);
   const sendEntry = new SendEntry(repos.entry, repos.invoke, repos.otter, repos.conversation, {
-    logger, acceptRoomYield: fence => factory.acceptRoomYield(fence),
-    recordRoomProgress: input => factory.recordRoomProgress(input),
+    logger,
   });
   const queryOtter = new QueryOtter(repos.otter);
   const client = buildOtterToolClient({
@@ -132,7 +131,7 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
     otterConfigProvider: configProvider, otterRepo: repos.otter, healingRepo: repos.healingEvent,
     dataDir: dir, identityPromptDir: join(process.cwd(), "prompts", "identity"), promptAssetRoot: process.cwd(),
   }, logger);
-  const { followUp, steer, readBack, legacyAdmission, hotAdmission, roomWork, observedRoomResults } =
+  const { followUp, steer, readBack, legacyAdmission, sdkAdmissions } =
     installTeamObservation(scenario, bigProvider, requestBoundary, releasePrompt);
   try {
     await factory.warmup();
@@ -150,7 +149,6 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
     const engine = new DispatchChainEngine({
       conversationRepo: repos.conversation, queryOtter, logger, entryRepo: repos.entry, invokeRepo: repos.invoke,
       readCommittedYieldIds: repos.entry.getCommittedYieldIds?.bind(repos.entry),
-      isRoom: conversationId => factory.getExecutionRoute(conversationId) !== undefined,
       isRunning: (id, conversationId) => factory.isRunning(id, conversationId),
       admitCommittedYield: async input => {
         const result = await factory.admitCommittedYield(input);
@@ -225,24 +223,30 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
     const committed = ordered.filter(e => e.entryType === "yield" && e.yieldTargets?.includes("big"));
     const bigInvokes = db.prepare("SELECT id, status, metadata FROM invokes WHERE otter_id='big' ORDER BY rowid").all() as Array<{ id: string; status: string; metadata: string }>;
     const receipts = ordered.filter(e => e.entryType === "yield" && e.metadata?.replyToYield);
-    const admissions = (mode === "room" ? hotAdmission.mock.calls : legacyAdmission.mock.calls).map(([input]) => ({ id: input.yieldEntryId, mode: input.mode }));
+    const admissions = legacyAdmission.mock.calls.map(([input]) => ({ id: input.yieldEntryId, mode: input.mode }));
     const evidence = { receipts: receipts.map(r => ({ source: r.metadata?.replyToYield, to: r.yieldTargets })), admissions, mode, scenario, committed: committed.map(e => e.id), notifications, dispositions, starts,
       bigInvokes: bigInvokes.map(({id, status}) => ({id,status})), placed, requests, bigSpeech: [...bigSpeech],
-      modelUserInputs, observedRoomResults,
+      modelUserInputs,
       steerCalls: steer.mock.calls.filter(([text]) => tags.some(k => text.includes(k))).length,
-      followUpCalls: followUp.mock.calls.filter(([text]) => tags.some(k => text.includes(k))).length,
-      roomWork: roomWork.mock.calls.map(([item]) => ({ key: item.key, yieldEntryId: item.yieldEntryId })) };
+      followUpCalls: followUp.mock.calls.filter(([text]) => tags.some(k => text.includes(k))).length };
     console.log("TEAM_TRACE " + JSON.stringify({ ...evidence,
       outgoing: ordered.filter(e => e.entryType === "yield" && e.invokeId === bigInvokes[0]?.id && !e.metadata?.replyToYield)
         .map(e => ({ id: e.id, to: e.yieldTargets, sequence: e.sequenceNum })),
       terminal: ordered.filter(e => e.entryType === "invoke_end" && e.invokeId === bigInvokes[0]?.id).map(e => e.sequenceNum),
       recipientInputs: recipientInputs.map(({id, text}) => ({ id, workIds: [...text.matchAll(/工作号：([^（]+)/g)].map(m => m[1]) })),
     }));
+    if (scenario === "busy-pair") {
+      expect(sdkAdmissions).toHaveLength(2);
+      expect(sdkAdmissions).toEqual(expect.arrayContaining([
+        expect.objectContaining({ whenBusy: "followUp", requestId: expect.stringMatching(/^otter\.team:/), content: expect.stringContaining(tags[0]) }),
+        expect.objectContaining({ whenBusy: "steer", requestId: expect.stringMatching(/^otter\.team:/), content: expect.stringContaining(tags[1]) }),
+      ]));
+    }
     verifyTeamOutcome({
-      mode, scenario, ordered, committed, bigInvokes, receipts, admissions, starts, requests, placed, modelUserInputs, dispositions, observedRoomResults,
+      mode, scenario, ordered, committed, bigInvokes, receipts, admissions, starts, requests, placed, modelUserInputs, dispositions,
       invokeOwners: (db.prepare("SELECT id, otter_id FROM invokes").all() as Array<{id: string; otter_id: string}>).map(({id, otter_id}) => ({id, otterId: otter_id})),
       invokeStatuses: (db.prepare("SELECT status FROM invokes").all() as Array<{status: string}>).map(row => row.status),
-      readBackModes: readBack.mock.calls.map(([input]) => input.mode),
+      readBackIds: readBack.mock.calls.map(([id]) => id),
       wrong: wrong.value, wrongRecipientRejected,
       followUpCallCount: followUp.mock.calls.length, steerCallCount: steer.mock.calls.length,
       recipientInputs, tags,

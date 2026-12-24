@@ -419,21 +419,25 @@ export class SqliteInvokeRepository implements InvokeRepository {
   }
 
   private failRunningAndRestoreUnenteredExact(failedAt: string, where: string, params: unknown[]): unknown[] {
+    const committed = `EXISTS (SELECT 1 FROM entries y WHERE y.invoke_id=invokes.id
+      AND y.conversation_id=invokes.conversation_id AND y.entry_type='yield' AND y.status='completed')`;
+    const fromYield = `EXISTS (SELECT 1 FROM entries y WHERE y.conversation_id=invokes.conversation_id
+      AND y.entry_type='yield' AND y.status='completed' AND (y.id=invokes.trigger_entry_id OR y.id=json_extract(invokes.metadata,'$.yieldEntryId')))`;
     return this.db.transaction(() => {
       const failed = this.db.prepare(`UPDATE invokes SET status='failed', ended_at=?,
         metadata=CASE WHEN json_extract(metadata,'$.executionMode')=?
           AND COALESCE(json_extract(metadata,'$.roomUserYieldCommitted'),0)<>1
           AND json_extract(metadata,'$.roomTeamAttempt') IS NULL
           AND json_extract(metadata,'$.roomYieldFence') IS NULL
+          AND json_extract(metadata,'$.roomAssignmentKey') IS NULL
+          AND NOT ${committed} AND NOT ${fromYield}
           AND json_extract(metadata,'$.externalProfile') IS NULL
           AND json_extract(metadata,'$.exactWatermarkKey') IS NULL
           AND json_extract(metadata,'$.exactSignalKey') IS NULL
           AND NOT EXISTS(SELECT 1 FROM restart_pending_resumes p WHERE p.invoke_id=invokes.id)
           THEN json_set(metadata,'$.roomOrdinaryRestartEligible',1) ELSE metadata END ${where}
         RETURNING id, conversation_id, otter_id, trigger_entry_id, metadata,
-          (json_extract(metadata,'$.executionMode') IS NOT ? AND EXISTS (SELECT 1 FROM entries y
-            WHERE y.invoke_id=invokes.id AND y.conversation_id=invokes.conversation_id
-              AND y.entry_type='yield' AND y.status='completed')) AS committedYield,
+          (${committed} OR (json_extract(metadata,'$.executionMode')=? AND ${fromYield})) AS committedYield,
           CASE WHEN json_extract(metadata,'$.exactSdkEntry') IS NULL
             THEN COALESCE(json_extract(metadata,'$.exactWatermarkKey'),json_extract(metadata,'$.exactSignalKey')) END AS unentered_key`)
         .all(failedAt, ROOM_EXECUTION_MODE, ...params, ROOM_EXECUTION_MODE) as Array<{ id: string; unentered_key: string | null }>;

@@ -545,16 +545,6 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // 统一交接入口回填（otter tool client 延迟绑定）
   agentInvokerRef.current = agentInvoker;
 
-  // Cold-open discovery only resumes accepted assignments that have no attempt.
-  // Claimed work remains on the existing invoke recovery queue, so there is one executor.
-  void agentGateway.recoverRoomAssignments(input => dispatchChainEngine.executeChain({
-    ...input, invokeFn: params => agentInvoker.invokeConversation(params),
-  })).then(result => {
-    if (result.found) logger.info('Room cold-open recovery finished', result);
-  }).catch(error => logger.warn('Room cold-open recovery failed', {
-    error: error instanceof Error ? error.message : String(error),
-  }));
-
   // patrolWorker.start 移至 schedulerService 初始化之后（TDZ 修复，
   // 构造块原位——闭包延迟绑定不随位置变化）。
   if (options.startRhiWorker ?? true) {

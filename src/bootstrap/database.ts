@@ -137,12 +137,16 @@ export function initRepositoriesWithDb(db: Database.Database, logger?: Logger): 
  */
 type ReconciledInvoke = Awaited<ReturnType<Repositories["invoke"]["failRunningInvokes"]>>[number];
 
+function isRetiredRoomAssignment(metadata: ReconciledInvoke["metadata"]): boolean {
+  return metadata?.roomYieldFence !== undefined || metadata?.roomAssignmentKey !== undefined;
+}
+
 function interruptedInvokeSkip(invoke: ReconciledInvoke): "exact" | "room-user" | "room-team" | "restricted" | "committed-yield" | undefined {
   if (invoke.exactRecovery) return "exact";
   if (invoke.committedYield) return "committed-yield";
   // A committed room→user route was terminal before the hot continuation change. Never enqueue it for replay.
   if (invoke.metadata?.roomUserYieldCommitted === 1) return "room-user";
-  if (typeof invoke.metadata?.roomTeamAttempt === "string" || invoke.metadata?.roomYieldFence !== undefined) return "room-team";
+  if (isRetiredRoomAssignment(invoke.metadata) || typeof invoke.metadata?.roomTeamAttempt === "string") return "room-team";
   // 受限外部 invoke 没有新事件对应的在线 bearer/授权，重启后只允许保持失败终态。
   if (invoke.metadata?.externalProfile === "restricted") return "restricted";
 }
