@@ -530,23 +530,26 @@ export class SchedulerService {
     return repaired;
   }
 
-  /** 找出「已结算但账面仍 running」的执行——按是否绑定分流：
-   *  settled_at 非空恒认完成（防御性残留：旧版本混合写历史，理论上原子写后不存在）；
-   *  未绑定旧运行维持旧对账语义——invoke_end 落账即补记 completed；
-   *  绑定运行只认 settled_at——重启丢结算的一律走 stale fail+reconcile_stale，
-   *  正向证明缺失不得翻 completed（invoke_end 不构成完成依据）。 */
+  /** 找出「已结算但账面仍 running」的执行——按该次执行冻结的绑定证据分流：
+   *  带失败原因的异常残留行保留原因，任何情况不翻成功；
+   *  settled_at 非空（且无失败原因）认完成（防御性残留：旧版本混合写历史）；
+   *  分流依据是执行的 attempt_machine_id（发起时冻结），不是任务当前绑定——
+   *  改绑交错按发起时约束口径对账：绑定执行后来解绑仍从严，未绑定执行后来改绑不丢旧回补；
+   *  未绑定执行维持旧对账语义——invoke_end 落账即补记 completed；
+   *  绑定执行只认 settled_at——重启丢结算的一律走 stale fail+reconcile_stale。 */
   private async findCompletedRunningExecutions(): Promise<Array<{ id: string; messageId: string | null }>> {
     const running = await this.taskRepo.getRunningExecutions();
     const completed: Array<{ id: string; messageId: string | null }> = [];
     for (const execution of running) {
+      if (execution.failureReason) continue; // 异常残留行保留失败原因，不翻成功
       if (execution.settledAt) {
         completed.push({ id: execution.id, messageId: execution.messageId });
         continue;
       }
+      if (execution.attemptMachineId) continue; // 绑定执行（发起时冻结）：无 settled_at 不翻 completed
       const task = await this.taskRepo.getById(execution.taskId);
       if (!task) continue;
-      if (task.targetMachineId) continue; // 绑定运行：无 settled_at 不翻 completed
-      // 未绑定旧运行：invoke_end 落账维持旧补记语义
+      // 未绑定执行：invoke_end 落账维持旧补记语义
       const anchorId = await this.resolveExecutionAnchor(execution, task);
       if (!anchorId) continue;
       const hasEnd = await this.hasInvokeEndAfter(anchorId);

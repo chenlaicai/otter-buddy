@@ -3650,16 +3650,23 @@ describe('#775 S4a: scheduler 换轨', () => {
     expect(taskRepo.failAllRunningExecutions.mock.calls).toHaveLength(1);
   });
 
-  it('#1510 对账分级：未绑定运行 invoke_end 已落账（无 settled_at）→ 补记 completed（存量旧语义不变）', async () => {
+  /** #1510 对账分级共具：状态化仓储 + 锚点/invoke_end 序列，start() 即跑启动对账 */
+  async function startReconcile1510(opts: {
+    taskOverrides?: Partial<ScheduledTask>;
+    executionId: string;
+    executionOverrides?: Record<string, unknown>;
+  }) {
     const taskRepo = createMockTaskRepo();
     const entryRepo = createMockEntryRepo();
     taskRepo._store.set('task-1510', makeTask({
       id: 'task-1510', name: '每日补丁清单回看', conversationId: 'conv-1',
+      ...opts.taskOverrides,
     }));
-    taskRepo._executions.set('exec-21aef3fc', {
-      id: 'exec-21aef3fc', taskId: 'task-1510',
+    taskRepo._executions.set(opts.executionId, {
+      id: opts.executionId, taskId: 'task-1510',
       triggeredAt: '2026-10-22T00:00:00.000Z',
       completedAt: null, status: 'running', errorMessage: null, messageId: '',
+      ...opts.executionOverrides,
     });
     // 旧代码触发未写锚点（空 messageId），但 invoke 已收尾：锚点 → invoke_start → invoke_end
     entryRepo._addEntry({
@@ -3668,7 +3675,6 @@ describe('#775 S4a: scheduler 换轨', () => {
     });
     entryRepo._addEntry({ id: 'is-1', entryType: 'invoke_start', invokeId: 'inv-1', senderId: 'otter-1' });
     entryRepo._addEntry({ id: 'ie-1', entryType: 'invoke_end', invokeId: 'inv-1', senderId: 'otter-1' });
-
     const service = new SchedulerService({
       taskRepo: taskRepo as unknown as ScheduledTaskRepository,
       convRepo: createMockConvRepo() as unknown as ConversationRepository,
@@ -3679,48 +3685,68 @@ describe('#775 S4a: scheduler 换轨', () => {
       logger: mockLogger,
     });
     await service.start();
+    return taskRepo;
+  }
+
+  it('#1510 对账分级：未绑定运行 invoke_end 已落账（无 settled_at）→ 补记 completed（存量旧语义不变）', async () => {
+    const taskRepo = await startReconcile1510({ executionId: 'exec-21aef3fc' });
     const exec = taskRepo._executions.get('exec-21aef3fc');
     // 未绑定旧运行维持旧对账语义：invoke_end 落账即补记 completed（锚点回写 messageId）
     expect(exec?.status).toBe('completed');
     expect(exec?.messageId).toBe('anchor-1');
   });
 
-  it('#1510 对账分级（绑定对照）：绑定运行 invoke_end 已落账但无 settled_at → stale fail + reconcile_stale', async () => {
-    const taskRepo = createMockTaskRepo();
-    const entryRepo = createMockEntryRepo();
-    taskRepo._store.set('task-1510', makeTask({
-      id: 'task-1510', name: '每日补丁清单回看', conversationId: 'conv-1',
-      targetMachineId: 'connector-abcd1234',
-    }));
-    taskRepo._executions.set('exec-21aef3fc', {
-      id: 'exec-21aef3fc', taskId: 'task-1510',
-      triggeredAt: '2026-10-22T00:00:00.000Z',
-      completedAt: null, status: 'running', errorMessage: null, messageId: '',
+  it('#1510 对账分级（绑定对照）：绑定执行 invoke_end 已落账但无 settled_at → stale fail + reconcile_stale', async () => {
+    const taskRepo = await startReconcile1510({
+      taskOverrides: { targetMachineId: 'connector-abcd1234' },
+      executionId: 'exec-21aef3fc',
+      executionOverrides: { attemptMachineId: 'connector-abcd1234' }, // 发起时冻结的绑定证据
     });
-    entryRepo._addEntry({
-      id: 'anchor-1', entryType: 'system', senderName: 'scheduler:每日补丁清单回看',
-      createdAt: '2026-10-22T00:00:01.000Z',
-    });
-    entryRepo._addEntry({ id: 'is-1', entryType: 'invoke_start', invokeId: 'inv-1', senderId: 'otter-1' });
-    entryRepo._addEntry({ id: 'ie-1', entryType: 'invoke_end', invokeId: 'inv-1', senderId: 'otter-1' });
-
-    const service = new SchedulerService({
-      taskRepo: taskRepo as unknown as ScheduledTaskRepository,
-      convRepo: createMockConvRepo() as unknown as ConversationRepository,
-      sendEntry: createMockSendEntry() as unknown as SendEntry,
-      entryRepo: entryRepo as unknown as EntryRepository,
-      agentInvokePort: createMockAgentInvoke() as unknown as AgentTurnPort,
-      cronParser: createMockCronParser(new Date('2026-10-22T00:40:00.000Z')) as unknown as CronParser,
-      logger: mockLogger,
-    });
-    await service.start();
     const exec = taskRepo._executions.get('exec-21aef3fc');
-    // 绑定运行：完成只认结算记录（status+settled_at 联合）——invoke_end 不构成完成依据；
+    // 绑定执行：完成只认结算记录（status+settled_at 联合）——invoke_end 不构成完成依据；
     // 重启丢结算的 running 行 stale fail + reconcile_stale（正向证明缺失不得翻 completed）
     expect(exec?.status).toBe('failed');
     expect(exec?.failureReason).toBe('reconcile_stale');
     expect(exec?.settledAt).toBeTruthy();
     expect(exec?.errorMessage).toContain('执行被中断');
+  });
+
+  it('#1510 对账分级（改绑对照 A）：绑定执行后来解绑 → 仍从严（按发起时冻结证据，不看任务当前绑定）', async () => {
+    const taskRepo = await startReconcile1510({
+      taskOverrides: { targetMachineId: null }, // 发起后解绑
+      executionId: 'exec-rebind-a',
+      executionOverrides: { attemptMachineId: 'connector-abcd1234' }, // 发起时是绑定运行
+    });
+    const exec = taskRepo._executions.get('exec-rebind-a');
+    // 任务已解绑，但该次执行发起时是绑定运行——不得仅凭 invoke_end 翻 completed
+    expect(exec?.status).toBe('failed');
+    expect(exec?.failureReason).toBe('reconcile_stale');
+  });
+
+  it('#1510 对账分级（改绑对照 B）：未绑定执行后来改绑 → 旧回补不丢（按发起时冻结证据）', async () => {
+    const taskRepo = await startReconcile1510({
+      taskOverrides: { targetMachineId: 'connector-abcd1234' }, // 发起后改绑
+      executionId: 'exec-rebind-b',
+      // 发起时未绑定：无 attemptMachineId
+    });
+    const exec = taskRepo._executions.get('exec-rebind-b');
+    // 任务后来改绑，但该次执行发起时未绑定——维持旧回补语义
+    expect(exec?.status).toBe('completed');
+    expect(exec?.messageId).toBe('anchor-1');
+  });
+
+  it('#1510 对账分级：带失败原因的异常残留行保留原因，settled_at 在场也不翻成功', async () => {
+    const taskRepo = await startReconcile1510({
+      executionId: 'exec-anomaly',
+      executionOverrides: {
+        settledAt: '2026-10-22T00:05:00.000Z',
+        failureReason: 'action_result_unknown', // 闸证据已在场——异常残留行
+      },
+    });
+    const exec = taskRepo._executions.get('exec-anomaly');
+    // 不翻成功；stale fail 后原失败原因单调保留（COALESCE 只升不降）
+    expect(exec?.status).toBe('failed');
+    expect(exec?.failureReason).toBe('action_result_unknown');
   });
 
   it('#1510 历史修复：误标「执行被中断」的 failed 行若 invoke 已收尾 → 回补为 completed', async () => {

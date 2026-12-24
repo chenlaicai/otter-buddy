@@ -116,4 +116,5 @@ delta 复核（第六轮）：
 
 | 严重 | 处置 |
 |---|---|
-| R6-1 对账收紧误伤存量：所有运行统一要求 settled_at 才算完成，未绑定旧运行有 invoke_end 重启后被误标 failed（方案要求存量非约束行维持旧对账语义；首轮曾以改测试断言适应新行为，属拿改测试掩盖行为漂移） | findCompletedRunningExecutions 按是否绑定分流：settled_at 非空恒认完成（防御残留）；未绑定旧运行恢复 invoke_end 落账补记 completed（resolveExecutionAnchor+hasInvokeEndAfter 旧路径原样归还）；仅绑定运行（task.targetMachineId 非空）要求 settled_at，缺失走 stale fail+reconcile_stale。#1510 恢复原断言（未绑定→completed+锚点回写），新增绑定对照（绑定+invoke_end+无 settled_at→failed+reconcile_stale） |
+| R6-1 对账收紧误伤存量：所有运行统一要求 settled_at 才算完成，未绑定旧运行有 invoke_end 重启后被误标 failed（方案要求存量非约束行维持旧对账语义；首轮曾以改测试断言适应新行为，属拿改测试掩盖行为漂移） | findCompletedRunningExecutions 按是否绑定分流：settled_at 非空恒认完成（防御残留）；未绑定旧运行恢复 invoke_end 落账补记 completed（resolveExecutionAnchor+hasInvokeEndAfter 旧路径原样归还）；仅绑定运行要求 settled_at，缺失走 stale fail+reconcile_stale。#1510 恢复原断言（未绑定→completed+锚点回写），新增绑定对照 |
+| R6-2 分流依据错层：看任务当前绑定而非该次执行冻结证据（解绑后重启被 invoke_end 误记成功；改绑后丢旧回补）；且 settledAt 单独可把带失败原因的异常残留行翻成功 | 分流改用执行行 attempt_machine_id（发起时冻结，建行已保存）：绑定执行后来解绑仍从严、未绑定执行后来改绑不丢旧回补；failureReason 在场一律不翻成功（残留行保留原因走 stale fail，COALESCE 只升不降）。改绑两向对照+异常残留保留测试；#1510 五用例抽 startReconcile1510 共具（describe 行数合规） |
