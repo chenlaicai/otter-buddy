@@ -149,6 +149,29 @@ export function findStaleInFlight(list: LocalMessage[], newerIds: Set<string>): 
 }
 
 /**
+ * user entry 事件落列表（常驻 SSE 与 POST SSE 共用）：
+ * - 真 entry 已存在时清理同内容残留 tmp（原实现在 id 命中时直接 return，导致先由快照/另一通道插入真 entry 后 tmp 永留成双气泡）
+ * - 否则优先替换末尾同 content 的 tmp 乐观气泡，找不到再 append
+ */
+export function upsertUserEntryMessage(list: LocalMessage[], realMsg: LocalMessage): LocalMessage[] {
+  if (list.some(m => m.id === realMsg.id)) {
+    const next = list.filter(m => !(m.id.startsWith('tmp-') && m.st === 'user' && m.content === realMsg.content))
+    return next.length === list.length ? list : next
+  }
+  const tmpIdx = [...list].reverse().findIndex(m =>
+    m.id.startsWith('tmp-') && m.st === 'user' && m.content === realMsg.content)
+  if (tmpIdx !== -1) {
+    const idx = list.length - 1 - tmpIdx
+    const tmpMsg = list[idx]!
+    const realWithAtts = realMsg.atts ? realMsg : { ...realMsg, atts: tmpMsg.atts }
+    const next = [...list]
+    next[idx] = realWithAtts
+    return next
+  }
+  return [...list, realMsg]
+}
+
+/**
  * 轮询快照与本地列表合并：
  * - 过期快照不回退本地已终态的消息（响应在 message.complete 之前发出、之后到达）
  * - 双方均进行中时，保留 events 更长的一方（appendEvent 持久化滞后于 SSE，快照 events 可能瞬态更少）
@@ -169,13 +192,17 @@ export function mergeMessages(current: LocalMessage[], snapshot: LocalMessage[])
     return sm
   })
   /** 多重集匹配：快照中每有一条等价消息只抵消一条 tmp */
+  // user 消息的 si 匹配键忽略发送者 ID：乐观 tmp 硬编码 si='user'，而确认卡（card-confirmations）
+  // 等后端链路写入的真实 senderId 是登录 userId（如 'owner'）——按 si 匹配会让 tmp 永不被抵消。
+  // 多重集计数仍防「连发两条同内容」误消。
+  const dedupeKey = (m: LocalMessage) => `${m.st}|${m.st === 'user' ? '' : m.si}|${m.content}`
   const snapshotCounts = new Map<string, number>()
   for (const sm of snapshot) {
-    const key = `${sm.st}|${sm.si}|${sm.content}`
+    const key = dedupeKey(sm)
     snapshotCounts.set(key, (snapshotCounts.get(key) ?? 0) + 1)
   }
   const persisted = (tmp: LocalMessage): boolean => {
-    const key = `${tmp.st}|${tmp.si}|${tmp.content}`
+    const key = dedupeKey(tmp)
     const count = snapshotCounts.get(key) ?? 0
     if (count === 0) return false
     snapshotCounts.set(key, count - 1)
