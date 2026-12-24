@@ -3650,7 +3650,7 @@ describe('#775 S4a: scheduler 换轨', () => {
     expect(taskRepo.failAllRunningExecutions.mock.calls).toHaveLength(1);
   });
 
-  /** #1510 对账分级共具：状态化仓储 + 锚点/invoke_end 序列，start() 即跑启动对账 */
+  /** 对账分级共具：状态化仓储 + 锚点/invoke_end 序列，start() 即跑启动对账 */
   async function startReconcile1510(opts: {
     taskOverrides?: Partial<ScheduledTask>;
     executionId: string;
