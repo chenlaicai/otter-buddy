@@ -100,8 +100,9 @@ const RESTRICTED_YIELD_PARAMETERS = {
   required: ["to"],
 };
 
-/** speak 决策卡聚合议程注记（提交前提醒）：本轮含决策卡（otterCard.submit）时查存量等待清单，
- *  附给獭以便在 yield 前合并/追加呈递。best-effort：无卡/非 big/查询失败都返回空串。 */
+/** speak 决策卡参考议程注记（提交前附注）：本轮含决策卡（otterCard.submit）时查存量等待清单，
+ *  附给獭作同对话相关事项参考（跨对话仅给计数与边界提示，无关事项不并入当前决策卡）。
+ *  best-effort：无卡/非 big/查询失败都返回空串。 */
 async function speakDecisionAgendaNote(ctx: ToolContext, cleanBody: string, logger?: Logger): Promise<string> {
   if (!ctx.matterRepo || !cardFenceValues(cleanBody).some(card => card.includes('otterCard.submit'))) return '';
   try {

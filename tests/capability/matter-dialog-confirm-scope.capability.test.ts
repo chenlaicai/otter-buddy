@@ -142,8 +142,8 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
       + '</script>\n```\n';
     gw.queue([
       speakScript(sdkCard),
-      speakScript(`另有待你一并裁决的存量事项（${oldAnchor}「PR 4003 终审」，等你拍板是否合入）：\n\n请逐条回复裁决，我逐条代执行。`),
-      yieldScript({ to: ['user'], reason: 'SDK 裁决卡已呈；另有 4003 终审待裁决' }),
+      speakScript(`另有本对话相关事项供参考（${oldAnchor}「PR 4003 终审」，与本次相关才一起看）：\n\n请拍板 SDK 授权事项。`),
+      yieldScript({ to: ['user'], reason: 'SDK 授权卡请拍板', expects_partner_decision: true }),
       { text: '（交棒回合已结束）' },
       { text: '（兜底吸收确认回合）' },
     ]);
@@ -159,12 +159,18 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     expect(agendaWireIdx).toBeGreaterThanOrEqual(requestBase + 1); // 场景内、第一条 speak 的结果轮
     const agendaWireText = JSON.stringify(gw.requests[agendaWireIdx]);
     expect(agendaWireText).toContain(oldAnchor); // 同对话旧件短锚可见（真实到达模型）
-    // 跨对话默认不注入明细：wire 与后续模型输出均不得因附注带出他对话待办短锚
-    const modelPayloadText = gw.requests.map(r => JSON.stringify(r)).join('\n');
-    expect(agendaWireText.includes('4099 终审')).toBe(false);
-    const toolResultSlice = gw.requests.slice(0, agendaWireIdx + 1).map(r => JSON.stringify(r)).join('\n');
-    expect(toolResultSlice).not.toContain(crossAnchor);
-    expect(modelPayloadText.length).toBeGreaterThan(0);
+
+    // L2 yield（expects_partner_decision=true）登记回执同样走议程附注：必须覆盖第二入口
+    const yieldWireIdx = gw.requests.findIndex((r, i) => i > agendaWireIdx && JSON.stringify(r).includes('[待办] 已登记'));
+    expect(yieldWireIdx).toBeGreaterThan(agendaWireIdx);
+    const yieldWireText = JSON.stringify(gw.requests[yieldWireIdx]);
+    expect(yieldWireText).toContain(oldAnchor);
+
+    // 跨对话默认不注入明细：本场景全链路 wire（含 speak 回执与 L2 yield 回执）均不得带出他对话短锚或标题
+    const scenarioWireText = gw.requests.slice(requestBase).map(r => JSON.stringify(r)).join('\n');
+    expect(scenarioWireText).not.toContain(crossAnchor);
+    expect(scenarioWireText).not.toContain('4099 终审');
+    expect(scenarioWireText).not.toContain('并入本次决策卡');
 
     // 补呈行为落库：第二条 speak（存量事项卡）把旧件短锚带到搭档面前
     const spokeBodies = () => db.prepare("SELECT body FROM entries WHERE conversation_id=? AND entry_type='speak' ORDER BY sequence_num").all(conv).map(r => (r as { body: string }).body);
@@ -172,9 +178,10 @@ describe('脚本驱动：确认只关锚定事项 + 聚合呈递（真编排器�
     // 交棒成功提交：yield 条目落库
     const entryTypes = () => db.prepare('SELECT entry_type FROM entries WHERE conversation_id=? ORDER BY sequence_num').all(conv).map(r => (r as { entry_type: string }).entry_type);
     expect(entryTypes()).toContain('yield');
-    // 两条等待并存：预插旧件未被动
+    // 等待并存：预插旧件未被动，且 L2 yield 新登记了一件（证明确实走了 yield 登记回执路径）
     const rows = matterRows(db, conv);
-    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(1);
+    expect(rows.filter(r => r.state === 'WAITING_PARTNER')).toHaveLength(2);
+    expect(rows.some(r => r.title.includes('SDK 授权卡请拍板'))).toBe(true);
     expect(oldAnchor).toBeTruthy();
   }, 90_000);
 });

@@ -108,6 +108,41 @@ describe('呈递议程附注（同对话参考 + 跨对话默认不注入明细�
     expect(noConvAgenda).not.toContain('跨对话决策点 4003');
   });
 
+  it('同对话超过 5 条只列前 5 条并给 list_matters 溢出入口，跨对话只计数不混入明细', async () => {
+    for (let i = 0; i < 12; i += 1) {
+      const n = 6100 + i;
+      const ev = `ee00002${String(i).padStart(2, '0')}-0000-4000-8000-000000000001`;
+      seedEvidence(ev, 'conv-1', n);
+      await register.execute({ ...baseInput, title: `本对话待办标题_${i}`, mergeTarget: target(n, ev), originMessageId: `yield-same-${i}` });
+    }
+    for (let j = 0; j < 3; j += 1) {
+      const n = 6200 + j;
+      const ev = `ee00003${String(j).padStart(2, '0')}-0000-4000-8000-000000000001`;
+      seedEvidence(ev, 'conv-other', n);
+      await register.execute({ ...baseInput, conversationId: 'conv-other', title: `他对话待办标题_${j}`, mergeTarget: target(n, ev), originMessageId: `yield-cross-${j}` });
+    }
+    const freshEv = 'ee000039-0000-4000-8000-000000000001';
+    seedEvidence(freshEv, 'conv-1', 6299);
+    const fresh = await register.execute({ ...baseInput, title: '本次呈请 6299', mergeTarget: target(6299, freshEv), originMessageId: 'yield-fresh' });
+
+    const agenda = await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' });
+    const listedSameTitles = Array.from({ length: 12 }, (_, i) => `本对话待办标题_${i}`).filter(t => agenda.includes(t));
+    const bulletLines = agenda.split('\n').filter(line => line.startsWith('- M-'));
+
+    expect(bulletLines).toHaveLength(5);
+    expect(listedSameTitles).toHaveLength(5);
+    expect(agenda).toContain('本对话另有 12 件等待事项');
+    expect(agenda).toContain('本对话另有 7 件，查 list_matters');
+    expect(agenda).not.toContain('「本次呈请 6299」');
+    expect(agenda).not.toContain('PR #6299');
+    expect(agenda).not.toContain('他对话待办标题_');
+    expect(agenda).toContain('其他对话另有 3 件等待事项');
+    expect(agenda).not.toContain('6200');
+    expect(agenda).not.toContain('6201');
+    expect(agenda).not.toContain('6202');
+    expect(agenda).not.toContain('并入本次决策卡');
+  });
+
   it('无其他等待事项：议程为空串（不产生噪音注记）', async () => {
     const ev = 'ee000012-0000-4000-8000-000000000001';
     seedEvidence(ev, 'conv-1', 4101);

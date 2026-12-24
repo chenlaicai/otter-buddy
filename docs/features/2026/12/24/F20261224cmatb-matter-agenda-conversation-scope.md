@@ -63,11 +63,11 @@ intent:
   - 失败 1（跨对话不注入明细）：实际返回含 `「别家对话的历史决策点 5001」(WAITING_PARTNER · PR #5001 · 已等 0 天)` 及 `建议在 yield 提交前把以上事项并入本次决策卡（多事项多按钮）`，断言 `toContain('list_partner_pending_matters')` / `not.toContain(短锚)` 失败；
   - 失败 2（同对话与跨对话区分）：实际返回混入 `「跨对话决策点 4003」`，`AssertionError: expected ... not to contain '跨对话决策点 4003'`。
 - **修复后通过输出**：
-  - `npx vitest run tests/interface-adapters/agent-runtime/tools/yield-agenda.test.ts` → `Test Files 1 passed (1)`，`Tests 5 passed (5)`；
-  - `npx vitest run --config vitest.capability.config.ts tests/capability/matter-dialog-confirm-scope.capability.test.ts` → `Test Files 1 passed (1)`，`Tests 2 passed | 1 skipped (3)`（1 个跳过为 LLM 采样用例，本地未配置 LLM 端点，与 CI 口径一致）；
+  - `npx vitest run tests/interface-adapters/agent-runtime/tools/yield-agenda.test.ts` → `Test Files 1 passed (1)`，`Tests 6 passed (6)`（首轮 5 条契约用例之上补入第 6 条：同对话 12 条只列前 5 条、提示「另有 7 件，查 list_matters」、跨对话 3 条只给计数不列明细的封顶回归保护）；
+  - 先 `npx tsc && npx tsc-alias -f` 编译 dist，再 `npx vitest run --config vitest.capability.config.ts tests/capability/matter-dialog-confirm-scope.capability.test.ts` → `Test Files 1 passed (1)`，`Tests 2 passed | 1 skipped (3)`（脚本驱动用例同时覆盖 speak 决策卡回执与 `expects_partner_decision: true` 的 L2 yield 登记回执两条 wire 路径，断言全场景 wire 不含他对话短锚/标题与并入诱导；跳过项为未配置 LLM 端点的采样用例，与 CI 口径一致）；
   - `node scripts/lint-prompt-size.mjs` → `0 超预算或协议冲突`（BIG_OTTER 8040B ≤ 8050B ratchet）。
 
 ### 机器锚点与 agent 陈述分层
 
-- 机器锚点：本 PR diff、CI 各 job 结果（见 PR Checks）。
-- agent 陈述（本地单测与单文件 capability 运行结果如上，完整全量套件以 GitHub CI 为准）：未在本地跑全量 `npm run check`（避免本机额外并发构建负载，交由 CI 与同 head 检查执行）。
+- 机器锚点：本 PR diff、CI 各 job 结果（见 PR Checks，同 head 以 Checks 页为准）。
+- agent 陈述（本地运行结果，未经独立第三方复验）：上述单测 6/6、capability 脚本驱动 2/2 已在作者 worktree 实跑通过；pre-commit 钩子触发的 `npm run check` 与 `lint:criteria` 本地 PASS（详细结果以同 head GitHub CI 为准）。
