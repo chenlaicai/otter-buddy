@@ -101,9 +101,9 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     };
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
     expect(followUpCalls).toHaveLength(2);
-    expect(followUpCalls[0]).toContain("## 链式派工（排队消化）");
-    expect(followUpCalls[0]).toContain("本条由「小獭-otter-1」排队派发");
-    expect(followUpCalls[1]).toContain("本条由「小獭-otter-3」排队派发");
+    expect(followUpCalls[0]).toContain("## 链式派工（followUp 投递）");
+    expect(followUpCalls[0]).toContain("本条由「小獭-otter-1」通过 followUp 投递");
+    expect(followUpCalls[1]).toContain("本条由「小獭-otter-3」通过 followUp 投递");
     expect(followUpCalls[0]).not.toContain("yield 交还");
     expect(followUpCalls[1]).not.toContain("yield 交还");
   });
@@ -137,7 +137,7 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     };
     await expect(engine.executeChain(chain(invokeFn))).resolves.toEqual({ otterReply: undefined });
     expect(steered).toHaveLength(1);
-    expect(steered[0]).toContain("## 链式派工（标急打断）");
+    expect(steered[0]).toContain("## 链式派工（steer 打断）");
     expect(steered[0]).toContain("打断理由：线上事故止血");
     expect(followUpCalls).toEqual([]);
   });
@@ -211,7 +211,7 @@ describe("F20261027cnsv D2 链式 hop 委托", () => {
     await expect(engine.executeChain(chain(invokeFn, ["otter-1", "otter-2"]))).resolves.toEqual({ otterReply: undefined });
     // 忙碌目标：排队投递（含派工方归因），无 invoke、无拒绝通知
     expect(followUpCalls).toHaveLength(1);
-    expect(followUpCalls[0]).toContain("otter-2|## 链式派工（排队消化）");
+    expect(followUpCalls[0]).toContain("otter-2|## 链式派工（followUp 投递）");
     // 兄弟目标：结果未被丢弃——产出判定与路由照常执行，链续跑到 otter-next
     expect(invokedTargets).toEqual(["otter-1", "otter-next"]);
     expect(logger.captured.infos.filter((e) => e === "发言链调用")).toHaveLength(2);

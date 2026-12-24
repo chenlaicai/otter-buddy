@@ -128,7 +128,11 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
         SELECT json_extract(value,'$.key') FROM json_each(e.metadata,'$.roomAssignments')
           WHERE json_extract(value,'$.target')=@otterId LIMIT 1), '') END AS formal,
       EXISTS (SELECT 1 FROM invokes i WHERE i.conversation_id=e.conversation_id AND i.otter_id=@otterId
-        AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id)
+        AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id OR EXISTS (
+          SELECT 1 FROM entries reply JOIN invokes source ON source.id=e.invoke_id AND source.conversation_id=e.conversation_id
+          WHERE e.entry_type='yield' AND reply.invoke_id=i.id AND reply.conversation_id=e.conversation_id
+            AND reply.entry_type='yield' AND reply.status='completed' AND json_extract(reply.metadata,'$.replyToYield')=e.id
+            AND reply.yield_targets=json_array(source.otter_id)))
         AND i.status IN ('completed','aborted','failed')) AS finished
       FROM entries e WHERE e.conversation_id=@conversationId AND e.entry_type IN ('user','system','yield')
       AND e.status='completed' AND EXISTS (SELECT 1 FROM json_each(e.yield_targets) WHERE value=@otterId)
