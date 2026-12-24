@@ -15,6 +15,7 @@ const SCRIPT_DISPLAY_RE = /<!--[\s\S]*?-->|<(code|pre|textarea|style)\b[^>]*>[\s
 const MERGE_SUMMARY_RE = /^(?:PR\s*)?#?(\d+)\s*合入$/i;
 const SCRIPT_SUBMIT_RE = /^(otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?)/;
 const OBJECT_ARG_RE = /otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?/;
+const SUBMIT_OBJECT_GLOBAL_RE = /otterCard\.submit\s*\(\s*\{([\s\S]*?)\}\s*\)\s*;?/g;
 const DATA_OBJECT_RE = /(?:^|,)\s*data\s*:\s*\{([^}]*)\}/;
 const PR_FIELD_RE = /(?:^|,)\s*pr\s*:\s*(\d+)\s*(?=,|$)/g;
 const SUMMARY_LITERAL_RE = /(?:^|,)\s*summary\s*:\s*(['"`])([^'"`]*)\1/;
@@ -210,7 +211,7 @@ export type MergeConfirmationVerification =
 
 /**
  * 单卡合入确认核验：只要求被点那张卡内的合入提交唯一且与请求 PR 一致，
- * 仓库从「该 PR 编号对应的 canonical GitHub PR URL」唯一解析（卡内优先、正文兜底），
+ * 仓库从全消息（含卡内）该 PR 编号对应的 canonical GitHub PR URL 唯一解析（同号跨仓冲突即拒），
  * 不再被同一条 speak 里其他 PR 的卡或裸链接毒化。
  */
 export function verifyMergeConfirmationTarget(
@@ -321,10 +322,37 @@ function isTargetIdentity(identity: MatterMergeTargetIdentity | null, target: Ma
   return identity?.number === target.number && identity.repository === target.repository;
 }
 
-/** 人工补证目标核对：静态可解析按被点卡比对；动态脚本退回该编号全消息唯一仓库匹配（真伪归人工核验）。 */
+/** 静态核验失败时的窄回退：仅当卡内字面量合入 summary 全部指向目标编号、且无字面量 data.pr 矛盾，
+ *  因动态表达式无法静态补全提交时才允许按全消息唯一仓库匹配；纯非合入卡/冲突卡不回退。 */
+function dynamicMergeFallbackAllowed(fenceContent: string, body: string, target: MatterMergeTarget): boolean {
+  const summaries: number[] = [];
+  const dataPrs: number[] = [];
+  for (const match of fenceContent.matchAll(SUBMIT_OBJECT_GLOBAL_RE)) {
+    const callBody = match[1] ?? '';
+    const summaryNum = Number(bodySummaryMergeNumber(callBody) ?? 0);
+    if (!summaryNum) continue;
+    summaries.push(summaryNum);
+    const dataBody = callBody.match(DATA_OBJECT_RE)?.[1] ?? '';
+    for (const m of dataBody.matchAll(PR_FIELD_RE)) dataPrs.push(Number(m[1]));
+  }
+  if (summaries.length === 0 || !summaries.every(n => n === target.number)) return false;
+  if (dataPrs.some(n => n !== target.number)) return false;
+  const repo = uniqueRepoForPrNumber(body, target.number);
+  return repo !== null && isTargetIdentity(repo, target);
+}
+
+function bodySummaryMergeNumber(callBody: string): string | null {
+  const summaryText = callBody.match(SUMMARY_LITERAL_RE)?.[2];
+  return summaryText === undefined ? null : (summaryText.trim().match(MERGE_SUMMARY_RE)?.[1] ?? null);
+}
+
+/** 人工补证目标核对：静态可解析按被点卡严格比对；仅无冲突动态脚本走窄回退（真伪归人工核验）。 */
 function receiptTargetMatches(body: string, fenceIndex: number, target: MatterMergeTarget): boolean {
-  const identity = parseMergeConfirmationTarget(body, fenceIndex) ?? uniqueRepoForPrNumber(body, target.number);
-  return isTargetIdentity(identity, target);
+  const clicked = parseMergeConfirmationTarget(body, fenceIndex);
+  if (clicked !== null) return isTargetIdentity(clicked, target);
+  const fence = defaultCardFenceEntries(body)[fenceIndex];
+  if (!fence || fence.language !== 'html-card') return false;
+  return dynamicMergeFallbackAllowed(fence.content, body, target);
 }
 
 async function assertReceiptReference(

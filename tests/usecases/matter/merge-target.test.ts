@@ -284,6 +284,59 @@ describe('Matter merge_target 双选与并发边界', () => {
     expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
   });
 
+  it('多 PR 消息中动态 data.pr 的原卡可按匹配的字面量合入 summary 走人工补证', async () => {
+    const matter = makeMatter();
+    await repo.create(matter);
+    const body = [
+      `主呈递 ${PR_URL} 另参考 https://github.com/chenlaicai/otter-buddy/pull/2129`,
+      '```html-card',
+      `<script>const dynPr = 2128; otterCard.submit({ summary: '2128合入', data: { pr: dynPr } });</script>`,
+      '```',
+      '```html-card',
+      `<button onclick="otterCard.submit({ summary: '2129合入', data: { pr: 2129 } })">另一卡</button>`,
+      '```',
+    ].join('\n');
+    seedEvidence(SOURCE_ID, 'conv-1', body);
+    const receiptId = await sendCardReceipt(db, 'conv-1', `${SOURCE_ID}:0`, 2128);
+    const patched = await new TransitionMatter(repo).execute({
+      matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+      actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
+    });
+    expect(patched.mergeTarget).toEqual(target({ sourceRef: receiptId }));
+  });
+
+  it('人工补证回退只兼容无冲突动态表达式：纯非合入卡、字面量 data.pr 矛盾、summary 指向他 PR 均拒绝', async () => {
+    const otherUrl = 'https://github.com/chenlaicai/otter-buddy/pull/2129';
+    const cases: Array<{ key: string; cardHtml: string; receiptPr: number }> = [
+      {
+        key: '11111111-1111-4111-8111-1111111111d1',
+        cardHtml: `<button onclick="otterCard.submit({ summary: '先不合入' })">先不合入</button>`,
+        receiptPr: 2128,
+      },
+      {
+        key: '11111111-1111-4111-8111-1111111111d2',
+        cardHtml: `<script>otterCard.submit({ summary: '2128合入', data: { pr: 2129 } });</script>`,
+        receiptPr: 2128,
+      },
+      {
+        key: '11111111-1111-4111-8111-1111111111d3',
+        cardHtml: `<script>const v = 2129; otterCard.submit({ summary: '2129合入', data: { pr: v } });</script>`,
+        receiptPr: 2128,
+      },
+    ];
+    for (const [index, c] of cases.entries()) {
+      const matter = makeMatter();
+      await repo.create(matter);
+      const body = `${PR_URL}\n${otherUrl}\n\n` + '```html-card\n' + c.cardHtml + '\n```';
+      seedEvidence(c.key, 'conv-1', body, 'speak', 100 * (index + 1));
+      const receiptId = await sendCardReceipt(db, 'conv-1', `${c.key}:0`, c.receiptPr);
+      await expect(new TransitionMatter(repo).execute({
+        matterId: matter.id, conversationId: 'conv-1', to: matter.state,
+        actor: 'otter-owner', mergeTarget: target({ sourceRef: receiptId }),
+      }), c.key).rejects.toThrow(/merge_target/);
+    }
+  });
+
   it('回执编号错配、伪造引用、原卡缺失或跨会话都不能人工补绑', async () => {
     const matter = makeMatter();
     await repo.create(matter);
