@@ -3,7 +3,7 @@ import type { Entry } from "@entities/conversation/entry";
 import type { Invoke } from "@entities/conversation/invoke";
 import { isRoomInvoke } from "@entities/conversation/execution-mode";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
-import { roomUserAttemptContext, roomTeamDispatchContext, teamReplyContext } from "./room-user-attempt-context";
+import { roomUserAttemptContext, roomTeamDispatchContext } from "./room-user-attempt-context";
 import type { EntryRepository, RoomUserAttempt, YieldCommit } from "./entry-repository";
 import type { InvokeRepository } from "./invoke-repository";
 import { assertExternalYieldAllowed } from "./yield-assignment";
@@ -16,11 +16,9 @@ type YieldDeps = {
   otterRepo: OtterRepository;
 };
 type CommitInput = CreateYieldEntryInput & YieldCommit;
-type ReplyBinding = ReturnType<typeof teamReplyContext.getStore>;
 type DispatchBinding = ReturnType<typeof roomTeamDispatchContext.getStore>;
 type UserBinding = ReturnType<typeof roomUserAttemptContext.getStore>;
 type YieldRoute = {
-  reply: ReplyBinding;
   dispatch: DispatchBinding;
   binding: UserBinding;
   liveDispatch: boolean;
@@ -34,8 +32,7 @@ function buildYieldEntry(input: CreateYieldEntryInput, otterName: string, now: s
     id: crypto.randomUUID(), conversationId: input.conversationId, sequenceNum: 0, entryType: "yield",
     senderType: null, senderId: null, body: `→ 交给 ${input.yieldTargets.join(", ")}`, invokeId: input.invokeId,
     yieldTargets: input.yieldTargets, status: "completed", source: null,
-    metadata: input.assignmentRole || input.yieldMode || input.yieldReason || input.replyToYield || input.terminate ? {
-      ...(input.replyToYield && { replyToYield: input.replyToYield }),
+    metadata: input.assignmentRole || input.yieldMode || input.yieldReason || input.terminate ? {
       ...(input.terminate && { terminateRequested: true }),
       ...(input.assignmentRole && { assignmentRole: input.assignmentRole }),
       ...(input.yieldMode && { yieldMode: input.yieldMode }),
@@ -43,12 +40,6 @@ function buildYieldEntry(input: CreateYieldEntryInput, otterName: string, now: s
     } : null,
     senderName: otterName, contextTokens: null, contextTokensMax: null, createdAt: now, completedAt: now,
   };
-}
-
-function validateReply(input: CreateYieldEntryInput, reply: ReplyBinding): void {
-  if (input.replyToYield && (!reply || reply.invokeId !== input.invokeId || reply.yieldId !== input.replyToYield || !reply.isCurrent())) {
-    throw new DomainError("当前运行没有这件工作的回执授权。", "validation");
-  }
 }
 
 function hasRoomUserInvoke(input: CreateYieldEntryInput, invoke: Invoke, binding: UserBinding): boolean {
@@ -76,25 +67,23 @@ function validateUserBinding(binding: UserBinding, input: CreateYieldEntryInput)
   }
 }
 
-function resolveBindings(input: CreateYieldEntryInput, invoke: Invoke): Pick<YieldRoute, "reply" | "dispatch" | "binding" | "liveDispatch"> {
-  const reply = input.replyToYield ? teamReplyContext.getStore() : undefined;
-  validateReply(input, reply);
-  const dispatch = reply ? undefined : roomTeamDispatchContext.getStore();
+function resolveBindings(input: CreateYieldEntryInput, invoke: Invoke): Pick<YieldRoute, "dispatch" | "binding" | "liveDispatch"> {
+  const dispatch = roomTeamDispatchContext.getStore();
   validateDispatch(dispatch, input);
   const liveDispatch = isRoomInvoke(invoke) && !!dispatch && !invoke.metadata?.externalProfile;
-  const binding = reply || liveDispatch ? undefined : roomUserAttemptContext.getStore();
+  const binding = liveDispatch ? undefined : roomUserAttemptContext.getStore();
   validateUserBinding(binding, input);
-  return { reply, dispatch, binding, liveDispatch };
+  return { dispatch, binding, liveDispatch };
 }
 
 function resolveYieldRoute(input: CreateYieldEntryInput, invoke: Invoke, otterType: string): YieldRoute {
-  const { reply, dispatch, binding, liveDispatch } = resolveBindings(input, invoke);
+  const { dispatch, binding, liveDispatch } = resolveBindings(input, invoke);
   const roomUserAttempt = resolveRoomUserAttempt(input, invoke, binding, otterType);
   const previousRoomUserAttempt = invoke.metadata?.roomUserAttempt as RoomUserAttempt | undefined;
-  const roomHandover = isRoomInvoke(invoke) && !roomUserAttempt && !input.replyToYield && !liveDispatch &&
+  const roomHandover = isRoomInvoke(invoke) && !roomUserAttempt && !liveDispatch &&
     input.yieldTargets.every(target => target === "user");
   if (input.terminate && roomHandover) throw new DomainError("当前受保护交棒不允许请求显式结束。", "validation");
-  return { reply, dispatch, binding, liveDispatch, roomUserAttempt, previousRoomUserAttempt, roomHandover };
+  return { dispatch, binding, liveDispatch, roomUserAttempt, previousRoomUserAttempt, roomHandover };
 }
 
 async function commitYield(deps: YieldDeps, input: CommitInput, signal?: AbortSignal, isHostAborted?: () => boolean) {
@@ -106,7 +95,7 @@ async function commitYield(deps: YieldDeps, input: CommitInput, signal?: AbortSi
 }
 
 function hostAbortGuard(route: YieldRoute, isHostAborted?: () => boolean): (() => boolean) | undefined {
-  const ownership = route.reply ?? route.dispatch ?? route.binding;
+  const ownership = route.dispatch ?? route.binding;
   return ownership ? () => !ownership.isCurrent() || !!isHostAborted?.() : isHostAborted;
 }
 
@@ -116,7 +105,7 @@ async function commitRoute(deps: YieldDeps, context: { input: CreateYieldEntryIn
   const hostAborted = hostAbortGuard(route, isHostAborted);
   return commitYield(deps, { ...input, endEntry, yieldEntry, roomUserAttempt: route.roomUserAttempt,
     previousRoomUserAttempt: route.previousRoomUserAttempt,
-    roomTeamAttempt: isRoomInvoke(invoke) ? (route.reply ?? (route.liveDispatch ? route.dispatch : undefined))?.attempt : undefined }, signal, hostAborted);
+    roomTeamAttempt: isRoomInvoke(invoke) ? (route.liveDispatch ? route.dispatch : undefined)?.attempt : undefined }, signal, hostAborted);
 }
 
 /** 普通 yield 只交棒；保留受保护房间路径的既有执行权边界。 */

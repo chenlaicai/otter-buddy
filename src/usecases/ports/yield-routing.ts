@@ -13,8 +13,6 @@ export interface LiveYieldInput {
   mode: "queue" | "interrupt";
   text: string;
   replyInput?: ReplyInput;
-  /** 回执引用的原工作号；回执接纳使用自己的 yieldEntryId，不复用原接收任务。 */
-  replyToYield?: string;
 }
 
 export type LiveYieldDisposition =

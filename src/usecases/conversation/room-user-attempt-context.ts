@@ -14,11 +14,3 @@ export const roomTeamDispatchContext = new AsyncLocalStorage<{
   attempt: string;
   isCurrent(): boolean;
 }>();
-
-// Hot replies may execute in a successor SDK generation under the same host prompt.
-export const teamReplyContext = new AsyncLocalStorage<{
-  invokeId: string;
-  yieldId: string;
-  attempt: string;
-  isCurrent(): boolean;
-}>();

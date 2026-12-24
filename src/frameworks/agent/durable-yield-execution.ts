@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Conversation, Harness } from "@earendil-works/pi-durable";
-import { roomUserAttemptContext, roomTeamDispatchContext, teamReplyContext } from "@usecases/conversation/room-user-attempt-context";
+import { roomUserAttemptContext, roomTeamDispatchContext } from "@usecases/conversation/room-user-attempt-context";
 import type { RoomUserAttemptObserver } from "./room-user-attempt-observer";
 import { captureYieldExit, type YieldExitWitness } from "./yield-exit-evidence";
 import type { DurableToolIdentity, LegacyTool } from "./durable-tool-registry";
@@ -17,7 +17,6 @@ type Host = {
   roomUserObserver?: RoomUserAttemptObserver;
   isCurrent(invokeId?: string, witnesses?: YieldExitWitness[]): boolean;
   isLiveTool(identity: DurableToolIdentity): Promise<boolean>;
-  isLiveTeamTool(identity: DurableToolIdentity, yieldId: string): Promise<boolean>;
 };
 type Execute = () => ReturnType<LegacyTool["execute"]>;
 
@@ -47,16 +46,6 @@ function executeWithWitness(host: Host, tool: LegacyTool, identity: DurableToolI
   };
 }
 
-async function executeReply(host: Host, yieldId: string, execute: Execute, identity: DurableToolIdentity) {
-  const scope = host.currentTeamInputs;
-  const invokeId = host.invokeId;
-  const attempt = host.teamAttempt;
-  if (!scope || !invokeId || !attempt || !await host.isLiveTeamTool(identity, yieldId)) {
-    return toolError("[错误] 无法在当前执行确认这件交棒，未提交。");
-  }
-  return teamReplyContext.run({ invokeId, yieldId, attempt, isCurrent: () => host.isCurrent(invokeId, host.witnessList) }, execute);
-}
-
 async function executeOrdinary(host: Host, execute: Execute, identity: DurableToolIdentity) {
   const scope = host.currentTeamInputs;
   const invokeId = host.invokeId;
@@ -82,7 +71,6 @@ async function executeObserved(host: Host, identity: DurableToolIdentity, execut
 
 export async function executeDurableYield(host: Host, tool: LegacyTool, identity: DurableToolIdentity, args: Record<string, unknown>, signal?: AbortSignal): ReturnType<LegacyTool["execute"]> {
   const execute = executeWithWitness(host, tool, identity, args, signal);
-  if (typeof args.replyToYield === "string") return executeReply(host, args.replyToYield, execute, identity);
   if (ordinaryDispatch(host, args)) return executeOrdinary(host, execute, identity);
   return executeObserved(host, identity, execute);
 }

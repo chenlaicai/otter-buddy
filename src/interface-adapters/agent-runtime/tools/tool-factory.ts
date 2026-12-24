@@ -285,12 +285,6 @@ function validateYieldMode(params: Record<string, unknown>): string | null {
   return null;
 }
 
-function invalidYieldReply(params: Record<string, unknown>, restricted: boolean): boolean {
-  const { to, assignmentRole, expects_partner_decision: decision, replyToYield } = params;
-  return replyToYield !== undefined && (restricted || typeof replyToYield !== "string" || !replyToYield.trim() ||
-    !Array.isArray(to) || to.length !== 1 || to[0] === "user" || assignmentRole !== undefined || decision !== undefined || params.mode !== undefined);
-}
-
 function legacyYieldParamError(params: Record<string, unknown>): string | null {
   if (params.outcome !== undefined) return "[错误] yield 只指定收件人：outcome 参数已移除，交回搭档用 {to: ['user']}；要搭档动手时用 expects_partner_decision 打 L2 标。";
   if (params.assignmentRole !== undefined && params.assignmentRole !== "reviewer") return "[错误] assignmentRole 目前仅支持 reviewer（独立检视派工）。";
@@ -304,9 +298,6 @@ export function validateYieldParams(params: Record<string, unknown>, restricted:
     return errorResponse("[错误] terminate 只接受布尔值，受限档不可指定。");
   }
   const { to, assignmentRole, expects_partner_decision: decision, reason } = params;
-  if (invalidYieldReply(params, restricted)) {
-    return errorResponse("[错误] 回复工作须填写 replyToYield 工作号，只交给原派工方，不附派工或拍板参数。");
-  }
   if (!Array.isArray(to) || to.some(name => typeof name !== "string" || !name.trim())) {
     // to 缺失/畸形同属截断症状面（首键不是 to 时整个 to 丢失），同样附引导+实收回显
     return errorResponse(`[错误] to 必须是参与者名称数组。${buildYieldTransmissionLossHint(Object.keys(params))}`);
@@ -596,7 +587,7 @@ async function publishYieldPresentation(
   try { origin.onYieldCommitted?.(result.yieldEntry.id, undefined); } catch (err) { report(err); }
   const mergeTargetBoundSpeakIds = ctx.mergeTargetBoundSpeakIds ?? (ctx.mergeTargetBoundSpeakIds = new Set<string>());
   const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent, mergeTargetBoundSpeakIds };
-  const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
+  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
   await emitYieldEvent(committedCtx, result, targets).catch(report);
   return note ?? "";
 }
@@ -647,7 +638,6 @@ const FULL_YIELD_PARAMETERS = {
       description: "本次派工角色；派给独立检视者时传 reviewer。角色随本次 yield 传递，完成交回后系统自动累计检视轮次，无需额外上报。",
     },
     terminate: { type: "boolean", description: "默认 false，仅路由。确定本次调用没有后续工作时，可单独调用 yield 并设 true 请求结束。不要与其他工具并行调用。" },
-    replyToYield: { type: "string", description: "按本次派工指引：支持关联回执时填原派工的交棒 ID，只交给原派工者；指引为普通回报时不填。" },
     expects_partner_decision: {
       type: "boolean",
       description: "（仅 to 包含 'user' 时有意义）true = 本交棒是 L2 显式拍板项（必须等搭档显式动作，不是默认通过模式）——系统自动登记 matter 到本对话待办板（state=WAITING_PARTNER，owner=你），板上钉住不被消息流顶走。R8 默认通过模式（『我推荐 X，今天内无异议就开工』）与待办互斥：携带默认通过语义的 yield 不打标、不登记。",
@@ -685,7 +675,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。只负责路由交棒，不强制先 speak。可多次使用；交棒后还有事就继续做。"
       : routedOnly
         ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。yield 指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。speak 用来回答问题、说结论——内容留在对话里，谁需要谁看，不需要额外交回谁；yield 用来指定接下来让谁干活（to 填下一个干活的獭，或 user）——谁该接着干由当前任务决定。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -707,12 +697,7 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       }
       let yieldResult;
       try {
-        const replyToYield = params.replyToYield as string | undefined;
-        if (replyToYield && !(await ctx.verifyPlacedTeamInput?.(replyToYield, invokeId))) {
-          return errorResponse("[错误] 本轮未能证实对应工作已放置，未交回。");
-        }
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
-          ...(replyToYield && { replyToYield }),
           ...(params.terminate === true && { terminate: true }),
           // 工具层 yield 与 speak 解耦：落库不带历史 speak 锚点，链引擎用本次交棒 reason/说明投递
           conversationId, invokeId, otterId, yieldTargets: resolvedIds,

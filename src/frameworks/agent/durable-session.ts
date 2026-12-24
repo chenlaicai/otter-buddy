@@ -31,7 +31,7 @@ import type { YieldExitWitness } from "./yield-exit-evidence";
 import { executeDurableYield } from "./durable-yield-execution";
 import { settleDurablePromptOutcome } from "./durable-prompt-outcome";
 import { admitPrompt as admitDurablePrompt } from "./durable-prompt-admission";
-import { admitLegacyTeamInput as admitLegacyInput, isLiveTeamTool as isLiveTeamInput, isLiveTool as isLiveInput, readCommittedTeamInput as readCommittedInput, verifyPlacedTeamInput as verifyPlacedInput } from "./durable-team-input";
+import { admitLegacyTeamInput as admitLegacyInput, isLiveTool as isLiveInput, readCommittedTeamInput as readCommittedInput } from "./durable-team-input";
 import { RoomWorkflowTask } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 import { buildAgentChange } from "./durable-agent-change";
@@ -65,9 +65,6 @@ export class DurableSession {
   roomTeamNaturalEnd?: string;
   private currentTeamInputs?: Map<string, { requestId: string; holder: string }>;
 
-  async verifyPlacedTeamInput(yieldId: string, invokeId: string): Promise<boolean> {
-    return verifyPlacedInput(this.teamInputDeps(), yieldId, invokeId, this.currentInvokeId);
-  }
   /** 当前 prompt 的四分量增量；undefined=本次尚未完成测量，绝不复用上一轮或伪造零。 */
   private invocationTokens?: TokenUsage;
   private totalTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -231,12 +228,7 @@ beforeRequest: async ({ messages }, api, context) => {
       isCurrent: (expectedInvoke, expectedWitnesses) => expectedInvoke === this.currentInvokeId &&
         expectedWitnesses === this.explicitYieldExits && teamInputs === this.currentTeamInputs && observer === this.roomUserObserver,
       isLiveTool: id => this.isLiveTool(id),
-      isLiveTeamTool: (id, yieldId) => this.isLiveTeamTool(id, yieldId),
     }, tool, identity, args, signal);
-  }
-
-  private async isLiveTeamTool(identity: DurableToolIdentity, yieldId: string): Promise<boolean> {
-    return isLiveTeamInput(this.teamInputDeps(), identity, yieldId, this.currentInvokeId);
   }
 
   private async isLiveTool(identity: DurableToolIdentity): Promise<boolean> {
