@@ -32,8 +32,8 @@ intent:
 - `web/src/pages/conversation/index.tsx` POST 流 `entry.user` handler：realMsg 增加 `sn: d.senderName || undefined`（与常驻 handler 第 572 行同款）。
 - 新增 `web/src/pages/conversation/index.post-sn-dedupe.test.tsx`（仿 `index.sysmsg-fold-sse.test.tsx` 挂载/mocking 惯例：XHR stub 常驻通道 + fetch ReadableStream 受控 POST 流）：
   1. sn 映射：POST realMsg 直接替换 tmp → 气泡显示快照名（修复前红：显示「测试用户」）；
-  2. 时序 A：tmp → 常驻 SSE entry.user 替换 → POST 流同 entryId 随后到 → 恰好一条气泡；
-  3. 时序 B：SSE 已替换 tmp → POST 才到 → 不残留重复气泡。
+  2. 时序 A（POST 先到）：tmp → POST 流 entry.user 替换 tmp（消费 POST `sn`）→ 常驻 SSE 同 entryId 随后到 → 幂等保持恰好一条气泡且仍为快照名；
+  3. 时序 B（SSE 先到）：常驻 SSE 已替换 tmp → POST 流同 entryId 才到 → 不残留重复气泡。
 
 ## 影响范围
 
@@ -41,7 +41,7 @@ intent:
 
 ## 验证
 
-- 红证据：临时移除 sn 映射后新测试 3/3 失败（`expected '测试用户' to be 'joy'`）。
+- 红证据（仅删 POST realMsg 的 `sn: d.senderName || undefined` 单行变异）：新测试 **2 failed | 1 passed**（失败用例为「sn 映射」与时序 A「POST 先到」，均为 `expected '测试用户' to be 'joy'`；时序 B 的 `sn` 来自常驻 SSE 通道，不受该单行删除影响，如预期通过）。删除该单行的变异由第二轮独立检视在 head `a4bba21fe` 亲跑复现确认。
 - 绿证据：`npx vitest run src/pages/conversation/index.post-sn-dedupe.test.tsx` 3/3、`src/lib/message-stream.test.ts` 41/41、`src/pages/conversation/index.sysmsg-fold-sse.test.tsx` 3/3。
 
 ## 取舍
