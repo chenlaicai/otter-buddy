@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { parseGitHubPrUrl } from "@usecases/conversation/github-pr-identity";
 import { parseCardLocation, parseMergeConfirmationTarget } from "@usecases/matter/merge-target";
 import type { Entry, EntryMetadata } from "@entities/conversation/entry";
 import type { Identity } from "../identity-middleware";
@@ -34,6 +37,13 @@ function parseConfirmationLocation(cardId: unknown) {
 function isOriginalCard(entry: Entry | null | undefined, conversationId: string): entry is Entry & { senderId: string } {
   return entry?.conversationId === conversationId && entry.entryType === 'speak' && entry.senderType === 'otter'
     && entry.status === 'completed' && typeof entry.senderId === 'string' && entry.senderId.length > 0;
+}
+
+async function resolveDefaultCardRepository(number: number): Promise<string> {
+  const { stdout } = await promisify(execFile)('gh', ['pr', 'view', String(number), '--json', 'url', '--jq', '.url'], { timeout: 10_000 });
+  const identity = parseGitHubPrUrl(stdout);
+  if (!identity || identity.prNumber !== number) throw new Error('GitHub did not identify the PR in the default repository');
+  return `${identity.owner}/${identity.repo}`;
 }
 
 function externalProfileForSource(source: string | null | undefined): 'restricted' | undefined {
@@ -228,16 +238,20 @@ export class MessageController {
       const request = await safeJsonBody<{ cardId?: unknown; pr?: unknown }>(c);
       const location = parseConfirmationLocation(request.cardId);
       if (!location) return c.json({ error: 'Invalid card reference' }, 400);
-      const original = await this.settleEntryRepo?.getEntryById(location.originalEntryId);
+      if (!this.settleEntryRepo) return c.json({ error: 'Card not found in this conversation' }, 404);
+      const original = await this.settleEntryRepo.getEntryById(location.originalEntryId);
       if (!isOriginalCard(original, conversationId)) {
         return c.json({ error: 'Card not found in this conversation' }, 404);
       }
       const target = parseMergeConfirmationTarget(original.body ?? '', location.fenceIndex);
       if (!target || target.number !== request.pr) return c.json({ error: 'Card target changed or cannot be verified; request a new card' }, 409);
       const cardId = `${original.id}:${location.fenceIndex}`;
-      const metadata: EntryMetadata = { verifiedMergeCard: { ...target, cardId, actorId: actor.userId } };
       const key = createHash('sha256').update(JSON.stringify([conversationId, cardId, original.body, actor.userId])).digest('hex');
       const entryId = `card-confirm-${key}`;
+      const recorded = await this.settleEntryRepo.getEntryById(entryId);
+      if (recorded) return this.confirmationReadback(c, recorded);
+      const repository = target.repository ?? await resolveDefaultCardRepository(target.number);
+      const metadata: EntryMetadata = { verifiedMergeCard: { host: 'github.com', repository, number: target.number, cardId, actorId: actor.userId } };
       const body = `${target.number}合入\n\n\`\`\`html-card-reply card="${cardId}"\n${JSON.stringify({ pr: target.number })}\n\`\`\``;
       // entry senderId 必须走 web 渠道约定 WEB_USER_SENDER_ID（'user'）——事故锚：
       // 误用 session 身份 actor.userId（'owner'）会被 PartnerResolver 判为访客，

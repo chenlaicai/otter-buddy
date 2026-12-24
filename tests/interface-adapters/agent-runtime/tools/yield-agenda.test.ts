@@ -134,7 +134,7 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     expect(await buildPartnerDecisionAgenda(repo, only.id, { conversationId: 'conv-1' })).toBe('');
   });
 
-  it('多件待授权 PR 并存：议程全列议题且明确要求各 PR 独立消息授权（不破坏唯一 PR 合入证据绑定）', async () => {
+  it('多件待授权 PR 并存：议程列全，点卡确认互不串绑，待办标签不猜', async () => {
     const evA = 'ee000051-0000-4000-8000-000000000001';
     const evB = 'ee000052-0000-4000-8000-000000000001';
     const urlA = 'https://github.com/chenlaicai/otter-buddy/pull/7001';
@@ -147,10 +147,9 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     const agenda = await buildPartnerDecisionAgenda(repo, 'not-this-turn', { conversationId: 'conv-1' });
     expect(agenda).toContain('授权合入 7001');
     expect(agenda).toContain('授权合入 7002');
-    expect(agenda).toContain('各自单独一条消息呈递');
-    expect(agenda).toContain('一条消息只含一个 PR 链接');
+    expect(agenda).toContain('卡片只声明一个 PR');
 
-    // 生产授权证据解析器实证：两条独立消息各自可绑定；塞进同一条消息后即便点其中一张卡也无法绑定
+    // 生产授权证据解析器实证：合在同一条消息不猜待办标签，但每张独立卡片仍可确认自己的 PR
     const bodyA = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evA) as { body: string }).body;
     const bodyB = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evB) as { body: string }).body;
     expect(parseMergePresentationTarget(bodyA)?.number).toBe(7001);
@@ -158,8 +157,8 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
 
     const combined = `${urlA}\n${urlB}\n\n` + bodyA.slice(bodyA.indexOf('```html-card')) + '\n\n' + bodyB.slice(bodyB.indexOf('```html-card'));
     expect(parseMergePresentationTarget(combined)).toBeNull();
-    expect(parseMergeConfirmationTarget(combined, 0)).toBeNull();
-    expect(parseMergeConfirmationTarget(combined, 1)).toBeNull();
+    expect(parseMergeConfirmationTarget(combined, 0)?.number).toBe(7001);
+    expect(parseMergeConfirmationTarget(combined, 1)?.number).toBe(7002);
   });
 
   it('small 型不生成议程（权限闸保持）', async () => {

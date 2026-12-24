@@ -33,8 +33,10 @@ async function boot(dir: string, responses: Responses): Promise<BuiltApp> {
 }
 
 const card = [
-  'https://github.com/sample/target/pull/12', '', '```html-card',
-  `<button onclick="otterCard.submit({ summary: '12合入', data: { pr: 12 } })">确认</button>`, '```',
+  '另一条 PR：https://github.com/sample/other/pull/99', '', '```html-card',
+  '<a href="https://github.com/sample/target/pull/12">PR 12</a>',
+  `<button onclick="otterCard.submit({ data: { pr: 12 }, summary: '12合入' })">确认</button>`,
+  `<button onclick="otterCard.submit({ summary: '暂缓' })">暂缓</button>`, '```',
 ].join('\n');
 
 it('records only the bound Web confirmation and reuses it on retry', async () => {
