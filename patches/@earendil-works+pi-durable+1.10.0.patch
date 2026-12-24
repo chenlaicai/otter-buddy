@@ -53,14 +53,15 @@ index 02d9e3d..2771c7e 100644
  export declare function summarizedMessages(view: ContextView, cut: number): Message[];
  /**
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
-index a3b43df..52a0677 100644
+index a3b43df..61c4eae 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 @@ -1,6 +1,9 @@
+-import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 +import { thinkingBudgetForLevel } from "@earendil-works/pi-ai/api/simple-options";
 +import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 +import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
- import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
++import { calculateContextTokens, estimateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
  import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 -import { CompactionEntry } from "../entries.js";
 +import { CompactionEntry, SystemEntry } from "../entries.js";
@@ -329,7 +330,7 @@ index a3b43df..52a0677 100644
  }
  /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
  export function summarizedMessages(view, cut) {
-@@ -325,9 +387,141 @@ function summaryFailure(message) {
+@@ -325,9 +387,151 @@ function summaryFailure(message) {
      return "Summarization produced no text";
  }
  /** The summarizer's user message: the serialized conversation, the prompt, and any instructions. */
@@ -383,18 +384,16 @@ index a3b43df..52a0677 100644
 +        return metadata;
 +    }) };
 +}
-+function planningOutputReserve(model, contextMessages, reserve) {
-+    if (model.contextWindow <= 0) return Math.max(1, reserve);
-+    // Mirror pi-ai clampMaxTokensToContext on a deterministic character-based input estimate (no usage anchor),
-+    // because a compaction summary invalidates the retained prefix's last-assistant usage.
-+    let input = 0;
-+    for (const message of contextMessages) input += estimateMessageTokens(message);
-+    const margin = Math.max(4096, Math.ceil(input * 0.15));
-+    let room = model.contextWindow - input - margin;
-+    if (room < 32768) room = Math.min(32768, model.contextWindow - input - 4096);
++function planningOutputReserve(model, inputTokens, reserve) {
++    if (model.contextWindow <= 0) return reserve;
++    // Mirror pi-ai clampMaxTokensToContext on its character-based input estimate so the planning
++    // output reserve equals the wire output token budget computed by buildBaseOptions.
++    const margin = Math.max(4096, Math.ceil(inputTokens * 0.15));
++    let room = model.contextWindow - inputTokens - margin;
++    if (room < 32768) room = Math.min(32768, model.contextWindow - inputTokens - 4096);
 +    return Math.min(reserve, Math.max(1, room));
 +}
-+export function fitsContinuation(model, full, kept, reserve, summary) {
++export function fitsContinuation(model, full, kept, reserve, summary, providerBudgetOnly = false) {
 +    const system = getCurrentSystemMessage(full);
 +    const estimateMessages = kept.filter(message => message.role !== "system");
 +    const content = estimateMessages.map(planningMessage);
@@ -403,8 +402,20 @@ index a3b43df..52a0677 100644
 +        estimateMessages.unshift(summaryMessage);
 +        content.unshift(summaryMessage);
 +    }
-+    const outputReserve = planningOutputReserve(model, system ? [system, ...estimateMessages] : estimateMessages, reserve);
-+    return fitsJson(model, { system, messages: content }, outputReserve);
++    let charTokens = system ? estimateMessageTokens(system) : 0;
++    for (const message of estimateMessages) charTokens += estimateMessageTokens(message);
++    const outputReserve = planningOutputReserve(model, charTokens, reserve);
++    const value = { system, messages: content };
++    // Rescue check for unsalvageable preflight failures only: pi-ai's own wire output clamp already sizes
++    // max_tokens to its real input estimate (with usage anchors), so only rescue payloads that also pass
++    // the JSON-byte budget without output reserve and fit input + reserve + clamped output.
++    if (providerBudgetOnly) {
++        if (model.contextWindow <= 0) return true;
++        const contextMessages = [...(system ? [system] : []), ...kept.filter(message => message.role !== "system")];
++        const inputTokens = estimateContextTokens({ messages: contextMessages }).tokens;
++        return fitsJson(model, value, 0) && inputTokens + REQUEST_RESERVE_TOKENS + planningOutputReserve(model, inputTokens, reserve) <= model.contextWindow;
++    }
++    return fitsJson(model, value, outputReserve);
 +}
 +export function isRequestBudgetError(text) {
 +    return typeof text === "string" && text.includes(BUDGET_ERROR);
@@ -473,7 +484,7 @@ index a3b43df..52a0677 100644
  }
  /**
   * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
-@@ -387,21 +581,24 @@ async function place(runtime, firstKept, summary, context) {
+@@ -387,21 +591,24 @@ async function place(runtime, firstKept, summary, context) {
   * idle, otherwise at the next boundary, or settled `stale`.
   * REMINDER: nothing else may append to a busy conversation, so every non-blocking summary goes through admission.
   */
@@ -508,7 +519,7 @@ index a3b43df..52a0677 100644
  }
  /** Remove the status and complete without a summary. */
 diff --git a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
-index e456da6..28127eb 100644
+index e456da6..8c01219 100644
 --- a/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 +++ b/node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 @@ -2,10 +2,11 @@ import { copyJson } from "@earendil-works/chord/json";
@@ -580,7 +591,7 @@ index e456da6..28127eb 100644
              let env;
              try {
                  env = await runtime.env(context);
-@@ -85,10 +90,36 @@ export const GenerationTask = defineTask({
+@@ -85,10 +90,47 @@ export const GenerationTask = defineTask({
                  kind: "extension",
                  ...optionalExtension(sectionExtension(agent, section.key)),
              }), context);
@@ -598,28 +609,39 @@ index e456da6..28127eb 100644
                  : undefined;
 +            // Planning excludes image transport bytes rather than treating base64 as prompt tokens. A deferred
 +            // candidate still gets its exact complete-payload check before the head is committed.
-+            if (pending !== undefined && !fitsContinuation(resolved, replay, planningView.contributions.slice(pending).flat(), reserve)) {
++            const pendingKept = planningView.contributions.slice(pending ?? 0).flat();
++            const overProtectedBudget = pending !== undefined && !fitsContinuation(resolved, replay, pendingKept, reserve);
++            let allowWireClamp = false;
++            if (overProtectedBudget) {
 +                // A protected span that alone exceeds the window can never be answered: failing here wedges the
 +                // conversation permanently, every retry failing the same way. Salvage-compact across the pending
 +                // boundary instead (a fresh salvage each new run; one already tried this run fails honestly). A tail
 +                // that cannot fit even with the summary output reserved is unsalvageable: fail without burning a
-+                // summary request on every retry.
++                // summary request on every retry. When nothing precedes the span to summarize and pi-ai's own wire
++                // budget still fits, let pi-ai clamp max_tokens and ask the provider rather than fail preflight.
 +                const summaryLimit = Math.min(Math.floor(0.8 * policy.reserveTokens), resolved.maxTokens > 0 ? resolved.maxTokens : Infinity);
 +                const salvage = salvageCut(view, policy.keepRecentTokens);
-+                if (compacted !== undefined || salvage === undefined ||
-+                    !fitsContinuation(resolved, view.messages, view.contributions.slice(salvage).flat(), reserve + summaryLimit))
-+                    return failModelError(runtime, "[context-budget] protected user and tool turn exceeds the context window", context);
-+                await runtime.commit(async (tx) => {
-+                    const child = await createCompaction(tx, conversationId, { reason: "overflow", salvage: true }, runtime.taskId);
-+                    const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true };
-+                    return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
-+                }, context);
-+                return;
++                const canSalvage = compacted === undefined && salvage !== undefined &&
++                    fitsContinuation(resolved, view.messages, view.contributions.slice(salvage).flat(), reserve + summaryLimit);
++                if (!canSalvage) {
++                    allowWireClamp = candidate === undefined &&
++                        fitsContinuation(resolved, replay, pendingKept, reserve, undefined, true);
++                    if (!allowWireClamp)
++                        return failModelError(runtime, "[context-budget] protected user and tool turn exceeds the context window", context);
++                }
++                if (!allowWireClamp) {
++                    await runtime.commit(async (tx) => {
++                        const child = await createCompaction(tx, conversationId, { reason: "overflow", salvage: true }, runtime.taskId);
++                        const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true };
++                        return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++                    }, context);
++                    return;
++                }
 +            }
              if (threshold === "blocking") {
                  // Compact first and prepare again; the transcript is unchanged until the compaction appends.
                  await runtime.commit(async (tx) => {
-@@ -101,7 +132,7 @@ export const GenerationTask = defineTask({
+@@ -101,7 +143,7 @@ export const GenerationTask = defineTask({
              await runtime.commit(async (tx) => {
                  // The context ends in a message the model answers, so the conversation has an entry.
                  let cutoff = (await tx.latestEntryId(conversationId));
@@ -628,7 +650,7 @@ index e456da6..28127eb 100644
                      cutoff = (await tx.appendEntry(SystemEntry, conversationId, entry)).id;
                  // Checked in this commit, so a compaction admitted during preparation counts.
                  if (threshold === "background" && (await tx.doc(LiveDoc, conversationId)).compactions === undefined) {
-@@ -114,6 +145,7 @@ export const GenerationTask = defineTask({
+@@ -114,6 +156,7 @@ export const GenerationTask = defineTask({
                      thinkingLevel,
                      streamOptions: settings.stream,
                      cutoff,
@@ -636,7 +658,7 @@ index e456da6..28127eb 100644
                  };
                  return { status: "running", checkpoint: { phase: "request", ...request } };
              }, context);
-@@ -125,7 +157,7 @@ export const GenerationTask = defineTask({
+@@ -125,7 +168,7 @@ export const GenerationTask = defineTask({
              // The host stopped while this request was in flight: a failed attempt, not a resend (spec §8.3).
              if (task.restarts !== undefined)
                  return interrupted(runtime, task.state.checkpoint, context);
@@ -645,7 +667,7 @@ index e456da6..28127eb 100644
              const conversationId = runtime.conversationId;
              // The attempt shown is presentation, stored like progress (`PROGRESS_COMMIT`); converting a partial left by an
              // interrupted attempt appends an entry, which makes the commit immediate.
-@@ -139,7 +171,9 @@ export const GenerationTask = defineTask({
+@@ -139,7 +182,9 @@ export const GenerationTask = defineTask({
              if (model === undefined)
                  return failNoModel(runtime, ref, context);
              const view = await runtime.context(conversationId, context, { at: cutoff });
@@ -656,7 +678,7 @@ index e456da6..28127eb 100644
              await runtime.hooks.each("beforeRequest", async (hook) => {
                  const replaced = await hook({ messages }, runtime, context);
                  if (replaced !== undefined)
-@@ -151,10 +185,22 @@ export const GenerationTask = defineTask({
+@@ -151,10 +196,22 @@ export const GenerationTask = defineTask({
                  telemetry: context.telemetry,
                  sessionId: await ensureProviderSessionId(runtime, context),
                  ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
@@ -681,7 +703,7 @@ index e456da6..28127eb 100644
              await classify(runtime, request, message, context);
          },
          /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
-@@ -356,7 +402,7 @@ function thresholdCompaction(view, planned, contextWindow, policy) {
+@@ -356,7 +413,7 @@ function thresholdCompaction(view, planned, contextWindow, policy) {
      const blocking = contextWindow - policy.reserveTokens;
      const background = blocking - policy.backgroundTokens;
      const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
@@ -690,7 +712,7 @@ index e456da6..28127eb 100644
          return undefined;
      return over;
  }
-@@ -533,6 +579,27 @@ export async function convertPartial(tx, live, conversationId) {
+@@ -533,6 +590,27 @@ export async function convertPartial(tx, live, conversationId) {
      const message = copyJson(partial);
      await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
  }
@@ -718,7 +740,7 @@ index e456da6..28127eb 100644
  /** The `beforeProviderRequest` replacement chain over one provider request body. */
  async function providerPayload(runtime, model, payload, context) {
      let current = payload;
-@@ -650,13 +717,13 @@ async function classify(runtime, request, message, context) {
+@@ -650,13 +728,13 @@ async function classify(runtime, request, message, context) {
      }
      // The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
      const settings = runtime.settings;

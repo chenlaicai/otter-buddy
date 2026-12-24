@@ -1,14 +1,14 @@
 ---
 id: F20261224ctxpb
 title: 压缩规划预留对齐模型输入感知的线缆输出额度，避免压缩候选被最终预算闸误杀
-summary: 修复 pi-durable 预算补丁中 ordinaryPlanningReserve 用 policy.reserveTokens 封顶规划预留、而 pi-ai 默认按 model.maxTokens 并经输入感知收缩后写线缆输出字段的错位；规划取显式 stream maxTokens 或模型默认 maxTokens，并在 fitsContinuation 内按 pi-ai 同口径输入余量收缩输出预留，保留最终载荷闸与模型原始输出上限不变。
+summary: 修复 pi-durable 预算补丁中 ordinaryPlanningReserve 用 policy.reserveTokens 封顶规划预留、而 pi-ai 默认按 model.maxTokens 并经输入感知收缩后写线缆输出字段的错位；规划取显式 stream maxTokens 或模型默认 maxTokens，并在 fitsContinuation 内按 pi-ai 同口径输入余量收缩输出预留，对不可打捞但 pi-ai 线缆预算与零预留载荷预算均放得下的中等保护段豁免预检硬拒，保留最终载荷闸与模型原始输出上限不变。
 change_type: fix
 capability_test: "n/a: 纯代码预算口径修复（A 类），不改变 prompt 或工具选择逻辑；由 durable Harness 端到端夹具测试与既有压缩测试覆盖"
 created_at: 2026-12-24
 created_in_conversation: 3e928c99-db1c-4683-94d0-8fe831bf6303
 intent:
   problem: "k3.2-flash（contextWindow=262144，maxTokens=128000）未配置 stream.maxTokens 时，pi-ai 在线缆请求写入输出额度（默认基准 128000，大输入时按输入余量下调），但压缩规划只按 16384 预留；正常压缩保留大 pending 工具尾后生成候选，最终载荷闸按线缆输出额度核验失败，未提交压缩头且本轮 unanswered/model_error。"
-  expected_effect: "未显式配置 stream.maxTokens 时，规划请求预算取模型有效默认输出上限（model.maxTokens>0 时为 model.maxTokens，否则回退 policy.reserveTokens），显式配置时取 options.maxTokens，并按当前规划上下文输入余量收缩到 pi-ai 将发出的线缆输出预留：放不进真实输出预留的大 pending 工具段在生成前走打捞压缩并成功续答；输入小、输出上限等于窗口的模型正常发送而不被预检误拒；最终闸仍能拒绝 hook 放大后的超预算候选且不提交头。"
+  expected_effect: "未显式配置 stream.maxTokens 时，规划请求预算取模型有效默认输出上限（model.maxTokens>0 时为 model.maxTokens，否则回退 policy.reserveTokens），显式配置时取 options.maxTokens，并按当前规划上下文输入余量收缩到 pi-ai 将发出的线缆输出预留：放不进真实输出预留的大 pending 工具段在生成前走打捞压缩并成功续答；输入小、输出上限等于窗口的模型正常发送而不被预检误拒；不可打捞的 50k–54k 级 ASCII 保护输入虽被双口径相加略超窗口误拦，但在 pi-ai 真实线缆输出收缩与 JSON 字节口径下均放得进，可跳过预检硬拒并正常续答；真超预算的不可打捞段仍在预检拒绝，最终闸仍能拒绝 hook 放大后的超预算候选且不提交头。"
   verify_by:
     type: behavior_check
 ---
@@ -39,6 +39,11 @@ intent:
 - `ordinaryPlanningReserve` 返回请求基准输出预算：`options?.maxTokens ?? (model.maxTokens > 0 ? model.maxTokens : policy.reserveTokens)`（显式 `stream.maxTokens` 优先，未设置取模型默认 `maxTokens`）。
 - `fitsContinuation` 不再把该基准值原样当固定加数，而是经新增私有 helper `planningOutputReserve` 按当前规划消息集估算输入并做与 pi-ai `clampMaxTokensToContext` 相同的窗口收缩（margin 取 `max(4096, ceil(input*0.15))`，`room < 32768` 时回退 `min(32768, window - input - 4096)`，再取 `min(reserve, max(1, room))`），最后仍用 `fitsJson`（2.8 字节/token + 512 固定余量 + 收缩后预留 ≤ 窗口）判定。
 - `planningOutputReserve` 的输入估算用 `estimateMessageTokens` 对规划消息逐个求和（含合并后的 system 与 `toolsAdded`），**不使用 last-assistant usage 锚点**：压缩摘要的时间戳晚于保留前缀中的助手消息，pi-ai 在真实续答上下文里同样会因摘要插入而放弃旧 usage 锚点改用逐条估算；规划侧直接固定用这个口径，可保证摘要生成前后两次 `fitsContinuation` 检查口径一致、单调可比，不随 usage 锚点有无而跳变。
+- 保护段预检的不可打捞豁免（`generation.js` + `fitsContinuation` 的 `providerBudgetOnly` 分支）：当保护段未过常规 `fitsContinuation` 且不可打捞（`salvage` 不存在、已做过一次压缩或摘要后仍放不下）时，只有满足以下全部条件才放行交给 pi-ai 线缆 clamp（`allowWireClamp`），否则照旧 `failModelError`：
+  1. `candidate === undefined`（只豁免首次准备，避免掩盖压缩后仍超预算）；
+  2. `fitsJson(model, value, 0)`：不含输出预留的载荷按 2.8 字节/token + 512 固定余量估算仍不超过窗口；
+  3. 用 pi-ai 真实 `estimateContextTokens`（含保留消息真实时间戳对应的 last-assistant usage 锚点）估得的输入 `inputTokens` 满足 `inputTokens + 512 + planningOutputReserve(model, inputTokens, reserve) <= contextWindow`。
+  满足豁免时跳过本次保护段打捞压缩（阈值压缩策略 `threshold` 判定保持不变），由 pi-ai 按真实线缆输入算出收缩后的 `max_tokens` 发请求，并由最终载荷闸在提交前把关。
 - `generation.js` 候选最终闸调用的 fallback 实参改为直接调用 `ordinaryPlanningReserve(model, streamOptions, policy)`（原内联表达式完全相同，仅消除重复写法，fallback 只在载荷无显式输出字段时使用）。
 
 行为链：
@@ -56,6 +61,7 @@ intent:
 - 被否替代二：把主请求 `maxTokens` 强制压到 16K 让候选通过。被否原因：会悄悄砍小模型回答与思考预算，改变用户可观察输出能力。
 - 被否替代三：`ordinaryPlanningReserve` 固定返回 `model.maxTokens` 且 `fitsContinuation` 不做输入收缩。被否原因（首轮异体审视严重发现 1 实证）：当 `model.maxTokens == contextWindow` 时任何非空输入都会被固定满额预留误判超窗，原本 `max_tokens` 被 pi-ai 自动收缩后可正常发送的短请求变成零请求 `unanswered`。
 - 被否替代四：在 `fitsContinuation` 内直接调 `clampMaxTokensToContext`（基于 `estimateContextTokens` 的 usage 锚点输入估算）。被否原因：规划摘要前后有无摘要消息会切换 usage 锚点、且输入估算超窗时被 `max(1, room)` 钳成 1 导致输出预留塌缩（1 token）放行，摘要前放行、摘要后才拒绝。
+- 被否替代五：仅用字符口径收缩预留 + `fitsJson` 做唯一预检判据，不为不可打捞保护段提供线缆 clamp 豁免（即第二轮 delta 复审前的 `c5884d6dd` 状态）。被否原因（第二轮 delta 严重发现实证）：`fitsJson` 的输入按 JSON 字节 / 2.8 估算（偏保守），而 `planningOutputReserve` 按 `estimateMessageTokens` 字符估算（对纯 ASCII 偏低约 25%），两套输入口径相加在 50k–54k 个 ASCII 字符的单条用户输入下比窗口多约 200 token（实测 52,000 字符时 `charTokens=14,931`、`jsonTokens=18,720`、`outputReserve=243,117`，和为 `262,349 > 262,144`），预检在 `salvage` 不存在时直接 `failModelError`，而基线实际发出 `max_tokens=243,117` 并 `done`。也不能把 `planningOutputReserve` 的输入改成 `jsonTokens` 统一口径：此时 `input + room ≈ window - margin` 恒小于窗口，会导致所有输入都过得了预检，失去对大保护段提前拒绝的意义。
 - 代价（不写成收益）：`model.maxTokens` 大于 `policy.reserveTokens` 的模型，大工具段会更早触发打捞或更紧切点，更多原文进入摘要而非原样保留在尾部；源条目仍在归档中可检索。
 
 ## 负向验收：破坏或改变了什么旧契约
@@ -72,6 +78,8 @@ intent:
 | `durable-compaction-budget.test.ts` / 原 `does not commit a compaction head when the real continuation budget rejects it`（`expandContinuation=false/true`） | 原断言“先发 summary:200，再由最终闸拒绝” → 新断言“只发 normal:200，在生成 `prepare` 保护段预检以 `protected user and tool turn exceeds the context window`（`[context-budget]`）unanswered 失败，且不产生任何摘要请求”。模型 `maxTokens=64_000` 与 5×123KB 保护工具段对齐后，保护段在规划阶段已超过收缩后输出预留且整轮工具不可分，提前拒绝避免白耗摘要；未提交压缩头、5 条工具结果完整、工具未重放等核心断言原样保留。 |
 | 新增 `still rejects a hook-expanded candidate at the final payload gate after a summary` | 补足上述两条不再覆盖的“摘要已生成后由最终载荷闸拒绝”分支：候选规划预算内可过，但 `beforeProviderRequest` hook 增加 600KB 后超预算，必须报 `prepared provider request exceeds the context window estimate`，且不提交压缩头。 |
 | 新增 `shrinks the planning reserve with pi-ai's input-aware output clamp when model maxTokens equals the window` | 覆盖首轮审视发现 1 的回归缺口：`model.maxTokens=262_144`（等于窗口）+ 短输入。修复前红灯：`shape` 为 `[]`（零请求，预检误拒 `unanswered`）；修复后绿灯：`normal:200`、`done`、`summaryCount=0`，实际发出 `max_tokens` 在 `(0, 262144)` 区间内。 |
+| `durable-compaction-budget.test.ts` 的 `Scenario` 类型与 `run` 辅助函数 | 仅新增可选入参 `userText`（缺省仍为常量 `CURRENT`），`conv.submit` 与原文保留断言共用该值；所有既有断言原样保留、未削弱。 |
+| 新增参数化 `does not preflight-reject a %d-byte ASCII input accepted by pi-ai clamp and the final budget`（50,000 / 52,000 / 54,000） | 覆盖第二轮 delta 严重发现：`maxTokens=262_144` 满额窗口下 50k–54k ASCII 输入，`c5884d6dd` 实测 52,000 字符红灯 `[]` vs `["normal:200"]`；修复后三档均为 `normal:200`、`done`、`summaryCount=0` 且 `0 < max_tokens < 262144`。 |
 
 ## Rollback
 
@@ -92,4 +100,5 @@ intent:
 | 输出上限等于窗口的短请求不误拒 | 运行本文件 `shrinks the planning reserve with pi-ai's input-aware output clamp` | 修复前 `requests=[]` 红灯；修复后 PASS：`normal:200`、`done`、发出的 `max_tokens` 被 pi-ai 收缩到窗口内 |
 | 预检拦截不烧摘要 | 运行本文件 `rejects an unsalvageable continuation at preflight` 两条参数化用例 | 均 PASS：请求序列只有 `normal:200`，`summaryCount=0`，5 条工具结果与执行记录完整 |
 | 规划后 hook 放大仍由最终闸拒绝 | 运行本文件 `still rejects a hook-expanded candidate at the final payload gate after a summary` | PASS：摘要返回 200 后候选在本地最终闸失败，`summaryCount=0` |
+| 50k–54k ASCII 保护输入不被双口径误拒 | 运行本文件 `does not preflight-reject a` 三组参数化用例 | PASS：`normal:200`、`done`、`summaryCount=0`、`0 < max_tokens < 262144` |
 | 回归与类型检查 | 运行 `npx vitest run tests/frameworks/agent/durable-compaction-budget.test.ts`、`npx tsc --noEmit`、`node scripts/check-sdk-patch.mjs` | 全部退出码 0 |

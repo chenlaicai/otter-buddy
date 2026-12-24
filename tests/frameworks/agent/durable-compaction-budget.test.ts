@@ -36,7 +36,7 @@ type WireRequest = {
   tools?: unknown;
 };
 type Call = { kind: "summary" | "normal"; body: string; total: number; status: number; request: WireRequest };
-type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; expansionBytes?: number; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number; protectedTurn?: { rounds: number; bytes: number } };
+type Scenario = { old: number; size: number; resultSize?: number; bytesPerToken?: number; window?: number; maxTokens?: number; rejectSummary?: boolean; expandContinuation?: boolean; expansionBytes?: number; retryContinuation?: boolean; summaryStarted?: () => void; errorTurns?: number; errorSize?: number; forceRounds?: number; userText?: string; protectedTurn?: { rounds: number; bytes: number } };
 
 function sse(content: { type: string; input?: unknown }[], input: number, useTools: boolean) {
   const events = [
@@ -152,7 +152,8 @@ async function run(scenario: Scenario, cancelSummary = false) {
         }
       }
     }, ctx);
-    const sub = await conv.submit(scenario.protectedTurn ? { type: "continue" } : { type: "input", content: CURRENT }, ctx);
+    const inputText = scenario.userText ?? CURRENT;
+    const sub = await conv.submit(scenario.protectedTurn ? { type: "continue" } : { type: "input", content: inputText }, ctx);
     const settledWait = sub.wait(ctx);
     if (cancelSummary) {
       const started = await Promise.race([summaryStarted.then(() => true), settledWait.then(() => false)]);
@@ -166,7 +167,7 @@ async function run(scenario: Scenario, cancelSummary = false) {
     const stuckTurns = scenario.errorTurns ?? 0;
     assert.equal(archivedUsers.length, scenario.old + stuckTurns + 1);
     for (const [i, entry] of archivedUsers.entries()) {
-      const original = i === scenario.old + stuckTurns ? CURRENT
+      const original = i === scenario.old + stuckTurns ? inputText
         : i >= scenario.old ? stuck(i - scenario.old, scenario.errorSize ?? scenario.size)
         : history(i, scenario.size);
       assert.ok(entry.model?.some(m => m.role === "user" && JSON.stringify(m.content).includes(original)), `input ${i} preserved`);
@@ -308,6 +309,15 @@ describe("SDK compaction request budget", () => {
 
   it("shrinks the planning reserve with pi-ai's input-aware output clamp when model maxTokens equals the window", async () => {
     const result = await run({ old: 0, size: 0, maxTokens: 262_144 });
+    expect(shape(result)).toEqual(["normal:200"]);
+    expect(result.settled.status).toBe("done");
+    expect(result.summaryCount).toBe(0);
+    expect(result.calls[0].request.max_tokens).toBeGreaterThan(0);
+    expect(result.calls[0].request.max_tokens).toBeLessThan(262_144);
+  });
+
+  it.each([50_000, 52_000, 54_000])("does not preflight-reject a %d-byte ASCII input accepted by pi-ai clamp and the final budget", async extraLength => {
+    const result = await run({ old: 0, size: 0, maxTokens: 262_144, userText: `${CURRENT} ${"r".repeat(extraLength)}` });
     expect(shape(result)).toEqual(["normal:200"]);
     expect(result.settled.status).toBe("done");
     expect(result.summaryCount).toBe(0);
