@@ -129,6 +129,10 @@ export interface LocalMessage {
   invokeStatus?: 'failed' | 'aborted'
   /** yield 条目专有——行动权传递目标 */
   yieldTargets?: string[] | null
+  /** yield 交棒给搭档时的说明（来自 yield reason，非 interrupt）——直接展示给搭档 */
+  handoffNote?: string
+  /** yield 是否显式请搭档拍板（expects_partner_decision） */
+  expectsPartnerDecision?: boolean
   /** html-card schema版本（保留字段，供未来默认状态变化用；当前所有卡默认折叠）。
    *  ≥2 → 默认 expanded；缺失 → 默认 collapsed */
   cardSchemaVersion?: number
@@ -167,7 +171,7 @@ export function isCenteredEntry(m: LocalMessage): boolean {
 }
 
 /** invoke 边界/yield/system 条目文案（entry.body 为空时按约定文案渲染）。
- *  yield 带来源獭名（senderName）：「大獭 → 交给 user」——多獭并发时能区分是谁交的棒 */
+ *  yield 给獭目标：「大獭 → 交给 小獭」；给搭档（user）目标区分「请你拍板」与「交棒给搭档」，不再一律渲染「交给 user」任务指派 */
 export function centeredEntryText(m: LocalMessage): string {
   const t = deriveEntryType(m)
   const name = m.sn || m.si || '獭'
@@ -177,9 +181,56 @@ export function centeredEntryText(m: LocalMessage): string {
   switch (t) {
     case 'invoke_start': return `🦦 ${name}开始行动～`
     case 'invoke_end': return `🦦 ${name}先休息一下～`
-    case 'yield': return `${name} → 交给 ` + (m.yieldTargets?.length ? m.yieldTargets.join('、') : '…')
+    case 'yield': {
+      const targets = m.yieldTargets ?? []
+      if (targets.includes('user')) {
+        const others = targets.filter(t => t !== 'user')
+        const suffix = others.length ? `（另有獭目标：${others.join('、')}）` : ''
+        if (m.expectsPartnerDecision) return `${name} 请你拍板${suffix}`
+        return `${name} · 交棒给搭档${suffix}`
+      }
+      return `${name} → 交给 ` + (targets.length ? targets.join('、') : '…')
+    }
     default: return m.content || ''
   }
+}
+
+/** 交棒给搭档的首屏三态判定（纯函数——只读本条交棒自身携带的字段，同输入恒同输出）：
+ *  交棒条目只呈现本条交棒携带的 expectsPartnerDecision / handoffNote；会话待办与
+ *  确认收尾由左栏状态与右侧待办面板承载，不混进单条历史交棒。未附说明的交棒给
+ *  中性指引（看上方汇报正文），绝不替系统断言「无需你操作」。 */
+export interface YieldPartnerPresentation {
+  kind: 'decision' | 'note' | 'plain'
+  /** 标题行（含来源名前缀，与 centeredEntryText 同风格） */
+  title: string
+  /** 正文（decision 为说明或汇报指引；note 为交棒说明原文；plain 为中性提示） */
+  note?: string
+  /** 底部操作入口提示 */
+  hint?: string
+}
+
+const DECISION_HINT = '到对话区回复你的决定即可'
+const NOTE_HINT = '如需处理或回复，直接在本对话回复即可'
+const PLAIN_BODY = '本次交棒未附说明，请以上方汇报正文为准'
+const PLAIN_HINT = '若汇报正文请你处理或确认，直接在本对话回复；纯告知则无需操作'
+
+export function classifyYieldPartner(m: LocalMessage): YieldPartnerPresentation {
+  const name = m.sn || m.si || '獭'
+  const targets = m.yieldTargets ?? []
+  const others = targets.filter(t => t !== 'user')
+  const suffix = others.length ? `（另有獭目标：${others.join('、')}）` : ''
+  // 1. L2 显式拍板（琥珀）——说明 > 固定汇报指引，回复提示始终给出
+  if (m.expectsPartnerDecision === true) {
+    const note = m.handoffNote?.trim() || '请查看上方本轮汇报，确认要你拍板的具体事项'
+    return { kind: 'decision', title: `${name} 请你拍板${suffix}`, note, hint: DECISION_HINT }
+  }
+  // 2. 非 L2 带交棒说明（中性蓝 Info）——原文直达，不做系统断言
+  if (m.handoffNote?.trim()) {
+    return { kind: 'note', title: `${name} · 交棒给搭档${suffix}`, note: m.handoffNote, hint: NOTE_HINT }
+  }
+  // 3. 未附说明（历史条目同此）——中性提示看上方汇报正文，不用琥珀/绿勾，
+  //    正文不含任何「无需你操作」类系统断言短语
+  return { kind: 'plain', title: `${name} · 交棒给搭档${suffix}`, note: PLAIN_BODY, hint: PLAIN_HINT }
 }
 
 /** 前端本地 LinkedResource 类型（统一产物模型）
@@ -307,6 +358,9 @@ export function mapEntryDTO(dto: EntryDTO): LocalMessage {
     ...(dto.metadata?.cardSchemaVersion != null ? { cardSchemaVersion: Number(dto.metadata.cardSchemaVersion) } : {}),
     // yieldTargets 双用途：yield 条目的传递目标 + user entry 的发言石目标（传递行数据源）
     yieldTargets: dto.yieldTargets ?? undefined,
+    ...(typeof dto.metadata?.handoffNote === 'string' && dto.metadata.handoffNote.trim() ? { handoffNote: dto.metadata.handoffNote } : {}),
+    ...(dto.metadata?.expectsPartnerDecision === true ? { expectsPartnerDecision: true } : {}),
+    // 快照字段条件展开 + string 过滤——绝不写 undefined 键，保证同 id {...prev, ...msg} 合并不抹掉 prev
     // 终审修复：附件透出（与 mapMessageDTO 的 atts 映射同款）
     ...(dto.attachments && { atts: dto.attachments }),
     // 过程明细投影（includeEvents=true 时携带——foldInvokeEvents 同源折叠步）

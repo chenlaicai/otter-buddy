@@ -782,14 +782,17 @@ export default function ConversationPage() {
         }
       },
       'entry.yield': (data) => {
-        const d = data as { entryId: string; invokeId?: string; otterId?: string; otterName?: string; yieldTargets?: string[]; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null }
+        const d = data as { entryId: string; invokeId?: string; otterId?: string; otterName?: string; yieldTargets?: string[]; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null; handoffNote?: string; expectsPartnerDecision?: boolean; sequenceNum?: number; createdAt?: string}
         const targets = (d.yieldTargets || []).map((t: string) => ottersRef.current[activeId]?.find(o => o.id === t)?.name || t)
         batchUpdateMessages(activeId!, (list) => {
           let next = insertCenteredByTs(list, {
             id: d.entryId, st: 'otter', si: d.otterId || '', sn: d.otterName,
             scolor: d.otterColor ?? null,
-            content: '', ts: nowTs(), dur: null,
+            content: '', ts: d.createdAt || nowTs(), dur: null,
+            ...(typeof d.sequenceNum === 'number' ? { seq: d.sequenceNum } : {}),
             entryType: 'yield', invokeId: d.invokeId, yieldTargets: targets,
+            ...(d.handoffNote ? { handoffNote: d.handoffNote } : {}),
+            ...(d.expectsPartnerDecision ? { expectsPartnerDecision: true } : {}),
           })
           /** 仅房间移交同批创建 yield 与 invoke_end，顺带 invokeEndEntryId，
            *  此处同插「休息」居中条目（实时可见，刷新后由 entries 历史接口接管真实 body）。 */
@@ -1116,14 +1119,17 @@ export default function ConversationPage() {
           }
         },
         'entry.yield': (data) => {
-          const d = data as { entryId: string; invokeId?: string; otterId?: string; otterName?: string; yieldTargets?: string[]; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null }
+          const d = data as { entryId: string; invokeId?: string; otterId?: string; otterName?: string; yieldTargets?: string[]; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null; handoffNote?: string; expectsPartnerDecision?: boolean; sequenceNum?: number; createdAt?: string}
           const targets = (d.yieldTargets || []).map((t: string) => ottersRef.current[activeId!]?.find(o => o.id === t)?.name || t)
           batchUpdateMessages(activeId!, (list) => {
             let next = insertCenteredByTs(list, {
               id: d.entryId, st: 'otter', si: d.otterId || '', sn: d.otterName,
               scolor: d.otterColor ?? null,
-              content: '', ts: nowTs(), dur: null,
+              content: '', ts: d.createdAt || nowTs(), dur: null,
+              ...(typeof d.sequenceNum === 'number' ? { seq: d.sequenceNum } : {}),
               entryType: 'yield', invokeId: d.invokeId, yieldTargets: targets,
+            ...(d.handoffNote ? { handoffNote: d.handoffNote } : {}),
+            ...(d.expectsPartnerDecision ? { expectsPartnerDecision: true } : {}),
             })
             if (d.invokeEndEntryId) {
               next = insertCenteredByTs(next, {
@@ -1414,14 +1420,17 @@ export default function ConversationPage() {
           }
         },
         'entry.yield': (data) => {
-          const d = data as { entryId: string; invokeId?: string; otterId?: string; otterName?: string; yieldTargets?: string[]; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null }
+          const d = data as { entryId: string; invokeId?: string; otterId?: string; otterName?: string; yieldTargets?: string[]; invokeEndEntryId?: string; otterType?: string; otterColor?: string | null; handoffNote?: string; expectsPartnerDecision?: boolean; sequenceNum?: number; createdAt?: string}
           const targets = (d.yieldTargets || []).map((t: string) => ottersRef.current[activeId]?.find(o => o.id === t)?.name || t)
           batchUpdateMessages(activeId, (list) => {
             let next = insertCenteredByTs(list, {
               id: d.entryId, st: 'otter', si: d.otterId || '', sn: d.otterName,
               scolor: d.otterColor ?? null,
-              content: '', ts: nowTs(), dur: null,
+              content: '', ts: d.createdAt || nowTs(), dur: null,
+              ...(typeof d.sequenceNum === 'number' ? { seq: d.sequenceNum } : {}),
               entryType: 'yield', invokeId: d.invokeId, yieldTargets: targets,
+            ...(d.handoffNote ? { handoffNote: d.handoffNote } : {}),
+            ...(d.expectsPartnerDecision ? { expectsPartnerDecision: true } : {}),
             })
             if (d.invokeEndEntryId) {
               next = insertCenteredByTs(next, {

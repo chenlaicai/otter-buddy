@@ -186,6 +186,29 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     expect(agenda).not.toContain('其他会话');
   });
 
+  it('S3（F20261224yvisx）：只有 DPC 存量时议程为空串——确认收尾不进拍板议程', async () => {
+    seedEvidence('ee000004-0000-4000-8000-000000000001', 'conv-1', 4301);
+    const dpc = await register.execute({ ...baseInput, title: '交付收尾确认', mergeTarget: target(4301, 'ee000004-0000-4000-8000-000000000001'), originMessageId: 'yield-1' });
+    db.prepare("UPDATE matters SET state = 'DONE_PENDING_CONFIRM' WHERE id = ?").run(dpc.id);
+    seedEvidence('ee000004-0000-4000-8000-000000000002', 'conv-1', 4302);
+    const fresh = await register.execute({ ...baseInput, title: '本次呈请 4302', mergeTarget: target(4302, 'ee000004-0000-4000-8000-000000000002'), originMessageId: 'yield-2' });
+    expect(await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' })).toBe('');
+  });
+
+  it('S3：DPC 与 WAITING_PARTNER 并存时只列 WAITING_PARTNER', async () => {
+    seedEvidence('ee000005-0000-4000-8000-000000000001', 'conv-1', 4401);
+    const dpc = await register.execute({ ...baseInput, title: '交付收尾确认', mergeTarget: target(4401, 'ee000005-0000-4000-8000-000000000001'), originMessageId: 'yield-1' });
+    db.prepare("UPDATE matters SET state = 'DONE_PENDING_CONFIRM' WHERE id = ?").run(dpc.id);
+    seedEvidence('ee000005-0000-4000-8000-000000000002', 'conv-1', 4402);
+    const wp = await register.execute({ ...baseInput, title: '真拍板项', mergeTarget: target(4402, 'ee000005-0000-4000-8000-000000000002'), originMessageId: 'yield-2' });
+    seedEvidence('ee000005-0000-4000-8000-000000000003', 'conv-1', 4403);
+    const fresh = await register.execute({ ...baseInput, title: '本次呈请 4403', mergeTarget: target(4403, 'ee000005-0000-4000-8000-000000000003'), originMessageId: 'yield-3' });
+    const agenda = await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' });
+    expect(agenda).toContain('真拍板项');
+    expect(agenda).not.toContain('交付收尾确认');
+    expect(agenda).not.toContain(wp.id);
+  });
+
   it('仓储查询异常：返回空串不抛错（best-effort 注记，不阻断登记主流程）', async () => {
     const brokenRepo = {
       findWaitingOnPartner: async () => { throw new Error('disk I/O error'); },

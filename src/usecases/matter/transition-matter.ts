@@ -58,7 +58,7 @@ export interface TransitionMatterInput {
 function defaultWaitingOn(matter: Matter, to: MatterState, requested: string | null | undefined): string | null {
   if (requested !== undefined) return requested;
   if (to === 'WAITING_PARTNER') return 'partner';
-  if (to === 'OPEN') return null;
+  if (to === 'OPEN' || to === 'CLOSED') return null;
   return matter.waitingOn;
 }
 
@@ -135,8 +135,8 @@ function buildSameStatePatch(
 
 /** waiting_since 写集计算：进 WAITING_PARTNER 写本轮等待起点；
  *  等待搭档集合内部迁移（→DONE_PENDING_CONFIRM，决定已做等确认收尾）保留本轮起点——
- *  日报与工具把 DPC 继续列为等待搭档，清了就把现行事项误当存量 fallback；
- *  真正离开等待搭档（认领/终态）置 NULL；其他迁移不碰（保留原值） */
+ *  日报与工具把 DPC 继续列为等待项（工具描述要求与拍板区分呈现），清了就把现行事项误当存量 fallback；
+ *  真正离开等待集合（认领/终态）置 NULL；其他迁移不碰（保留原值） */
 function resolveWaitingSincePatch(matter: Matter, to: Matter['state'], now: string): string | null {
   if (to === 'WAITING_PARTNER') return now;
   if (to === 'DONE_PENDING_CONFIRM') return matter.waitingSince ?? now;
@@ -145,6 +145,10 @@ function resolveWaitingSincePatch(matter: Matter, to: Matter['state'], now: stri
 }
 
 /** 迁移 patch 构造（execute 只做编排；resolvedBy 单写记实际执行獭，无二次留痕写入） */
+function mergeTargetSpread(mergeTarget: Matter['mergeTarget'] | undefined): { mergeTarget?: Matter['mergeTarget'] } {
+  return mergeTarget !== undefined ? { mergeTarget } : {};
+}
+
 function buildTransitionPatch(
   matter: Matter, input: TransitionMatterInput, now: string, mergeTarget: Matter['mergeTarget'] | undefined,
 ): Parameters<MatterRepository['transition']>[2] {
@@ -153,7 +157,10 @@ function buildTransitionPatch(
   const sameStatePatch = input.to === matter.state;
   const waitingOn = sameStatePatch
     ? (input.waitingOn !== undefined ? input.waitingOn : matter.waitingOn)
-    : defaultWaitingOnForTransition(matter, input.to, input.actor, input.waitingOn);
+    // 终态 CLOSED 不应有等待方——即使调用方显式传了 waitingOn 字符串也忽略
+    : input.to === 'CLOSED'
+      ? null
+      : defaultWaitingOnForTransition(matter, input.to, input.actor, input.waitingOn);
   return {
     state: input.to,
     waitingOn,
@@ -162,7 +169,7 @@ function buildTransitionPatch(
     resolution: input.resolution ?? matter.resolution,
     // 未显式提交的补标、载体与关联列不进入写集；避免真实迁移把并发补救写回旧快照。
     ...(input.closureKind !== undefined ? { closureKind: input.closureKind } : {}),
-    ...(mergeTarget !== undefined ? { mergeTarget } : {}),
+    ...mergeTargetSpread(mergeTarget),
     ...(input.carrierKind !== undefined ? {
       carrierKind: input.carrierKind,
       carrierRef: resolveCarrierRefPatch(matter, input),
