@@ -385,16 +385,27 @@ function matchesMergeSpeakEvidence(evidence: { conversationId: string; entryType
   return evidence?.conversationId === conversationId && evidence.entryType === 'speak' && evidence.body === body;
 }
 
-/** L2 合入卡目标绑定（可选）：仅在解析匹配前同步占位防并发双绑；未匹配/写库失败时回滚释放，同一 speak 最多绑定一次。 */
+/** 交棒 reason 是否明确指向目标 PR：编号（#N / PR N / N合入）或该仓库 canonical PR URL。 */
+function reasonReferencesMergeTarget(reason: string, target: { number: number; repository: string }): boolean {
+  const n = target.number;
+  const numberRef = new RegExp(`#${n}(?!\\d)|\\bPR\\s*#?${n}(?!\\d)|(?<!\\d)${n}\\s*合入`, 'i');
+  const urlRef = `https://github.com/${target.repository}/pull/${n}`.toLowerCase();
+  return numberRef.test(reason) || reason.toLowerCase().includes(urlRef);
+}
+
+/** L2 合入卡目标绑定（可选）：先核对 reason 指向该卡 PR 再同步占位；无关 L2 不占位，未匹配/写库失败释放。 */
 async function resolveYieldMergeTarget(
   ctx: ToolContext,
-  sourceRef?: string,
+  sourceRef: string | undefined,
+  reason: string,
 ): Promise<MatterMergeTarget | null> {
   if (!sourceRef || ctx.mergeTargetBoundSpeakIds?.has(sourceRef)) return null;
   const body = readBoundSpeakBody(ctx, sourceRef);
   if (!body || !ctx.matterRepo) return null;
+  const identity = parseMergePresentationTarget(body);
+  if (!identity || !reasonReferencesMergeTarget(reason, identity)) return null;
   const boundIds = (ctx.mergeTargetBoundSpeakIds ??= new Set<string>());
-  // 首个 await 前同步占位：并发第二条 yield 进入时立即被拦截
+  // 首个 await 前同步占位：并发指向同一卡的第二条 yield 立即被拦截
   boundIds.add(sourceRef);
   try {
     const evidence = await ctx.matterRepo.findEntryEvidence(sourceRef);
@@ -403,19 +414,20 @@ async function resolveYieldMergeTarget(
       return null;
     }
     // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
-    const target = parseMergePresentationTarget(body);
-    if (!target) boundIds.delete(sourceRef);
-    return target ? { ...target, sourceRef } : null;
+    return { ...identity, sourceRef };
   } catch (error) {
     boundIds.delete(sourceRef);
     throw error;
   }
 }
 
-function hasUnboundMergeCard(ctx: ToolContext, speakEntryId?: string): boolean {
+function hasUnboundMergeCard(ctx: ToolContext, speakEntryId: string | undefined, reason: string): boolean {
   if (speakEntryId && ctx.mergeTargetBoundSpeakIds?.has(speakEntryId)) return false;
   const body = readBoundSpeakBody(ctx, speakEntryId) ?? '';
-  return cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
+  const hasMergeCard = cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
+  if (!hasMergeCard) return false;
+  const target = parseMergePresentationTarget(body);
+  return target ? reasonReferencesMergeTarget(reason, target) : reason.includes('合入');
 }
 
 /** 聚合决策议程（拆出控复杂度，导出供行为单测）：登记成功后查跨对话全量等待搭档清单（排除刚登记的这件），
@@ -460,10 +472,11 @@ async function registerMatterOnTaggedYield(
     return '';
   }
   let boundSourceRef: string | undefined;
+  let matterWritten = false;
   try {
     const register = new RegisterMatter(ctx.matterRepo);
     const reason = taggedMatterReason(params);
-    const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef).catch(() => null);
+    const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef, reason).catch(() => null);
     if (mergeTarget?.sourceRef) boundSourceRef = mergeTarget.sourceRef;
     const matter = await register.execute({
       ...(mergeTarget ? { mergeTarget } : {}),
@@ -478,10 +491,11 @@ async function registerMatterOnTaggedYield(
       // 简报内容单源：payload 存 reason 全文——板上详情/ P2 简报卡渲染的数据源
       payload: JSON.stringify({ brief: reason }),
     });
-    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, sourceRef, mergeTarget);
+    matterWritten = true;
+    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, { sourceRef, mergeTarget, reason });
   } catch (err) {
-    // 事项写库失败回滚本次合入卡占位，允许后续明确重呈时重新绑定
-    if (boundSourceRef) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
+    // 仅事项未写库成功时回滚本次合入卡占位；已落库的事项保持绑定，不因后续注记异常重复绑卡
+    if (boundSourceRef && !matterWritten) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
     // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。
     const detail = err instanceof Error ? err.message : String(err);
@@ -499,12 +513,12 @@ async function buildTaggedMatterNote(
   repo: MatterRepository,
   matterId: string,
   ctx: ToolContext,
-  sourceRef: string | undefined,
-  mergeTarget: MatterMergeTarget | null,
+  opts: { sourceRef: string | undefined; mergeTarget: MatterMergeTarget | null; reason: string },
 ): Promise<string> {
+  const { sourceRef, mergeTarget, reason } = opts;
   const binding = mergeTarget
     ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
-    : hasUnboundMergeCard(ctx, sourceRef)
+    : hasUnboundMergeCard(ctx, sourceRef, reason)
       ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
       : '';
   // 联合呈递议程（搭档 2026-12-23 裁定「呈我时把挂在待办上的也一并呈我」）：

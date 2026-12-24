@@ -326,6 +326,78 @@ describe('yield：只指定收件人，等待态由待办承载', () => {
     expect(matters.find(m => m.title === '请决定报告日期')?.mergeTarget ?? null).toBeNull();
   });
 
+  it('合入卡乱序登记①：卡合入事项卡在 markDispatched 时无关 L2 先落库，无关事项不抢走卡片绑定', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    const round = await turn();
+    round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    await round.speak(cardBody);
+    let resume!: () => void;
+    let markLedgerEntered!: () => void;
+    const gate = new Promise<void>(r => { resume = r; });
+    const ledgerEntered = new Promise<void>(r => { markLedgerEntered = r; });
+    const origMarkDispatched = round.ctx.client.dispatch.markDispatched.bind(round.ctx.client.dispatch);
+    round.ctx.client.dispatch.markDispatched = async (input) => {
+      markLedgerEntered();
+      await gate;
+      return origMarkDispatched(input);
+    };
+    const merge = round.end({ to: ['user', '小獭'], expects_partner_decision: true, reason: '2128合入' });
+    try {
+      await ledgerEntered;
+      const unrelated = await round.end({ to: ['user'], expects_partner_decision: true, reason: '请决定报告日期' });
+      expect(unrelated.isError).toBeFalsy();
+      expect(String(unrelated.content[0].text)).not.toContain('merge_target=未绑定');
+    } finally {
+      resume();
+      round.ctx.client.dispatch.markDispatched = origMarkDispatched;
+    }
+    expect((await merge).isError).toBeFalsy();
+    const matters = await repos.matter.findByConversation('conv');
+    expect(matters).toHaveLength(2);
+    expect(matters.find(m => m.title === '2128合入')?.mergeTarget).toMatchObject({ number: 2128 });
+    expect(matters.find(m => m.title === '请决定报告日期')?.mergeTarget ?? null).toBeNull();
+  });
+
+  it('合入卡乱序登记②：两条均为 user-only 时无关事项先完成交棒与登记，仍由指向 PR 的交棒绑定卡片', async () => {
+    const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
+    const cardBody = `请拍板合入 ${url}\n\n` +
+      '```html-card title="合入"\n<div>按钮</div><script>otterCard.submit({ summary: \'2128合入\', data: { pr: 2128 } });</script>\n```';
+    const round = await turn();
+    round.ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
+    await round.speak(cardBody);
+    let resume!: () => void;
+    let markActiveEntered!: () => void;
+    const gate = new Promise<void>(r => { resume = r; });
+    const activeEntered = new Promise<void>(r => { markActiveEntered = r; });
+    const origGetActive = round.ctx.client.conversation.participant.getActive.bind(round.ctx.client.conversation.participant);
+    let holdNext = false;
+    round.ctx.client.conversation.participant.getActive = async (conversationId: string) => {
+      if (holdNext) {
+        markActiveEntered();
+        await gate;
+      }
+      return origGetActive(conversationId);
+    };
+    holdNext = true;
+    const merge = round.end({ to: ['user'], expects_partner_decision: true, reason: '2128合入' });
+    await activeEntered;
+    holdNext = false;
+    try {
+      const unrelated = await round.end({ to: ['user'], expects_partner_decision: true, reason: '请决定报告日期' });
+      expect(unrelated.isError).toBeFalsy();
+    } finally {
+      resume();
+      round.ctx.client.conversation.participant.getActive = origGetActive;
+    }
+    expect((await merge).isError).toBeFalsy();
+    const matters = await repos.matter.findByConversation('conv');
+    expect(matters).toHaveLength(2);
+    expect(matters.find(m => m.title === '2128合入')?.mergeTarget).toMatchObject({ number: 2128 });
+    expect(matters.find(m => m.title === '请决定报告日期')?.mergeTarget ?? null).toBeNull();
+  });
+
   it('合入卡事项写库失败时释放占位：同一 speak 后续重呈仍可正常绑定', async () => {
     const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
     const cardBody = `请拍板合入 ${url}\n\n` +
