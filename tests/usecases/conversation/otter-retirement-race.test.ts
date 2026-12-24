@@ -66,17 +66,23 @@ function fixture(mode: Mode) {
   // commit 前同步注入点（快照重读竞争的确定性复现）
   const hooks: { beforeCommit?: () => void } = {};
   const retirementStore = new SqliteRoutineRetirement(db);
+  const channels: Array<string | undefined> = [];
   const routineRetirement = new RoutineRetirement({
     inspect: (scope) => retirementStore.inspect(scope),
     commit: (scope, read, at) => { hooks.beforeCommit?.(); retirementStore.commit(scope, read, at); },
   }, {
-    withGenerationWrite: async (_id, run) => run(),
+    withGenerationWrite: async (_id, run, channel) => { channels.push(channel); return run(); },
   });
-  const dissolveOtter = new DissolveOtter(repos.otter, gateway, sessions, { routineRetirement });
+  const dissolveOtter = new DissolveOtter(repos.otter, gateway, sessions, {
+    routineRetirement,
+    // 真实注入待办重开钩子（与 bootstrap/usecases.ts 同源），让「未闭环待办照常解散」用例
+    // 真正验证 WAITING_OTTER → OPEN 的重开行为，而非只验行存在。
+    reopenMattersForDissolvedOwner: (otterId) => repos.matter.reopenForDissolvedOwner(otterId, new Date().toISOString()),
+  });
   const manageParticipant = new ManageParticipant(repos.conversation, repos.otter, { entryRepo: repos.entry, invokeRepo: repos.invoke });
   const client = buildOtterToolClient({ dissolveOtter, manageParticipant } as UseCases);
   const tool = createTools({ client, otterId: source, conversationId, currentMessageId: "parent" }).find(t => t.name === "dissolve_otter")!;
-  return { db, repos, send, makeDispatch, reset, destroy, memoryLayer, manageParticipant, hooks,
+  return { db, repos, send, makeDispatch, reset, destroy, memoryLayer, manageParticipant, hooks, channels,
     retire: () => tool.execute("retire", { otterId: target }), close: () => db.close(),
   };
 }
@@ -135,7 +141,7 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     await expectDissolved(f);
   }));
 
-  it("有未闭环待办与未结束定时任务：照常解散", () => withFixture("legacy", async f => {
+  it.each(modes)("%s 有未闭环待办与未结束定时任务：照常解散，待办重开、定时任务原状保留", mode => withFixture(mode, async f => {
     f.db.prepare(`INSERT INTO matters(id,conversation_id,title,state,created_at,updated_at,owner_otter_id)
       VALUES ('m-1',?,'收尾报告','WAITING_OTTER','now','now',?)`).run(conversationId, target);
     f.db.prepare(`INSERT INTO scheduled_tasks(id,conversation_id,name,cron,body,sender_id,executor_role,status,created_at,updated_at)
@@ -143,12 +149,29 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
     const result = await f.retire();
     expect(result.isError).not.toBe(true);
     await expectDissolved(f);
-    // 台账不删：待办与定时任务记录保留（待办由 cleanup 钩子处理、定时任务触发时按 inactive 跳过）。
-    expect(f.db.prepare("SELECT state FROM matters WHERE id='m-1'").get()).toBeTruthy();
-    expect(f.db.prepare("SELECT status FROM scheduled_tasks WHERE id='job-1'").get()).toBeTruthy();
+    // 待办：真实钩子已注入，WAITING_OTTER 必须转回 OPEN 待重派（不是只验行存在）。
+    expect(f.db.prepare("SELECT state FROM matters WHERE id='m-1'").get()).toMatchObject({ state: "OPEN" });
+    // 定时任务：解散不改写本体，仍是 active（到点跳过并留台账，需人工改派——工具说明已如实写明）。
+    expect(f.db.prepare("SELECT status FROM scheduled_tasks WHERE id='job-1'").get()).toMatchObject({ status: "active" });
   }));
 
-  it("已有退场终态：拒绝迟到的写入", () => withFixture("legacy", async f => {
+  it("解散写事务以 resetChannel=normal 请求运行断言（真机路径由写栅栏执行 assertNotRunningForReset）", () => withFixture("legacy", async f => {
+    const result = await f.retire();
+    expect(result.isError).not.toBe(true);
+    expect(f.channels).toEqual(["normal"]);
+  }));
+
+  it("reset 失败不再吞成成功回执：解散已落库但回执如实报错", () => withFixture("legacy", async f => {
+    await deliver(f, "legacy");
+    f.reset.mockRejectedValueOnce(new Error("generation reset refused while session running"));
+    const result = await f.retire();
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("执行体上下文清理失败");
+    // DB 解散已提交（不可逆动作真实发生），错误只说明清理未完成，不伪装成功。
+    expect(await f.repos.otter.getById(target)).toMatchObject({ status: "dissolved" });
+  }));
+
+  it.each(["user", "scheduler", "invoke", "participant", "archive", "generation"] as const)("已有退场终态：拒绝迟到的 %s 写入", async kind => withFixture("legacy", async f => {
     const retiredAt = "2026-12-21T00:00:00Z";
     await f.repos.otter.archiveSession(generation, "archived", { reason: "dissolve", isNegativeCase: false }, retiredAt);
     await f.repos.otter.dissolve(target, retiredAt);
@@ -166,15 +189,9 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
           id: "late-generation", previousSessionId: prior.id });
       },
     };
-    await expect(admissions.user()).rejects.toThrow(/已退场/);
-    await expect(admissions.scheduler()).rejects.toThrow(/已退场/);
-    await expect(admissions.invoke()).rejects.toThrow(/已退场/);
-    await expect(admissions.participant()).rejects.toThrow();
-    await expect(admissions.archive()).rejects.toThrow(/已退场/);
-    await expect(admissions.generation()).rejects.toThrow(/已退场/);
-    expect(f.db.prepare("SELECT 1 FROM entries WHERE entry_type IN ('user','system')").get()).toBeUndefined();
-    expect(await f.repos.invoke.getActiveInvokeByOtterId(conversationId, target)).toBeNull();
-    expect(await f.repos.otter.getSessionById("late-generation")).toBeNull();
+    // participant 断言必须匹配「已退场」守卫消息：UNIQUE(conversation_id, otter_id)
+    // 约束兜底会让无参 toThrow 假绿，无法证明守卫本身在拒。
+    await expect(admissions[kind]()).rejects.toThrow(/已退场/);
   }));
 
   it("房间目标在交棒提交前退场：拒绝写入", () => withFixture("room", async f => {

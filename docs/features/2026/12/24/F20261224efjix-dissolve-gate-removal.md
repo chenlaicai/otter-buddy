@@ -28,10 +28,10 @@ intent:
 
 | 被删保护 | 原想防的故障 | 早期信号 | 接班人 |
 |---|---|---|---|
-| 在途 invoke / isRunning 拒绝解散 | 解散一个还在跑的小獭丢掉未完成工作 | 解散回执出现真实异常 | 解散链路本身即清账：名下派工落 dissolved 终态、信号槽位补墓碑、WAITING_OTTER 待办转回 OPEN（dissolve-otter cleanupDissolved 钩子，失败仅日志）。真机上若执行体确在流式输出中，底层会话写锁（withGenerationWrite 的 assertNotRunningForReset）会抛真实技术错误「generation reset refused while session running」——这是数据库/会话正确性保护不是业务闸，错误文案如实可读 |
+| 在途 invoke / isRunning 拒绝解散 | 解散一个还在跑的小獭丢掉未完成工作 | 解散回执出现真实异常 | 未完工作（DB 在途 invoke 记录）不再拦截解散；但目标执行体正在流式运行时，解散写事务通过 `withGenerationWrite(…, resetChannel='normal')` 在写栅栏内执行 `assertNotRunningForReset`，以真实技术错误「generation reset refused while session running」拒绝且事务整体回滚（解散未生效，小獭完好）——这是会话/数据库正确性保护（写运行中的持久会话文件会撕裂它），不是业务闸，等执行体结束或先停再解散。归档后 `reset`/`destroy` 失败不再吞成成功回执：如实上抛并注明「解散已落库但执行体清理失败，需人工核查」 |
 | 房间派工未投影 / 受理凭证不明 / 定向工作未精确终态 | 已接纳的派工被解散吞掉、房间接棒凭据丢失 | 派工 entries 查不到接收 invoke | entries/invokes 台账不动、历史可查；signal-router 对 dissolved 目标按 skipped_inactive 跳过（有账可见），不吞不炸 |
 | 换世工作待恢复 / 换世预留未完成 | 解散后 pending resume/预留成孤儿 | restart_pending_* 表残留行 | 台账保留可查；恢复扫描对 dissolved 目标自然跳过 |
-| 未闭环待办 / 未结束定时任务 / 读回变化拒绝 | 小獭带着烂尾待办和活定时任务消失 | matters/scheduled_tasks 指向已解散獭 | 待办：WAITING_OTTER 转 OPEN 待重派（既有钩子）；定时任务：不改写、触发时 signal-router 按 skipped_inactive 跳过，任务本体留在台账由搭档与大獭改派或删除——解散不会静默删掉定时任务，也不会让它继续点火 |
+| 未闭环待办 / 未结束定时任务 / 读回变化拒绝 | 小獭带着烂尾待办和活定时任务消失 | matters/scheduled_tasks 指向已解散獭 | 待办：WAITING_OTTER 转 OPEN 待重派（reopenMattersForDissolvedOwner 钩子，失败仅日志）；定时任务：解散不改写任务本体，任务保持 active，到点触发时 `resolveExecutorOtter` 因执行体不在名册返回 no-such-role-in-roster（`src/usecases/scheduler/resolve-executor-otter.ts:39-41`），scheduler-service 落 skipped 执行记录并 `degradeRosterMissToPending`（once 任务收「任务将按 once 语义删除」系统通知；cron 任务保持 active 持续产生 skipped/pending 台账直到人工改派或删除）——不会静默删除，也不会继续点火执行 |
 
 ## 保留的四条机械底线
 
@@ -49,7 +49,7 @@ intent:
 ## 负面向验收（本次变更破坏/绕过了什么）
 
 - 绕过保护一：解散不再等未闭环待办闭环——烂尾待办由 dissolve 钩子转回 OPEN 待重派，而非消失；若钩子注入失败仅日志，待办留 OPEN（可见、可手动处置）。
-- 绕过保护二：解散不再等定时任务结束——active 定时任务保留且目标已 dissolved，触发时 skipped_inactive 跳过；不会静默删除，需搭档/大獭手动改派或清理。
+- 绕过保护二：解散不再等定时任务结束——active 定时任务本体保留且目标执行体已不在名册，触发时 resolveExecutorOtter 判 no-such-role-in-roster 落 skipped 记录（once 任务收删除通知后自清，cron 任务持续留 skipped/pending 台账）；不会静默删除，需搭档/大獭手动改派或清理。
 - 绕过保护三：解散不再要求房间派工精确交付终态——未完成的派工记录留在台账，不会丢，也不会被执行。
 - 三禁与事务原子性、乐观并发保护未破坏（测试钉死）。
 

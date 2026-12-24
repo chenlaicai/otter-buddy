@@ -88,18 +88,19 @@ export class DissolveOtter {
     await this.deps.routineRetirement.commit(scope);
     // Host archive + participant departure + non-admittable status are committed.
     // Do not change the whole conversation's memory layer for a single temporary actor.
-    const warnings: string[] = [];
+    // reset 失败如实上抛（不再吞成警告）：解散已落库，但执行体上下文未清理是真实异常，
+    // 回执必须说明实际状态（已解散、清理未完成），不能伪装成干净成功。
     try { await this.agentGateway.reset(otterId); }
     catch (error) {
-      warnings.push("执行体上下文清理未确认");
       this.deps.logger?.warn("Routine retirement reset failed after archive", { otterId, error: String(error) });
+      throw new DomainError(`解散 ${otterId} 已落库，但执行体上下文清理失败：${error instanceof Error ? error.message : String(error)}（执行体可能仍占用资源，需人工核查）`, "conflict");
     }
     try { await this.cleanupDissolved(otterId); }
     catch (error) {
-      warnings.push("执行体回收未确认");
       this.deps.logger?.warn("Routine retirement cleanup failed after archive", { otterId, error: String(error) });
+      throw new DomainError(`解散 ${otterId} 已落库，但执行体回收失败：${error instanceof Error ? error.message : String(error)}（执行体可能仍占用资源，需人工核查）`, "conflict");
     }
-    return warnings;
+    return [];
   }
 
   private async cleanupDissolved(otterId: string): Promise<void> {

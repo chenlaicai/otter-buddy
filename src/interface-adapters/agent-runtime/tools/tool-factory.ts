@@ -1831,7 +1831,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
 function createDissolveOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "dissolve_otter",
-    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已收工即可直接解散；未闭环待办、未结束定时任务、在途派工都不拦截解散——它们会自动落终态或转回待重派。搭档明确指示清理同一合格目标时不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场回执；仅当目标归属核实失败（如跨对话目标）、目标正被其它写入并发改动、或真实异常时报错，错误信息就是实际原因，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 原执行体不可恢复；会话归档不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
+    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已收工即可直接解散；未闭环待办、在途派工不拦截解散——待办自动转回待重派，名下派工记录落终态。搭档明确指示清理同一合格目标时不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场回执；目标正在执行中会被会话写保护以真实错误拒绝（等执行体结束或先停再解散）；目标归属核实失败（如跨对话目标）、并发改动或执行体清理失败也如实报错，错误信息就是实际原因，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 解散不改写定时任务本体——名下定时任务保持原状，到点时因执行体已不在名册而跳过并留 skipped/pending 台账，需要搭档或大獭手动改派或删除；原执行体不可恢复；会话归档不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
     parameters: {
       type: "object",
       properties: {
