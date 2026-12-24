@@ -1,15 +1,15 @@
 // @vitest-environment jsdom
 /**
- * F20261224wsnmq：POST 发送流 handler 接线组件级测试（#2328 审视跟进 3/4）。
+ * POST 发送流 handler 接线组件级测试（来源：点击确认卡重复 user 消息修复的审视跟进）。
  *
  * 覆盖两条链路到 upsertUserEntryMessage 的接线时序，锁定用户气泡不重复残留：
- *   时序 A：tmp 乐观气泡 → 常驻 SSE entry.user 替换 → POST 流 entry.user 随后到达
- *   时序 B：常驻 SSE entry.user 已替换 tmp → POST 流 entry.user 才到（去重幂等）
- *   sn 映射：POST 侧 realMsg 直接替换 tmp 时必须快照 senderName 进 sn
- *   （修复前 realMsg 缺 sn，IM 用户气泡回退全局名「我」——红证据）。
+ *   POST 先到：POST 流 entry.user 直接替换 tmp 乐观气泡（此时 realMsg 的 senderName
+ *   映射被真实消费——快照进 sn，气泡显示快照名而非全局名），常驻 SSE 同 entryId 随后到达。
+ *   SSE 先到：常驻 SSE entry.user 已替换 tmp，POST 流同 entryId 才到（去重幂等）。
+ *   另有一条 POST 单独先到的 sn 映射用例。
  *
- * 后端证据：POST SSE 流复用 broadcaster，entry.user 载荷含 senderName
- * （message-controller.ts broadcastEvent 条件展开 userEntry.senderName），
+ * 后端证据：POST SSE 流复用 broadcaster，entry.user 载荷条件展开 senderName
+ * （message-controller 的 broadcastEvent 与 subscribeBroadcasterForPostStream），
  * 前端 POST handler 收到的 data 与常驻通道同构。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
@@ -136,8 +136,22 @@ async function flushBatcher() {
   await act(async () => { await new Promise(r => setTimeout(r, 120)) })
 }
 
-describe('F20261224wsnmq：POST 发送流 realMsg 接线（sn 映射 + 去重不残留）', () => {
-  it('sn 映射：POST 流 entry.user 直接替换 tmp 时快照 senderName（修复前红：显示回退全局名）', async () => {
+function postFrame(entryId: string, seq: number, body: string) {
+  return entryUserFrame({
+    entryId, sequenceNum: seq, senderId: 'ou_joy', body,
+    createdAt: '2026-12-24T00:30:00.000Z', yieldTargets: [], senderName: 'joy',
+  })
+}
+
+function sseFrame(entryId: string, seq: number, body: string) {
+  return entryUserFrame({
+    entryId, sequenceNum: seq, senderId: 'ou_joy', body,
+    createdAt: '2026-12-24T00:30:00.000Z', yieldTargets: [], senderName: 'joy',
+  })
+}
+
+describe('POST 发送流 realMsg 接线：sn 映射 + 双通道到达顺序去重不残留', () => {
+  it('sn 映射：POST 流 entry.user 直接替换 tmp 时快照 senderName（变异目标：删 POST sn 单行应变红）', async () => {
     await mountPage()
     await typeAndSend('你好 sn 映射')
     // tmp 乐观气泡：默认显示全局名
@@ -145,77 +159,52 @@ describe('F20261224wsnmq：POST 发送流 realMsg 接线（sn 映射 + 去重不
     expect(bubbleName(userBubbles()[0]!)).toBe('测试用户')
 
     // POST 流 entry.user（后端 broadcastEvent 携带 senderName——IM 身份链）
-    act(() => {
-      postStream!.push(entryUserFrame({
-        entryId: 'e-sn-1', sequenceNum: 7, senderId: 'ou_joy', body: '你好 sn 映射',
-        createdAt: '2026-12-24T00:30:00.000Z', yieldTargets: [], senderName: 'joy',
-      }))
-    })
+    act(() => { postStream!.push(postFrame('e-sn-1', 7, '你好 sn 映射')) })
     await flushBatcher()
 
-    // 修复断言：realMsg 替换 tmp 后只有一条气泡，显示快照名（修复前 sn 缺失 → 回退「测试用户」）
+    // 修复断言：realMsg 替换 tmp 后只有一条气泡，显示快照名（缺 sn 时回退「测试用户」）
     expect(userBubbles()).toHaveLength(1)
     expect(userBubbles()[0]!.textContent).toContain('你好 sn 映射')
     expect(bubbleName(userBubbles()[0]!)).toBe('joy')
   })
 
-  it('时序 A：tmp → 常驻 SSE entry.user 替换 → POST 流同 entryId 随后到达 → 仅一条气泡', async () => {
+  it('POST 先到：POST 流 entry.user 替换 tmp 后常驻 SSE 同 entryId 随后到达 → 仅一条气泡（反向顺序去重）', async () => {
     await mountPage()
-    await typeAndSend('时序 A 消息')
+    await typeAndSend('POST先到消息')
     expect(userBubbles()).toHaveLength(1)
+    expect(bubbleName(userBubbles()[0]!)).toBe('测试用户')
 
-    // 常驻通道先到：替换 tmp（真实 entryId + seq 接管）
-    act(() => {
-      SSEStubXHR.instances[0]!.tick(entryUserFrame({
-        entryId: 'e-a-1', sequenceNum: 8, senderId: 'ou_joy', body: '时序 A 消息',
-        createdAt: '2026-12-24T00:31:00.000Z', yieldTargets: [], senderName: 'joy',
-      }))
-    })
+    // POST 流先到：realMsg 直接替换 tmp（senderName 映射在此被真实消费）
+    act(() => { postStream!.push(postFrame('e-a-1', 8, 'POST先到消息')) })
     await flushBatcher()
     expect(userBubbles()).toHaveLength(1)
     expect(bubbleName(userBubbles()[0]!)).toBe('joy')
 
-    // POST 流同 entryId 随后到达：upsertUserEntryMessage 幂等，不重复
-    act(() => {
-      postStream!.push(entryUserFrame({
-        entryId: 'e-a-1', sequenceNum: 8, senderId: 'ou_joy', body: '时序 A 消息',
-        createdAt: '2026-12-24T00:31:00.000Z', yieldTargets: [], senderName: 'joy',
-      }))
-    })
+    // 常驻 SSE 同 entryId 随后到达：幂等，不重复不换名
+    act(() => { SSEStubXHR.instances[0]!.tick(sseFrame('e-a-1', 8, 'POST先到消息')) })
     await flushBatcher()
 
     expect(userBubbles()).toHaveLength(1)
-    expect(userBubbles()[0]!.textContent).toContain('时序 A 消息')
+    expect(userBubbles()[0]!.textContent).toContain('POST先到消息')
     expect(bubbleName(userBubbles()[0]!)).toBe('joy')
-    expect(container.textContent).not.toContain('tmp-')
   })
 
-  it('时序 B：常驻 SSE 已替换 tmp → POST 流才到 → 不残留重复气泡且内容正确', async () => {
+  it('SSE 先到：常驻 SSE 已替换 tmp → POST 流才到 → 不残留重复气泡且内容正确', async () => {
     await mountPage()
-    await typeAndSend('时序 B 消息')
+    await typeAndSend('SSE先到消息')
 
     // SSE 先到（替换 tmp）
-    act(() => {
-      SSEStubXHR.instances[0]!.tick(entryUserFrame({
-        entryId: 'e-b-1', sequenceNum: 9, senderId: 'ou_joy', body: '时序 B 消息',
-        createdAt: '2026-12-24T00:32:00.000Z', yieldTargets: [], senderName: 'joy',
-      }))
-    })
+    act(() => { SSEStubXHR.instances[0]!.tick(sseFrame('e-b-1', 9, 'SSE先到消息')) })
     await flushBatcher()
     expect(userBubbles()).toHaveLength(1)
 
     // POST 响应随后才到
-    act(() => {
-      postStream!.push(entryUserFrame({
-        entryId: 'e-b-1', sequenceNum: 9, senderId: 'ou_joy', body: '时序 B 消息',
-        createdAt: '2026-12-24T00:32:00.000Z', yieldTargets: [], senderName: 'joy',
-      }))
-    })
+    act(() => { postStream!.push(postFrame('e-b-1', 9, 'SSE先到消息')) })
     await flushBatcher()
 
     const bubbles = userBubbles()
     expect(bubbles).toHaveLength(1)
-    expect(bubbles[0]!.textContent).toContain('时序 B 消息')
+    expect(bubbles[0]!.textContent).toContain('SSE先到消息')
     // tmp 全局名气泡不得残留
     expect(bubbleName(bubbles[0]!)).toBe('joy')
   })
