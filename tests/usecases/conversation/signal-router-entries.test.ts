@@ -367,8 +367,8 @@ describe("SignalRouter 数据源（F20260913ctlv 彻底切换补漏）", () => {
 
 });
 
-describe("SignalRouter 绑定信号热池旁路（F20261223schof S1）", () => {
-  it("F20261223schof S1：绑定信号+目标运行中 → 热池旁路强制冷执行（约束与证据句柄随 ChainInput）", async () => {
+describe("SignalRouter 绑定信号热池旁路（F20261224schof S1）", () => {
+  it("F20261224schof S1：绑定信号+目标运行中 → 热池旁路强制冷执行（约束与证据句柄随 ChainInput）", async () => {
     // 绑定 scheduler 锚点（metadata.source='scheduler'+冻结约束）；目标运行中且
     // followUp/steer 均可用——旧行为会热池注入（无约束无证据），修复后必须走冷执行。
     const entry = createEntry({
@@ -397,7 +397,7 @@ describe("SignalRouter 绑定信号热池旁路（F20261223schof S1）", () => {
     expect(chainCalls[0]!.requiredExecutionMachineIds).toEqual(["connector-abcd1234"]);
   });
 
-  it("F20261223schof S1 对照：未绑定 scheduler 信号+目标运行中 → 热池注入照旧（现状不变）", async () => {
+  it("F20261224schof S1 对照：未绑定 scheduler 信号+目标运行中 → 热池注入照旧（现状不变）", async () => {
     const entry = createEntry({
       entryType: "system",
       senderType: "system",

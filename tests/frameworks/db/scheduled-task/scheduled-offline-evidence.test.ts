@@ -74,7 +74,7 @@ function executionFixture(overrides: Partial<ScheduledTaskExecution> = {}): Sche
   };
 }
 
-describe("F20261223schof 定时任务离线语义（数据层）", () => {
+describe("F20261224schof 定时任务离线语义（数据层）", () => {
   let db: Database.Database;
   let repo: SqliteScheduledTaskRepository;
 

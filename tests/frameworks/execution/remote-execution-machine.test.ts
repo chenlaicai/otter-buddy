@@ -356,7 +356,7 @@ describe("RemoteExecutionMachine（C2 执行通道核心）", () => {
   });
 });
 
-describe("RemoteExecutionMachine（F20261223schof waiter 会话归属）", () => {
+describe("RemoteExecutionMachine（F20261224schof waiter 会话归属）", () => {
   let h: ReturnType<typeof setup>;
   beforeEach(() => { h = setup(); });
 

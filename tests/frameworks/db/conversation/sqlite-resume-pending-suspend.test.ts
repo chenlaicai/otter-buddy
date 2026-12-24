@@ -102,7 +102,7 @@ describe("S4 组合验收（guard × 真库队列行终态）", () => {
   });
 });
 
-describe("F20261223schof 恢复终态合同（restart_pending_resumes）", () => {
+describe("F20261224schof 恢复终态合同（restart_pending_resumes）", () => {
   let db: Database.Database;
   let repo: SqliteResumePendingRepository;
 
