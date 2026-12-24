@@ -100,4 +100,42 @@ for (const width of [414, 1190]) {
     await page.keyboard.press('Escape')
     await expect(dialog).toHaveCount(0)
   })
+
+  test(`jump-to-latest-own-message button sits above composer and jumps directly in timeline (${width}px)`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 850 })
+    await installFixture(page)
+    await page.goto(`/conversation/${room}`)
+    const scroller = page.locator('[data-reply-reader-scroll]')
+    const button = page.getByTestId('jump-my-last')
+    await expect(scroller.locator('[data-message-id="loaded-anchor"]')).toBeVisible()
+    await expect(button).toBeVisible()
+
+    // 按钮在输入区正上方，不与输入框重叠，且完整落在视口内
+    const rect = await button.boundingBox()
+    const textarea = page.locator('textarea').first()
+    const inputRect = await textarea.boundingBox()
+    expect(rect && inputRect).toBeTruthy()
+    expect(rect!.y + rect!.height).toBeLessThanOrEqual(inputRect!.y + 1)
+    expect(rect!.x).toBeGreaterThanOrEqual(0)
+    expect(rect!.x + rect!.width).toBeLessThanOrEqual(width)
+
+    // 未展开回看弹层、未加载原话也直接补进主时间线并高亮，出现「回到刚才」
+    await expect(scroller.locator('[data-message-id="old-anchor"]')).toHaveCount(0)
+    await button.click()
+    await expect(scroller.locator('[data-message-id="old-anchor"]')).toHaveClass(/highlight-message/)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: '回到刚才' })).toBeVisible()
+
+    const nodeRect = await scroller.locator('[data-message-id="old-anchor"]').evaluate(el => {
+      const r = el.getBoundingClientRect()
+      return { top: r.top, bottom: r.bottom }
+    })
+    const scrollRect = await scroller.evaluate(el => el.getBoundingClientRect().top)
+    expect(nodeRect.top).toBeGreaterThanOrEqual(scrollRect - 1)
+    const shotPath = testInfo.outputPath(`jump-my-last-${width}.png`)
+    await page.screenshot({ path: shotPath })
+
+    await page.getByRole('button', { name: '回到刚才' }).click()
+    await expect(scroller.locator('[data-message-id="old-anchor"]')).not.toHaveClass(/highlight-message/)
+  })
 }

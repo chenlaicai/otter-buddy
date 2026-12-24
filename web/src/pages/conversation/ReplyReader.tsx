@@ -4,7 +4,7 @@ import { readReplies } from '../../api/client'
 import type { LocalMessage } from '../../lib/mappers'
 
 type View = { mode: 'mine' } | { mode: 'related' | 'window'; entryId: string }
-type ReaderContextValue = { mine(button: HTMLButtonElement): void; show(id: string, button: HTMLButtonElement): void; previews: Record<string, ReplyReaderEntryDTO> }
+type ReaderContextValue = { mine(button: HTMLButtonElement): void; jumpLatestMine(button: HTMLButtonElement): void; locatingMine: boolean; show(id: string, button?: HTMLButtonElement): void; previews: Record<string, ReplyReaderEntryDTO> }
 const Reader = createContext<ReaderContextValue | null>(null)
 
 const actionStyle = 'rounded-lg px-2 py-1 text-xs text-stone-700 hover:bg-stone-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700'
@@ -12,6 +12,21 @@ const actionStyle = 'rounded-lg px-2 py-1 text-xs text-stone-700 hover:bg-stone-
 export function MyMessagesButton() {
   const reader = useContext(Reader)
   return <button type="button" className={`${actionStyle} shrink-0`} onClick={event => reader?.mine(event.currentTarget)}>我的发言</button>
+}
+
+/** 输入框上方的一键直达入口：定位最近一次本人发言，不打开回看面板。 */
+export function JumpToMyLastButton() {
+  const reader = useContext(Reader)
+  const busy = reader?.locatingMine ?? false
+  return <button
+    type="button"
+    data-testid="jump-my-last"
+    title="在主时间线定位我最近一次发送的消息"
+    disabled={busy || !reader}
+    aria-busy={busy}
+    className={`${actionStyle} shrink-0 rounded-full border border-stone-200/90 bg-white/95 shadow-sm`}
+    onClick={event => reader?.jumpLatestMine(event.currentTarget)}
+  >{busy ? '定位中…' : '跳到我的最近发言'}</button>
 }
 
 export function ReplyQuote({ origin }: { origin: ReplyOriginDTO }) {
@@ -49,11 +64,20 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
   const [previews, setPreviews] = useState<Record<string, ReplyReaderEntryDTO>>({})
   const [jump, setJump] = useState<{ node: HTMLElement; list: HTMLElement; top: number }>()
   const [locating, setLocating] = useState(false)
+  const [locatingMine, setLocatingMine] = useState(false)
+  const [mineNotice, setMineNotice] = useState<string>()
   const from = useRef<HTMLButtonElement>(null)
   const focusPosition = useRef<{ list: HTMLElement; id: string; offset: number } | undefined>(undefined)
   const alive = useRef(true)
   const locateToken = useRef(0)
-  useEffect(() => () => { alive.current = false }, [])
+  const mineToken = useRef(0)
+  const mineAbort = useRef<AbortController>(undefined)
+  const noticeTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  useEffect(() => () => {
+    alive.current = false
+    mineAbort.current?.abort()
+    if (noticeTimer.current) clearTimeout(noticeTimer.current)
+  }, [])
   const previewIds = [...new Set(messages.flatMap(message => message.replyOrigin ? [message.replyOrigin.entryId] : []))].slice(-40).join(',')
   useEffect(() => {
     if (!conversationId || !previewIds) return
@@ -130,9 +154,35 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
       if (!ok && alive.current && token === locateToken.current) setViews([{ mode: 'window', entryId: id }])
     })
   }
-  return <Reader.Provider value={{ previews, show, mine: button => { from.current = button; holdChat(); setViews([{ mode: 'mine' }]) } }}>
+  function notifyMine(message: string) {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current)
+    setMineNotice(message)
+    noticeTimer.current = setTimeout(() => { if (alive.current) setMineNotice(undefined) }, 3000)
+  }
+  async function jumpLatestMine(button: HTMLButtonElement) {
+    mineAbort.current?.abort()
+    const abort = new AbortController()
+    mineAbort.current = abort
+    const token = ++mineToken.current
+    const stale = () => abort.signal.aborted || !alive.current || mineToken.current !== token
+    setLocatingMine(true)
+    try {
+      // 与「我的发言」面板同源：服务端按本人 web 实发且 sequence_num DESC 排好序，第一条即最近一次。
+      const page = await readReplies<ReplyReaderPageDTO>(conversationId, { mode: 'mine' }, abort.signal)
+      if (stale()) return
+      const latest = page.items[0]
+      if (!latest) { notifyMine('暂无可定位的我的发言'); return }
+      show(latest.id, button)
+    } catch {
+      if (!stale()) notifyMine('定位我的最近发言失败，请重试')
+    } finally {
+      if (!stale()) setLocatingMine(false)
+    }
+  }
+  return <Reader.Provider value={{ previews, show, jumpLatestMine, locatingMine, mine: button => { from.current = button; holdChat(); setViews([{ mode: 'mine' }]) } }}>
     {children}
     {locating && <div role="status" className="absolute left-1/2 top-14 z-20 -translate-x-1/2 rounded-xl bg-white px-3 py-1.5 text-xs text-stone-700 shadow">正在定位原话…</div>}
+    {mineNotice && <div role="status" data-testid="jump-my-last-notice" className="absolute left-1/2 top-24 z-20 -translate-x-1/2 rounded-xl bg-white px-3 py-1.5 text-xs text-stone-700 shadow">{mineNotice}</div>}
     {jump && <button type="button" className="absolute right-4 top-14 z-10 rounded-xl bg-white px-3 py-1.5 text-xs shadow" onClick={backToChat}>回到刚才</button>}
     {view && <ReaderDialog view={view} conversationId={conversationId}
       close={backToChat} back={views.length > 1 ? () => setViews(current => current.slice(0, -1)) : undefined}

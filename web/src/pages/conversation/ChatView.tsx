@@ -1,4 +1,4 @@
-import { MyMessagesButton, ReplyReader } from "./ReplyReader"
+import { JumpToMyLastButton, MyMessagesButton, ReplyReader } from "./ReplyReader"
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {Archive, ShieldAlert, Activity, GripHorizontal, Cpu} from 'lucide-react'
 import type { LocalConversation as Conversation, LocalOtter as Otter, LocalMessage as Message, LocalLinkedResource as LinkedResource } from '../../lib/mappers'
@@ -379,6 +379,9 @@ export function ChatView(props: ChatViewProps) {
             </div>
           </div>
         )}
+        <div className="flex shrink-0 justify-end px-3 pb-1">
+          <JumpToMyLastButton />
+        </div>
         <MessageInput
           onSend={handleSendWithStaging}
           disabled={c?.status === 'archived'}
