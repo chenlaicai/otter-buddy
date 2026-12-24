@@ -128,11 +128,20 @@ export class SqliteRoutineRetirement implements RoutineRetirementStore {
         SELECT json_extract(value,'$.key') FROM json_each(e.metadata,'$.roomAssignments')
           WHERE json_extract(value,'$.target')=@otterId LIMIT 1), '') END AS formal,
       EXISTS (SELECT 1 FROM invokes i WHERE i.conversation_id=e.conversation_id AND i.otter_id=@otterId
-        AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id OR EXISTS (
-          SELECT 1 FROM entries reply JOIN invokes source ON source.id=e.invoke_id AND source.conversation_id=e.conversation_id
-          WHERE e.entry_type='yield' AND reply.invoke_id=i.id AND reply.conversation_id=e.conversation_id
-            AND reply.entry_type='yield' AND reply.status='completed' AND json_extract(reply.metadata,'$.replyToYield')=e.id
-            AND reply.yield_targets=json_array(source.otter_id)))
+        AND (i.trigger_entry_id=e.id OR json_extract(i.metadata,'$.yieldEntryId')=e.id
+          -- 原生合并/恢复投递不逐条回指 yieldEntryId：条目入库后新起跑并到终态的 invoke 已覆盖它
+          OR i.started_at >= e.created_at
+          -- 已确认 steer 注入由当轮宿主消费（可能打断宿主不另建 invoke）：宿主到终态即已消费
+          OR (json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumed')='steered'
+            AND json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumedAt') IS NOT NULL
+            AND i.started_at <= json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumedAt')
+            AND i.ended_at IS NOT NULL
+            AND i.ended_at >= json_extract(json_extract(e.metadata,'$.signalMeta'),'$.consumedAt'))
+          OR EXISTS (
+            SELECT 1 FROM entries reply JOIN invokes source ON source.id=e.invoke_id AND source.conversation_id=e.conversation_id
+            WHERE e.entry_type='yield' AND reply.invoke_id=i.id AND reply.conversation_id=e.conversation_id
+              AND reply.entry_type='yield' AND reply.status='completed' AND json_extract(reply.metadata,'$.replyToYield')=e.id
+              AND reply.yield_targets=json_array(source.otter_id)))
         AND i.status IN ('completed','aborted','failed')) AS finished
       FROM entries e WHERE e.conversation_id=@conversationId AND e.entry_type IN ('user','system','yield')
       AND e.status='completed' AND EXISTS (SELECT 1 FROM json_each(e.yield_targets) WHERE value=@otterId)
