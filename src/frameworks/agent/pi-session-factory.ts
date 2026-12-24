@@ -589,13 +589,27 @@ export class PiSessionFactory implements AgentGateway {
   async destroy(otterId: string): Promise<void> {
     const release = await this.lockManager.acquire(`session:${otterId}`);
     try {
-      await this._destroyInternal(otterId);
+      await this._stopRuntimeInternal(otterId);
+      // 删除持久化数据（不删除 session 文件，保留用于审计）
+      this.cfg.db.transaction(() => { this.sessionStore.delete(otterId); this.cfg.otterConfigProvider.deleteConfig(otterId); })();
     } finally {
       release();
     }
   }
 
-  private async _destroyInternal(otterId: string): Promise<void> {
+  /** 仅停内存运行体（abort/evict/映射），不碰任何数据库删除。
+   *  解散链路用这个：删库动作（会话映射 + 配置）由解散事务统一原子提交，
+  //  避免「配置已删、事务回滚」的半态（三路拆闸三审发现的隐患根治）。 */
+  async stopRuntime(otterId: string): Promise<void> {
+    const release = await this.lockManager.acquire(`session:${otterId}`);
+    try {
+      await this._stopRuntimeInternal(otterId);
+    } finally {
+      release();
+    }
+  }
+
+  private async _stopRuntimeInternal(otterId: string): Promise<void> {
     const poolKeys = [...this.poolMeta.keys()].filter(key => key === otterId || this.poolMeta.get(key)?.otterId === otterId);
     for (const key of poolKeys) {
       this.pool.evict(key);
@@ -606,8 +620,6 @@ export class PiSessionFactory implements AgentGateway {
       try { await entry.abort(); } catch { /* abort 失败不阻塞销毁 */ }
       this.activeSessions.delete(key);
     }
-    // 删除持久化数据（不删除 session 文件，保留用于审计）
-    this.cfg.db.transaction(() => { this.sessionStore.delete(otterId); this.cfg.otterConfigProvider.deleteConfig(otterId); })();
     this.pendingIdentity.delete(otterId);
     this.legacySessionOtters.delete(otterId);
   }

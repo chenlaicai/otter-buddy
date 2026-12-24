@@ -3,7 +3,7 @@ import { DomainError } from "@entities/errors";
 import type { OtterRepository } from "./otter-repository";
 import type { AgentGateway } from "./agent-gateway";
 import type { ManageSession, ArchiveSessionInput } from "./manage-session";
-import { preserveOtter, type RoutineRetirement, type RoutineRetirementScope } from "./routine-retirement";
+import { type RoutineRetirement, type RoutineRetirementScope } from "./routine-retirement";
 
 export class DissolveOtter {
   constructor(
@@ -82,22 +82,23 @@ export class DissolveOtter {
   /** The tool uses only this path; explicit administrative operations retain execute(). */
   async retireRoutine(scope: RoutineRetirementScope): Promise<string[]> {
     const { otterId } = scope;
-    if (!this.deps?.routineRetirement) preserveOtter(otterId, "例行退场的运行时证明不可用");
+    if (!this.deps?.routineRetirement) {
+      throw new DomainError(`例行退场依赖未注入，无法解散 ${otterId}`, "validation");
+    }
+    // ① 仅停内存运行体（abort/evict/映射），不碰任何数据库删除——删库动作
+    //    （会话映射 + 配置行）由②的解散事务统一原子提交，回滚时配置不丢，
+    //    彻底消灭「配置已删、事务回滚」的半解散态。stopRuntime 未实现时降级 destroy（兼容 mock）。
+    try { await (this.agentGateway.stopRuntime?.(otterId) ?? this.agentGateway.destroy(otterId)); }
+    catch (error) {
+      throw new DomainError(`解散 ${otterId} 中止：执行体停止失败（${error instanceof Error ? error.message : String(error)}），未发生任何解散写入`, "conflict");
+    }
+    // ② DB 原子提交：归档 + 退场 + 状态 + 会话映射/配置删除（wipe），全部同一事务。
+    //    resetChannel=normal 作为写栅栏存在时的双保险，执行体已停后不会触发。
     await this.deps.routineRetirement.commit(scope);
-    // Host archive + participant departure + non-admittable status are committed.
-    // Do not change the whole conversation's memory layer for a single temporary actor.
-    const warnings: string[] = [];
-    try { await this.agentGateway.reset(otterId); }
-    catch (error) {
-      warnings.push("执行体上下文清理未确认");
-      this.deps.logger?.warn("Routine retirement reset failed after archive", { otterId, error: String(error) });
-    }
-    try { await this.cleanupDissolved(otterId); }
-    catch (error) {
-      warnings.push("执行体回收未确认");
-      this.deps.logger?.warn("Routine retirement cleanup failed after archive", { otterId, error: String(error) });
-    }
-    return warnings;
+    // ③ 账面清账钩子（派工/信号/待办）——失败仅日志（既有设计：台账是记账面不是控制面）。
+    //    cleanupDissolved 内的 destroy 此时是幂等 no-op（运行体已停、库行已删）。
+    await this.cleanupDissolved(otterId);
+    return [];
   }
 
   private async cleanupDissolved(otterId: string): Promise<void> {
