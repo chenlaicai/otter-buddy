@@ -3,7 +3,7 @@ import { bindRoomUserAttempt as bindRoomUserAttemptWrite, completeRoomUserAttemp
 import { failInFlightEntries as failInFlightEntriesWrite } from "./sqlite-inflight-writes";
 import { assertNotRetired } from "../otter/assert-not-retired";
 import type Database from "better-sqlite3";
-import { claimAbnormalInvokeEnd, claimYieldCommit, claimYieldedInvokeEnd, hasOpenCompletedContinuation, projectRoomYield, reserveRoomYield } from "./invoke-terminal-writes";
+import { claimAbnormalInvokeEnd, claimYieldCommit, claimYieldedInvokeEnd, hasOpenCompletedContinuation } from "./invoke-terminal-writes";
 import { attachEntryAttachment, bindEntryAttachments, bindEntryAttachmentsBestEffort, getEntryAttachments, getAttachmentRefsByIds, upsertEntryFts } from "./entry-attachment-helpers";
 import type { Entry, EntryMetadata, EntryStatus } from "@entities/conversation/entry";
 import type { AttachmentRef } from "@entities/conversation/attachment";
@@ -12,10 +12,6 @@ import type {
   EntryRepository,
   GetEntriesOptions,
   YieldCommit,
-  RoomYieldFence,
-  RoomYieldProjection,
-  RoomYieldReceipt,
-  RoomYieldReservation,
 } from "@usecases/conversation/entry-repository";
 import { enqueueProjectionOutbox } from "../memory/projection-outbox-repository";
 import { assertUpdated } from "../assert-updated";
@@ -185,20 +181,6 @@ export class SqliteEntryRepository implements EntryRepository {
   async getCommittedYieldIds(conversationId: string, invokeId: string): Promise<string[]> {
     return (this.db.prepare(`SELECT id FROM entries WHERE conversation_id=? AND invoke_id=?
       AND entry_type='yield' AND status='completed' ORDER BY sequence_num`).all(conversationId, invokeId) as Array<{id: string}>).map(row => row.id);
-  }
-
-  async reserveRoomYield(input: RoomYieldReservation): Promise<RoomYieldFence | null> {
-    return reserveRoomYield(this.db, input);
-  }
-
-  async projectRoomYield(fence: RoomYieldFence, receipt: RoomYieldReceipt): Promise<RoomYieldProjection> {
-    return projectRoomYield(this.db, fence, receipt, {
-      read: id => {
-        const row = this.db.prepare("SELECT * FROM entries WHERE id = ?").get(id) as EntryRow | undefined;
-        return row ? rowToEntry(row) : undefined;
-      },
-      insert: entry => this.insertWithSequence(entry),
-    });
   }
 
   hasOpenCompletedContinuation(invokeId: string): boolean {

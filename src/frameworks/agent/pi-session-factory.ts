@@ -1,5 +1,5 @@
 import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
-import type { LiveYieldDisposition, LiveYieldInput, RoomClaimed, RoomRecoveryAdmission } from "@usecases/ports/yield-routing";
+import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
 /**
  * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
  *
@@ -260,19 +260,6 @@ export interface AgentRunResult {
 
 
 
-type DispatchRecoveredRoomAssignment = (input: {
-  conversationId: string;
-  userMessageContent: string;
-  senderId: string;
-  initialTargets: string[];
-  triggerMessageId: string;
-  initialYieldEntryId: string;
-  initialRoomAssignmentKey: string;
-  failOnInvokeError: true;
-  onInitialRoomClaim: RoomClaimed;
-  triggerSenderType: 'otter';
-}) => Promise<unknown>;
-
 /** invoke() 选项 */
 export interface InvokeOptions {
   dynamicContext?: DynamicContext;
@@ -301,6 +288,7 @@ export interface InvokeOptions {
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  serialYieldId?: string;
   yieldHolderExcluded?: boolean;
   /** 发出獭决定的忙碌时投递方式（yield 的 mode 参数逐层透传）：interrupt=目标忙碌时 steer 打断，
    *  缺省=followUp 排队。仅作用于 room 正式认领的原子 admit。 */
@@ -311,9 +299,7 @@ export interface InvokeOptions {
   emitEvent?: (event: { event: string; data: Record<string, unknown> }) => void;
   onYieldCommitted?: YieldCommitted;
   /** Host-issued assignment from a committed room yield. Never supplied by a tool. */
-  roomAssignmentKey?: string;
   teamSourceId?: string;
-  roomRecovery?: RoomRecoveryAdmission;
   isHostAborted?: () => boolean;
   /** 本对话搭档（用户）id——belief preference 来源身份校验用。
    *  Web 缺省走 tool-builder "user"；IM 平台由装配层经 PartnerResolver 解析后注入。
@@ -388,9 +374,7 @@ import { getModelSource, withModelOverride } from "./durable-model-runtime";
 import { readDurableActiveSessionEntries } from "./durable-slice-source";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { PiSessionPool } from "@frameworks/pi/pi-session-pool";
-import { RoomRuntimeManager, type RecoverableRoomAssignment } from "./room-runtime";
-import { roomAssignmentKey } from "@entities/conversation/execution-mode";
-import type { RoomAssignmentReceipt, RoomYieldFence, RoomYieldReceipt } from "@usecases/conversation/entry-repository";
+import { RoomRuntimeManager } from "./room-runtime";
 
 /** 启动游标推进守卫——batchMaxSeq<=0（「无新读」哨兵）时不推进，
  *  防 0 写入把游标归零、下一轮全历史当未读注入（10-13 三起同型爆窗事故）。
@@ -504,113 +488,6 @@ export class PiSessionFactory implements AgentGateway {
     this.pool = new PiSessionPool(async () => { throw new Error("pool factory must not be called directly"); });
     this.pool.onEvict = (key) => { this.clearDelegation(key); this.poolMeta.delete(key); };
     this.pool.start();
-  }
-
-  private async ensureRoomSession(conversationId: string, otterId: string): Promise<DurableSession> {
-    const poolKey = this.poolKey(otterId, conversationId);
-    const existing = this.poolMeta.get(poolKey);
-    if (existing) return existing.session;
-    const epoch = mintEpoch(otterId, `room-binding:${poolKey}`);
-    return invokeEpochStorage.run(epoch, async () => {
-      const release = await this.lockManager.acquire(`session:${poolKey}`, undefined, epoch);
-      try {
-        const current = this.poolMeta.get(poolKey);
-        if (current) return current.session;
-        const otterConfig = this.cfg.otterConfigProvider.getConfig(otterId);
-        if (!otterConfig) throw new Error(`Otter config not found: ${otterId}`);
-        const register = createInvokeRegister();
-        resetInvokeRegister(register, undefined, { currentConversationId: conversationId, currentInvokeId: `room-binding:${randomUUID()}` });
-        const created = await this._createSessionWithTools(otterId, otterConfig.otterType, {
-          conversationId, currentInvokeId: register.currentInvokeId,
-        }, register);
-        this._deleteActiveSessionIfOwned(poolKey);
-        this.poolMeta.set(poolKey, { session: created.session, toolContext: created.toolContext, register, otterType: otterConfig.otterType, otterId, epoch });
-        this.pool.adopt(poolKey, created.session);
-        return created.session;
-      } finally {
-        release();
-      }
-    });
-  }
-
-  async acceptRoomYield(fence: RoomYieldFence): Promise<RoomYieldReceipt> {
-    const conversationId = fence.endEntry.conversationId;
-    const source = this.poolMeta.get(this.poolKey(fence.otterId, conversationId));
-    if (!source || source.register.currentInvokeId !== fence.endEntry.invokeId) {
-      throw new Error('Room yield source is not the live invocation owner');
-    }
-    const targets = [...new Set(fence.yieldEntry.yieldTargets?.filter(id => id !== 'user') ?? [])];
-    const assignments: RoomAssignmentReceipt[] = [];
-    for (const target of targets) {
-      const targetSession = await this.ensureRoomSession(conversationId, target);
-      const assignee = targetSession.roomConversationId;
-      if (!assignee) throw new Error(`Room target is not bound: ${target}`);
-      const accepted = await source.session.acceptRoomAssignment({
-        key: roomAssignmentKey(fence.key, target),
-        assignee,
-        instruction: fence.instruction,
-        recipientId: fence.otterId,
-        fromOtterId: fence.otterId,
-        assigneeOtterId: target,
-        yieldEntryId: fence.yieldEntry.id,
-      }, BACKGROUND_CONTEXT) as { taskId: unknown; entryId: unknown; key: string };
-      assignments.push({ key: accepted.key, taskId: String(accepted.taskId), entryId: String(accepted.entryId), target });
-    }
-    return { key: fence.key, assignments };
-  }
-
-  async recordRoomProgress(input: { invokeId: string; entryId: string; text: string }): Promise<void> {
-    const invoke = this.cfg.db.prepare('SELECT conversation_id, otter_id, metadata FROM invokes WHERE id = ?')
-      .get(input.invokeId) as { conversation_id: string; otter_id: string; metadata: string | null } | undefined;
-    const metadata = invoke?.metadata ? JSON.parse(invoke.metadata) as Record<string, unknown> : undefined;
-    const key = metadata?.roomAssignmentKey;
-    if (!invoke || typeof key !== 'string') throw new Error('Room progress has no assignment');
-    const session = this.poolMeta.get(this.poolKey(invoke.otter_id, invoke.conversation_id))?.session;
-    if (!session) throw new Error('Room progress source is not live');
-    await session.recordRoomProgress(key, input.text, BACKGROUND_CONTEXT);
-  }
-
-  readonly #roomRecoveryInFlight = new Set<string>();
-
-  async recoverRoomAssignments(dispatch: DispatchRecoveredRoomAssignment) {
-    const assignments = await this.roomRuntime.recoverableAssignments();
-    const counts = { found: assignments.length, dispatched: 0, failed: 0, deferred: 0 };
-    for (const assignment of assignments) counts[await this.recoverRoomAssignment(assignment, dispatch)]++;
-    return counts;
-  }
-
-  private async recoverRoomAssignment(assignment: RecoverableRoomAssignment & { conversationId: string }, dispatch: DispatchRecoveredRoomAssignment) {
-    const { conversationId, assigneeOtterId, fromOtterId, yieldEntryId, key, instruction } = assignment;
-    const refs = { conversationId, key, yieldEntryId, assigneeOtterId };
-    if (!assigneeOtterId || !fromOtterId || !yieldEntryId) {
-      this.logger.warn('Room cold recovery has no dispatch binding', refs);
-      return 'failed';
-    }
-    const active = this.cfg.db.prepare(`SELECT 1 FROM invokes
-      WHERE conversation_id = ? AND otter_id = ? AND status = 'running'
-        AND json_extract(metadata, '$.roomAssignmentKey') = ?`).get(conversationId, assigneeOtterId, key);
-    if (active || this.#roomRecoveryInFlight.has(key)) {
-      this.logger.info('Room cold recovery deferred to the current owner', refs);
-      return 'deferred';
-    }
-    this.#roomRecoveryInFlight.add(key);
-    let claimedInvokeId: string | undefined;
-    try {
-      await dispatch({
-        conversationId, userMessageContent: instruction, senderId: fromOtterId,
-        initialTargets: [assigneeOtterId], triggerMessageId: yieldEntryId,
-        initialYieldEntryId: yieldEntryId, initialRoomAssignmentKey: key,
-        onInitialRoomClaim: (claimedKey, invokeId) => { if (claimedKey === key) claimedInvokeId = invokeId; },
-        failOnInvokeError: true, triggerSenderType: 'otter',
-      });
-    } catch {
-      this.logger.warn('Room cold recovery chain threw', { ...refs, claimedInvokeId });
-    } finally {
-      this.#roomRecoveryInFlight.delete(key);
-    }
-    if (claimedInvokeId) return 'dispatched';
-    this.logger.warn('Room cold recovery produced no formal claim; no automatic re-dispatch', refs);
-    return 'failed';
   }
 
   async close(): Promise<void> {
@@ -1596,7 +1473,7 @@ export class PiSessionFactory implements AgentGateway {
         // 3. 构建用户消息（dynamicContext 仍拼在 user message；system prompt 已编译为唯一 renderedPrompt）
         const fullMessage = buildMessageWithContext("", message, options?.dynamicContext);
         this.logger.info('LLM request', { otterId, conversationId: options?.conversationId, modelAlias: this.getModelAliasForLog(otterId), messageLength: fullMessage.length,
-          ...(options?.roomRecovery ? { roomAssignmentKey: options.roomAssignmentKey } : { messagePreview: fullMessage.substring(0, 300) }),
+          messagePreview: fullMessage.substring(0, 300),
         });
 
         // 包装事件处理器——首次事件时推进游标（启动成功语义）。
@@ -1616,11 +1493,10 @@ export class PiSessionFactory implements AgentGateway {
           /** prompt 前 arm 首字节超时（覆盖排队+prefill 静默，此前区间无任何兜底） */
           armFirstByte();
           /** 每 invoke 在 submit 前替换完整 system 面，池命中与 restart 走同一契约。 */
-          session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt, roomAssignmentKey: options?.roomAssignmentKey });
+          session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt });
           /** 多模态 images 透传（机制层不做策略；SDK 按模型 input 自动降级）。
    *  空对象省略：undefined 与 {images:[]} 等价走纯文本路径 */
-          const roomUserNaturalEnd = await session.prompt(fullMessage, this.roomPromptOptions(options, toolContext, session, otterId, conversationId), durableStream, BACKGROUND_CONTEXT);
-          await this.settleRoomAssignmentAfterPrompt(session, options, conversationId);
+          const roomUserNaturalEnd = await session.prompt(fullMessage, this.dispatchPromptOptions(options, toolContext), durableStream, BACKGROUND_CONTEXT);
           const result: AgentRunResult = buildResult(session.turnText, session.tokenUsage, circuitBreaker, session.contextWindow, session.ctxTokens);
           // Durable tokenUsage 已在测量点证明为本 attempt 增量；仅在此出口复制到 delta，
           // 不改通用 buildResult——其他 session 快照可能是累计值。
@@ -1698,22 +1574,6 @@ export class PiSessionFactory implements AgentGateway {
   }
 
 
-
-  private explicitTeamReply(invokeId: string | undefined, sourceId: string): { entryId: string; text: string } | undefined {
-    if (!invokeId) return;
-    const row = this.cfg.db.prepare(`SELECT r.id, s.body FROM entries r JOIN entries s
-      ON s.id=json_extract(r.metadata,'$.yieldSpeakEntryId') AND s.invoke_id=r.invoke_id AND s.conversation_id=r.conversation_id
-      WHERE r.invoke_id=? AND r.entry_type='yield' AND json_extract(r.metadata,'$.replyToYield')=?`).get(invokeId, sourceId) as { id: string; body?: string } | undefined;
-    return row?.body?.trim() ? { entryId: row.id, text: row.body } : undefined;
-  }
-
-  private latestSpeakProjection(invokeId: string | undefined): { entryId: string; text: string } | undefined {
-    if (!invokeId) return undefined;
-    const row = this.cfg.db.prepare(`SELECT id, body FROM entries
-      WHERE invoke_id = ? AND entry_type = 'speak' AND status = 'completed'
-      ORDER BY sequence_num DESC LIMIT 1`).get(invokeId) as { id: string; body: string | null } | undefined;
-    return row?.body?.trim() ? { entryId: row.id, text: row.body } : undefined;
-  }
 
   /** pendingRestart 消费点的归属校验 evict。
    * 三条件叠加的误逐场景：旧 invoke 卡死超 300s → stale steal放行
@@ -1854,43 +1714,22 @@ export class PiSessionFactory implements AgentGateway {
     }
   }
 
-  private async settleRoomAssignmentAfterPrompt(session: DurableSession, options: InvokeOptions | undefined, conversationId: string): Promise<void> {
-    if (!this.roomRuntime.isRoom(conversationId) || !options) return;
-    if (options?.teamSourceId || !options?.roomAssignmentKey) {
-      await session.settleHotRoomAssignments(yieldEntryId => this.explicitTeamReply(options.currentInvokeId, yieldEntryId));
-    }
-    if (options.roomAssignmentKey && !options.teamSourceId) {
-      await session.settleRoomAssignment(options.roomAssignmentKey, this.latestSpeakProjection(options.currentInvokeId));
-    }
+  private dispatchPromptOptions(options: InvokeOptions | undefined, toolContext: ToolContext): DurablePromptOptions {
+    return {
+      ...buildPromptOptions(options), teamSourceId: options?.teamSourceId, serialYieldId: options?.serialYieldId,
+      ordinaryRoomDispatch: this.ordinaryRoomDispatch(options, toolContext),
+      observeRoomUserAttempt: this.observeRoomUserAttempt(options),
+    };
   }
 
   private ordinaryRoomDispatch(options: InvokeOptions | undefined, toolContext: ToolContext): boolean {
     return !!options?.currentInvokeId && !options.readOnly && !options.externalProfile &&
-      !options.beforeDurableSubmit && toolContext.otterType !== "night-reviewer";
+      !options.beforeDurableSubmit && (toolContext.otterType !== "night-reviewer" || !!options.serialYield);
   }
 
   private observeRoomUserAttempt(options: InvokeOptions | undefined): boolean {
     return !!options?.currentInvokeId && !options.readOnly && !options.externalProfile &&
       !options.beforeDurableSubmit && !options.serialYield && !options.teamSourceId && !options.requiredExecutionMachineIds?.length;
-  }
-
-  private roomPromptOptions(options: InvokeOptions | undefined, toolContext: ToolContext, session: DurableSession,
-    otterId: string, conversationId: string) {
-    const epoch = invokeEpochStorage.getStore();
-    const invokeId = options?.currentInvokeId;
-    const poolKey = this.poolKey(otterId, conversationId);
-    return {
-      ...buildPromptOptions(options), teamSourceId: options?.teamSourceId, roomRecovery: options?.roomRecovery,
-      ordinaryRoomDispatch: this.ordinaryRoomDispatch(options, toolContext),
-      observeRoomUserAttempt: this.observeRoomUserAttempt(options),
-      roomYieldMode: options?.yieldMode,
-      ownsRoomFailureSettlement: options?.roomAssignmentKey && invokeId && epoch?.invokeId === invokeId ? () => {
-        const owner = this.poolMeta.get(poolKey);
-        const lock = `session:${poolKey}`;
-        return owner?.session === session && owner.epoch === epoch && owner.register.currentInvokeId === invokeId &&
-          !this.lockManager.isHandoffMode(lock) && this.lockManager.isHeldBy(lock, epoch);
-      } : undefined,
-    };
   }
 
   /** 计算某 otter 类型的自定义工具白名单（manifest 展开以注册全集为 universe） */
@@ -1997,7 +1836,7 @@ export class PiSessionFactory implements AgentGateway {
       mcp,
       haltRegistry,
       onHaltFirstBlock: this.cfg.onHaltFirstBlock as never,
-      ...this.roomSessionOptions(room, conversationId, otterId, options?.roomAssignmentKey),
+      ...this.roomSessionOptions(room, conversationId, otterId),
     });
     toolContext.verifyPlacedTeamInput = (yieldId, invokeId) => session.verifyPlacedTeamInput(yieldId, invokeId);
     this.logger.info('Durable session opened', { otterId, modelAlias: resolvedAlias, sessionFile, executionMode: room?.mode ?? 'per-otter' });
@@ -2013,15 +1852,13 @@ export class PiSessionFactory implements AgentGateway {
     room: { mode: 'room'; epoch: number } | undefined,
     conversationId: string,
     otterId: string,
-    roomAssignmentKey?: string,
-  ): Pick<DurableSessionOptions, 'room' | 'roomAssignmentKey'> {
+  ): Pick<DurableSessionOptions, 'room'> {
     if (!room) return {};
     return {
       room: {
         attach: (input: Parameters<NonNullable<DurableSessionOptions['room']>['attach']>[0]) =>
           this.roomRuntime.attach({ conversationId, otterId, generation: this.currentGeneration(otterId), ...input }),
       },
-      ...(roomAssignmentKey ? { roomAssignmentKey } : {}),
     };
   }
 
@@ -2086,24 +1923,17 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
-  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, roomAssignmentKey, replyToYield }: LiveYieldInput): Promise<LiveYieldDisposition> {
+  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text }: LiveYieldInput): Promise<LiveYieldDisposition> {
     const refused = { state: "not-accepted" } as const;
     const holder = this.findLiveHolder(otterId, conversationId);
     const readBack = async () => await (holder?.session ?? this.poolMeta.get(this.poolKey(otterId, conversationId))?.session)
-      ?.readCommittedTeamInput({ yieldEntryId, mode, text, roomAssignmentKey });
+      ?.readCommittedTeamInput(yieldEntryId);
     if (!holder) return this.readCommittedYieldWithoutHolder(readBack, refused);
-    if (this.roomRuntime.isRoom(conversationId) !== !!roomAssignmentKey && !replyToYield) return { state: "unknown", holderInvokeId: holder.invokeId };
     const { session, invokeId } = holder;
 
     try {
-      // Both SDK methods submit with whenIdle=reject. Unlike the human path, Steer does not wake wait.
+      // Native admission rejects an idle race. Unlike the human path, steer does not wake wait.
       const current = () => this.findLiveHolder(otterId, conversationId)?.invokeId === invokeId;
-      if (replyToYield) {
-        await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId }, current);
-      } else if (roomAssignmentKey) {
-        const owner = await session.admitHotRoomAssignment({ key: roomAssignmentKey, yieldEntryId, mode, text, invokeId }, current);
-        return { state: "accepted", holderInvokeId: owner };
-      }
       await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId }, current);
     } catch (error) {
       if (error instanceof ConversationIdle) return refused;
@@ -2152,8 +1982,6 @@ export class PiSessionFactory implements AgentGateway {
   followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
     if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text);
     const conversationId = options.delegatedOptions?.conversationId;
-    // A formal room assignment must claim its own durable slot; SDK followUp would bypass the ledger.
-    if (this.roomRuntime.isRoom(conversationId)) return Promise.resolve(false);
     const poolKey = this.poolKey(otterId, conversationId);
     // 也不向交接旧世排队；false 让链回退锁等待，由 统一处理超时。
     if (this.lockManager.isHandoffMode(`session:${poolKey}`)) return Promise.resolve(false);
@@ -2171,7 +1999,7 @@ export class PiSessionFactory implements AgentGateway {
     pooled.delegatedFollowUpInFlight = pooled.delegatedFollowUpInFlight ?? randomUUID();
     pooled.delegatedOwnerEpoch = pooled.delegatedOwnerEpoch ?? pooled.epoch;
     try {
-      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT);
+      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, this.delegatedRoomOwner(poolKey, pooled));
       if (disposition !== "queued") {
         this.clearDelegation(poolKey, pooled.delegatedOwnerEpoch);
         return false;
@@ -2185,6 +2013,13 @@ export class PiSessionFactory implements AgentGateway {
       this.logger.warn('delegated followUp failed', { otterId, error: err instanceof Error ? err.message : String(err) });
       return false;
     }
+  }
+
+  private delegatedRoomOwner(poolKey: string, pooled: { session: DurableSession; epoch?: InvokeEpoch }): (() => boolean) | undefined {
+    if (!pooled.session.roomConversationId) return;
+    const epoch = pooled.epoch;
+    return () => this.poolMeta.get(poolKey) === pooled && pooled.epoch === epoch &&
+      !!epoch && this.lockManager.isHeldBy(`session:${poolKey}`, epoch) && !this.lockManager.isHandoffMode(`session:${poolKey}`);
   }
 
   private canDelegateInput(holder: ToolContext, requested?: InvokeOptions): boolean {

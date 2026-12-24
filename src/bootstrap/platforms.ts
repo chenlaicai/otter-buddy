@@ -219,7 +219,6 @@ function chainDelivery(gateway?: PiSessionFactory): Partial<ConstructorParameter
       : gateway.followUp(otterId, text),
     steerSession: (otterId, text) => gateway.steerSession(otterId, text),
     admitCommittedYield: input => gateway.admitCommittedYield(input),
-    isRoom: conversationId => gateway.getExecutionRoute(conversationId) !== undefined,
   };
 }
 

@@ -1,10 +1,10 @@
 import { DomainError } from "@entities/errors";
 import type { Entry } from "@entities/conversation/entry";
 import type { Invoke } from "@entities/conversation/invoke";
-import { isRoomInvoke, roomYieldKey } from "@entities/conversation/execution-mode";
+import { isRoomInvoke } from "@entities/conversation/execution-mode";
 import type { OtterRepository } from "@usecases/otter/otter-repository";
 import { roomUserAttemptContext, roomTeamDispatchContext, teamReplyContext } from "./room-user-attempt-context";
-import type { EntryRepository, RoomUserAttempt, RoomYieldFence, RoomYieldReceipt, YieldCommit } from "./entry-repository";
+import type { EntryRepository, RoomUserAttempt, YieldCommit } from "./entry-repository";
 import type { InvokeRepository } from "./invoke-repository";
 import { assertExternalYieldAllowed } from "./yield-assignment";
 import { makeInvokeEndEntry } from "./invoke-end-entry";
@@ -14,7 +14,6 @@ type YieldDeps = {
   entryRepo: EntryRepository;
   invokeRepo: InvokeRepository;
   otterRepo: OtterRepository;
-  acceptRoomYield?: (fence: RoomYieldFence) => Promise<RoomYieldReceipt>;
 };
 type CommitInput = CreateYieldEntryInput & YieldCommit;
 type ReplyBinding = ReturnType<typeof teamReplyContext.getStore>;
@@ -92,33 +91,10 @@ function resolveYieldRoute(input: CreateYieldEntryInput, invoke: Invoke, otterTy
   const { reply, dispatch, binding, liveDispatch } = resolveBindings(input, invoke);
   const roomUserAttempt = resolveRoomUserAttempt(input, invoke, binding, otterType);
   const previousRoomUserAttempt = invoke.metadata?.roomUserAttempt as RoomUserAttempt | undefined;
-  const roomHandover = isRoomInvoke(invoke) && !roomUserAttempt && !input.replyToYield && !liveDispatch;
+  const roomHandover = isRoomInvoke(invoke) && !roomUserAttempt && !input.replyToYield && !liveDispatch &&
+    input.yieldTargets.every(target => target === "user");
   if (input.terminate && roomHandover) throw new DomainError("当前受保护交棒不允许请求显式结束。", "validation");
   return { reply, dispatch, binding, liveDispatch, roomUserAttempt, previousRoomUserAttempt, roomHandover };
-}
-
-function assertLiveCommit(signal: AbortSignal | undefined, isHostAborted: (() => boolean) | undefined, message: string): void {
-  if (signal?.aborted || isHostAborted?.()) throw new DomainError(message, "validation");
-}
-
-async function reserveYieldFence(deps: YieldDeps, input: CommitInput & { endEntry: Entry }): Promise<RoomYieldFence> {
-  if (!deps.entryRepo.reserveRoomYield) throw new DomainError("房间没有可用的执行所有者；不转回旧派工。", "validation");
-  const fence = await deps.entryRepo.reserveRoomYield({
-    ...input, key: roomYieldKey(input.endEntry.conversationId, input.endEntry.invokeId!, input.speakEntryId),
-  });
-  if (!fence) throw new DomainError("本轮不能派工：来源发言已更新/终结，或成员/角色不允许。", "validation");
-  return fence;
-}
-
-async function commitRoomYield(deps: YieldDeps, input: CommitInput & { endEntry: Entry }, signal?: AbortSignal, isHostAborted?: () => boolean) {
-  if (!deps.acceptRoomYield || !deps.entryRepo.projectRoomYield) {
-    throw new DomainError("房间没有可用的执行所有者；不转回旧派工。", "validation");
-  }
-  assertLiveCommit(signal, isHostAborted, "本轮已中断，未授权派工。");
-  const fence = await reserveYieldFence(deps, input);
-  const receipt = await deps.acceptRoomYield(fence);
-  if (fence.roomTeamAttempt) assertLiveCommit(signal, isHostAborted, "派工已登记但执行授权失效，待核投影。");
-  return deps.entryRepo.projectRoomYield(fence, receipt);
 }
 
 async function commitYield(deps: YieldDeps, input: CommitInput, signal?: AbortSignal, isHostAborted?: () => boolean) {
@@ -138,10 +114,6 @@ async function commitRoute(deps: YieldDeps, context: { input: CreateYieldEntryIn
   const { input, invoke, yieldEntry, route, otterName, now } = context;
   const endEntry = route.roomHandover ? makeInvokeEndEntry({ ...input, status: "completed" }, otterName, now) : undefined;
   const hostAborted = hostAbortGuard(route, isHostAborted);
-  if ((endEntry || route.liveDispatch) && input.yieldTargets.some(target => target !== "user")) {
-    return commitRoomYield(deps, { ...input, yieldEntry, endEntry: endEntry ?? makeInvokeEndEntry({ ...input, status: "completed" }, otterName, now),
-      ...(route.liveDispatch && route.dispatch && { roomTeamAttempt: route.dispatch.attempt }) }, signal, hostAborted);
-  }
   return commitYield(deps, { ...input, endEntry, yieldEntry, roomUserAttempt: route.roomUserAttempt,
     previousRoomUserAttempt: route.previousRoomUserAttempt,
     roomTeamAttempt: isRoomInvoke(invoke) ? (route.reply ?? (route.liveDispatch ? route.dispatch : undefined))?.attempt : undefined }, signal, hostAborted);
