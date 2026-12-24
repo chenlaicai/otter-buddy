@@ -1,3 +1,4 @@
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 /**
  * SDK 级 Agent 调用端口（自 interface-adapters/agent-runtime/agent-invoke-port.ts
  * 改名上移，消除与 usecases/ports/agent-invoke-port.ts 的同名双定义——那边是 invokeConversation
@@ -114,6 +115,8 @@ export interface InvokeOptions {
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  replyInput?: ReplyInput;
+  suppressReplyEvidence?: boolean;
   serialYieldId?: string;
   yieldHolderExcluded?: boolean;
   yieldMode?: "interrupt";

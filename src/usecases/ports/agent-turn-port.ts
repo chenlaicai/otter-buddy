@@ -1,3 +1,4 @@
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { FailureReturn, PublishCommittedYield } from "./yield-routing";
 /**
  * Agent 发言轮端口（usecases 层定义，interface-adapters 层实现）
@@ -57,6 +58,8 @@ export interface InvokeConversationParams {
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  replyInput?: ReplyInput;
+  suppressReplyEvidence?: boolean;
   yieldHolderExcluded?: boolean;
   yieldMode?: "interrupt";
 }

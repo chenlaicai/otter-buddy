@@ -1,3 +1,5 @@
+import type { Identity } from "../identity-middleware";
+import type { ReplyReaderEntryDTO } from "@contract/api/entry";
 import type { Context } from "hono";
 import type { EntryRepository } from "@usecases/conversation/entry-repository";
 import type { InvokeRepository } from "@usecases/conversation/invoke-repository";
@@ -68,6 +70,43 @@ export class EntryController {
     }
   }
 
+  async replyReader(c: Context): Promise<Response> {
+    try {
+      const identity = c.get("identity" as never) as Identity | undefined;
+      if (!identity || identity.role === "guest") return c.json({ error: "不可查看" }, 403);
+      const conversationId = param(c, "id");
+      const mode = c.req.query("mode");
+      if (mode === "previews") {
+        const ids = (c.req.query("ids") ?? "").split(",").filter(validId);
+        const entries = await this.entryRepo.getReplyReaderTargets?.(conversationId, [...new Set(ids)]);
+        return c.json({ items: (entries ?? []).map(entry => readerItem(entry, identity.userId, 120)) });
+      }
+      if (mode === "mine") return await this.readerPage(c, conversationId, identity.userId, { owner: identity.userId });
+      return await this.readerTarget(c, mode, conversationId, identity.userId);
+    } catch (err) { return handleError(c, err, this.logger); }
+  }
+
+  private async readerTarget(c: Context, mode: string | undefined, conversationId: string, viewer: string) {
+      const target = c.req.query("target");
+      const anchor = target && validId(target) ? (await this.entryRepo.getReplyReaderTargets?.(conversationId, [target]))?.[0] : undefined;
+      if (!anchor) return c.json({ error: "原消息不可查看" }, 404);
+      if (mode === "related") return await this.readerPage(c, conversationId, viewer, { target: anchor.id });
+      if (mode !== "window") return c.json({ error: "未知回看方式" }, 400);
+      const [before, after] = await Promise.all([this.entryRepo.getEntriesBefore(anchor.id, 4), this.entryRepo.getEntriesAfter(anchor.id, 4)]);
+      const around = [...before.reverse(), anchor, ...after].filter(entry =>
+        entry.conversationId === conversationId && entry.source !== "external" && entry.status === "completed"
+        && (entry.entryType === "user" || entry.entryType === "speak"),
+      );
+      return c.json({ anchor: readerItem(anchor, viewer), around: around.map(entry => readerItem(entry, viewer)) });
+  }
+
+  private async readerPage(c: Context, conversationId: string, viewer: string, filter: { owner: string } | { target: string }) {
+    const cursor = Number(c.req.query("cursor"));
+    const rows = await this.entryRepo.getReplyReaderPage?.(conversationId, filter, Number.isSafeInteger(cursor) && cursor > 0 ? cursor : undefined, 21) ?? [];
+    const items = rows.slice(0, 20);
+    return c.json({ items: items.map(entry => readerItem(entry, viewer)), ...(rows.length > 20 && { next: items[19].sequenceNum }) });
+  }
+
   /** 批量投影：收集条目的 invokeId（去重）→ 一次批量查询 invoke_events →
    *  逐 invoke fold（≤20 步）→ 挂到对应条目的 events 字段。 */
   private async withEvents(entries: Entry[]): Promise<Entry[]> {
@@ -93,11 +132,13 @@ export class EntryController {
 
 /** Entry 实体 → DTO */
 function toEntryDTO(e: Entry & { events?: FoldedStepDTO[] }): EntryDTO {
+  const { authoredByUserId: _author, ...publicMetadata } = e.metadata ?? {};
   return {
     id: e.id,
     conversationId: e.conversationId,
     sequenceNum: e.sequenceNum,
     entryType: e.entryType,
+    ...(e.replyOrigin && { replyOrigin: e.replyOrigin }),
     senderType: e.senderType,
     senderId: e.senderId,
     body: e.body,
@@ -105,7 +146,7 @@ function toEntryDTO(e: Entry & { events?: FoldedStepDTO[] }): EntryDTO {
     yieldTargets: e.yieldTargets,
     status: e.status,
     source: e.source,
-    metadata: e.metadata,
+    metadata: e.metadata && publicMetadata,
     senderName: e.senderName,
     // 发送者出生色透出（repo 读路径 join otters 填充；user/system 条目 null）
     senderColor: e.senderColor ?? null,
@@ -167,4 +208,17 @@ function toFoldedStepDTO(step: FoldedStep): FoldedStepDTO {
     case "user":
       return { kind: "user", text: step.text, ts: step.ts };
   }
+}
+
+function validId(id: string) { return /^[a-zA-Z0-9_-]{1,80}$/.test(id) && !id.startsWith("tmp-"); }
+
+function readerItem(entry: Entry, viewer: string, maxLength?: number): ReplyReaderEntryDTO {
+  const body = (entry.body ?? "").replace(/```(?:html-card(?:-play)?|html-card-reply)\b[^\n]*\n[\s\S]*?(?:\n```|$)/g, "[卡片]");
+  const text = body + (entry.attachments?.length ? "\n[附件]" : "");
+  return {
+    id: entry.id, author: entry.senderName || (entry.senderType === "otter" ? "海獭" : "发言者"),
+    mine: entry.entryType === "user" && entry.metadata?.authoredByUserId === viewer,
+    createdAt: entry.createdAt, text: maxLength ? text.replace(/\s+/g, " ").slice(0, maxLength) : text,
+    ...(entry.replyOrigin && { kind: entry.replyOrigin.kind }),
+  };
 }

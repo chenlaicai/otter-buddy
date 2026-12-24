@@ -1,3 +1,4 @@
+import { ReplyQuote } from "./ReplyReader"
 import { useEffect, useLayoutEffect, useRef, useState, useCallback, createContext, useContext, useMemo, isValidElement, type CSSProperties, type ComponentProps, type RefObject } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -733,6 +734,7 @@ export function MessageList({
         key={conversationId}
         ref={scrollRef}
         onScroll={handleScroll}
+        data-reply-reader-scroll
         className="flex-1 overflow-y-auto"
       >
         {/* 内容包裹 div——ResizeObserver 观测目标。
@@ -1077,6 +1079,7 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
           } ${!isUser && inFlight ? 'bubble-live' : ''} ${highlighted ? 'highlight-message' : ''}`}
           style={sideBar}
         >
+          {m.replyOrigin && <ReplyQuote origin={m.replyOrigin} />}
           {/* 切换清扫：StreamingProcess 气泡内流式折叠区已退役——
               流式过程不再嵌在消息气泡，统一在 Session 弹窗（点獭头像）展示。
               后端已停发流式 SSE（1970b43b），历史 messages.events 不再渲染。 */}
