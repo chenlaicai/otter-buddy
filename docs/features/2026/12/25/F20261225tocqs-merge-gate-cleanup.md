@@ -1,5 +1,5 @@
 ---
-id: F20261224tocqs
+id: F20261225tocqs
 title: 点卡确认与合入链路移除词法误拦
 summary: 将点卡授权与待办提示解耦，保留服务端签发绑定、搭档真实授权、跨仓隔离和当前 head 的检视证据，移除固定写法和跨日标题限制。
 change_type: fix
@@ -10,7 +10,7 @@ modules:
   - src/interface-adapters/http/controllers/message-controller.ts
   - src/interface-adapters/agent-runtime/tools/tool-factory.ts
   - scripts/check-pr-review-closure.mjs
-created_at: 2026-12-24
+created_at: 2026-12-25
 created_in_conversation: 3e928c99-db1c-4683-94d0-8fe831bf6303
 intent:
   problem: 正常点卡、短授权和跨日合入被固定写法误拦；待办提示和授权凭证耦合；检视结论分段差异也会挡合入。
