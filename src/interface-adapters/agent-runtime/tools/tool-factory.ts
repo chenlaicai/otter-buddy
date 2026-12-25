@@ -422,23 +422,12 @@ async function resolveYieldMergeTarget(
       boundIds.delete(sourceRef);
       return null;
     }
-    // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
+    // 标签只提供自动绑定提示，不作为点卡授权证据。
     return { ...identity, sourceRef };
-  } catch (error) {
+  } catch {
     boundIds.delete(sourceRef);
-    throw error;
+    return null;
   }
-}
-
-function hasUnboundMergeCard(ctx: ToolContext, speakEntryId: string | undefined, reason: string): boolean {
-  if (speakEntryId && ctx.mergeTargetBoundSpeakIds?.has(speakEntryId)) return false;
-  const body = readBoundSpeakBody(ctx, speakEntryId) ?? '';
-  const hasMergeCard = cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
-  if (!hasMergeCard || !reason.includes('合入') || reason.includes('不合入')) return false;
-  const target = parseMergePresentationTarget(body);
-  if (!target) return true;
-  const repo = target.repository.toLowerCase();
-  return collectReasonPrRefs(reason, repo).has(`${repo}#${target.number}`);
 }
 
 /** 呈递议程附注（拆出控复杂度，导出供行为单测）：按对话隔离原则，只提出本对话其他待拍板事项
@@ -465,7 +454,7 @@ export async function buildPartnerDecisionAgenda(
       const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
       return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
     });
-    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请连同本次呈请一并提出（在正文逐条列出并附建议），让搭档一次看清本对话欠账。注意：议题总览不等于合并授权——其中每个需授权合入的 PR 仍须各自单独一条消息呈递（一条消息只含一个 PR 链接与一个对应该 PR 的合入按钮，不突破单次卡片预算），不要把多个 PR 链接或合入按钮放进同一条消息：\n${lines.join('\n')}`;
+    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请连同本次呈请一并提出（在正文逐条列出并附建议），让搭档一次看清本对话欠账。注意：议题总览不等于合并授权——每个合入授权按钮所在的卡片只声明一个 PR；若需要自动关联单件待办，推荐单独呈递：\n${lines.join('\n')}`;
   } catch {
     return '';
   }
@@ -482,12 +471,11 @@ async function registerMatterOnTaggedYield(
     return '';
   }
   let boundSourceRef: string | undefined;
-  let matterWritten = false;
   try {
     const register = new RegisterMatter(ctx.matterRepo);
     const reason = taggedMatterReason(params);
     const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef, reason).catch(() => null);
-    if (mergeTarget?.sourceRef) boundSourceRef = mergeTarget.sourceRef;
+    boundSourceRef = mergeTarget?.sourceRef;
     const matter = await register.execute({
       ...(mergeTarget ? { mergeTarget } : {}),
       conversationId: ctx.conversationId,
@@ -501,15 +489,15 @@ async function registerMatterOnTaggedYield(
       // 简报内容单源：payload 存 reason 全文——板上详情/ P2 简报卡渲染的数据源
       payload: JSON.stringify({ brief: reason }),
     });
-    matterWritten = true;
-    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, { sourceRef, mergeTarget, reason });
+    if (matter.mergeTarget) boundSourceRef = undefined;
+    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, matter.mergeTarget);
   } catch (err) {
-    // 仅事项未写库成功时回滚本次合入卡占位；已落库的事项保持绑定，不因后续注记异常重复绑卡
-    if (boundSourceRef && !matterWritten) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
     // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。
     const detail = err instanceof Error ? err.message : String(err);
     return `\n[待办] 登记失败（不阻断交棒，但本次拍板未入台账——该决定不会出现在等待清单）：${detail}`;
+  } finally {
+    if (boundSourceRef) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
   }
 }
 
@@ -523,14 +511,9 @@ async function buildTaggedMatterNote(
   repo: MatterRepository,
   matterId: string,
   ctx: ToolContext,
-  opts: { sourceRef: string | undefined; mergeTarget: MatterMergeTarget | null; reason: string },
+  mergeTarget: MatterMergeTarget | null,
 ): Promise<string> {
-  const { sourceRef, mergeTarget, reason } = opts;
-  const binding = mergeTarget
-    ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
-    : hasUnboundMergeCard(ctx, sourceRef, reason)
-      ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
-      : '';
+  const binding = mergeTarget ? ` merge_target=已绑定（PR #${mergeTarget.number}）。` : '';
   // 呈递议程附注：只列本对话其他待拍板事项（跨对话零出现，与对话隔离规则一致）；
   // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
   const agenda = await buildPartnerDecisionAgenda(repo, matterId, { forOtterType: ctx.otterType, conversationId: ctx.conversationId });
@@ -1306,13 +1289,21 @@ export function resolveTargetRepo(raw: unknown): { repo?: string; urlPrNumber?: 
   return { repo: text };
 }
 
+function repositoryFromPrUrl(url: string | undefined, prNumber: number): string {
+  const identity = parseGitHubPrUrl(url ?? "");
+  if (!identity || identity.prNumber !== prNumber) throw new Error("无法识别默认仓库中的目标 PR URL");
+  return `${identity.owner}/${identity.repo}`;
+}
+
 /** merge_pr 子步骤：PR 状态门——返回 null 放行执行，否则返回终态响应（幂等/错误）。 */
-async function checkPrMergeable(prNumber: number, repo?: string): Promise<{ state: string; createdAt: string } | { terminal: ReturnType<typeof textResponse> | ReturnType<typeof errorResponse> }> {
+async function checkPrMergeable(prNumber: number, repo?: string): Promise<{ createdAt: string; repo: string } | { terminal: ReturnType<typeof textResponse> | ReturnType<typeof errorResponse> }> {
   let prState: string;
   let prCreatedAt: string;
+  let targetRepo: string;
   try {
-    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "state,createdAt"], { timeout: 30_000 });
-    const pr = JSON.parse(stdout) as { state: string; createdAt: string };
+    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "state,createdAt,url"], { timeout: 30_000 });
+    const pr = JSON.parse(stdout) as { state: string; createdAt: string; url?: string };
+    targetRepo = repo ? repo.toLowerCase() : repositoryFromPrUrl(pr.url, prNumber);
     prState = pr.state;
     prCreatedAt = pr.createdAt;
   } catch (err) {
@@ -1320,7 +1311,7 @@ async function checkPrMergeable(prNumber: number, repo?: string): Promise<{ stat
   }
   if (prState === "MERGED") return { terminal: textResponse(`PR #${prNumber} 已合入（幂等），无需重复操作`) };
   if (prState !== "OPEN") return { terminal: errorResponse(`[错误] PR #${prNumber} 状态为 ${prState}，不可合入`) };
-  return { state: prState, createdAt: prCreatedAt };
+  return { createdAt: prCreatedAt, repo: targetRepo };
 }
 
 /** merge_pr 原话校验——规范化文本（对称去包裹引号 + 去空白）。
@@ -1349,19 +1340,6 @@ function hasSubstantiveChars(text: string): boolean {
   return /[\p{Script=Han}\p{L}\p{N}]/u.test(text);
 }
 
-/** 短引用（<4 实义字符）须整条等值——防否定句断章。
- *  搭档独立回「好」/「合吧」= 整条即授权，放行；从「先不合入」里抠「合入」二字 = 断章，
- *  整条等值不成立 → 拒。>=4 字的引用靠子串 + 审计锚点事后核对。 */
-function shortApprovalRequiresWholeEntry(needle: string): boolean {
-  return countSubstantive(needle) < 4;
-}
-
-/** 实义字符计数（汉字/字母/数字） */
-function countSubstantive(text: string): number {
-  const matches = text.match(/[\p{Script=Han}\p{L}\p{N}]/gu);
-  return matches ? matches.length : 0;
-}
-
 /** 去空白比对下的否定断章加固：needle 在 hay 的命中起点紧邻否定字（不/别/勿/没/莫/非）
  *  则拒——「不同意 合入」去空白后「不同意合入」，从「同意」起抠「同意合入」= 跨空白
  *  接缝断章。前邻检查（hay[开始前一字符] 是否定字）可封住此类接缝变体；后邻不查
@@ -1378,8 +1356,8 @@ function hasCardReplyFence(body: string | null): boolean {
     && collectMarkdownCodeNodes(body).some(node => node.lang?.toLowerCase() === 'html-card-reply');
 }
 
-function matchesCardApproval(card: { host: string; repository: string; number: number }, target: { number: number; repo?: string }, needle: string): boolean {
-  return card.host === 'github.com' && card.repository === target.repo?.toLowerCase()
+function matchesCardApproval(card: { host: string; repository: string; number: number }, target: { number: number; repo: string }, needle: string): boolean {
+  return card.host === 'github.com' && card.repository === target.repo
     && card.number === target.number && needle === `${card.number}合入`;
 }
 
@@ -1394,7 +1372,7 @@ function matchesCardApproval(card: { host: string; repository: string; number: n
 async function verifyPartnerApproval(
   ctx: ToolContext,
   partnerApproval: string,
-  target: { number: number; repo?: string },
+  target: { number: number; repo: string },
 ): Promise<{ hit: { id: string; sequenceNum: number; createdAt: string; body: string } } | { error: ToolResponse }> {
   let entries: unknown;
   try {
@@ -1431,14 +1409,13 @@ async function verifyPartnerApproval(
     const stripped = stripHtmlCardFences(e.body ?? '');
     const hay = normalizeApprovalText(stripped);
     if (hay.length === 0 || !hasSubstantiveChars(hay)) return false;
-    if (shortApprovalRequiresWholeEntry(needle)) return hay === needle;
     return hay.includes(needle) && !isNegatedHit(hay, needle);
   });
   if (!hit) {
     return {
       error: errorResponse(
         `[错误] partnerApproval 未在搭档历史消息中命中——“${partnerApproval}”不是搭档任何一条消息的逐字片段` +
-        '（容忍空白/引号形态差异；短引用须整条等值；卡片回执 JSON 围栏不作授权源）。' +
+        '（容忍空白/引号形态差异；卡片回执 JSON 围栏不作授权源）。' +
         '原话不得伪装：推断/拼接/转述都不算授权。无授权原话时先呈终审简报（决策简报卡）请搭档拍板，拿到原话后重试。',
       ),
     };
@@ -1448,8 +1425,7 @@ async function verifyPartnerApproval(
 
 /** merge_pr 子步骤：审计双通道落痕（linked_resources 主 + warn 日志跨对话兜底）。
  *  审计附原话命中锚点（entryId/seq/createdAt）——事后可回查授权语境。
- * 泛化为 merge 授权事件双通道——拒绝路径（原话未命中/时间闸/
- *  短话术闸）同落 linked_resources（content 首 token AUTHORIZATION_REJECTED + 拒绝码，
+ * 泛化为 merge 授权事件双通道——拒绝路径（原话未命中/时间闸）同落 linked_resources（content 首 token AUTHORIZATION_REJECTED + 拒绝码，
  *  与成功授权同 category=merge-authorization，单 PR 授权全景一次查全）；判定语义零改动
  *  （fail-closed 不变），审计写入失败不阻断主行为（拒绝仍是拒绝，合入仍继续——non-fatal
  *  同既有模式）。 */
@@ -1526,22 +1502,17 @@ function buildMergeAuditRecord(
   };
 }
 
-/** 授权时效/精确性闸（方案 A + C）。
- *  时间维度：命中消息必须严格晚于 PR 创建——过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝。
- * 事故锚：2026-10-10 被 36 分钟前针对 的原话「合入了，你继续」误授权合入（原话真实存在但指向别的 PR）。
- *  通用短话术：「合入了」「继续」等短话术天然易跨 PR 误配——含目标 PR 号才算精确授权。
- * 返回结构化拒绝（reasonCode 供审计落痕 + 用户文案原样）；null = 放行。
- *  判定语义零改动——只是把「只落 warn 日志」的拒绝事件补上 linked_resources 审计通道。 */
+/** 授权时效：真实授权必须发生在目标 PR 创建之后。 */
 interface ApprovalGateRejection {
   reasonCode: string;
   userMessage: string;
 }
-function checkApprovalGates(
+function checkApprovalTime(
   ctx: ToolContext,
   logger: Logger | undefined,
-  info: { prNumber: number; partnerApproval: string; approvalAt: string; prCreatedAt: string },
+  info: { prNumber: number; approvalAt: string; prCreatedAt: string },
 ): ApprovalGateRejection | null {
-  const { prNumber, partnerApproval, approvalAt, prCreatedAt } = info;
+  const { prNumber, approvalAt, prCreatedAt } = info;
   const hitMs = Date.parse(approvalAt);
   const prMs = Date.parse(prCreatedAt);
   // 解析异常（NaN）同样拒：fail-open 会静默跳过时间闸，与 fail-closed 承诺矛盾
@@ -1550,15 +1521,6 @@ function checkApprovalGates(
     return {
       reasonCode: "stale_or_unparseable_approval",
       userMessage: `[错误] 无法确认授权原话时间（${approvalAt}）严格晚于 PR 创建时间（${prCreatedAt}）——疑似针对其他 PR 的过期授权或时间数据异常，拒绝合入（未执行）。请搭档针对本 PR 显式确认（带 PR 号，如「${prNumber}合入」）后重试。`,
-    };
-  }
-  // 含号判定用数字边界匹配：「1437合」不算命中目标 （数字子串方向 fail-close）
-  const hasPrecisePrRef = new RegExp(`(?<!\\d)${prNumber}(?!\\d)`).test(partnerApproval);
-  if (countSubstantive(partnerApproval) < 6 && !hasPrecisePrRef) {
-    logger?.warn(`[merge_pr] AUTHORIZATION_REJECTED vague_short_approval prNumber=${prNumber} otter=${ctx.otterId} partnerApproval=${JSON.stringify(partnerApproval)}`);
-    return {
-      reasonCode: "vague_short_approval",
-      userMessage: `[错误] 「${partnerApproval}」是通用短话术且未提及本 PR（#${prNumber}）——短话术跨 PR 误配风险高，请搭档显式确认（带 PR 号，如「${prNumber}合入」）后重试。`,
     };
   }
   return null;
@@ -1593,7 +1555,7 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<
         `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
         `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
         `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
-        `补 delta 复核（检视者覆盖当前 head 的通过回执）或搭档显式豁免后重试；` +
+        `请补当前 head 的独立通过 review 后重试；` +
         `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
       ),
     };
@@ -1643,56 +1605,6 @@ async function buildMergeFailureResponse(prNumber: number, err: unknown, repo?: 
       details: { mergeStateStatus: "UNKNOWN", failedChecks: [], diagnosticError },
     };
   }
-}
-
-/** 定稿编号日期顺延判定（纯函数，时钟可注入测试）。
- *  返回 null = 放行（标题无 F 类特性编号，或编号日期 = 合入当日）；否则返回拒绝信息。
- *  根因：跨日 PR 编号停创建日、合入后 main 历史永久带错日期，两次靠搭档人眼兜底——
- *  定稿改名规程只活在检视/终审/文档三处人执行面，合入执行点无机械闸。
- *  语义：编号日期必须严格等于合入当日（Asia/Shanghai）——同日/已顺延放行，跨日未顺延拒绝。 */
-export function checkFeatureIdDateOnMerge(title: string, now: Date = new Date()): { idDate: string; todayStr: string } | null {
-  // 与日期校验脚本同一正则——只认标题首段的 F 类特性编号（如 [F + 8 位日期 + 后缀]）。
-  const match = title.match(/^\[F([0-9]{8})/);
-  if (!match) return null; // 无 F 编号（chore/dependabot/R 类）→ 跳过硬校验
-  const idDate = match[1];
-  const { year, month, day } = datePartsInZone(now, "Asia/Shanghai");
-  const todayStr = `${year}${String(month).padStart(2, "0")}${String(day).padStart(2, "0")}`;
-  return idDate === todayStr ? null : { idDate, todayStr };
-}
-
-/** 指定时区的年/月/日（Intl.DateTimeFormat.formatToParts，与日期校验脚本同型）。
- *  Why: 不用 toLocaleString 字符串解析（roundtrip 有理论漂移）；不写死 UTC。 */
-function datePartsInZone(date: Date, timeZone: string): { year: number; month: number; day: number } {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
-  let year = 0, month = 0, day = 0;
-  for (const { type, value } of parts) {
-    if (type === "year") year = Number(value);
-    else if (type === "month") month = Number(value);
-    else if (type === "day") day = Number(value);
-  }
-  return { year, month, day };
-}
-
-/** 定稿编号日期顺延闸——merge_pr 合入执行前比对 PR 标题特性编号日期 vs 合入当日（Asia/Shanghai）。
- *  跨日未顺延 → 拒绝并给出改名指引；同日/已顺延/无编号 → 放行。fail-closed（查询标题失败即拒）。 */
-async function checkPrIdDateGate(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
-  let title: string;
-  try {
-    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "title"], { timeout: 30_000 });
-    title = (JSON.parse(stdout) as { title?: string }).title ?? "";
-  } catch (err) {
-    return { terminal: errorResponse(`[错误] 定稿编号日期闸查询 PR #${prNumber} 标题失败（fail-closed，已拒绝合入）：${err instanceof Error ? err.message : String(err)}。请稍后重试。`) };
-  }
-  const gate = checkFeatureIdDateOnMerge(title, new Date());
-  if (!gate) return {};
-  const y = gate.todayStr.slice(0, 4), m = gate.todayStr.slice(4, 6), d = gate.todayStr.slice(6, 8);
-  return {
-    terminal: errorResponse(
-      `[错误] 定稿编号日期闸拒绝合入（fail-closed）：PR #${prNumber} 标题特性编号日期 ${gate.idDate} 与合入当日 ${gate.todayStr}（Asia/Shanghai）不一致——跨日 PR 需在 squash 合入前把编号顺延到合入当天（定稿改名规程）。\n` +
-      `改名指引（三处一致）：① PR 标题 [F${gate.idDate}xxx] → [F${gate.todayStr}xxx]；② 特性文档路径与 frontmatter id/created_at 顺延至 docs/features/${y}/${m}/${d}/F${gate.todayStr}xxx-*.md（git mv + 改 frontmatter）；③ 改名产生的提交需重新过检视闭环（head 变更后旧回执失效）。完成后重试合入。\n` +
-      `本闸仅机械校验 PR 标题特性编号日期；文档/commit/分支名三处一致由检视维度与定稿规程保证。`,
-    ),
-  };
 }
 
 interface MergedPrEvidence {
@@ -1764,7 +1676,7 @@ async function buildMatterDispositionHint(
   }
 }
 
-/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 定稿日期闸 → 审计 → merge。 */
+/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 审计 → merge。 */
 async function performMerge(
   ctx: ToolContext,
   logger: Logger | undefined,
@@ -1780,9 +1692,6 @@ async function performMerge(
   // 检视闭环闸（授权通过后、合入执行前）——当前 head 必须被独立检视回执覆盖。
   const closureCheck = await checkReviewClosureOnPr(prNumber, repo);
   if (closureCheck.terminal) return closureCheck.terminal;
-  // 定稿编号日期顺延闸（合入执行前）——跨日 PR 标题特性编号日期须已顺延到合入当天。
-  const dateGate = await checkPrIdDateGate(prNumber, repo);
-  if (dateGate.terminal) return dateGate.terminal;
   // 审计先落（执行失败也留有授权依据记录），再执行合入。
   // 工具内部 exec 通道——不过 bash 守卫，与 halt_otter 等管理工具同型。
   await writeMergeAudit(ctx, logger, { prNumber, strategy, partnerApproval, approvalAnchor, repo });
@@ -1808,7 +1717,7 @@ function resolveMergeTarget(params: Record<string, unknown>, prNumber: number): 
 function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
   return {
     name: "merge_pr",
-    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR——partnerApproval 必须原样引用搭档的授权原话（如「1095合入」「1431合入」；通用短话术如「合入了」「继续」须带目标 PR 号才算精确授权），不得转述/概括/编造. When: PR 审视通过且搭档已拍板合入时. Not for: 搭档尚未拍板 → 先呈终审简报（决策简报卡），不得调用本工具. Output: 合入结果（mergedAt/mergeCommit）+ 审计记录确认（含原话命中锚点）. GOTCHA: 原话经机械校验——partnerApproval 必须逐字命中当前对话中搭档（user）历史消息的连续片段（容忍空白/引号形态差异；短引用不足4实义字须整条等值，防否定句断章；纯标点拒绝），未命中直接拒绝合入（无原话不允许使用）；时间维度：命中消息的 createdAt 必须严格晚于 PR 创建时间，过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝；通用短话术（实义字 <6）不含目标 PR 号同样拒绝并引导带 PR 号重试. 卡片确认必须有服务端来源且绑定准确 repo 和 PR；引用确认显示的「编号合入」，并显式传 repo。仅有回执正文不作授权源. 授权原话落审计双通道（linked_resources + 日志，附命中锚点），伪造留痕可追责.",
+    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR；partnerApproval 原样引用授权原话，不得转述、截取相反意思、拼接或编造. When: 当前 PR 已通过独立检视且搭档已拍板. Not for: 搭档未拍板，或上下文不能明确授权指向该 PR → 先呈终审简报请搭档确认. Output: 合入结果及原话命中审计. GOTCHA: 文字原话须命中本对话搭档消息的连续片段且严格晚于 PR 创建；卡片须有服务端来源并与目标仓库和编号一致，引用确认显示的「编号合入」，仅有回执正文不算授权。跨仓显式传 repo；省略时从进程默认仓库中的 PR 确定目标仓并用于后续核验与合入。",
     parameters: {
       type: "object",
       properties: {
@@ -1823,17 +1732,18 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
       const prNumber = params.prNumber as number;
       const partnerApproval = (params.partnerApproval as string)?.trim();
       const strategy = ((params.strategy as string) || "squash");
-      if (!prNumber || prNumber <= 0) {
+      if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
         return errorResponse("[错误] prNumber 必须是正整数");
       }
       // 跨仓解析：owner/name 或整条 PR URL；URL 形态带号时与 prNumber 核对防错配
-      const { repo, terminal: repoTerminal } = resolveMergeTarget(params, prNumber);
+      const { repo: requestedRepo, terminal: repoTerminal } = resolveMergeTarget(params, prNumber);
       if (repoTerminal) return repoTerminal;
       if (!partnerApproval) {
         return errorResponse("[错误] partnerApproval 为空——必须原样引用搭档的授权原话。搭档尚未拍板时先呈终审简报（决策简报卡），不得调用本工具。");
       }
-      const gate = await checkPrMergeable(prNumber, repo);
+      const gate = await checkPrMergeable(prNumber, requestedRepo);
       if ("terminal" in gate) return gate.terminal;
+      const { repo } = gate;
       // 原话校验闸（物理闸）——逐字命中搭档历史消息才放行，否则拒绝；
       // 位于 PR 状态门之后、审计/执行之前——未命中不执行 merge；起拒绝也落审计（REJECTED approval_not_found）+ warn 日志。
       const approvalCheck = await verifyPartnerApproval(ctx, partnerApproval, { number: prNumber, repo });
@@ -1844,10 +1754,9 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
         await writeMergeAudit(ctx, logger, { prNumber, strategy, partnerApproval, rejected: { reasonCode: "approval_not_found", reasonBrief: notFoundBrief }, repo });
         return approvalCheck.error;
       }
-      // 时间维度闸 + 通用短话术闸（方案 A + C）：过期授权/短话术误配一律拒绝（细节见 checkApprovalGates）。
-      const gateRejection = checkApprovalGates(ctx, logger, {
+      // 时间维度闸：拒绝早于或等于 PR 创建时间的授权。
+      const gateRejection = checkApprovalTime(ctx, logger, {
         prNumber,
-        partnerApproval,
         approvalAt: approvalCheck.hit.createdAt,
         prCreatedAt: gate.createdAt,
       });

@@ -154,7 +154,8 @@ function parseClosureKindParam(params: Record<string, unknown>): TransitionMatte
   return kind === 'fact' || kind === 'decision' ? kind : undefined;
 }
 
-function parseMergeTargetParam(raw: unknown): MatterMergeTarget {
+function parseMergeTargetParam(raw: unknown): MatterMergeTarget | null {
+  if (raw === null) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw as MatterMergeTarget;
   const candidate = raw as Record<string, unknown>;
   return {
@@ -234,13 +235,13 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
         carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体补救（可选——给无载体祖父件补登记载体）：传时 partner_board 自动清空 ref，scheduled_task/issue 必须携 carrier_ref；不传=不改存量载体" },
         carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         merge_target: {
-          type: "object",
-          description: "同会话同态人工补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 可填本对话原始 speak（唯一 canonical PR + 固定脚本/按钮 otterCard.submit 字面量，summary/data.pr 同号），或 html-card-reply 用户回执条目（按浏览器口径联合编号 html-card/html-card-play，回查原 speak、卡序号、PR 与 pr）。回执不能走 RegisterMatter 自动绑定；只能 owner/搭档人工核对点击真伪后显式 transition_matter，系统只校验引用一致性。不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
+          type: ["object", "null"],
+          description: "可选的只读 PR 标签，可随合法迁移设置或按当前状态单独更新；null 清空，不传保持原值。source_ref 指向本对话存在的条目。标签不代表合入授权，不会自动关账。",
           properties: {
             host: { type: "string", enum: ["github.com"] },
             repository: { type: "string", description: "owner/name" },
             number: { type: "number", description: "PR 正整数编号" },
-            source_ref: { type: "string", description: "本对话原始证据条目 entries.id" },
+            source_ref: { type: "string", description: "本对话条目 entries.id" },
           },
           required: ["host", "repository", "number", "source_ref"],
         },

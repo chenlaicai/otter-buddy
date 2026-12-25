@@ -145,10 +145,10 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget?.number).toBe(2128);
   });
 
-  it('识别不到绑定形态的决策卡：登记回执显式未绑定并给出回执补绑方法', async () => {
+  it('目标不唯一时，交棒照常登记、不附标签或输出报错', async () => {
     const url = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
     const body = `请拍板合入\n\n${url}\n\n`
-      + '```html-card title="合入"\n<div>无残留</div><script>'
+      + '```html-card title="合入"\n<div>PR 2129</div><script>'
       + "const pr = 2128; otterCard.submit({ summary: '2128合入', data: { pr } });"
       + '</script>\n```';
     seedSpeakEvidence(body);
@@ -156,12 +156,7 @@ describe('yield expects_partner_decision 自动登记 matter（准入路径 1）
     ctx.speakBodiesThisTurn = [body];
     ctx.turnPrUrls = { strong: [url], weak: [], registered: [url] };
     const result = await runYield(ctx, { to: ['user'], reason: '2128合入', expects_partner_decision: true });
-    const text = result.content[0]!.text;
-    expect(text).toContain('merge_target=未绑定');
-    expect(text).toContain('html-card-reply');
-    expect(text).toContain('人工核对');
-    expect(text).toContain('transition_matter');
-    expect(text).toContain('source_ref');
+    expect(result.content[0]!.text).not.toContain('merge_target=');
     expect((await repo.findByConversation('conv-1'))[0]?.mergeTarget).toBeNull();
   });
 

@@ -10,7 +10,7 @@ const PR = "321";
 const REPO = "test-org/target-repo";
 const ARGS = ["--presentation", "--pr-number", PR, "--repo", REPO];
 const DOC = { filename: "docs/guide.md", status: "modified" };
-const SNAPSHOT = { number: Number(PR), url: `https://github.com/${REPO}/pull/${PR}`, baseRefOid: BASE, headRefOid: HEAD, changedFiles: 1, reviews: [] };
+const SNAPSHOT = { number: Number(PR), url: `https://github.com/${REPO}/pull/${PR}`, baseRefOid: BASE, headRefOid: HEAD, changedFiles: 1, author: { login: "author" } };
 const ORIG_EXIT_CODE = process.exitCode;
 
 afterEach(() => {
@@ -19,7 +19,8 @@ afterEach(() => {
   vi.mocked(execFileSync).mockReset();
 });
 
-function run(argv: string[], snapshot: object, comparison?: object) {
+function run(argv: string[], snapshot: object, comparison?: object, reviewPages: unknown = [[]]) {
+  vi.restoreAllMocks();
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.mocked(execFileSync).mockImplementation((cmd, args) => {
@@ -30,6 +31,10 @@ function run(argv: string[], snapshot: object, comparison?: object) {
     }
     if (cmd === "gh" && args?.[0] === "api" && args.includes(`repos/${REPO}/compare/${BASE}...${HEAD}`) && comparison) {
       return JSON.stringify(comparison);
+    }
+    if (cmd === "gh" && args?.[0] === "api" && args.includes(`repos/${REPO}/pulls/${PR}/reviews?per_page=100`)) {
+      if (reviewPages instanceof Error) throw reviewPages;
+      return JSON.stringify(reviewPages);
     }
     throw new Error("fake command: object unavailable");
   });
@@ -46,8 +51,8 @@ describe("闭环闸目标仓与文件来源", () => {
   it("合入使用的原参数仍查本地 diff，不从远程比较获得豁免", () => {
     const result = run(["--pr-number", PR, "--repo", REPO], SNAPSHOT, { files: [DOC] });
     expect(result).toMatchObject({ exit: 1, output: expect.stringContaining("no_review") });
-    expect(vi.mocked(execFileSync).mock.calls.map(([cmd, args]) => [cmd, args?.[0]])).toEqual([["gh", "pr"], ["git", "diff"]]);
-    expect(vi.mocked(execFileSync).mock.calls[0]?.[1]).toContain("headRefOid,baseRefName,author,reviews");
+    expect(vi.mocked(execFileSync).mock.calls.map(([cmd, args]) => [cmd, args?.[0]])).toEqual([["gh", "pr"], ["git", "diff"], ["gh", "api"]]);
+    expect(vi.mocked(execFileSync).mock.calls[0]?.[1]).toContain("number,url,headRefOid,baseRefName,author");
     expect(result.output).not.toContain("## 审查者");
   });
 
@@ -69,11 +74,15 @@ describe("闭环闸目标仓与文件来源", () => {
     expect(run(ARGS, { ...SNAPSHOT, url: `https://github.com/fake/wrong/pull/${PR}` }, { files: [DOC] }).exit).toBe(2);
   });
 
-  it("缺当前 head 复核时拒绝，并展示现有回执的三段标题", () => {
-    const result = run(ARGS, { ...SNAPSHOT, reviews: [{ commit: { oid: BASE }, body: "旧版本回执" }] });
-    expect(result).toMatchObject({ exit: 1, output: expect.stringContaining("head_not_covered") });
-    for (const title of ["## 审查者", "## 审查结论", "## 上轮处置确认"]) {
-      expect(result.output).toContain(title);
-    }
+  it("不因前页的 APPROVED 忽略最后一页当前 head 的修改要求", () => {
+    const review = { commit_id: HEAD, user: { login: "reviewer" } };
+    const result = run(ARGS, SNAPSHOT, undefined, [[{ ...review, state: "APPROVED" }], [{ ...review, state: "CHANGES_REQUESTED" }]]);
+    expect(result).toMatchObject({ exit: 1, output: expect.stringContaining("needs_changes") });
+    expect(vi.mocked(execFileSync).mock.calls.at(-1)?.[1]).toEqual(expect.arrayContaining(["--paginate", "--slurp"]));
+  });
+
+  it("检视接口错误或畸形分页拒判，不把它当没有 review", () => {
+    expect(run(ARGS, SNAPSHOT, undefined, new Error("offline")).exit).toBe(2);
+    expect(run(ARGS, SNAPSHOT, undefined, { message: "bad response" }).exit).toBe(2);
   });
 });

@@ -108,11 +108,11 @@ jobs:
       # 检视闭环机械闸——放在 check job 最后：测试证据是本闸的输入，闸红不应把
       # Run tests / web tests / extension tests 挡成 skipped（因果不能倒置）。
       # 断环即红且物理阻塞合入；merge_pr 工具内另有后闸 fail-closed 兜底。
-      - name: Run review-closure gate (check-pr-review-closure)
+      - name: Verify current-head independent review (check-pr-review-closure)
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/check-pr-review-closure.mjs --pr-number ${{ github.event.pull_request.number }}
+        run: node scripts/check-pr-review-closure.mjs --pr-number ${{ github.event.pull_request.number }} --repo "$GITHUB_REPOSITORY"
 
   # （guard-v4）：守卫真机验证 job——10-29 全部事故
   # 的共同根源=守卫改动从未在真机验证（CI 全 Linux、本机沙箱不可嵌套）。守卫的进程
