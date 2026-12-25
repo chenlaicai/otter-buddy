@@ -19,6 +19,7 @@ import path from "path";
 import { checkBashCommandSafety, guardGateCovers } from "../../../src/frameworks/agent/bash-safety-guard";
 import { falsePositiveCases, mustBlockCases, dailyTrafficCases } from "./cases-2026-10-29";
 import { dexdpAllowCases, dexdpBlockCases } from "./cases-2026-12-02";
+import { cases20261225 } from "./cases-2026-12-25";
 
 /** 模拟主进程上下文：测试注入的 PID（与真实系统解耦——判定逻辑同源） */
 const FAKE_MAIN_PID = 29000;
@@ -71,6 +72,19 @@ describe("guard 回放·#2082 数据流区分（F20261202dexdp）——解析型
       const reason = judgeReason(c.command);
       expect(reason).not.toBeNull();
       if (c.reasonContains) expect(reason).toContain(c.reasonContains);
+    });
+  }
+});
+
+describe("guard 回放·2026-12-24 批次（healing e9806571 固化）——合入闸负门", () => {
+  for (const c of cases20261225) {
+    it(`block: ${c.source}`, () => {
+      expect(judge(c.command)).toBe(c.expect);
+      const reason = judgeReason(c.command);
+      if (c.expect === "block") {
+        expect(reason).toBeTruthy();
+        if (c.reasonContains) expect(reason).toContain(c.reasonContains);
+      }
     });
   }
 });
