@@ -1,10 +1,10 @@
 ---
-id: F20261224lastm
+id: F20261225lastm
 title: 输入框旁一键跳到最近一次本人发言
 summary: 在输入框右上方加一枚轻量按钮，点击后在主时间线直接定位并高亮我最近一次发言，不打开回看弹层，支持回到原位。
 doc_type: feature
 change_type: feature
-created_at: 2026-12-24
+created_at: 2026-12-25
 created_in_conversation: 6b8384a6-6c88-495f-8edb-7ef2175dcc2e
 causal_links:
   from:
