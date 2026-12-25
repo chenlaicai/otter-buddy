@@ -1,9 +1,9 @@
 ---
-id: F20261224nrcpt
+id: F20261225nrcpt
 title: 拆除 yield 回执（replyToYield）机制与硬授权闸：回归 speak 回答 / yield 指派下一干活者的纯正交语义
 summary: "按搭档 2026-12-24 拍板拆除 replyToYield 回执机制：speak=回答问题说结论（内容留对话里，谁需要谁看），yield=指定接下来谁干活（谁接着干由当前任务决定，与谁派给我的无关）。删净软件层硬闸（replyToYield 参数/schema、invalidYieldReply 参数闸、verifyPlacedTeamInput 放置证明闸、teamReplyContext 与回执授权硬报错、executeReply 分支、yield-entry-commit validateReply、invoke-terminal-writes 与退场 SQL 的 reply 专属分支、invoker『不支持关联回执』补丁前缀），投递文本去掉『工作号/关联回执』话术改为中性『交棒 ID+来源+接收者』；保留普通 yield 的运行时归属保护（executeOrdinary/executeObserved/roomTeamDispatchContext）；历史 metadata.replyToYield 只读保留不迁移。"
 change_type: refactor
-created_at: 2026-12-24
+created_at: 2026-12-25
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
 intent:
   problem: 「yield 必须交回来源」的错误假设先引发 12/15 无限交棒循环事故（F20261215yloop/#2201），随后为防循环叠出 replyToYield 回执类型（#2225）→ 回执授权硬闸 → 『不支持关联回执』补丁前缀 → 三套 SQL 专属分支的跨 11 文件回执肿瘤；行为约束应交给系统提示词/skill/工具描述讲清楚，代码里不放『该不该回、有没有回执资格』硬闸
