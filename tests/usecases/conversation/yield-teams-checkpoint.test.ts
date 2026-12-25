@@ -35,11 +35,11 @@ function gate() {
 }
 
 function isPairScenario(scenario: string): boolean {
-  return scenario === "busy-pair" || scenario === "unknown" || scenario === "wrong-reply" || scenario === "user-first" || scenario === "wrong-work";
+  return scenario === "busy-pair" || scenario === "unknown" || scenario === "user-first";
 }
 
 const scenarios = (["legacy", "room"] as const).flatMap(mode =>
-  (["idle", "idle-reply", "sender-pair", "explicit-end", "mixed-end", "busy-pair", "lost", "unknown", "wrong-reply", "user-first", "wrong-work", "wrong-invoke", "reviewer", "machine", "idle-race"] as const).map(scenario => [mode, scenario] as const));
+  (["idle", "idle-reply", "sender-pair", "explicit-end", "mixed-end", "busy-pair", "lost", "unknown", "user-first", "reviewer", "machine", "idle-race"] as const).map(scenario => [mode, scenario] as const));
 it.each(scenarios)("%s %s: committed team work reaches the correct invoke", async (mode, scenario) => {
   const dir = await mkdtemp(join(tmpdir(), "otter-yield-parity-"));
   const db = createTestDb();
@@ -64,18 +64,15 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
   const releasePrompt = gate();
   const busy = !(["idle", "idle-reply", "sender-pair", "wrong-invoke", "explicit-end", "mixed-end"] as string[]).includes(scenario);
   const pair = isPairScenario(scenario);
-  let triggerForeignId: string;
   const tags = ["work-item-alpha-42", "work-item-beta-57"];
   const requests = { big: 0, small: 0, other: 0 };
   const placed: Array<{ tag: string; invoke: string | undefined; request: number }> = [];
-  const wrong = { value: false };
-  let wrongRecipientRejected = false;
   const modelUserInputs: Array<{ request:number; invoke?: string; tags:string[]; committedBlock:boolean; excerpt?:string }> = [];
   const currentBigInvoke = () => (db.prepare("SELECT id FROM invokes WHERE otter_id='big' ORDER BY rowid DESC LIMIT 1").get() as {id:string} | undefined)?.id;
   const response = (body: string) => fauxAssistantMessage(body);
   bigProvider.setResponses(createBigResponses({
     scenario, tags, busy, pair, requests, placed, modelUserInputs, currentBigInvoke, entered, release,
-    foreignId: () => triggerForeignId, wrong,
+
   }));
   const recipientInputs: Array<{ id: string; text: string }> = [];
   for (const [index, provider] of [smallProvider, otherProvider].entries()) {
@@ -181,10 +178,6 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
       if (input.otterId === "big" && input.invokeId) bigSpeech.add(input.invokeId);
       return originalSpeak(input);
     });
-    if (scenario === "wrong-work") {
-      db.prepare("INSERT INTO conversations(id,title,status,created_at,updated_at) VALUES ('foreign','foreign','active',?,?)").run(now, now);
-      triggerForeignId = (await sendEntry.createSystemEntry({conversationId: "foreign", body: "不是此轮工作"})).entry.id;
-    }
     await engine.executeChain({
       conversationId: "conv", userMessageContent: "合成输入", senderId: "user",
       initialTargets: busy ? (pair ? ["big", "small", "other"] : ["big", "small"]) : scenario === "sender-pair" || scenario === "explicit-end" || scenario === "mixed-end" ? ["big"] : ["small"],
@@ -203,37 +196,21 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
         });
       },
     });
-    if (scenario === "wrong-invoke") {
-      const source = (await repos.entry.getEntries("conv", {})).find(e => e.entryType === "yield" && e.yieldTargets?.includes("big"));
-      expect(source?.id).toBeDefined();
-      bigProvider.setResponses([
-        () => tool("speak", {body:"这是另一个 invoke 的发言"}, "wrong-invoke-speak"),
-        () => tool("yield", {to:["甲"], replyToYield:source!.id}, "wrong-invoke-reply"),
-        context => {
-          wrongRecipientRejected = JSON.stringify(context.messages.at(-1)).includes("[错误]");
-          return tool("yield", {to:["user"]}, "wrong-invoke-user");
-        },
-        () => response("自然结束"),
-      ]);
-      const fresh = await sendEntry.createSystemEntry({conversationId: "conv", body:"真正独立的新执行"});
-      await engine.executeChain({ conversationId: "conv", userMessageContent:"不是新派工", senderId:"user", initialTargets:["big"],
-        triggerMessageId:fresh.entry.id, triggerSenderType:"user", invokeFn: params => invoker.invokeConversation(params) });
-    }
     const ordered = (await repos.entry.getEntries("conv", {})).sort((a, b) => a.sequenceNum - b.sequenceNum);
     const committed = ordered.filter(e => e.entryType === "yield" && e.yieldTargets?.includes("big"));
     const bigInvokes = db.prepare("SELECT id, status, metadata FROM invokes WHERE otter_id='big' ORDER BY rowid").all() as Array<{ id: string; status: string; metadata: string }>;
-    const receipts = ordered.filter(e => e.entryType === "yield" && e.metadata?.replyToYield);
+    const replies = ordered.filter(e => e.entryType === "yield" && (e.yieldTargets?.includes("small") || e.yieldTargets?.includes("other")) && bigInvokes.some(b => b.id === e.invokeId));
     const admissions = legacyAdmission.mock.calls.map(([input]) => ({ id: input.yieldEntryId, mode: input.mode }));
-    const evidence = { receipts: receipts.map(r => ({ source: r.metadata?.replyToYield, to: r.yieldTargets })), admissions, mode, scenario, committed: committed.map(e => e.id), notifications, dispositions, starts,
+    const evidence = { replies: replies.map(r => ({ to: r.yieldTargets })), admissions, mode, scenario, committed: committed.map(e => e.id), notifications, dispositions, starts,
       bigInvokes: bigInvokes.map(({id, status}) => ({id,status})), placed, requests, bigSpeech: [...bigSpeech],
       modelUserInputs,
       steerCalls: steer.mock.calls.filter(([text]) => tags.some(k => text.includes(k))).length,
       followUpCalls: followUp.mock.calls.filter(([text]) => tags.some(k => text.includes(k))).length };
     console.log("TEAM_TRACE " + JSON.stringify({ ...evidence,
-      outgoing: ordered.filter(e => e.entryType === "yield" && e.invokeId === bigInvokes[0]?.id && !e.metadata?.replyToYield)
+      outgoing: ordered.filter(e => e.entryType === "yield" && e.invokeId === bigInvokes[0]?.id && !e.yieldTargets?.includes("user"))
         .map(e => ({ id: e.id, to: e.yieldTargets, sequence: e.sequenceNum })),
       terminal: ordered.filter(e => e.entryType === "invoke_end" && e.invokeId === bigInvokes[0]?.id).map(e => e.sequenceNum),
-      recipientInputs: recipientInputs.map(({id, text}) => ({ id, workIds: [...text.matchAll(/工作号：([^（]+)/g)].map(m => m[1]) })),
+      recipientInputs: recipientInputs.map(({id, text}) => ({ id, workIds: [...text.matchAll(/交棒 ID：([^；]+)/g)].map(m => m[1]) })),
     }));
     if (scenario === "busy-pair") {
       expect(sdkAdmissions).toHaveLength(2);
@@ -243,11 +220,11 @@ it.each(scenarios)("%s %s: committed team work reaches the correct invoke", asyn
       ]));
     }
     verifyTeamOutcome({
-      mode, scenario, ordered, committed, bigInvokes, receipts, admissions, starts, requests, placed, modelUserInputs, dispositions,
+      mode, scenario, ordered, committed, bigInvokes, replies, admissions, starts, requests, placed, modelUserInputs, dispositions,
       invokeOwners: (db.prepare("SELECT id, otter_id FROM invokes").all() as Array<{id: string; otter_id: string}>).map(({id, otter_id}) => ({id, otterId: otter_id})),
       invokeStatuses: (db.prepare("SELECT status FROM invokes").all() as Array<{status: string}>).map(row => row.status),
       readBackIds: readBack.mock.calls.map(([id]) => id),
-      wrong: wrong.value, wrongRecipientRejected,
+
       followUpCallCount: followUp.mock.calls.length, steerCallCount: steer.mock.calls.length,
       recipientInputs, tags,
     });

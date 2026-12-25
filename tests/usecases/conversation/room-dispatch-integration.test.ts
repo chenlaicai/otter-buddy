@@ -56,15 +56,15 @@ async function runRoomChain() {
     fauxAssistantMessage(fauxToolCall("yield", { to: ["user"] }, { id: "big-reply-yield" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("回执自然结束"),
   ]);
-  let receivedWorkId: string | undefined;
+  let receivedHandoffId: string | undefined;
   smallProvider.setResponses([
     context => {
       const input = context.messages.filter(message => message.role === "user").map(message => JSON.stringify(message.content)).join("\n");
-      receivedWorkId = input.match(/工作号：([^（]+)/)?.[1];
-      expect(receivedWorkId).toBeDefined();
+      receivedHandoffId = input.match(/交棒 ID：([^；]+)/)?.[1];
+      expect(receivedHandoffId).toBeDefined();
       return fauxAssistantMessage(fauxToolCall("speak", { body: "核验完成，回交大獭" }, { id: "small-speak-1" }), { stopReason: "toolUse" });
     },
-    () => fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"], replyToYield: receivedWorkId! }, { id: "small-yield-1" }), { stopReason: "toolUse" }),
+    () => fauxAssistantMessage(fauxToolCall("yield", { to: ["大獭"] }, { id: "small-yield-1" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("接收方自然结束"),
   ]);
   const models = createModels();
@@ -131,10 +131,12 @@ async function runRoomChain() {
     const yields = await repos.entry.getEntries("conv", { entryType: "yield" });
     const roomYield = yields.find(entry => entry.yieldTargets?.includes("small"));
     expect(yields.every(y => y.metadata?.roomAssignments === undefined)).toBe(true);
-    expect(receivedWorkId).toBe(roomYield?.id);
-    const reply = yields.find(entry => entry.metadata?.replyToYield === receivedWorkId);
+    expect(receivedHandoffId).toBe(roomYield?.id);
+    const reply = yields.find(entry => entry.yieldTargets?.includes("big"));
     expect(reply?.yieldTargets).toEqual(["big"]);
-    expect(JSON.stringify(await factory.readCurrentSessionEntries("big", "conv"))).toContain("关联回执（不是新派工，无需再回执）");
+    expect(JSON.stringify(await factory.readCurrentSessionEntries("big", "conv"))).toContain("核验完成，回交大獭");
+    expect(JSON.stringify(await factory.readCurrentSessionEntries("big", "conv"))).not.toContain("关联回执");
+    expect(JSON.stringify(await factory.readCurrentSessionEntries("big", "conv"))).not.toContain("replyToYield");
     expect(yields).toHaveLength(3);
     expect(bigSpeech[1].sequenceNum).toBeGreaterThan(roomYield!.sequenceNum);
     const ends = await repos.entry.getEntries("conv", { entryType: "invoke_end" });
