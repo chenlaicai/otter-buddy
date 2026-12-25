@@ -137,13 +137,13 @@ describe("commit-msg 认领闸 marker 隔离（BLOCK-2 回归）", () => {
   });
 });
 
-describe("hook F/R 分流（MINOR-2 回归，F20261224flpgr 拆闸后语义）", () => {
+describe("hook F/R 分流（MINOR-2 回归，F20261225flpgr 拆闸后语义）", () => {
   it("R 类提交提前 exit 0 放行，且不再调用认领闸（接线已拆，闸脚本本体仍在）", () => {
     const msgFile = join(tmp, "r-msg.txt");
     writeFileSync(msgFile, `[R20261119abcde][docs] 研究记录（#${N}）\n`);
     const r = spawnSync("sh", [join(wtB, ".githooks", "commit-msg"), msgFile], { encoding: "utf8", cwd: wtB, env: ENV });
     expect(r.status).toBe(0); // R 类分流放行不变
-    expect(`${r.stdout}${r.stderr}`).not.toContain("认领闸"); // F20261224flpgr：认领闸接线已拆，不再被真调用
+    expect(`${r.stdout}${r.stderr}`).not.toContain("认领闸"); // F20261225flpgr：认领闸接线已拆，不再被真调用
   });
 });
 

@@ -30,7 +30,7 @@ describe("PR title 行为级验收（F20261027fidrx）", () => {
   });
 
   it.each(["agent", "runtime", "core", "system", "general", "misc", "other"])(
-    "模块黑名单 %s 仅提示不阻断（F20261224flpgr：硬拒已拆）", (module) => {
+    "模块黑名单 %s 仅提示不阻断（F20261225flpgr：硬拒已拆）", (module) => {
       const result = checkTitle(`[F20261027abcde][${module}][Feature Update] 黑名单反例`);
       expect(result.status).toBe(0);
       expect(result.stderr).toContain("禁用清单");

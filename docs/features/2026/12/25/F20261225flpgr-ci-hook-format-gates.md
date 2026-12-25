@@ -1,5 +1,5 @@
 ---
-id: F20261224flpgr
+id: F20261225flpgr
 title: 移除 CI 与提交钩子中的文案/格式误拦闸
 summary: 搭档拍板拆除 CI 与 git hooks 中对真实安全无直接收益、以误拦真实提交为代价的机械格式闸：CI 的 PR 追 main 排队闸、标题日期校验、测试删行声明闸、PR body 固定段名闸、注释锚点禁绝闸、issue 认领闸、历史文档不可变 CI 门、lint-intent CI 门；pre-commit 拆 lint-historical-docs / lint-prompt-anchors / lint-intent 并把全量 npm run check 换成 lint + tsc --noEmit 快速集；commit-msg 拆 claim gate、Modification-Class 与 MODULE_BANNED 硬拒降为提示。保留编译、eslint、前后端测试、PR 标题基本形态、禁直提/直推 main。
 causal_links:
@@ -13,7 +13,7 @@ modules:
   - .githooks/pre-commit
   - .githooks/commit-msg
   - scripts/check-pr-title.cjs
-created_at: 2026-12-24
+created_at: 2026-12-25
 created_in_conversation: 3e928c99-db1c-4683-94d0-8fe831bf6303
 intent:
   problem: "CI 与提交钩子里长出一批检查文案/格式/声明段名/编号的机械闸（强制 PR 时刻追 main、PR body 必须写固定段名、注释禁编号、commit-msg 词表硬拒等），反复把内容正确的提交卡红，修复闸本身的时间远超其防住的损失"
