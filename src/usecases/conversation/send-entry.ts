@@ -85,7 +85,6 @@ export interface CreateYieldEntryInput {
   /** 可选：交棒时顺带记录的最近 speak 参考 ID（仅写入 metadata，不作准入条件） */
   speakEntryId?: string;
   yieldTargets: string[];
-  replyToYield?: string;
   terminate?: true;
   assignmentRole?: "reviewer"; // 本次派工角色，随 yield entry 传给下一 invoke
   yieldMode?: "interrupt"; // 投递方式：interrupt=标急打断（缺省 queue 排队），随 entry metadata 传给链引擎

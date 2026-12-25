@@ -596,7 +596,7 @@ export class AgentInvoker implements AgentTurnPort {
     if (roomRoute && params.yieldEntryId && !committedSource) {
       throw new DomainError('房间交棒缺少与当前接收方匹配的提交条目。', 'validation');
     }
-    const receivedAssignmentId = committedSource && sourceInvoke.otterId !== otterId && !sourceYield.metadata?.replyToYield &&
+    const receivedAssignmentId = committedSource && sourceInvoke.otterId !== otterId &&
       !externalProfile && !exactHandoff && !signalClaim ? sourceYield.id : undefined;
     const serialYieldId = roomRoute && params.serialYield && committedSource && sourceInvoke.otterId !== otterId ? sourceYield.id : undefined;
     const protectedAssignment = !!(sourceYield?.metadata?.assignmentRole || params.assignmentRole || params.requiredExecutionMachineIds?.length);
@@ -635,11 +635,6 @@ export class AgentInvoker implements AgentTurnPort {
     const markExactSdkEntry = (exactHandoff || signalClaim) ? () => this.invokeRepo?.markExactSdkEntry?.(currentInvokeId) : undefined;
 
     const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
-    // Protected execution never registers a team source. Guide this delivery upfront
-    // without changing the original input used by recovery or handling a rejection.
-    if (receivedAssignmentId && protectedAssignment) {
-      turnInput.userMessageContent = `【本次交棒 · ${receivedAssignmentId}】本次不支持关联回执。若这是需要交结果的新派工，先 speak，再只向原派工者发一次普通 yield，不填 replyToYield。\n\n${turnInput.userMessageContent}`;
-    }
 
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
     const turn = runWithTrace({ messageId: currentInvokeId }, async () => {

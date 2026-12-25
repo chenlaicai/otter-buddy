@@ -1855,7 +1855,6 @@ export class PiSessionFactory implements AgentGateway {
       onHaltFirstBlock: this.cfg.onHaltFirstBlock as never,
       ...this.roomSessionOptions(room, conversationId, otterId),
     });
-    toolContext.verifyPlacedTeamInput = (yieldId, invokeId) => session.verifyPlacedTeamInput(yieldId, invokeId);
     this.logger.info('Durable session opened', { otterId, modelAlias: resolvedAlias, sessionFile, executionMode: room?.mode ?? 'per-otter' });
 
     const poolKey = this.poolKey(otterId, options?.conversationId);

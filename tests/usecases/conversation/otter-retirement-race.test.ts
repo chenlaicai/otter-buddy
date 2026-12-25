@@ -7,7 +7,6 @@ import { SqliteRoutineRetirement } from "@frameworks/db/otter/sqlite-routine-ret
 import { createTools } from "@interface-adapters/agent-runtime/tools/tool-factory";
 import { createAgentSessionStore } from "@frameworks/agent/agent-session-store";
 import { SqliteOtterConfigProvider } from "@frameworks/db/otter/sqlite-otter-config-provider";
-import { teamReplyContext } from "@usecases/conversation/room-user-attempt-context";
 import { ManageParticipant } from "@usecases/conversation/manage-participant";
 import { SendEntry } from "@usecases/conversation/send-entry";
 import type { AgentGateway } from "@usecases/otter/agent-gateway";
@@ -256,12 +255,10 @@ describe("临时小獭退场：未完工作不再拦截，机械底线仍在", (
   it("房间热接棒未建接收终态：照常退场", () => withFixture("room", async f => {
     const { yieldEntry } = await (await f.makeDispatch())();
     const { invoke } = await f.send.createInvoke({ conversationId, otterId: target,
-      metadata: { executionMode: ROOM_EXECUTION_MODE, roomEpoch: 1 } });
+      metadata: { executionMode: ROOM_EXECUTION_MODE, roomEpoch: 1, yieldEntryId: yieldEntry.id } });
     const actor = { conversationId, otterId: target, invokeId: invoke.id };
     const { entry } = await f.send.createSpeakEntry({ ...actor, body: "精确回执" });
-    const attempt = "hot-team-attempt";
-    await teamReplyContext.run({ invokeId: invoke.id, yieldId: yieldEntry.id, attempt, isCurrent: () => true }, () =>
-      f.send.createYieldEntry({ ...actor, speakEntryId: entry.id, yieldTargets: [source], replyToYield: yieldEntry.id }));
+    await f.send.createYieldEntry({ ...actor, speakEntryId: entry.id, yieldTargets: [source] });
     expect((await f.retire()).isError).not.toBe(true);
     await expectDissolved(f);
   }));
