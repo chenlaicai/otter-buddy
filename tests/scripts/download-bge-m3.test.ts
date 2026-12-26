@@ -108,15 +108,28 @@ describe("download-bge-m3.mjs dtype 必需清单", () => {
     expect(res.status).toBe(0);
   });
 
-  it("自定义 BGE_M3_DIR 缺文件时：重试提示保留 BGE_M3_DIR 且小文件尺寸不显示 0 MB", () => {
-    const modelDir = makeTempDir("bge-m3-custom-dir-miss-");
+  const itPosixSh = process.platform === "win32" ? it.skip : it;
+
+  itPosixSh("自定义 BGE_M3_DIR（含空格、字面 $ 与单引号）缺文件时：重试提示经 sh 解析后精确还原目录，小文件不显示 0 MB", () => {
+    const base = makeTempDir("bge-m3-shell-base-");
+    const modelDir = path.join(base, "dir with $MODEL_LABEL and 'quote'");
+    fs.mkdirSync(modelDir, { recursive: true });
     placeFiles(modelDir, ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "onnx/model_quantized.onnx"]);
     // 上面只缺 config.json（770 B）
     const res = runDownload(modelDir);
     expect(res.status).toBe(1);
-    expect(res.output).toContain(`BGE_M3_DIR="${modelDir}"`);
     expect(res.output).toContain("config.json (770 B)");
     expect(res.output).not.toContain("0 MB");
+
+    // 不只看打印文本：抽出重试行 ` npm run` 之前的赋值前缀交给 POSIX sh 真正解析执行，校验读回的变量值与原目录逐字节相等
+    const retryLine = res.output.split("\n").map((l) => l.trim()).find((l) => l.startsWith("BGE_M3_DIR="));
+    expect(retryLine).toBeDefined();
+    const npmIdx = retryLine!.indexOf(" npm run download:bge-m3");
+    expect(npmIdx).toBeGreaterThan(0);
+    const assignmentPrefix = retryLine!.slice(0, npmIdx);
+    const sh = spawnSync("/bin/sh", ["-c", `${assignmentPrefix}\nprintf '%s' "$BGE_M3_DIR"`], { encoding: "utf8" });
+    expect(sh.status).toBe(0);
+    expect(sh.stdout).toBe(modelDir);
   });
 
   it("非法 OTTER_EMBED_DTYPE 在脚本与 TS resolveEmbeddingDtype 中都回落 q8", () => {

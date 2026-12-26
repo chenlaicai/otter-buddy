@@ -60,7 +60,7 @@ intent:
 
 - **被破坏的旧契约**：过去 `isModelPresent(dir)`（默认参数下）保证的是「q8 和 fp32 两套权重都完整存在」；改动后默认只保证「当前激活 dtype（默认 q8）的权重完整存在」。
 - **直接影响**：在本机 q8 模式删除 fp32 后，若搭档未来要 `OTTER_EMBED_DTYPE=fp32` 回滚，启动 `ensureBgeM3Model` 会检测到 fp32 缺失并自动下载 2.27GB fp32（首次回滚有一次下载等待，下载失败不阻塞启动、走 FTS-only 降级——既有降级路径不变）。
-- **回滚/恢复指引的目录一致性**：裸跑 `OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3` 走的是脚本 `resolveModelDir()` 的默认 `models/bge-m3`，若用户在 `config/config.yaml` 自定义了 `localModelPath` 或 `modelPath`，会下载/检查到错误目录并误报齐全。因此恢复指引统一给两条不会错目录的路径：① 设 `OTTER_EMBED_DTYPE=fp32` 启动一次海獭，由 `ensureBgeM3Model` 按配置解析出实际目录并传 `BGE_M3_DIR` 给脚本自动下载；② 手动跑脚本时显式带 `BGE_M3_DIR="<配置 localModelPath 解析绝对路径>/<modelPath>"`（默认配置即 `BGE_M3_DIR="$PWD/models/bge-m3"`）。脚本自身失败重试提示也已改为带上当前 `MODEL_DIR`。
+- **回滚/恢复指引的目录一致性**：裸跑 `OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3` 走的是脚本 `resolveModelDir()` 的默认 `models/bge-m3`，若用户在 `config/config.yaml` 自定义了 `localModelPath` 或 `modelPath`，会下载/检查到错误目录并误报齐全。因此恢复指引统一给两条不会错目录的路径：① 仅当 `OTTER_EMBEDDING` 非 `"off"` 且本地模式已配置 `embedding.localModelPath` 时，设 `OTTER_EMBED_DTYPE=fp32` 启动一次海獭，由 `ensureBgeM3Model` 按配置解析出实际目录并传 `BGE_M3_DIR` 给脚本自动下载（`OTTER_EMBEDDING=off` 或远程模式未设 `localModelPath` 时 `ensureBgeM3Model` 会跳过，不适用此方式）；② 任何模式下均可手动跑脚本并显式带 `BGE_M3_DIR='<localModelPath 解析绝对路径>/<modelPath>'`（默认配置即 `BGE_M3_DIR="$PWD/models/bge-m3"`，单引号包裹可防特殊字符展开）。脚本自身失败重试提示也已改为带上当前 `MODEL_DIR`（经 POSIX 单引号转义）。
 - **接管机制**：`OTTER_EMBED_DTYPE=fp32` 路径由单测覆盖（验证触发下载且 spawn env 透传 `fp32`、缺 `model.onnx_data` 时 `isModelPresent(dir, "fp32")` 为 false）与脚本黑盒测试覆盖（fp32 模式缺 `model.onnx_data` exit 1 且手动指引含 `model.onnx_data`）。q8 与 fp32 两种模式互不干扰对方的必需判定（fp32 模式也不要求 q8 文件）。
 
 ## 设计取舍与机制判定
@@ -95,6 +95,13 @@ intent:
 
 **公开发现晋升自查**：本轮公开评论暴露了作者初稿中四个私人假设错误——① 假设恢复命令默认目录总等于运行目录（漏了配置目录分叉）；② 假设只有 `ensure-model` 和下载脚本消费模型文件路径（漏了独立诊断脚本）；③ 假设示例注释少写两个文件不影响理解（用「只需以上文件」封闭表述放大了漏列）；④ 假设本地历史执行输出可直接充当可回读机器锚点。上述错误已在本轮改正文本并沉淀为对应测试/规则检查。
 
+### 第二轮 delta 复核处置（review `6512222637` 的 2 项阻塞项）
+
+第二轮 delta 确认首轮 7 项中 5 项闭环，另提 2 项阻塞，全部采纳修复：
+
+1. **远端 PR 正文未同步 + 启动恢复条件未写全**：根因是作者上一轮把 `write pr-body.md` 与读取该文件的 `gh pr edit --body-file` 放在同一批并行工具调用中，`bash` 在 `write` 落盘前读到了旧版正文，后续保存给检视獭的 `/tmp/pr2363-meta.json` 也抓到了旧正文（并非 `gh pr edit` 失效）。本轮严格先完成 `write` 再单独执行 `gh pr edit`，并用 REST `gh api ... --jq '.body'` 回读确认新内容命中后才交回。同时在 F 文档与 PR 正文中把「方式①启动自动下载」补齐精确前提：`OTTER_EMBEDDING` 未设为 `"off"`（`database.ts:77-80`）且 `localModelPath` 已配置（本地模式，`ensure-model.ts:55`）；不满足前提时用方式②手动 `BGE_M3_DIR=...` 下载。
+2. **重试与 curl 提示双引号路径在目录名含 `$` 时被 shell 展开**：属实（双引号内仍展开 `$VAR` 与反引号）。新增 `shellQuote`（POSIX 单引号包裹 + 内部 `'` 转义为 `'\''`）统一处理 `BGE_M3_DIR`、curl `-o` 目标路径与下载 URL；测试改为构造含空格、字面 `$MODEL_LABEL` 和单引号的目录名，把打印出的重试行 ` npm run` 前赋值前缀交给真实 `/bin/sh -c` 解析执行后比对 `BGE_M3_DIR` 值逐字节等于原路径（Windows 无 `/bin/sh` 时跳过该 sh 解析测试）。
+
 ## 验收标准（可机械断言）
 
 | 场景 | 操作 | 预期结果 |
@@ -110,4 +117,4 @@ intent:
 ## 回滚方式
 
 - 代码回滚：revert 本 PR 的 commit。回滚后 `isModelPresent` 会再次要求 fp32 文件——若本机 fp32 已删，回滚代码后下一次 `npm run build` 会重新下载 2.11GB fp32，这是预期行为。
-- 环境恢复（二选一，均确保写进实际运行配置目录）：① 设 `OTTER_EMBED_DTYPE=fp32` 启动一次海獭，`ensureBgeM3Model` 会按 `config/config.yaml` 解析出的 `modelDir` 自动下载 fp32 文件；② 手动执行 `BGE_M3_DIR="<localModelPath 解析绝对路径>/<modelPath>" OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3`（仓库根默认配置对应 `BGE_M3_DIR="$PWD/models/bge-m3"`）。下载 fp32 文件不影响 q8 文件与默认 q8 推理。
+- 环境恢复（二选一，均确保写进实际运行配置目录）：① 仅当 `OTTER_EMBEDDING` 非 `"off"` 且本地模式配置了 `embedding.localModelPath` 时，设 `OTTER_EMBED_DTYPE=fp32` 启动一次海獭，`ensureBgeM3Model` 会按 `config/config.yaml` 解析出的 `modelDir` 自动下载 fp32 文件；② 任何模式下（含远程模式或 `OTTER_EMBEDDING=off` 环境）手动执行 `BGE_M3_DIR='<localModelPath 解析绝对路径>/<modelPath>' OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3`（仓库根默认配置对应 `BGE_M3_DIR="$PWD/models/bge-m3"`；路径含 `$` 或空格时用单引号包裹）。下载 fp32 文件不影响 q8 文件与默认 q8 推理。

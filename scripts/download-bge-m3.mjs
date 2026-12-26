@@ -6,6 +6,7 @@
  *   - 默认 q8（OTTER_EMBED_DTYPE 未设）：只下载 onnx/model_quantized.onnx + config/tokenizer（约 560MB）
  *   - 显式 OTTER_EMBED_DTYPE=fp32：只下载 fp32 的 onnx/model.onnx + model.onnx_data + config/tokenizer
  *     （q8 逃生口回滚 fp32 的场景；两种模式互不要求对方权重，避免 build/启动反复拉回 2.27GB fp32）
+ * - 路径与 URL 输出均经 POSIX 单引号转义，目录名含 $ 或空格时复制执行不被改写
  * - 缺失文件从 HF_ENDPOINT（默认 https://hf-mirror.com）下载，curl -C - 支持断点续传
  * - 下载失败时打印当前 dtype 缺失文件的手动下载说明（URL + 目标路径 + 工具建议）后 exit 1
  * - CI 环境自动跳过（CI=true），除非传 --force
@@ -107,6 +108,10 @@ function downloadFile(relPath) {
   return result.status === 0;
 }
 
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 function formatSize(bytes) {
   if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
   if (bytes < 1_000_000) return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
@@ -127,12 +132,14 @@ function printManualInstructions(missing) {
     console.error(`  ${f.path} (${formatSize(f.size)})`);
   }
   console.error("");
+  const exampleTarget = path.join(MODEL_DIR, example.path);
+  const exampleUrl = `${MIRROR}/${REPO}/resolve/main/${example.path}`;
   console.error(`建议用支持断点续传的工具下载大文件（${example.path} ${formatSize(example.size)}）:`);
-  console.error(`  curl -C - -L -o "${path.join(MODEL_DIR, example.path)}" \\`);
-  console.error(`    ${MIRROR}/${REPO}/resolve/main/${example.path}`);
+  console.error(`  curl -C - -L -o ${shellQuote(exampleTarget)} \\`);
+  console.error(`    ${shellQuote(exampleUrl)}`);
   console.error("");
-  console.error("或换镜像后重试本脚本（带上当前模型目录 BGE_M3_DIR，防止漏配目录下回默认路径）:");
-  console.error(`  BGE_M3_DIR="${MODEL_DIR}" HF_ENDPOINT=https://hf-mirror.com OTTER_EMBED_DTYPE=${DTYPE} npm run download:bge-m3`);
+  console.error("或换镜像后重试本脚本（带上当前模型目录 BGE_M3_DIR，单引号转义防目录名含 $ 被展开）:");
+  console.error(`  BGE_M3_DIR=${shellQuote(MODEL_DIR)} HF_ENDPOINT=${shellQuote(MIRROR)} OTTER_EMBED_DTYPE=${shellQuote(DTYPE)} npm run download:bge-m3`);
   console.error("==========================================================");
 }
 
