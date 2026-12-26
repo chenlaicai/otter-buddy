@@ -131,6 +131,35 @@ describe("F20260916fst4 orchestrator 首哑判定", () => {
     expect(result._firstDumb).toBeUndefined();
   });
 
+  it("APIG 403 Consumer is forbidden（首次 small invoke）→ 挂 _firstDumb 并落 healing + 系统告警（不含写死 429）", async () => {
+    const orch = new AgentTurnOrchestrator(createTestLogger());
+    const callbacks = makeCallbacks({ invokeCount: 1, otterType: "small" });
+
+    const result = await orch.executeTurn(
+      makeInput(),
+      makeErrorDriver(apiError("LLM API error: 403 Consumer is forbidden.")),
+      callbacks,
+    );
+
+    expect(result._firstDumb).toBeTruthy();
+    expect(result._firstDumb!.otterId).toBe("otter-small-1");
+    expect(callbacks.healingEvents.length).toBeGreaterThan(0);
+    expect(callbacks.systemBodies.some(b => b.includes("配额耗尽") && !b.includes("429"))).toBe(true);
+  });
+
+  it("普通 403 Forbidden（非配额文案）→ 不挂 _firstDumb", async () => {
+    const orch = new AgentTurnOrchestrator(createTestLogger());
+    const callbacks = makeCallbacks({ invokeCount: 1, otterType: "small" });
+
+    const result = await orch.executeTurn(
+      makeInput(),
+      makeErrorDriver(apiError("LLM API error: 403 Forbidden")),
+      callbacks,
+    );
+
+    expect(result._firstDumb).toBeUndefined();
+  });
+
   it("matchRateLimitError 解析失败（非限流 API 错误，match=null）→ 不挂 _firstDumb", async () => {
     const orch = new AgentTurnOrchestrator(createTestLogger());
     const callbacks = makeCallbacks({ invokeCount: 1, otterType: "small" });

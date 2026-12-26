@@ -432,7 +432,7 @@ export class AgentTurnOrchestrator {
   }
 
   /**
-   * 首哑判定——新建小獭首次 invoke 即配额型 429 终态。
+   * 首哑判定——新建小獭首次 invoke 即配额型终态。
    * 口径：getInvokeCount(conversationId, otterId) === 1（当前 failed invoke 已入库，
    * count==1 即首次；retry 走同 invoke 不增 count，天然幂等）+ otter type === 'small'
    * （undefined 视为非 small 不命中）。判定失败不抛错——回到现状（静默终链）。

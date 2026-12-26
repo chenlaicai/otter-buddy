@@ -34,6 +34,7 @@ const QUOTA_EXHAUSTED_PATTERNS: readonly RegExp[] = [
   /arrearage/i,
   /(使用|用量)[^\n]{0,6}上限/, // 智谱「使用上限」文案
   /(每周|每月)[^\n]{0,12}(上限|限额|重置)/, // 智谱每周/每月上限文案
+  /Consumer is forbidden/i, // APIG 403 配额/token 耗尽文案（完整短语匹配，不裸匹配 403 以免误伤接口权限错误）
   /access_terminated_error/i, // kimi 403 配额型终态 type——周配额耗尽报 403 而非 429（实证 .otter-buddy.log 2026-09-18，首哑因此未触发）
   /(reached|hit|exceeded)[^\n]{0,40}usage[ _-]?limit/i, // kimi "You've reached your weekly (7-day) usage limit"（动词在前语序）
   /usage[ _]?limit[^\n]{0,40}(reached|hit|exceeded)/i, // Codex "The usage limit has been reached"（宾语在前语序，双向补洞；不含连字符，避免 URL usage-limit 形态误命中）
@@ -81,7 +82,7 @@ export function buildRateLimitSystemMsg(p: {
 }): string {
   const reset = p.resetHint ? `（${p.resetHint}）` : '';
   if (p.exhausted) {
-    return `[系统告警] ${p.otterName} 的模型 ${p.modelAlias} 配额耗尽（429 终态），本轮发言已终止${reset}。` +
+    return `[系统告警] ${p.otterName} 的模型 ${p.modelAlias} 配额耗尽（配额终态），本轮发言已终止${reset}。` +
       `该模型在配额恢复前无法执行任务——可改派其他模型的獭，或恢复配额（充值/重置）后手动重试。`;
   }
   return `[系统提示] ${p.otterName} 的模型 ${p.modelAlias} 瞬时限流（SDK 重试耗尽），本轮发言已终止${reset}。` +
@@ -91,6 +92,6 @@ export function buildRateLimitSystemMsg(p: {
 /** healing 事件 description 文案（台账可 grep） */
 export function buildRateLimitDescription(p: { modelAlias: string; exhausted: boolean }): string {
   return p.exhausted
-    ? `模型 ${p.modelAlias} 配额耗尽（终态 429）：SDK 判定不可重试，退避无意义`
+    ? `模型 ${p.modelAlias} 配额耗尽（配额终态）：SDK 判定不可重试，退避无意义`
     : `模型 ${p.modelAlias} 瞬时限流（429）：SDK 内置重试耗尽后上抛`;
 }
