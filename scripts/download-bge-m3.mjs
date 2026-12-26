@@ -2,14 +2,19 @@
 /**
  * bge-m3 模型文件下载脚本（幂等）。
  *
- * - 检查 models/bge-m3/ 下必需文件是否存在且大小匹配；存在则跳过
+ * - 按当前精度模式检查 models/bge-m3/ 下对应必需文件是否存在且大小匹配；存在则跳过
+ *   - 默认 q8（OTTER_EMBED_DTYPE 未设）：只下载 onnx/model_quantized.onnx + config/tokenizer（约 560MB）
+ *   - 显式 OTTER_EMBED_DTYPE=fp32：只下载 fp32 的 onnx/model.onnx + model.onnx_data + config/tokenizer
+ *     （q8 逃生口回滚 fp32 的场景；两种模式互不要求对方权重，避免 build/启动反复拉回 2.27GB fp32）
+ * - 路径与 URL 输出均经 POSIX 单引号转义，目录名含 $ 或空格时复制执行不被改写
  * - 缺失文件从 HF_ENDPOINT（默认 https://hf-mirror.com）下载，curl -C - 支持断点续传
- * - 下载失败时打印详细手动下载说明（URL + 目标路径 + 工具建议）后 exit 1
+ * - 下载失败时打印当前 dtype 缺失文件的手动下载说明（URL + 目标路径 + 工具建议）后 exit 1
  * - CI 环境自动跳过（CI=true），除非传 --force
  *
  * 用法：
- *   node scripts/download-bge-m3.mjs              # 检查 + 下载（CI 跳过）
+ *   node scripts/download-bge-m3.mjs              # 按 OTTER_EMBED_DTYPE（默认 q8）检查 + 下载（CI 跳过）
  *   node scripts/download-bge-m3.mjs --force      # 强制（CI 也跑）
+ *   OTTER_EMBED_DTYPE=fp32 node scripts/...       # 下载 fp32 权重集
  *   BGE_M3_DIR=/path node scripts/...             # 自定义模型目录
  *   HF_ENDPOINT=https://hf-mirror.com node ...    # 自定义镜像
  */
@@ -56,9 +61,23 @@ const REPO = "Xenova/bge-m3";
 
 /** 必需文件清单（单一真相源：bge-m3-files.json，ensure-model.ts 共享同一份。
  * 全部校验 size 防截断。size 来源：hf-mirror.com/Xenova/bge-m3/tree/main 实测字节数。） */
-const FILES = JSON.parse(
+const MANIFEST = JSON.parse(
   readFileSync(path.join(__dirname, "..", "src", "frameworks", "embedding", "bge-m3-files.json"), "utf8"),
 );
+
+/** 镜像 src/frameworks/embedding/embedding-env-config.ts 的 resolveEmbeddingDtype（纯 mjs 不可直接 import TS） */
+function resolveDtype(raw) {
+  if (raw === undefined || raw === "") return "q8";
+  if (raw === "fp32" || raw === "q8") return raw;
+  console.warn(`[bge-m3] OTTER_EMBED_DTYPE="${raw}" 非法，回落默认 q8`);
+  return "q8";
+}
+
+const DTYPE = resolveDtype(process.env.OTTER_EMBED_DTYPE);
+const FILES = [
+  ...MANIFEST.common,
+  ...(DTYPE === "fp32" ? MANIFEST.fp32 : MANIFEST.q8),
+];
 
 function fileComplete(relPath, expectedSize) {
   const full = path.join(MODEL_DIR, relPath);
@@ -89,24 +108,38 @@ function downloadFile(relPath) {
   return result.status === 0;
 }
 
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+function formatSize(bytes) {
+  if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
+  if (bytes < 1_000_000) return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes / 1_000_000)} MB`;
+}
+
 function printManualInstructions(missing) {
+  // 挑体积最大的缺失文件给 curl 断点续传建议（若全是小文件也挑最大那个，示例最实用）
+  const example = [...missing].sort((a, b) => b.size - a.size)[0];
   console.error("");
   console.error("==========================================================");
-  console.error("[bge-m3] 自动下载失败 - 请手动下载以下文件");
+  console.error(`[bge-m3] 自动下载失败（dtype=${DTYPE}）- 请手动下载以下文件`);
   console.error(`目标目录: ${MODEL_DIR}`);
   console.error(`下载源  : ${MIRROR}/${REPO}/resolve/main/<file>`);
   console.error("");
   console.error("缺失文件（保留 onnx/ 子目录结构）:");
   for (const f of missing) {
-    console.error(`  ${f.path}`);
+    console.error(`  ${f.path} (${formatSize(f.size)})`);
   }
   console.error("");
-  console.error("建议用支持断点续传的工具（model.onnx_data 有 2.27GB）:");
-  console.error(`  curl -C - -L -o "${path.join(MODEL_DIR, "onnx/model.onnx_data")}" \\`);
-  console.error(`    ${MIRROR}/${REPO}/resolve/main/onnx/model.onnx_data`);
+  const exampleTarget = path.join(MODEL_DIR, example.path);
+  const exampleUrl = `${MIRROR}/${REPO}/resolve/main/${example.path}`;
+  console.error(`建议用支持断点续传的工具下载大文件（${example.path} ${formatSize(example.size)}）:`);
+  console.error(`  curl -C - -L -o ${shellQuote(exampleTarget)} \\`);
+  console.error(`    ${shellQuote(exampleUrl)}`);
   console.error("");
-  console.error("或换镜像后重试本脚本:");
-  console.error("  HF_ENDPOINT=https://hf-mirror.com npm run download:bge-m3");
+  console.error("或换镜像后重试本脚本（带上当前模型目录 BGE_M3_DIR，单引号转义防目录名含 $ 被展开）:");
+  console.error(`  BGE_M3_DIR=${shellQuote(MODEL_DIR)} HF_ENDPOINT=${shellQuote(MIRROR)} OTTER_EMBED_DTYPE=${shellQuote(DTYPE)} npm run download:bge-m3`);
   console.error("==========================================================");
 }
 
@@ -118,11 +151,11 @@ if (process.env.CI && !process.argv.includes("--force")) {
 
 const missing = FILES.filter((f) => !fileComplete(f.path, f.size));
 if (missing.length === 0) {
-  console.log("[bge-m3] 所有模型文件已存在，跳过下载");
+  console.log(`[bge-m3] dtype=${DTYPE} 所需模型文件已存在，跳过下载`);
   process.exit(0);
 }
 
-console.log(`[bge-m3] 缺失 ${missing.length} 个文件，从 ${MIRROR} 下载到 ${MODEL_DIR} ...`);
+console.log(`[bge-m3] dtype=${DTYPE} 缺失 ${missing.length} 个文件，从 ${MIRROR} 下载到 ${MODEL_DIR} ...`);
 mkdirSync(MODEL_DIR, { recursive: true });
 
 let allOk = true;
@@ -151,5 +184,5 @@ if (stillMissing.length > 0) {
   process.exit(1);
 }
 
-console.log("[bge-m3] 所有文件就位");
+console.log(`[bge-m3] dtype=${DTYPE} 所有文件就位`);
 process.exit(0);
