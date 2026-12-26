@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { LoaderCircle, MessageSquareReply } from 'lucide-react'
 import type { ReplyOriginDTO, ReplyReaderEntryDTO, ReplyReaderPageDTO, ReplyReaderWindowDTO } from '@contract/api/entry'
 import { readReplies } from '../../api/client'
 import type { LocalMessage } from '../../lib/mappers'
@@ -14,20 +15,21 @@ export function MyMessagesButton() {
   return <button type="button" className={`${actionStyle} shrink-0`} onClick={event => reader?.mine(event.currentTarget)}>我的发言</button>
 }
 
-/** 输入框上方的一键直达入口：定位最近一次本人发言，不打开回看面板。 */
+/** 输入框工具行内的一键直达图标按钮：定位最近一次本人发言，不悬浮压消息、不占额外高度。 */
 export function JumpToMyLastButton() {
   const reader = useContext(Reader)
   const busy = reader?.locatingMine ?? false
   return <button
     type="button"
     data-testid="jump-my-last"
-    title="在主时间线定位我最近一次发送的消息"
+    aria-label="跳到我最近的发言"
+    title="跳到我最近的发言"
     disabled={busy || !reader}
     aria-busy={busy}
-    className={`${actionStyle} absolute right-3 bottom-full z-10 mb-1 shrink-0 rounded-full border border-stone-200/90 bg-white/95 shadow-sm`}
+    className="mb-0.5 flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-2xl text-stone-400 transition hover:bg-white/40 hover:text-stone-600 disabled:cursor-not-allowed disabled:opacity-40"
     onPointerDown={event => event.stopPropagation()}
     onClick={event => reader?.jumpLatestMine(event.currentTarget)}
-  >{busy ? '定位中…' : '跳到我的最近发言'}</button>
+  >{busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <MessageSquareReply className="h-4 w-4" />}</button>
 }
 
 export function ReplyQuote({ origin }: { origin: ReplyOriginDTO }) {
@@ -74,10 +76,14 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
   const mineToken = useRef(0)
   const mineAbort = useRef<AbortController>(undefined)
   const noticeTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const highlightTimer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const highlightedNode = useRef<HTMLElement>(undefined)
+  const jumpWasPinned = useRef(true)
   useEffect(() => () => {
     alive.current = false
     mineAbort.current?.abort()
     if (noticeTimer.current) clearTimeout(noticeTimer.current)
+    if (highlightTimer.current) clearTimeout(highlightTimer.current)
   }, [])
   const previewIds = [...new Set(messages.flatMap(message => message.replyOrigin ? [message.replyOrigin.entryId] : []))].slice(-40).join(',')
   useEffect(() => {
@@ -108,7 +114,11 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
       jump.list.scrollTop = jump.top
       jump.node.classList.remove('highlight-message')
       setJump(undefined)
+      pinRef.current = jumpWasPinned.current
     }
+    if (highlightTimer.current) clearTimeout(highlightTimer.current)
+    highlightedNode.current?.classList.remove('highlight-message')
+    highlightedNode.current = undefined
     const pos = focusPosition.current
     focusPosition.current = undefined
     if (pos) requestAnimationFrame(() => {
@@ -160,7 +170,86 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
     setMineNotice(message)
     noticeTimer.current = setTimeout(() => { if (alive.current) setMineNotice(undefined) }, 3000)
   }
+  /** 短暂高亮（自动消隐），替代旧版跳完一直挂着高亮直到手动返回的悬挂态。 */
+  function flashHighlight(node: HTMLElement, durationMs: number) {
+    if (highlightTimer.current) clearTimeout(highlightTimer.current)
+    if (highlightedNode.current !== node) highlightedNode.current?.classList.remove('highlight-message')
+    node.classList.add('highlight-message')
+    highlightedNode.current = node
+    highlightTimer.current = setTimeout(() => {
+      node.classList.remove('highlight-message')
+      if (highlightedNode.current === node) highlightedNode.current = undefined
+    }, durationMs)
+  }
+
+  /** 消息区未被悬浮输入覆盖层遮挡的安全可视带（左右留 16px / 12px 呼吸边距）。 */
+  function safeBand(list: HTMLElement): { top: number; bottom: number } {
+    const listRect = list.getBoundingClientRect()
+    const overlay = chatRoot.current?.querySelector<HTMLElement>('[data-chat-input-overlay]')
+    const overlayTop = overlay?.getBoundingClientRect().top
+    const top = listRect.top + 16
+    const bottom = overlayTop != null && overlayTop > top ? Math.min(listRect.bottom, overlayTop) - 12 : listRect.bottom
+    return { top, bottom: Math.max(top + 1, bottom) }
+  }
+
+  /**
+   * 跳到「我的最近发言」专用定位：
+   * - 目标已完整落在安全可视带内 → 只高亮，不滚动、不动 pinRef、不出「回到刚才」。
+   *   （旧版一律滚到列表顶 1/4 处并 pinRef=false，会把排在下面的最新回复压进输入框背后且不再贴底。）
+   * - 目标在视口外或被输入框遮挡 → 滚到安全可视带中央，保存原锚点供「回到刚才」连同 pin 一并恢复。
+   */
+  function scrollMineToNode(id: string): boolean {
+    const node = anchorInChat(chatRoot.current, id)
+    const list = node?.closest<HTMLElement>('[data-reply-reader-scroll]')
+    if (!node || !list) return false
+    const band = safeBand(list)
+    const rect = node.getBoundingClientRect()
+    setViews([])
+    if (rect.top >= band.top && rect.bottom <= band.bottom) {
+      flashHighlight(node, 2500)
+      return true
+    }
+    const wasPinned = jump?.list === list ? jumpWasPinned.current : pinRef.current
+    jump?.node.classList.remove('highlight-message')
+    const top = jump?.list === list ? jump.top : list.scrollTop
+    if (!jump) holdChat()
+    jumpWasPinned.current = wasPinned
+    const bandHeight = band.bottom - band.top
+    const visibleHeight = Math.min(rect.height, bandHeight)
+    const desiredTop = band.top + (bandHeight - visibleHeight) / 2
+    list.scrollTop += rect.top - desiredTop
+    pinRef.current = false
+    setJump({ node, list, top })
+    flashHighlight(node, 3000)
+    return true
+  }
+
+  async function locateMine(id: string, button?: HTMLButtonElement) {
+    if (button) from.current = button
+    if (scrollMineToNode(id)) return
+    if (!ensureLoaded) { notifyMine('该发言尚未加载到当前时间线'); return }
+    setLocating(true)
+    try {
+      const ok = await ensureLoaded(id, 5).catch(() => false)
+      if (ok && alive.current && scrollMineToNode(id)) return
+      if (alive.current) notifyMine('该发言尚未加载到当前时间线')
+    } finally {
+      if (alive.current) setLocating(false)
+    }
+  }
+
   async function jumpLatestMine(button: HTMLButtonElement) {
+    // 优先用本地时间线最后一条本人气泡（st==='user'）：即时定位、无网络往返，
+    // 不受 mode=mine 只认 authoredByUserId 导致历史消息大面积漏配的影响，也不会取到比本地窗口更旧的条目。
+    const localLast = [...messages].reverse().find(m => m.st === 'user')
+    if (localLast && anchorInChat(chatRoot.current, localLast.id)) {
+      scrollMineToNode(localLast.id)
+      return
+    }
+    if (localLast) {
+      await locateMine(localLast.id, button)
+      return
+    }
     mineAbort.current?.abort()
     const abort = new AbortController()
     mineAbort.current = abort
@@ -168,12 +257,11 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
     const stale = () => abort.signal.aborted || !alive.current || mineToken.current !== token
     setLocatingMine(true)
     try {
-      // 与「我的发言」面板同源：服务端按本人 web 实发且 sequence_num DESC 排好序，第一条即最近一次。
       const page = await readReplies<ReplyReaderPageDTO>(conversationId, { mode: 'mine' }, abort.signal)
       if (stale()) return
       const latest = page.items[0]
       if (!latest) { notifyMine('暂无可定位的我的发言'); return }
-      show(latest.id, button)
+      await locateMine(latest.id, button)
     } catch {
       if (!stale()) notifyMine('定位我的最近发言失败，请重试')
     } finally {

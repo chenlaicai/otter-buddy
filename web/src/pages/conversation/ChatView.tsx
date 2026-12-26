@@ -319,7 +319,7 @@ export function ChatView(props: ChatViewProps) {
           ⚠️ 容器不加 overflow-hidden：分割条热区（h-2 -mt-2）靠负 margin 探出 overlay 顶沿
           8px，容器级裁切会把热区连同 hit-test 一起裁掉（拖拽失效，e2e 场景 2/3 实证）；
           溢出收敛由卡片自身 min-h-0 + overflow-hidden 承担（flex 收缩不需要容器裁切） */}
-      <div ref={overlayRef} className="absolute bottom-0 left-0 right-0 z-10 max-h-[60%] flex flex-col">
+      <div ref={overlayRef} data-chat-input-overlay className="absolute bottom-0 left-0 right-0 z-10 max-h-[60%] flex flex-col">
         {/* 分割条热区：输入区顶沿，拖动改变固定高度（仅拖动可变——输入内容不改变边界）。
             卡片在分割条下方：分割条永远在整个输入区（含卡片）的顶沿，拖动语义不变 */}
         <div
@@ -334,7 +334,6 @@ export function ChatView(props: ChatViewProps) {
           <span className="absolute inset-x-0 -top-0.5 bottom-1 flex items-start justify-center pointer-events-none">
             <GripHorizontal className="w-4 h-2 text-stone-300 opacity-0 group-hover:opacity-100 transition-opacity" aria-hidden="true" />
           </span>
-          <JumpToMyLastButton />
         </div>
         {/* 卡片提交预览槽位（强制且永久，无直接发送开关）：summary 全文 +
             data JSON 全文默认可见。根治（搭档 10-16 报告「交互卡片触发的回答点不了」）：
@@ -391,6 +390,7 @@ export function ChatView(props: ChatViewProps) {
           onPickFiles={staging.addFiles}
           uploadError={staging.uploadError}
           onDismissUploadError={() => staging.setUploadError(null)}
+          toolbarExtra={<JumpToMyLastButton />}
         />
       </div>
       {showMachineModal && (
