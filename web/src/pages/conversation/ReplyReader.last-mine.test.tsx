@@ -19,8 +19,8 @@ function mineItem(id: string): ReplyReaderEntryDTO {
   return { id, text: `内容-${id}`, mine: true, author: '我', createdAt: '2026-12-24T00:00:00Z' } as ReplyReaderEntryDTO
 }
 
-function localMsg(id: string, st: 'user' | 'otter'): LocalMessage {
-  return { id, st, content: `内容-${id}` } as unknown as LocalMessage
+function localMsg(id: string, st: 'user' | 'otter', extra?: { si?: string; src?: 'web' | 'feishu' }): LocalMessage {
+  return { id, st, content: `内容-${id}`, si: 'user', src: 'web', ...extra } as unknown as LocalMessage
 }
 
 /**
@@ -178,6 +178,84 @@ describe('JumpToMyLastButton', () => {
     const rect = container.querySelector('[data-message-id="unloaded-last"]')!.getBoundingClientRect()
     expect(rect.bottom).toBeLessThanOrEqual(OVERLAY_TOP)
     expect(container.querySelector('dialog')).toBeNull()
+  })
+
+  it('本地时间线混有飞书/微信/colink 等其他 sender_id 的 user 条目时跳过它们，只定位搭档本人的 web 发言', () => {
+    const { container, getByTestId } = renderReady({
+      messages: [
+        localMsg('my-web', 'user'),
+        localMsg('wechat-other', 'user', { si: 'o9cq8003@im.wechat' }),
+        localMsg('feishu-other', 'user', { si: 'ou_feishu_openid', src: 'feishu' }),
+        localMsg('colink-other', 'user', { si: 'colink:11111111-2222' }),
+      ],
+      contentTops: { 'my-web': 380, 'wechat-other': 420, 'feishu-other': 460, 'colink-other': 500 },
+      pinInitial: true,
+    })
+    fireEvent.click(getByTestId('jump-my-last'))
+    expect(container.querySelector('[data-message-id="my-web"]')!.classList.contains('highlight-message')).toBe(true)
+    for (const id of ['wechat-other', 'feishu-other', 'colink-other']) {
+      expect(container.querySelector(`[data-message-id="${id}"]`)!.classList.contains('highlight-message')).toBe(false)
+    }
+    expect(readMock).not.toHaveBeenCalled()
+  })
+
+  it('本地窗口只有非本人/外部渠道的 user 条目时不把它们当本人，回退服务端 mode=mine 鉴权结果', async () => {
+    readMock.mockResolvedValue({ items: [mineItem('server-verified-self')] })
+    const { container, getByTestId } = renderReady({
+      messages: [localMsg('feishu-other', 'user', { si: 'ou_feishu_openid', src: 'feishu' })],
+      contentTops: { 'feishu-other': 0 },
+      ensureLoaded: async (id: string) => {
+        const list = document.querySelector<HTMLElement>('[data-reply-reader-scroll]')!
+        const el = document.createElement('div')
+        el.dataset.messageId = id
+        el.dataset.contentTop = '200'
+        list.appendChild(el)
+        const top = LIST_TOP + 200 - list.scrollTop
+        el.getBoundingClientRect = () => ({ top, bottom: top + 40, height: 40 } as DOMRect)
+        return true
+      },
+    })
+    fireEvent.click(getByTestId('jump-my-last'))
+    await waitFor(() => expect(container.querySelector('[data-message-id="server-verified-self"]')?.classList.contains('highlight-message')).toBe(true))
+    expect(readMock).toHaveBeenCalledWith('c1', { mode: 'mine' }, expect.any(AbortSignal))
+  })
+
+  it('本地消息已在 messages 窗口但 DOM 尚未挂载：只等渲染帧重试挂载定位，绝不调向上前插历史的 ensureLoaded', async () => {
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { setTimeout(() => cb(0), 15); return 1 })
+    const ensureLoaded = vi.fn(async () => false)
+    const { container, list, getByTestId } = renderReady({
+      messages: [localMsg('pending-local', 'user')],
+      contentTops: {},
+      ensureLoaded,
+    })
+    // 模拟 3ms 后 React 才完成目标节点挂载
+    setTimeout(() => {
+      const el = document.createElement('div')
+      el.dataset.messageId = 'pending-local'
+      el.dataset.contentTop = '380'
+      list.appendChild(el)
+      const top = LIST_TOP + 380 - list.scrollTop
+      el.getBoundingClientRect = () => ({ top, bottom: top + 40, height: 40 } as DOMRect)
+    }, 3)
+    fireEvent.click(getByTestId('jump-my-last'))
+    await waitFor(() => expect(container.querySelector('[data-message-id="pending-local"]')?.classList.contains('highlight-message')).toBe(true))
+    expect(ensureLoaded).not.toHaveBeenCalled()
+    expect(readMock).not.toHaveBeenCalled()
+  })
+
+  it('本地消息在窗口内但始终未挂载出 DOM 时给稍候重试提示，不误调 ensureLoaded 或错误提示为未加载', async () => {
+    const ensureLoaded = vi.fn(async () => false)
+    const { list, getByTestId, findByTestId } = renderReady({
+      messages: [localMsg('missing-dom-local', 'user')],
+      contentTops: {},
+      ensureLoaded,
+    })
+    fireEvent.click(getByTestId('jump-my-last'))
+    const notice = await findByTestId('jump-my-last-notice')
+    expect(notice.textContent).toContain('该发言正在加载到当前时间线，请稍候重试')
+    expect(ensureLoaded).not.toHaveBeenCalled()
+    expect(readMock).not.toHaveBeenCalled()
+    expect(list.scrollTop).toBe(0)
   })
 
   it('本地与服务端都无本人发言时给轻提示，不滚动、不解锚', async () => {

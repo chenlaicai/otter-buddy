@@ -8,6 +8,7 @@ const deep = { id: 'deep-anchor', text: '更早的深层原话 B', author: '深�
 const quote = { id: 'reply-a', text: '这条海獭发言确实引用 A', author: '大獭', mine: false, kind: 'declared_reply', createdAt }
 
 function entry(id: string, sequenceNum: number, body: string, more: Partial<EntryDTO> = {}): EntryDTO {
+  if (more.senderType === 'user') more = { senderId: 'user', source: 'web', ...more }
   return {
     id, conversationId: room, sequenceNum, body, entryType: 'speak', senderType: 'otter', senderId: 'owner-otter', senderName: '大獭',
     invokeId: null, yieldTargets: null, status: 'completed', source: null, metadata: null, contextTokens: null, contextTokensMax: null,

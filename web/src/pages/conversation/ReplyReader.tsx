@@ -49,6 +49,12 @@ export function ReplyQuote({ origin }: { origin: ReplyOriginDTO }) {
   </button>
 }
 
+/** 本地可确定的本人 web 气泡：senderId 为 web 渠道本人常量（与 PartnerResolver.isPartner('user') 同口径）且非外部渠道；
+ *  飞书/微信/colink 等其他 sender_id 的 st==='user' 条目不算本人，交回服务端 mode=mine 鉴权。 */
+function isLocalOwnWebBubble(m: LocalMessage): boolean {
+  return m.st === 'user' && m.si === 'user' && (!m.src || m.src === 'web')
+}
+
 function anchorInChat(root: HTMLElement | null, id: string) {
   return root?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
 }
@@ -238,16 +244,32 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
     }
   }
 
-  async function jumpLatestMine(button: HTMLButtonElement) {
-    // 优先用本地时间线最后一条本人气泡（st==='user'）：即时定位、无网络往返，
-    // 不受 mode=mine 只认 authoredByUserId 导致历史消息大面积漏配的影响，也不会取到比本地窗口更旧的条目。
-    const localLast = [...messages].reverse().find(m => m.st === 'user')
-    if (localLast && anchorInChat(chatRoot.current, localLast.id)) {
-      scrollMineToNode(localLast.id)
-      return
+  /** 本地窗口内目标 DOM 尚未挂载时的重试：只等渲染帧与短延时，绝不调向上前插历史的 ensureLoaded。 */
+  async function locatePendingLocalMine(id: string) {
+    setLocating(true)
+    try {
+      await new Promise<void>(resolve => { requestAnimationFrame(() => resolve()) })
+      if (!alive.current || scrollMineToNode(id)) return
+      await new Promise<void>(resolve => setTimeout(resolve, 60))
+      if (!alive.current) return
+      if (scrollMineToNode(id)) return
+      notifyMine('该发言正在加载到当前时间线，请稍候重试')
+    } finally {
+      if (alive.current) setLocating(false)
     }
+  }
+
+  async function jumpLatestMine(button: HTMLButtonElement) {
+    // 优先用本地时间线最后一条可确定的本人 web 气泡（与 PartnerResolver.isPartner('user') 同口径）：
+    // 即时定位、无网络往返，避开飞书/微信/colink 等其他 sender_id 的 st==='user' 条目，
+    // 也不受 mode=mine 只认 authoredByUserId 导致历史消息漏配、或取到比本地窗口更旧条目的影响。
+    const localLast = [...messages].reverse().find(isLocalOwnWebBubble)
     if (localLast) {
-      await locateMine(localLast.id, button)
+      if (anchorInChat(chatRoot.current, localLast.id)) {
+        scrollMineToNode(localLast.id)
+        return
+      }
+      await locatePendingLocalMine(localLast.id)
       return
     }
     mineAbort.current?.abort()

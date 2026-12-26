@@ -36,7 +36,8 @@ intent:
 ### 修法（既有机制语义内修，Modification-Class: narrow-fix）
 
 - **不放宽后端 `mode=mine` 归属口径**：`tests/api/reply-reader.test.ts` 明确验证 `metadata: null` 历史消息不猜作者（多用户 web 共用场景下不能凭 `sender_type='user'` 归给当前用户），故后端 SQL 保持原样不动。
-- **本地优先取最近本人气泡**：`messages` 在 `loadMoreBefore` 中只做前插 prepend，最新尾部始终保留，因此从后往前找 `m.st === 'user'`（即时间线上右侧本人气泡）就是用户视觉上的「最近一次发言」，同步直查零网络往返。仅当本地窗口无任何本人气泡（或气泡 DOM 尚未挂载）时才回退服务端 `mode=mine` 并走 `ensureLoaded(id, 5)` 补历史。
+- **本地优先取可确定的本人 web 气泡**：`messages` 在 `loadMoreBefore` 中只做前插 prepend，最新尾部始终保留。本地过滤条件为 `st === 'user' && si === 'user' && (!src || src === 'web')`（`si === 'user'` 即 web 渠道本人常量 `WEB_USER_SENDER_ID`，与后端 `PartnerResolver.isPartner('user')` 同源），排除库中实际存在的飞书 `ou_…`、微信、colink 等其他发送者的 `user` 条目。本地窗口没有符合该条件的本人气泡时才回退服务端 `mode=mine` 鉴权（保留 `metadata` 归属判断），其未加载条目再走 `ensureLoaded(id, 5)` 补历史。
+- **窗口内未挂载 DOM 不重翻历史**：`localLast` 已在 `messages` 中但 `anchorInChat` 暂未命中（首帧/渲染竞态）时，只等 rAF 与 60ms 短延时重试 DOM；仍不挂载则提示「正在加载到当前时间线，请稍候重试」，绝不调 `ensureLoaded`（向上前插更旧历史挂载不出本就属于当前窗口的目标），也不误报「尚未加载」。
 - **安全可视带定位**：新增 `safeBand()`，以 `chatRoot` 内 `[data-chat-input-overlay]` 的真实顶边（`getBoundingClientRect().top`）为安全底界（减 12px 余量）、滚动容器顶 +16px 为安全顶界。目标已完整落在带内则只 `flashHighlight`（2.5s 自动消隐），不改 `scrollTop`/`pinRef`、不出「回到刚才」；不在带内才滚到带中央（若列表顶部 clamp 则贴顶完整可见），并通过 `holdChat` 记录原位置与 `jumpWasPinned` 供「回到刚才」一并恢复。
 - **按钮外观与挂点**：`MessageInput` 新增可选 `toolbarExtra?: ReactNode`，渲染在 `<MagicWordHelp />` 左侧；`ChatView` 把 `<JumpToMyLastButton />` 从分割条热区移到 `toolbarExtra`。按钮采用与回形针一致的 `h-8 w-8 rounded-2xl` 图标按钮样式（`MessageSquareReply` 图标，忙碌回退时显示 `LoaderCircle` 旋转图标），`aria-label`/`title` 为「跳到我最近的发言」，无可见文字。覆盖层 `children.length === 2` 契约与高度保持不变（图标高 32px < 发送按钮 36px）。
 
@@ -57,3 +58,9 @@ intent:
 | 图标按钮外观与契约 | `cd web && npx vitest run src/pages/conversation/ReplyReader.last-mine.test.tsx` 第 1 例 + Playwright 用例 2 | PASS：无可见文字、aria-label/title 正确；位于 `.glass-input` 内；overlay 子节点数=2 且高度增量 ≤1px |
 | 已可见不滚动不解锚 | 同上第 2 例 + Playwright 用例 3 | PASS：`scrollTop` 变化 ≤2px、`pinRef` 保持 true、不出现「回到刚才」、高亮自动消隐 |
 | 遮挡时滚到输入框上方安全区且可恢复 | 同上第 3 例 + Playwright 用例 2 几何断言 | PASS：点击后目标 `bottom <= overlay.top`；「回到刚才」后 `scrollTop` 与原值差 ≤4px 且 `pinRef` 恢复原值 |
+
+
+### 首轮对抗审视处置记录
+
+- 建议 1（本地 `st==='user'` 无作者归属）：部分采纳修复。本地直查收窄到 `si === 'user'` 且非外部渠道的 web 本人气泡（排除飞书/微信/colink 外部发言者，与后端 `PartnerResolver.isPartner` 的 web 常量判定一致）；不满足本地确定条件的回退服务端 `mode=mine`。残余边界（L1 留痕）：若同一实例有两个不同登录用户同时通过 web UI 发言且 `sender_id` 同为 `'user'`，本地无法区分（`EntryDTO` 刻意剥离 `authoredByUserId`）——此时后端 `mode=mine` 鉴权路径不变；当前部署为单搭档本机 web（`identity.userId='owner'`），不扩大后端 DTO 面。
+- 建议 2（窗口内 DOM 未挂载误走 `ensureLoaded` 并误报未加载）：采纳修复。新增 `locatePendingLocalMine` 帧/短延时重试链与专用提示文案，单测覆盖「重试后成功挂载不调 ensureLoaded」与「始终未挂载给准确提示且不动滚动」两例。
