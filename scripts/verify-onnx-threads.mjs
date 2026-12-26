@@ -4,6 +4,7 @@
  * 用法：
  *   node scripts/verify-onnx-threads.mjs            # 不传 session_options（修复前行为）
  *   node scripts/verify-onnx-threads.mjs 2          # 传 intraOpNumThreads=2（修复后行为）
+ *   BGE_M3_ONNX=<路径> node scripts/...             # 指定模型文件（默认按 OTTER_EMBED_DTYPE 选 q8/fp32，缺省 q8）
  *
  * 判定：脚本启动 onnxruntime session 后，打印进程线程数。
  *   - 修复前：线程数 ≈ 基线 + 物理核数（M 系 ~8-10 个推理线程常驻自旋）
@@ -31,7 +32,8 @@ const sessionOptions = intraOp ? { intraOpNumThreads: intraOp } : {};
 // 若无现成小模型，退化为：创建 env 级线程池（ort.env.wasm 不适用 node）。
 // 实际上 onnxruntime-node 的 InferenceSession.create 需要模型文件。
 // 用本地 bge-m3 onnx 模型（项目已下载）：
-const modelPath = process.env.BGE_M3_ONNX ?? "models/bge-m3/onnx/model.onnx";
+const defaultOnnxName = process.env.OTTER_EMBED_DTYPE === "fp32" ? "model.onnx" : "model_quantized.onnx";
+const modelPath = process.env.BGE_M3_ONNX ?? `models/bge-m3/onnx/${defaultOnnxName}`;
 
 await ort.InferenceSession.create(modelPath, sessionOptions);
 const after = threadCount(`after session create (intraOpNumThreads=${intraOp ?? "default"})`);

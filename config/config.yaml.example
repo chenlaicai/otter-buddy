@@ -157,6 +157,8 @@ embedding:
   #   <localModelPath>/bge-m3/
   #     ├─ config.json
   #     ├─ tokenizer.json
+  #     ├─ tokenizer_config.json
+  #     ├─ special_tokens_map.json
   #     └─ onnx/model_quantized.onnx
   #   默认 q8 量化只需以上文件（约 560MB）；旧 fp32 权重 model.onnx + model.onnx_data（约 2.27GB）
   #   仅当显式设置环境变量 OTTER_EMBED_DTYPE=fp32 回滚时才需要（下载脚本按同一变量选择清单）。

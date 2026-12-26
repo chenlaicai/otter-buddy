@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import path from "node:path";
 
 const mockSpawnSync = vi.fn();
 const mockExistsSync = vi.fn();
@@ -29,14 +30,15 @@ const FP32_PRESENT = entriesToMap([...COMMON, ...FP32_ONNX]);
 
 /** 按文件路径命中模拟存在与尺寸——不依赖调用次数顺序，清单增减文件时测试不失真 */
 function mockPresentFiles(present: Record<string, number>): void {
+  const suffix = (rel: string) => rel.split("/").join(path.sep);
   mockExistsSync.mockImplementation((p: unknown) => {
     const s = String(p);
-    if (s.endsWith("download-bge-m3.mjs")) return true;
-    return Object.keys(present).some((rel) => s.endsWith(`/${rel}`));
+    if (s.endsWith(`download-bge-m3.mjs`)) return true;
+    return Object.keys(present).some((rel) => s.endsWith(path.sep + suffix(rel)));
   });
   mockStatSync.mockImplementation((p: unknown) => {
     const s = String(p);
-    const hit = Object.keys(present).find((rel) => s.endsWith(`/${rel}`));
+    const hit = Object.keys(present).find((rel) => s.endsWith(path.sep + suffix(rel)));
     return { size: hit ? present[hit] : 0 };
   });
 }

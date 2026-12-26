@@ -101,6 +101,24 @@ describe("download-bge-m3.mjs dtype 必需清单", () => {
     expect(res.output).toContain("model.onnx_data");
   });
 
+  it("OTTER_EMBED_DTYPE=fp32：仅 common + fp32 文件（无任何 q8 文件）也通过，不要求 q8 权重", () => {
+    const modelDir = makeTempDir("bge-m3-fp32-only-ok-");
+    placeFiles(modelDir, [...COMMON_PATHS, "onnx/model.onnx", "onnx/model.onnx_data"]);
+    const res = runDownload(modelDir, "fp32");
+    expect(res.status).toBe(0);
+  });
+
+  it("自定义 BGE_M3_DIR 缺文件时：重试提示保留 BGE_M3_DIR 且小文件尺寸不显示 0 MB", () => {
+    const modelDir = makeTempDir("bge-m3-custom-dir-miss-");
+    placeFiles(modelDir, ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "onnx/model_quantized.onnx"]);
+    // 上面只缺 config.json（770 B）
+    const res = runDownload(modelDir);
+    expect(res.status).toBe(1);
+    expect(res.output).toContain(`BGE_M3_DIR="${modelDir}"`);
+    expect(res.output).toContain("config.json (770 B)");
+    expect(res.output).not.toContain("0 MB");
+  });
+
   it("非法 OTTER_EMBED_DTYPE 在脚本与 TS resolveEmbeddingDtype 中都回落 q8", () => {
     const modelDir = makeTempDir("bge-m3-invalid-dtype-");
     placeFiles(modelDir, [...COMMON_PATHS, "onnx/model_quantized.onnx"]);

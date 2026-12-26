@@ -109,11 +109,13 @@ function downloadFile(relPath) {
 
 function formatSize(bytes) {
   if (bytes >= 1_000_000_000) return `${(bytes / 1_000_000_000).toFixed(2)} GB`;
+  if (bytes < 1_000_000) return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
   return `${Math.round(bytes / 1_000_000)} MB`;
 }
 
 function printManualInstructions(missing) {
-  const example = missing.find((f) => f.path.endsWith(".onnx_data")) ?? missing[0];
+  // 挑体积最大的缺失文件给 curl 断点续传建议（若全是小文件也挑最大那个，示例最实用）
+  const example = [...missing].sort((a, b) => b.size - a.size)[0];
   console.error("");
   console.error("==========================================================");
   console.error(`[bge-m3] 自动下载失败（dtype=${DTYPE}）- 请手动下载以下文件`);
@@ -129,8 +131,8 @@ function printManualInstructions(missing) {
   console.error(`  curl -C - -L -o "${path.join(MODEL_DIR, example.path)}" \\`);
   console.error(`    ${MIRROR}/${REPO}/resolve/main/${example.path}`);
   console.error("");
-  console.error("或换镜像后重试本脚本:");
-  console.error(`  HF_ENDPOINT=https://hf-mirror.com OTTER_EMBED_DTYPE=${DTYPE} npm run download:bge-m3`);
+  console.error("或换镜像后重试本脚本（带上当前模型目录 BGE_M3_DIR，防止漏配目录下回默认路径）:");
+  console.error(`  BGE_M3_DIR="${MODEL_DIR}" HF_ENDPOINT=https://hf-mirror.com OTTER_EMBED_DTYPE=${DTYPE} npm run download:bge-m3`);
   console.error("==========================================================");
 }
 

@@ -9,6 +9,7 @@ modules:
   - src/frameworks/embedding/bge-m3-files.json
   - src/frameworks/embedding/ensure-model.ts
   - scripts/download-bge-m3.mjs
+  - scripts/verify-onnx-threads.mjs
   - tests/frameworks/embedding/ensure-model.test.ts
   - tests/scripts/download-bge-m3.test.ts
   - config/config.yaml.example
@@ -52,12 +53,14 @@ intent:
 - **清单结构**：`bge-m3-files.json` 由平铺数组改为 `{ common, q8, fp32 }` 三个数组。字节尺寸值不变，仍是唯一尺寸真相源（测试从清单取值，不自抄魔法数字）。
 - **启动检查与下载同口径**：`ensure-model.ts` 新增 `getRequiredModelFiles(dtype)`，`isModelPresent(modelDir, dtype = resolveEmbeddingDtype(process.env.OTTER_EMBED_DTYPE))` 与 `ensureBgeM3Model` 都用 `resolveEmbeddingDtype(process.env.OTTER_EMBED_DTYPE)`——与 worker 侧 `embedding-init.ts:71` 传给子进程的 dtype 解析函数完全同一个，非法值回落 q8 的行为也一致。`ensureBgeM3Model` 调下载脚本时显式在 env 里传 `OTTER_EMBED_DTYPE: dtype`。
 - **下载脚本**：`scripts/download-bge-m3.mjs` 读取同一 JSON，用本地 `resolveDtype` 镜像函数（`.mjs` 不直接 import `.ts`）解析 `process.env.OTTER_EMBED_DTYPE`，取 `[...common, ...(dtype === "fp32" ? fp32 : q8)]`。手动指引的 curl 示例改为从实际 `missing` 列表里挑最大权重文件动态生成，不再写死 fp32 `model.onnx_data`。
-- **文档同步**：`config/config.yaml.example` 目录结构示例改为默认 `model_quantized.onnx`（约 560MB），并注明 fp32 两个文件仅在 `OTTER_EMBED_DTYPE=fp32` 回滚时需要。
+- **文档同步**：`config/config.yaml.example` 目录结构示例列全 q8 所需的 5 个文件（4 个 config/tokenizer 文件 + `model_quantized.onnx`，共约 560MB），并注明 fp32 两个文件仅在 `OTTER_EMBED_DTYPE=fp32` 回滚时需要。
+- **既有工具消费者同步**：`scripts/verify-onnx-threads.mjs`（线程诊断脚本）原先默认模型路径硬编码为 `models/bge-m3/onnx/model.onnx`，fp32 清理后默认路径会找不到文件。现改为按 `OTTER_EMBED_DTYPE === "fp32"` 选 `model.onnx`、否则默认 `model_quantized.onnx`，保留既有 `BGE_M3_ONNX` 显式覆盖不变。
 
 ### 旧契约破坏负向说明（必须显式交代）
 
 - **被破坏的旧契约**：过去 `isModelPresent(dir)`（默认参数下）保证的是「q8 和 fp32 两套权重都完整存在」；改动后默认只保证「当前激活 dtype（默认 q8）的权重完整存在」。
 - **直接影响**：在本机 q8 模式删除 fp32 后，若搭档未来要 `OTTER_EMBED_DTYPE=fp32` 回滚，启动 `ensureBgeM3Model` 会检测到 fp32 缺失并自动下载 2.27GB fp32（首次回滚有一次下载等待，下载失败不阻塞启动、走 FTS-only 降级——既有降级路径不变）。
+- **回滚/恢复指引的目录一致性**：裸跑 `OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3` 走的是脚本 `resolveModelDir()` 的默认 `models/bge-m3`，若用户在 `config/config.yaml` 自定义了 `localModelPath` 或 `modelPath`，会下载/检查到错误目录并误报齐全。因此恢复指引统一给两条不会错目录的路径：① 设 `OTTER_EMBED_DTYPE=fp32` 启动一次海獭，由 `ensureBgeM3Model` 按配置解析出实际目录并传 `BGE_M3_DIR` 给脚本自动下载；② 手动跑脚本时显式带 `BGE_M3_DIR="<配置 localModelPath 解析绝对路径>/<modelPath>"`（默认配置即 `BGE_M3_DIR="$PWD/models/bge-m3"`）。脚本自身失败重试提示也已改为带上当前 `MODEL_DIR`。
 - **接管机制**：`OTTER_EMBED_DTYPE=fp32` 路径由单测覆盖（验证触发下载且 spawn env 透传 `fp32`、缺 `model.onnx_data` 时 `isModelPresent(dir, "fp32")` 为 false）与脚本黑盒测试覆盖（fp32 模式缺 `model.onnx_data` exit 1 且手动指引含 `model.onnx_data`）。q8 与 fp32 两种模式互不干扰对方的必需判定（fp32 模式也不要求 q8 文件）。
 
 ## 设计取舍与机制判定
@@ -78,17 +81,33 @@ intent:
 - 文件系统可用空间（`df -k /System/Volumes/Data`）：可用列从 195,814,772 KiB 变为 198,027,320 KiB（立即可用增加约 2.11 GiB；差额部分预计由 APFS 本地快照/延迟回收暂持，随系统快照轮转释放——此处只陈述 `du` 与 `df` 实测读数，APFS 回收时序未深入验证）。
 - 清理后验证：`OTTER_EMBED_DTYPE=q8 BGE_M3_DIR=.../models/bge-m3 node scripts/download-bge-m3.mjs` 输出 `dtype=q8 所需模型文件已存在，跳过下载` 且退出码 0；禁用远程回源（`allowRemoteModels=false`）冷加载 `model_quantized.onnx` 成功产出 1024 维向量。
 
+## 首轮对抗审视处置与公开发现晋升自查（2026-12-26）
+
+首轮独立检视（review 链接见 PR #2363 评论区）给出「需修改」：4 项严重 + 3 项建议。逐条处置全部采纳（复核源码/复现属实，未驳回项）：
+
+1. **严重 1（fp32 恢复命令在错误目录报成功）**：属实。修复脚本重试提示带上 `BGE_M3_DIR="${MODEL_DIR}"`，F 文档与 PR 回滚说明改为「`OTTER_EMBED_DTYPE=fp32` 启动让 `ensureBgeM3Model` 传配置目录」或「手动显式传 `BGE_M3_DIR`」；新增黑盒用例断言失败输出含自定义 `BGE_M3_DIR`。
+2. **严重 2（配置示例少列两个必需文件）**：属实。`config/config.yaml.example` 注释树补全 `tokenizer_config.json` 与 `special_tokens_map.json`，与 `common` 4 项严格一致。
+3. **严重 3（`verify-onnx-threads.mjs` 默认硬找 fp32 `model.onnx`）**：属实，作者改动前 grep 漏了这个脚本消费者。已将默认模型路径改为按 `OTTER_EMBED_DTYPE` 选择（默认 `model_quantized.onnx`），保留 `BGE_M3_ONNX` 覆盖；在主仓 cwd 实测 `node <worktree>/scripts/verify-onnx-threads.mjs 2` 跑通 q8-only 模型目录，exit 0（baseline 7 → after 8，delta 1 线程）。
+4. **严重 4（PR 正文把历史本机结果列成机器锚点）**：属实，违反「机器锚点须可点开回读」的分层标准。F 文档与 PR 正文已改为：远端持久锚点只放 commit SHA、PR、review 与 CI job URL；本地一次性命令执行输出单独归入「本地执行记录（附原始命令与输出，非远端持久锚点）」，并标注其中已被检视獭独立复验的项。
+5. **建议 1（小文件显示 0 MB / 示例挑选）**：`formatSize` 增加 B / KB 档位，示例文件改为挑选体积最大的缺失文件；新增只缺 `config.json` 显示 `770 B` 且不出现 `0 MB` 的黑盒断言。
+6. **建议 2（变异实验：fp32 额外要求 q8 仍绿）**：属实——原 fp32 用例夹具里本身就放了 q8 文件。新增「仅 common + fp32（完全无 q8 文件）在 `fp32` 下 exit 0」黑盒用例直接杀死该变异。
+7. **建议 3（mock 硬编码 `/` 在 Windows 失配）**：`mockPresentFiles` 改用 `path.sep` 拼接后缀并兼容 rel 的正斜杠分隔。
+
+**公开发现晋升自查**：本轮公开评论暴露了作者初稿中四个私人假设错误——① 假设恢复命令默认目录总等于运行目录（漏了配置目录分叉）；② 假设只有 `ensure-model` 和下载脚本消费模型文件路径（漏了独立诊断脚本）；③ 假设示例注释少写两个文件不影响理解（用「只需以上文件」封闭表述放大了漏列）；④ 假设本地历史执行输出可直接充当可回读机器锚点。上述错误已在本轮改正文本并沉淀为对应测试/规则检查。
+
 ## 验收标准（可机械断言）
 
 | 场景 | 操作 | 预期结果 |
 |---|---|---|
 | q8 文件齐、无 fp32 权重时检查就位 | 运行 `npx vitest run tests/frameworks/embedding/ensure-model.test.ts` | 全部用例 PASS，其中「q8 默认 common + model_quantized.onnx 齐全即就位」断言 `isModelPresent === true`（外部行为正向断言） |
 | 脚本在只有 q8 文件时不触发外部下载 | 运行 `npx vitest run tests/scripts/download-bge-m3.test.ts`（测试内 PATH 置为空目录使 curl 必失败） | q8 文件齐全用例 `exitCode === 0`——若脚本尝试下载 fp32 必非 0，因此直接证明「零外部下载尝试」 |
-| fp32 回滚模式仍完整保护 fp32 权重 | 上述两组测试中 `OTTER_EMBED_DTYPE=fp32` 用例 | 缺 `model.onnx_data` 时 `isModelPresent` 为 false、`ensureBgeM3Model` 触发下载且 spawn env `OTTER_EMBED_DTYPE="fp32"`；脚本 exit 1 且 stderr 含 `model.onnx_data`（负向保护断言） |
+| fp32 回滚模式仍完整保护 fp32 权重（且双向不要求对方） | 上述两组测试中 `OTTER_EMBED_DTYPE=fp32` 用例（含 fp32-only 无 q8 文件黑盒用例） | 缺 `model.onnx_data` 时 `isModelPresent` 为 false、`ensureBgeM3Model` 触发下载且 spawn env `OTTER_EMBED_DTYPE="fp32"`；脚本 fp32-only 齐全 exit 0、缺 `model.onnx_data` exit 1 且 stderr 含 `model.onnx_data`（负向保护断言） |
 | q8 下载失败指引不再误导拉 fp32 | 脚本黑盒测试「默认 q8：缺 model_quantized.onnx」 | exit 1，输出含 `onnx/model_quantized.onnx` 且不含 `model.onnx_data` |
+| 自定义模型目录失败重试提示保留目录 | 脚本黑盒测试「自定义 BGE_M3_DIR 缺文件」 | exit 1，输出含 `BGE_M3_DIR="<该目录>"` 且小文件尺寸显示 `770 B`（非 `0 MB`） |
+| 线程诊断脚本在 q8-only 目录可用 | 在仅有 q8 权重的仓库模型目录 cwd 下运行 `node scripts/verify-onnx-threads.mjs 2` | exit 0，打印 `after session create` 与 `delta` 线程数 |
 | 主仓真实模型目录清理后自检通过 | `BGE_M3_DIR=/Users/orca/ai/otter-buddy/models/bge-m3 OTTER_EMBED_DTYPE=q8 CI= node scripts/download-bge-m3.mjs` | 输出 `dtype=q8 所需模型文件已存在，跳过下载`，exit 0 |
 
 ## 回滚方式
 
 - 代码回滚：revert 本 PR 的 commit。回滚后 `isModelPresent` 会再次要求 fp32 文件——若本机 fp32 已删，回滚代码后下一次 `npm run build` 会重新下载 2.11GB fp32，这是预期行为。
-- 环境恢复：若需手动恢复 fp32 权重而无需改环境变量，执行 `OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3` 即可把 `onnx/model.onnx` + `model.onnx_data` 下载回原目录（不影响 q8 文件与默认 q8 推理）。
+- 环境恢复（二选一，均确保写进实际运行配置目录）：① 设 `OTTER_EMBED_DTYPE=fp32` 启动一次海獭，`ensureBgeM3Model` 会按 `config/config.yaml` 解析出的 `modelDir` 自动下载 fp32 文件；② 手动执行 `BGE_M3_DIR="<localModelPath 解析绝对路径>/<modelPath>" OTTER_EMBED_DTYPE=fp32 npm run download:bge-m3`（仓库根默认配置对应 `BGE_M3_DIR="$PWD/models/bge-m3"`）。下载 fp32 文件不影响 q8 文件与默认 q8 推理。
