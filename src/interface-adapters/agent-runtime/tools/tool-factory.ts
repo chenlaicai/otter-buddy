@@ -1400,7 +1400,8 @@ async function verifyPartnerApproval(
       ),
     };
   }
-  // A card response is never text approval; only the server's bound target counts.
+  // Legacy read-only branch for entries stamped before the card-confirmation endpoint was retired;
+  // new messages never carry verifiedMergeCard, and card-reply fences are never accepted as text approval.
   const hit = (entries as Array<{ id: string; sequenceNum: number; createdAt: string; body: string | null;
     metadata?: { verifiedMergeCard?: { host: string; repository: string; number: number } } }>).find(e => {
     const card = e.metadata?.verifiedMergeCard;
