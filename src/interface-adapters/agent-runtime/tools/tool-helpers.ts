@@ -178,11 +178,32 @@ function stripCardExampleBlocks(value: string): string {
   return value.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, "").replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, "");
 }
 
-function cardFenceLineRe(char: string, minLen: number, infoHtmlCard: boolean): RegExp {
+/** 剥掉 value 中合法内嵌 markdown 围栏块（内嵌块长度必短于外层或异种字符，否则会提前闭合外层）。 */
+function stripInnerMarkdownFences(value: string, openChar: string, openLen: number): string {
+  const kept: string[] = [];
+  let inner: { ch: string; len: number } | null = null;
+  for (const rawLine of value.split("\n")) {
+    const t = rawLine.trim();
+    if (!inner) {
+      const m = t.match(/^(`{3,}|~{3,})/);
+      if (m && !(m[1][0] === openChar && m[1].length >= openLen)) {
+        inner = { ch: m[1][0], len: m[1].length };
+        continue;
+      }
+      kept.push(rawLine);
+      continue;
+    }
+    const innerClose = inner.ch === "`" ? new RegExp("^`{" + inner.len + ",}$") : new RegExp("^~{" + inner.len + ",}$");
+    if (innerClose.test(t)) inner = null;
+  }
+  return kept.join("\n");
+}
+
+function cardFenceLineRe(char: string, minLen: number, infoHtmlCard: boolean, flags = ""): RegExp {
   const fence = char === "`" ? "`{" + minLen + ",}" : "~{" + minLen + ",}";
   return new RegExp(infoHtmlCard
     ? "^\\s*" + fence + "html-card(?:-play)?(?:\\s|$)"
-    : "^" + fence + "$");
+    : "^" + fence + "$", flags);
 }
 
 function isCardNodeClosedProperly(src: string, node: Code): boolean {
@@ -198,11 +219,11 @@ function isCardNodeClosedProperly(src: string, node: Code): boolean {
   const openFence = lines[0].match(/^(`{3,}|~{3,})/)?.[1];
   if (!openFence) return false;
   if (!cardFenceLineRe(openFence[0], openFence.length, false).test(lines[lines.length - 1])) return false;
-  // 末行虽被后续裸围栏闭合，但 value 已吞入围栏异常证据（以下任一即视为未正常闭合）：
-  // 1) 吞进了长度不短于外层开围栏的下一张卡开围栏行（更短的内嵌围栏是四反引号教学卡的合法嵌套）；
+  // 末行虽被后续裸围栏闭合，但 value 已吞入围栏异常证据（先剥离 <pre>/<code> 与合法内嵌围栏示例块）：
+  // 1) 吞进了长度不短于外层开围栏的下一张卡开围栏行（注意 m 多行逐行匹配）；
   // 2) 吞进了独立成行的 [/html-card] 误闭合标签。
-  const inner = stripCardExampleBlocks(node.value ?? "");
-  return !cardFenceLineRe(openFence[0], openFence.length, true).test(inner)
+  const inner = stripInnerMarkdownFences(stripCardExampleBlocks(node.value ?? ""), openFence[0], openFence.length);
+  return !cardFenceLineRe(openFence[0], openFence.length, true, "m").test(inner)
     && !/^\s*\[\/html-card(?:-play)?\]\s*$/m.test(inner);
 }
 

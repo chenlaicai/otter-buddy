@@ -57,3 +57,9 @@ intent:
 - **建议 1（四反引号教学卡内嵌三反引号示例行误报）——采纳并修复**：原判定 2 对任意长度嵌套卡开围栏行都报警。改为吞卡开围栏行的围栏长度须 **≥ 外层开围栏长度**（`cardFenceLineRe` 复用构造），三反引号内嵌在四反引号教学卡里属 CommonMark 合法嵌套不再误报；同时先将 `<pre>...</pre>` 与 `<code>...</code>` 块整块剥离（`stripCardExampleBlocks`），块内演示代码不触发检查。补测试：`教学卡四反引号内嵌三反引号示例行不误报`（修复前红，修复后绿）。
 - **建议 2（误闭合吞散文后被后续裸围栏兜底闭合漏报）——采纳并修复**：补第二判据——剥离 `<pre>/<code>` 后 `value` 内出现独立成行的 `[/html-card]` / `[/html-card-play]` 闭合标签即判未正常闭合（吞散文或仅含误闭合标签均被捕获；HTML 内联提及或 `<pre>` 内示例不触发）。补测试：`误闭合吞散文后被后续裸反引号围栏兜底闭合仍判未正常闭合`（修复前红，修复后绿）。同步补「正常卡后续跟普通代码块不误报」负向测试，三例 70/70 通过。
 - 回读锚点：见本分支处置 commit（`tool-helpers.ts` `cardFenceLineRe` / `stripCardExampleBlocks` 与 `tool-helpers.test.ts` 新增 3 个 `it`）。
+
+## 第二轮对抗审视处置记录（delta review 6525516330，检视獭-2373）
+
+- **严重 1（上轮重构丢失 `m` 标志致经典吞卡漏报）——采纳并修复**：`cardFenceLineRe` 增加 `flags` 参数，多行 `node.value` 吞卡扫描显式传 `"m"`，单行闭合行检查保持默认无标志。新增「卡 A 有 body 后直接跟卡 B 开围栏（无 `[/html-card]`）」专项回归用例——在 `fece8a12` 上实测红（`false`），修复后绿（`true`），直接锁死判定 1 不再被判定 2 掩盖。
+- **建议 1（四反引号教学卡内嵌完整演示块含独立行 `[/html-card]` 误报）——采纳并一并修复**：新增 `stripInnerMarkdownFences`，剥离 `value` 中不会闭合外层节点的内嵌 markdown 围栏块（内嵌块字符不同或长度小于外层开围栏），再跑 `[/html-card]` 判据。新增对应测试在 `fece8a12` 上实测红，修复后绿。
+- 验证：`tool-helpers.test.ts` + `speak-card-fence-hint.test.ts` 共 75/75 通过；eslint `tool-helpers.ts` 0 问题；检视探针原样输入复放返回 `true`。

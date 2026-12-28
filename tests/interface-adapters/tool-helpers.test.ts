@@ -525,6 +525,16 @@ describe("hasUnclosedCardFence（#2359 场景 B：未闭合/误闭合围栏检�
     expect(hasUnclosedCardFence(t2)).toBe(true);
   });
 
+  it("卡 A 有 body 后直接跟卡 B 开围栏（无 [/html-card]）——吞卡判据独立命中（delta 严重1回归）", () => {
+    const body = '```html-card title="A"\n<div>a</div>\n```html-card title="B"\n<div>b</div>\n```';
+    expect(hasUnclosedCardFence(body)).toBe(true);
+  });
+
+  it("四反引号教学卡内嵌完整三反引号演示块（含独立行 [/html-card]）不误报（delta 建议1回归）", () => {
+    const t = '````html-card title="教程"\n```html-card\n<div>x</div>\n[/html-card]\n```\n````';
+    expect(hasUnclosedCardFence(t)).toBe(false);
+  });
+
   it("正常闭合卡片后续跟普通代码块不误报", () => {
     const t3 = '```html-card title="A"\n<div>a</div>\n```\n正文\n```\ncode\n```';
     expect(hasUnclosedCardFence(t3)).toBe(false);
