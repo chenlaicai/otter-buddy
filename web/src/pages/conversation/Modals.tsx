@@ -150,7 +150,7 @@ function NewConvModal(props: ModalsProps) {
   )
 }
 
-/** 归档清板提示（#2310）：存续态全集与 ListMatters.openByConversation 口径对齐；纯前端提示不阻断归档 */
+/** 归档清板提示：存续态全集与 ListMatters.openByConversation 口径对齐；纯前端提示不阻断归档 */
 const ARCHIVE_RESIDUAL_STATES = new Set(['OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM'])
 /** 弹窗内最多列出的残余 matter 条数，防长清单撑爆确认弹窗 */
 const ARCHIVE_RESIDUAL_DISPLAY_LIMIT = 8

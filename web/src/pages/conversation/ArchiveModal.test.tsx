@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * ArchiveModal 归档残余 matter 清板提示测试（#2310 / F20261228archm）
+ * ArchiveModal 归档残余 matter 清板提示测试
  * - 有未闭环 matter：展示短锚、标题、状态、无载体与在等什么，确认按钮带留债计数，点击仍正常触发（不阻断）
  * - 无未闭环 matter / 终态混入：不显示留债警告，按钮为「确认归档」
  * - listMatters 失败：静默降级为原弹窗，确认归档仍可点击
