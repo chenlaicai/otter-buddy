@@ -2016,6 +2016,7 @@ export class PiSessionFactory implements AgentGateway {
     options: { reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions },
   ): Promise<{ ok: true } | { ok: false; subReason: string }> {
     const poolKey = this.poolKey(otterId, options.delegatedOptions?.conversationId);
+    // 锁超时路径的 handoffAtTimeout 已在 degradeLockTimeout 前置拦截；此处覆盖超时判死与入队之间才置位交接标志的竞态窗口（直接 followUp 委托路径同样命中）。
     if (this.lockManager.isHandoffMode(`session:${poolKey}`)) return { ok: false, subReason: 'handoff-mode' };
     const pooled = this.poolMeta.get(poolKey);
     if (!pooled) return { ok: false, subReason: 'pool-missing' };

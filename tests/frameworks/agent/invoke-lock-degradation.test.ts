@@ -2,6 +2,7 @@ import { createTestExecutionMachineRegistry } from "../../helpers/execution-mach
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
+import { SessionLockConflictError } from "@entities/errors";
 import { invokeEpochStorage } from "@frameworks/agent/invoke-epoch";
 import { SqliteOtterRepository } from "@frameworks/db/otter/sqlite-otter-repository";
 import { SqliteOtterConfigProvider } from "@frameworks/db/otter/sqlite-otter-config-provider";
@@ -263,6 +264,42 @@ describe("pool-unavailable 子原因可观测（#2318 阶段 1，不改行为）
         .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
       expect(lastPoolUnavailableSubReason(h)).toBe("sdk-disposition-not-queued");
       expect(await h.factory.followUp("otter-1", "普通委托", { delegated: true })).toBe(true);
+    } finally { h.internals.pool.stop(); h.db.close(); }
+  });
+
+  it("超时判死后入队前置位 handoff（竞态窗口） → subReason=handoff-mode，且不调用 session.followUp", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      // 构造 acquire 抛出时 handoffMode=false（绕过前置 handoffAtTimeout 分支），
+      // 但在进入 enqueueDelegatedFollowUp 前标志已置位的真实竞态时序。
+      h.internals.lockManager.acquire = async (key: string) => {
+        const err = new SessionLockConflictError("Lock acquire timeout", false);
+        h.internals.lockManager.setHandoffMode(key, true);
+        throw err;
+      };
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-handoff-race" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(h.session.followUp).not.toHaveBeenCalled();
+      expect(lastPoolUnavailableSubReason(h)).toBe("handoff-mode");
+    } finally {
+      h.internals.lockManager.setHandoffMode("session:otter-1", false);
+      h.internals.pool.stop();
+      h.db.close();
+    }
+  });
+
+  it("SDK followUp 抛错 → subReason=sdk-followup-error，且公开 followUp 仍返回布尔 false", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      vi.mocked(h.session.followUp).mockRejectedValueOnce(new Error("sdk queue boom"));
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-sdk-err" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(lastPoolUnavailableSubReason(h)).toBe("sdk-followup-error");
+
+      vi.mocked(h.session.followUp).mockRejectedValueOnce(new Error("sdk boom again"));
+      expect(await h.factory.followUp("otter-1", "普通委托", { delegated: true })).toBe(false);
     } finally { h.internals.pool.stop(); h.db.close(); }
   });
 });

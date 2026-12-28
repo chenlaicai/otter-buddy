@@ -44,6 +44,7 @@ intent:
 ## Verification
 
 - 红：实现前在 `invoke-lock-degradation.test.ts` 新增 5 个分支用例 → 5 failed / 10 passed（`/tmp/2318-red.log`，失败原因均为 `subReason` 为 undefined 而非预期值）。
+- 对抗审视第 1 轮处置（仅建议 2 条）：补齐剩余 2 个子原因断言用例——`handoff-mode`（构造 `SessionLockConflictError(handoffMode=false)` 且抛出后置位交接标志的竞态时序，验证走 `pool-unavailable` + `subReason=handoff-mode` 且不注入旧 session）与 `sdk-followup-error`（SDK `followUp` reject 时 healing subReason 与公开布尔 false 双断言），并在 `handoff-mode` 分支补竞态窗口语义注释；现 7/7 子原因均有断言，`invoke-lock-degradation.test.ts` 17/17 通过。
 - 绿：实现后同文件 15/15 passed（`/tmp/2318-green.log`）；`npx eslint` 改动文件 0 error；`npx tsc --noEmit` rc=0。
 - 周边回归：`tests/frameworks/agent/` 目录首轮 84 passed / 3 failed（8 例失败为 worktree 未 build `dist/` 导致 durable SIGKILL fixture 与 bge-m3-worker 产物缺失，与改动无关）；`npm run build` 后重跑 4 个文件（`durable-model-visible` / `durable-runtime` / `mcp-oauth` / `invoke-lock-degradation`）：71 passed / 1 failed——唯一失败 `mcp-oauth.test.ts:322` 为本地 macOS 环境特有（`trustedMacPixsoEnabled()` 为真使 `mcp-oauth.mjs` 走 `sessionDir` 分支，worktree 无 `data/sessions` 配置而抛 `McpOAuthError('config')` 而非预期的 `'isolation'`），与 `pi-session-factory.ts` 无引用关系，交由 CI（Linux runner）权威核验。
 
