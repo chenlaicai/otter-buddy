@@ -1,7 +1,7 @@
 ---
 id: F20261228mtdck
-title: 对话内悬浮待办台与产物索引（v6 定稿落地）
-summary: 将右栏只读待办平移为对话区右下角悬浮待办台（原生 .glass-overlay 材质 + lucide 细线图标），FAB 动态吸附输入覆盖层上方 10px，聚合等你拍板卡、跟进/收尾列表、近期闭环与产物索引；拍板仍回对话区真实裁决，不做本地假闭环。
+title: 对话 UX 整体重构：全局无气泡、信号上下缘注记、内联产物条与悬浮待办台
+summary: 一次 PR 交付 v6 对话 UX 重构：全局无气泡时间线（正文/卡片直接落画布、多图不裁方框），invoke/yield 居中胶囊改为发言上下缘轻注记、工具日志折叠为发言底部小字，独立居中产物卡改为挂在相关发言下的轻量内联条，右下悬浮待办台与产物索引联动定位，右栏收束为 3 tab。
 doc_type: feature
 change_type: feature
 created_at: 2026-12-28
@@ -11,13 +11,18 @@ tags: [conversation, web, matters, linked-resources, glass-overlay]
 modules:
   - web/src/pages/conversation/FloatingMattersDock.tsx
   - web/src/pages/conversation/FloatingMattersDock.test.tsx
+  - web/src/pages/conversation/MessageList.tsx
+  - web/src/pages/conversation/timeline-signals.ts
+  - web/src/pages/conversation/timeline-ux.test.tsx
+  - web/src/pages/conversation/ArtifactCard.tsx
+  - web/src/pages/conversation/index.tsx
   - web/src/pages/conversation/ChatView.tsx
   - web/src/pages/conversation/RightPanel.tsx
   - web/src/pages/conversation/RightPanel.test.tsx
   - web/src/styles/globals.css
 intent:
-  problem: "待办只在右侧栏第四 tab（MattersPanel）展示，用户留在对话区拍板时看不见还有哪些事项等自己决定，也缺少一个聚合原对话产物与待办的轻量入口。"
-  expected_effect: "对话区右下角出现 v6 定稿悬浮待办台：FAB 34px 胶囊动态吸附输入覆盖层上方 10px，琥珀计数只算 WAITING_PARTNER；浮层 376px 原生 .glass-overlay，含「待办 / 产物索引」双页签；拍板卡主按钮定位真实简报卡并收起浮层浮出 5s「回来继续拍」胶囊，全程零写接口、零假闭环；右栏待办 tab 平移退役为参与者/定时任务/工作区三 tab。"
+  problem: "对话区气泡层层套框（正文气泡包 HTML 卡片/图片方裁）、invoke/yield 居中胶囊打断发言流、独立居中产物卡散落穿插；待办只在右栏第四 tab，用户留在对话区拍板时看不见还有哪些事项等自己决定。"
+  expected_effect: "发言与卡片/图片直接落在原生画布上无框中框；信号以发言上下缘小字注记呈现（拍板注记一键打开右下悬浮台），工具日志收在发言底部折叠条，产物以带真实状态的内联轻条挂在相关发言下并支持悬浮台「定位」高亮；右下悬浮台保留零假闭环与原生材质，右栏收束为参与者/定时任务/工作区三 tab。"
   verify_by:
     type: behavior_check
 ---
@@ -32,8 +37,8 @@ intent:
 
 ## 设计面确认（模块切分 / 关键接口 / 核心数据结构）
 
-- **模块切分**：新建 `web/src/pages/conversation/FloatingMattersDock.tsx`（单组件自持 FAB、浮层、回来胶囊与本地 UI 状态），在 `ChatView.tsx` 的 `<main className="relative ...">` 直接子级挂载（`props.conversation` 非空时）；`RightPanel.tsx` 移除 `matters` tab 并退役删除 `MattersPanel.tsx` / `MattersPanel.test.tsx`；样式集中追加在 `globals.css` 的 `.ux-dock-*` 作用域块；不改 `index.tsx`、不改后端接口与数据库。
-- **关键接口**：`FloatingMattersDockProps` = `{ conversationId, messages, otters, linkedResources?, onEnsureLoaded?, inputOverlayRef }`。数据 hook 复用既有 `useMatters(conversationId)`（open 30s 轮询 + `recentClosed`）与 `ChatView` 已持有的 `linkedResources` / `messages` / `otters` / `onEnsureLoaded`；消息 DOM 锚点复用既有 `[data-message-id]` 与 `ArtifactCard` 自带的 `[data-artifact-id]`（`ArtifactCard.tsx:103`，因此 `MessageList.tsx` 零改动）。
+- **模块切分**：悬浮台新建 `web/src/pages/conversation/FloatingMattersDock.tsx`（单组件自持 FAB、浮层、回来胶囊与本地 UI 状态，另接受可选 `openSignal` 外部唤起计数），在 `ChatView.tsx` 的 `<main className="relative ...">` 直接子级挂载；`RightPanel.tsx` 移除 `matters` tab 并退役删除 `MattersPanel.tsx` / `MattersPanel.test.tsx`；悬浮台样式集中在 `globals.css` 的 `.ux-dock-*` 作用域块。对话时间线侧由纯投影 `timeline-signals.ts` + `MessageList.tsx` 重构 + `ArtifactCard.tsx` 新增 `InlineArtifactBar` 承担，`index.tsx` 仅补 `data-linked-entry-ids` 定位兜底；不改后端接口与数据库。
+- **关键接口**：`FloatingMattersDockProps` = `{ conversationId, messages, otters, linkedResources?, onEnsureLoaded?, inputOverlayRef }`。数据 hook 复用既有 `useMatters(conversationId)`（open 30s 轮询 + `recentClosed`）与 `ChatView` 已持有的 `linkedResources` / `messages` / `otters` / `onEnsureLoaded`；消息 DOM 锚点复用既有 `[data-message-id]` 与 `ArtifactCard` 自带的 `[data-artifact-id]`（`ArtifactCard.tsx:103`，悬浮台「定位」经 `[data-artifact-id]` 直接命中发言下方的 `InlineArtifactBar`（MessageList 重构前为居中 `ArtifactCard`））。
 - **核心数据结构**：不新增任何持久化结构或后端 DTO。组件内仅新增三个纯运行时内存态：`open: boolean`、`tab: 'todo' | 'artifacts'`、`heldIds: ReadonlySet<string>`（「再看看」单行折叠，刷新即失），以及 5s 胶囊的 `returnCount: number | null`。
 - **被否替代**：
   - 方案 B「保留右栏待办 tab + 额外加悬浮 FAB」：被否。同一 `useMatters` 30s 轮询会双份并发，且 v6 拍板原型右栏明确只剩三个 tab；若用户习惯右栏视图，后续恢复成本低（一个 tab 配置项）。
@@ -78,7 +83,7 @@ intent:
 
 ### 4. 最简实现检查
 
-已过最简检查：复用既有 `useMatters`、`effectiveWaitingSince`、`LocalLinkedResource.unfurl`、`.glass-overlay`、`lucide-react`（仓内既有依赖）、`ArtifactCard` 自带的 `data-artifact-id` 与 `<main>` 的 `data-message-id` / `onEnsureLoaded`——因此 `MessageList.tsx`、`index.tsx`、后端与 `package.json` 依赖清单全部零改动，也没有引入新状态库或图标库。
+已过最简检查：复用既有 `useMatters`、`effectiveWaitingSince`、`LocalLinkedResource.unfurl`、`.glass-overlay`、`lucide-react`（仓内既有依赖）、`ArtifactCard` 自带的 `data-artifact-id` 与 `<main>` 的 `data-message-id` / `onEnsureLoaded`——悬浮台本体零新依赖；后续同 PR 扩展对话 UX 重构时仅在前端复用既有 `ArtifactCard` 子组件、投影函数与既有 props 回调（未引入新状态库或图标库）。
 
 ## 旧组件退役与接管（retirement-handover）
 
@@ -104,6 +109,43 @@ intent:
   - 「产物索引」上限 50 条 active 混排产物（防超长列表撑满滚动区，与近期闭环上限 10 同理）。
   - 窄屏（<768px）面板宽 `calc(100% - 20px)` 相对 `<main>` 计算，若 `<main>` 自身居中留白 8px，面板左右距视口约 19px（实测不溢出 `<main>`，无页面级横向溢出由本面板引入）。
 
+
+## 对话 UX 整体重构（同 PR 扩展范围，搭档 10:59「一个pr做好本次ux重构」拍板方案 A）
+
+### 1. 全局无气泡（保留原生材质与配色，不套新皮肤）
+
+- `MessageItem` 的用户/海獭分支移除 `bubble-otter` / `bubble-user` / `bubble-live`、`rounded-3xl px-4 py-2.5` 玻璃盒与左右 3px 身份色竖条，消息宽度上限由 `maxWidth: 72%` 放开为整行自适应（头像 + 内容列 `flex-1 min-w-0`）。
+- 用户与海獭统一左侧头像（去掉 `flex-row-reverse` 右侧气泡排布），名字/时间/token 行、`up` 注记置于 `msg-content` 上方，`msg-content` 直接落原生画布——HTML 卡片自带的单层圆角细边框成为唯一外框，不再出现「框中框」。
+- `globals.css` 的 `.bubble-otter` / `.bubble-user` CSS 规则保留未删（不波及其他潜在消费方与材质测试），JSX 不再引用；流式进行中靠时间旁「正在回复...」与原有停止按钮表达，不给纯文本套发光气泡。
+- 多图附件网格改 `gap-3`，图片类由 `aspect-square object-cover` 改为 `aspect-auto object-contain max-h-[320px]`，保留原始宽高比不裁方；点击放大 lightbox 不变。
+- 消息外层仍保留且每个可见发言行唯一一个 `data-message-id`（供回复跳转、`ReplyReader`、悬浮台定位与 e2e 计数契约复用）。
+
+### 2. invoke / yield 居中胶囊 → 发言上下缘轻注记（`timeline-signals.ts` 纯投影）
+
+`buildTimelineProjection` 为纯函数，不新增 entry 类型、不改 DB、不改 SSE 契约：
+
+- **可见行**：`user` / `speak` 以及 `system`（scheduler 长任务折叠与系统告警保持原展示）保留消息行；`invoke_start` / `invoke_end` / `yield` 不再生成居中玻璃胶囊行。
+- **up 注记（发言上方，`data-testid="signal-note-up"`）**：
+  - 上一条可见发言之后出现针对本发言獭的 `yield`：「↳ 承接自 X 的交棒信号」（带 `handoffNote` 时附 ≤24 字摘要）。
+  - 上一条可见发言是 `user` 消息且本条为海獭 `speak`（无獭间交棒注记优先）：「↳ 承接自 <userName> 的消息信号」（用户正文 ≤24 字时附摘要）。
+- **down 注记（发言下方，`data-testid="signal-note-down"`）**：
+  - `user` 消息带 `yieldTargets`：「→ 信号发给 <目标名用 / 连接>」（替代原右下小灰行）。
+  - 发言后紧随的 `yield`：「→ 交棒给 <獭名>」（可带「说明」）；交给搭档时「→ 交给 <搭档名> · 请你拍板」（L2 琥珀色，普通交棒为「→ 交棒给<搭档名>」），并附「在右下角悬浮台处理 →」按钮（点击经 `ChatView` 递增 `dockOpenSignal` 打开悬浮台待办 tab）。
+  - 交给搭档的交棒仍完整渲染 `classifyYieldPartner` 的 `note`（`yield-handoff-note`）与 `hint`（`yield-action-hint`）——保留「系统不替人断言无需你操作」的真实契约，只是去掉玻璃胶囊外壳。
+  - `invoke_end` 收尾且未伴随交棒 yield：「○ 转入休息 · 等待下一次信号」（`invokeStatus` 为 failed/aborted 时如实写「行动失败」「被中断」）。
+- **不丢条目的兜底**：
+  - 若某 `yield` 或 `invoke_end` 在当前已加载窗口内找不到前置可挂靠发言（如窗口顶部孤立交棒、纯失败终态），渲染左对齐轻注记行（`orphan-yield` / `orphan-signal`），仍携带自身 `data-message-id`，绝不静默丢弃拍板/终态信息。
+  - 已挂接的 `yield` / `invoke_end` 条目 id 写入宿主消息行的 `data-linked-entry-ids`；悬浮台 `scrollToMessage` 与 `index.tsx` 的 `handleJumpToMessage` 均在 `[data-message-id]` 未命中时回退 `[data-linked-entry-ids~="..."]` 定位，并同样支持高亮。
+
+### 3. 工具日志折叠与内联产物条
+
+- **工具日志**：`includeEvents=true`（过程明细开关）会把同一 `invokeId` 的 `foldedEvents` 同时投到 `invoke_start` / `speak` / `invoke_end` 上。投影按 `invokeId` 归并去重一次，优先挂到该 invoke 最后一句 `speak`（无则最近前置发言）底部，渲染 `▸ 本轮工具调用日志（N 步）` 10–11px 小字按钮（`data-toggle-fold` / `data-testid="speech-tool-fold-toggle"`），默认收起，点击原位展开 `FoldedStepRow` 明细。原居中条目上的过程明细卡随之退役。
+- **轻量内联产物条**：`linkedResources` 中 `status === 'active'` 且类型为 `pr`/`file`/`fact`/`game`、且 `createdAt >= messages[0].ts`（沿用窗口下界规则，防分页窗口外产物堆顶）的产物不再作为顶层居中卡片穿插时间轴，而由 `InlineArtifactBar` 挂在相关发言下方：
+  - 挂靠优先级：正文提及 `resource.url`（或 ≥6 字标题）的发言中时间最近者 → 无提及时 `createdAt` 之前最近一句非 system 发言 → 首句非 system 发言。
+  - 轻条单行含类型徽章、标题、PR 真实状态（复用抽出的 `PrStateBadge`，与 `ArtifactCard` 同一 `unfurl` 真值口径）、diff 统计、`打开 ↗`、钉住按钮；根元素带 `data-artifact-id`（悬浮台产物索引「定位」直接命中并 `.ux-dock-flash`）与 `data-artifact-inline` / `data-artifact-anchor`。`fact` 正文直接显示，`file` 显示首行摘要与展开全文，`game` 可展开内嵌玩/放大 modal。
+  - 正文内裸链预览卡 `UnfurlCard` 保留不动（链接预览属正文表达，与内联产物登记条互补）。
+- **滚动不变量零改动**：`contentObserver` 单观测内容包裹 div、不观测滚动容器、`programScroll` 单写入入口、wheel/touchmove/键盘/`movedUp && !shrank` 脱锚、`NEWMSG_REPIN_PX` 均未改动；注记展开与工具折叠引起的高度变化由既有 RO 贴底补偿按 pinned/floating 语义自然处理。
+
 ## 验收标准（断言化）
 
 | 场景 | 操作 / 命令 | 预期结果（PASS 判据） |
@@ -115,4 +157,7 @@ intent:
 | 动态吸附几何 | Chrome 隔离实例实测 `<main>` 内 FAB/overlay/panel `getBoundingClientRect()` | FAB 底距输入覆盖层顶 = 10px；面板底距 FAB 顶 = 10px；面板宽 376px 且左右边界在 `<main>` 内 |
 | 窄屏不溢出 | 390×844 视口打开浮层 | 面板 `left/right` 均在 `<main>` `left/right` 内，面板宽度约 `main 宽 - 20px` |
 | 右栏 tab 平移 | `cd web && npx vitest run src/pages/conversation/RightPanel.test.tsx` | 全 PASS；`tab-matters` 与 `matters-panel` 不存在，`tab-participants`/`tab-tasks`/`tab-workspace` 存在 |
+| 全局无气泡 / 无居中胶囊 | `timeline-ux.test.tsx` 渲染断言 + Chrome 隔离实例 DOM 检查 | `.bubble-otter`/`.bubble-user` 数为 0；`.ux-signal-note.up`/`.down` 存在；`开始行动` 胶囊不存在 |
+| 工具折叠与内联产物定位 | `timeline-ux.test.tsx` + Chrome 实测点击折叠/悬浮台「定位」 | 工具面板默认不挂载，点击后展开；`[data-artifact-id]` 位于消息行内部，悬浮台「定位」命中并加 `.ux-dock-flash` |
+| 上下缘拍板注记唤起悬浮台 | `timeline-ux.test.tsx` + `FloatingMattersDock.test.tsx` + Chrome 实测 | 点击 `signal-open-dock` 回调触发且悬浮台 `.is-open` 变 true；已挂接 yield 经 `data-linked-entry-ids` 定位成功 |
 | web 全量回归与类型 | `cd web && npx vitest run` 与 `npx tsc --noEmit` | 全部测试 PASS，`tsc` 退出码 0 |

@@ -562,6 +562,7 @@ export default function ConversationPage() {
     if (targetIndex >= 0) {
       // 找到目标消息的 DOM 元素，滚动到可视区域
       const msgEl = document.querySelector(`[data-message-id="${messageId}"]`)
+        ?? document.querySelector(`[data-linked-entry-ids~="${messageId}"]`)
       if (msgEl) {
         msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
       }

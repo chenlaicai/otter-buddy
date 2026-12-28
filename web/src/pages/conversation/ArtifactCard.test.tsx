@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /**
- * 文类产物摘要卡混排测试。
- * 锁定行为：①pr/file/fact 类型的 linkedResources 按 createdAt 插到时间轴对应位置；
- * ②fact 卡显示 content 全文（≤500 字）；③file 卡显示首段摘要+展开全文；
- * ④钉住按钮切换高亮状态；⑤非 pr/file/fact 类型（url/worktree/branch）不混排。
+ * 轻量内联产物条测试。
+ * 锁定行为：①active 的 pr/file/fact/game 以 data-artifact-inline 内联条挂到相关发言下，
+ * 不再生成独立居中的时间轴顶层卡片；②fact 显示 content；③file 首段摘要+展开全文；
+ * ④钉住按钮切换高亮状态；⑤非 pr/file/fact/game 类型不内联；⑥产物根保留 data-artifact-id 供悬浮台定位。
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { act } from 'react'
@@ -58,49 +58,62 @@ function renderTimeline(messages: LocalMessage[], resources: LocalLinkedResource
   })
 }
 
-/** 取中间栏顶层子节点顺序（时间轴渲染序）。消息分支的外层 div 自身带
- *  data-message-id、产物卡在子节点上——先 matches 自查再 querySelector 查后代 */
+/** 中间栏顶层消息行顺序——内联产物条位于消息行内部，不再占据顶层时间轴位置 */
 function timelineOrder(): string[] {
   const content = container.querySelector('.overflow-y-auto > div')!
-  return Array.from(content.children).map(el =>
-    el.matches('[data-message-id]')
-      ? el.getAttribute('data-message-id') ?? '?'
-      : el.querySelector('[data-artifact-id]')?.getAttribute('data-artifact-id')
-        ?? '?')
+  return Array.from(content.children)
+    .map(el => el.getAttribute('data-message-id') ?? '?')
+    .filter(id => id !== '?')
 }
 
-describe('产物卡混排（F20261008csf1）', () => {
-  it('fact 卡按 createdAt 插到对应消息之前', () => {
+describe('产物内联条挂接（原摘要卡混排 UX 升级）', () => {
+  it('fact 挂到诞生时刻最近的上一句发言内部，不占顶层时间轴位置', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z'), msg('m2', '2026-10-08T10:00:00Z'), msg('m3', '2026-10-08T11:00:00Z')],
       [res('f1', 'fact', '2026-10-08T10:30:00Z', { content: '关键结论：采用方案 B' })],
     )
-    expect(timelineOrder()).toEqual(['m1', 'm2', 'f1', 'm3'])
+    expect(timelineOrder()).toEqual(['m1', 'm2', 'm3'])
+    const inline = container.querySelector('[data-message-id="m2"] [data-artifact-id="f1"]')
+    expect(inline).not.toBeNull()
+    expect(inline?.getAttribute('data-artifact-inline')).toBe('f1')
     expect(container.textContent).toContain('关键结论：采用方案 B')
   })
 
-  it('晚于全部消息的登记时间 → 附末尾', () => {
+  it('正文提及产物 URL 时优先挂到提及它的发言下', () => {
+    const url = 'https://github.com/a/b/pull/2061'
+    renderTimeline(
+      [msg('m1', '2026-10-08T09:00:00Z'), { ...msg('m2', '2026-10-08T10:00:00Z'), content: `PR 提好了：${url}` }, msg('m3', '2026-10-08T10:05:00Z')],
+      [res('p1', 'pr', '2026-10-08T10:01:00Z', { url })],
+    )
+    expect(container.querySelector('[data-message-id="m2"] [data-artifact-inline="p1"]')).not.toBeNull()
+    expect(container.querySelector('[data-message-id="m3"] [data-artifact-id="p1"]')).toBeNull()
+  })
+
+  it('晚于全部消息的产物挂到末尾发言下', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z')],
       [res('p1', 'pr', '2026-10-08T12:00:00Z', { url: 'https://github.com/x/y/pull/1' })],
     )
-    expect(timelineOrder()).toEqual(['m1', 'p1'])
+    expect(timelineOrder()).toEqual(['m1'])
+    expect(container.querySelector('[data-message-id="m1"] [data-artifact-id="p1"]')).not.toBeNull()
   })
 
-  it('与首消息同刻登记 → 插最前（同刻并列资源在前；早于窗口全部消息的产物被窗口下界过滤，见分页窗口用例）', () => {
+  it('与首消息同刻登记 → 挂进首消息内联展示', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z')],
       [res('p1', 'pr', '2026-10-08T09:00:00Z')],
     )
-    expect(timelineOrder()).toEqual(['p1', 'm1'])
+    expect(timelineOrder()).toEqual(['m1'])
+    expect(container.querySelector('[data-message-id="m1"] [data-artifact-id="p1"]')).not.toBeNull()
   })
 
-  it('pr/file/fact 之外的类型（url/worktree/branch）不混排', () => {
+  it('pr/file/fact/game 之外的类型（url/worktree/branch）不内联', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z')],
       [res('u1', 'url', '2026-10-08T08:00:00Z'), res('w1', 'worktree', '2026-10-08T08:30:00Z')],
     )
     expect(timelineOrder()).toEqual(['m1'])
+    expect(container.querySelector('[data-artifact-inline]')).toBeNull()
   })
 
   it('file 卡显示首段摘要，长内容可展开全文', () => {
@@ -131,7 +144,7 @@ describe('产物卡混排（F20261008csf1）', () => {
     expect(pinnedCard!.className).toContain('bg-otter-50')
   })
 
-  it('superseded/archived 产物不混排（只认 active，检视发现 4）', () => {
+  it('superseded/archived 产物不显示（只认 active）', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z')],
       [res('s1', 'pr', '2026-10-08T09:30:00Z', { status: 'superseded' }), res('a1', 'file', '2026-10-08T09:40:00Z', { status: 'archived' })],
@@ -139,17 +152,19 @@ describe('产物卡混排（F20261008csf1）', () => {
     expect(timelineOrder()).toEqual(['m1'])
   })
 
-  it('早于窗口最早消息的产物不显示（分页窗口下界，检视发现 2）', () => {
+  it('早于窗口最早消息的产物不显示（分页窗口下界）', () => {
     // 模拟分页：首拉最新 2 条（m2/m3），全量产物里 r-old 诞生于 m1 之前（窗口外）
     renderTimeline(
       [msg('m2', '2026-10-08T10:00:00Z'), msg('m3', '2026-10-08T11:00:00Z')],
       [res('r-old', 'fact', '2026-10-08T08:00:00Z'), res('r-in', 'fact', '2026-10-08T10:30:00Z')],
     )
     // r-old 不聚集在窗口顶部冒充「最早」，窗口内诞生的 r-in 照常插入
-    expect(timelineOrder()).toEqual(['m2', 'r-in', 'm3'])
+    expect(timelineOrder()).toEqual(['m2', 'm3'])
+    expect(container.querySelector('[data-artifact-id="r-old"]')).toBeNull()
+    expect(container.querySelector('[data-artifact-inline="r-in"]')).not.toBeNull()
   })
 
-  it('fact 徽章「事实」/pr 徽章「PR」可见（与消息气泡强区分）', () => {
+  it('fact 徽章「事实」/pr 徽章「PR」可见', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z')],
       [
@@ -202,12 +217,13 @@ describe('产物卡混排（F20261008csf1）', () => {
     expect(card?.querySelector('.bg-stone-300\\/40')).not.toBeNull()
   })
 
-  it('game 卡进入时间轴并可展开玩（F20261021gmbe 实景回归）', () => {
+  it('game 以内联条挂在发言下并可展开玩', () => {
     renderTimeline(
       [msg('m1', '2026-10-08T09:00:00Z')],
       [res('g1', 'game', '2026-10-08T09:30:00Z', { url: '/mahjong/test-room', title: '大獭的麻将桌' })],
     )
-    expect(timelineOrder()).toEqual(['m1', 'g1'])
+    expect(timelineOrder()).toEqual(['m1'])
+    expect(container.querySelector('[data-message-id="m1"] [data-artifact-inline="g1"]')).not.toBeNull()
     expect(container.textContent).toContain('大獭的麻将桌')
     expect(container.querySelector('[data-testid="game-expand"]')).not.toBeNull()
   })

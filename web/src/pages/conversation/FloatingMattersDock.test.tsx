@@ -86,6 +86,7 @@ function renderDock(opts: {
   recentClosed?: MatterDTO[]
   messages?: LocalMessage[]
   linkedResources?: LocalLinkedResource[]
+  openSignal?: number
 }) {
   vi.mocked(useMatters).mockReturnValue({
     matters: opts.matters ?? [],
@@ -106,6 +107,7 @@ function renderDock(opts: {
         linkedResources={opts.linkedResources ?? []}
         onEnsureLoaded={ensureLoaded}
         inputOverlayRef={ref}
+        openSignal={opts.openSignal}
       />,
     )
   })
@@ -393,5 +395,26 @@ describe('FloatingMattersDock 产物索引与目标解析', () => {
     }), msgs)).toBe('m1')
     expect(findDecisionTargetId(matter({ originMessageId: 'missing-y' }), msgs)).toBe('missing-y')
     expect(findDecisionTargetId(matter({ originMessageId: null }), msgs)).toBeNull()
+  })
+})
+
+describe('悬浮台外部联动（上下缘注记唤起 + 挂接条目定位兜底）', () => {
+  it('openSignal 递增时从外部打开待办浮层', () => {
+    renderDock({ matters: [matter()], openSignal: 0 })
+    expect($('floating-matters-panel')!.classList.contains('is-open')).toBe(false)
+    renderDock({ matters: [matter()], openSignal: 1 })
+    expect($('floating-matters-panel')!.classList.contains('is-open')).toBe(true)
+  })
+
+  it('originMessageId 为已挂接 yield 且无同名 data-message-id 时，回退 data-linked-entry-ids 定位高亮', () => {
+    const sc = main.querySelector('[data-reply-reader-scroll]') as HTMLElement
+    const y = sc.querySelector('[data-message-id="yield-1"]') as HTMLElement
+    y.remove()
+    const hostMsg = sc.querySelector('[data-message-id="msg-card"]') as HTMLElement
+    hostMsg.setAttribute('data-linked-entry-ids', 'msg-card yield-1')
+    renderDock({ matters: [matter()] })
+    click($('floating-matters-fab'))
+    click($('dock-context'))
+    expect(hostMsg.classList.contains('ux-dock-flash')).toBe(true)
   })
 })

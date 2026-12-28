@@ -132,6 +132,8 @@ export interface FloatingMattersDockProps {
   linkedResources?: LocalLinkedResource[]
   onEnsureLoaded?: (messageId: string, maxBatches?: number) => Promise<boolean>
   inputOverlayRef: RefObject<HTMLDivElement | null>
+  /** 外部请求打开浮层的信号计数（递增即打开「待办」tab——供发言下方拍板注记点击唤起） */
+  openSignal?: number
 }
 
 export function FloatingMattersDock({
@@ -141,6 +143,7 @@ export function FloatingMattersDock({
   linkedResources,
   onEnsureLoaded,
   inputOverlayRef,
+  openSignal,
 }: FloatingMattersDockProps) {
   const { matters, loading, recentClosed } = useMatters(conversationId || null)
   const [open, setOpen] = useState(false)
@@ -215,6 +218,14 @@ export function FloatingMattersDock({
     if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current)
   }, [conversationId])
 
+  // 外部唤起信号（对话内「在右下角悬浮台处理 →」按钮）
+  useEffect(() => {
+    if (openSignal != null && openSignal > 0) {
+      setOpen(true)
+      setTab('todo')
+    }
+  }, [openSignal])
+
   // 卸载清理定时器与临时高亮类（捕获 root 元素引用，避免 cleanup 时 ref 已变更）
   useEffect(() => {
     const rootEl = rootRef.current
@@ -245,8 +256,13 @@ export function FloatingMattersDock({
   }, [])
 
   const scrollToMessage = useCallback(async (targetId: string) => {
-    const findEl = () =>
-      getMainEl()?.querySelector<HTMLElement>(`[data-message-id="${cssEscape(targetId)}"]`) ?? null
+    const findEl = () => {
+      const root = getMainEl()
+      if (!root) return null
+      return root.querySelector<HTMLElement>(`[data-message-id="${cssEscape(targetId)}"]`)
+        ?? root.querySelector<HTMLElement>(`[data-linked-entry-ids~="${cssEscape(targetId)}"]`)
+        ?? null
+    }
     let el = findEl()
     if (!el && onEnsureLoaded) {
       await onEnsureLoaded(targetId, 8)

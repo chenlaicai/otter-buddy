@@ -120,6 +120,7 @@ export function ChatView(props: ChatViewProps) {
   /** 分割条拖动中的输入框高度——与输入内容无关（固定边界拍板），仅拖动/恢复时变化 */
   const [inputHeight, setInputHeight] = useState(INPUT_HEIGHT_DEFAULT)
   const [bottomSpacerPx, setBottomSpacerPx] = useState(0)
+  const [dockOpenSignal, setDockOpenSignal] = useState(0)
 
   /** mount/首帧：恢复持久化高度（需 overlay 已挂载才能 clamp 容器比例上限）。
    * -恢复也过卡片态收紧 clamp——卡片在场时存的旧高度（可能超收紧上限）
@@ -303,6 +304,7 @@ export function ChatView(props: ChatViewProps) {
         userName={props.userName}
         linkedResources={props.linkedResources}
         bottomSpacerPx={bottomSpacerPx}
+        onOpenMattersDock={() => setDockOpenSignal(n => n + 1)}
       />
 
       {/* Input：覆盖层 + 固定边界——absolute 悬浮底部，脱离
@@ -411,6 +413,7 @@ export function ChatView(props: ChatViewProps) {
           linkedResources={props.linkedResources}
           onEnsureLoaded={props.onEnsureLoaded}
           inputOverlayRef={overlayRef}
+          openSignal={dockOpenSignal}
         />
       )}
     </main>
