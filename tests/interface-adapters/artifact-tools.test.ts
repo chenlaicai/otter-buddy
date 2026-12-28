@@ -125,7 +125,7 @@ describe("archive_artifact_for_reconciliation 批量模式（#2123）", () => {
     expect(calls.map(c => c.artifactId)).toEqual(["ok-1", "bad-usecase"]);
   });
 
-  it("入参形态守卫：空 items / 超 200 条 / items 非数组 / items 与 artifactId 混传 / 两者皆无 返回 isError 且不写库", async () => {
+  it("入参形态守卫：空 items / 超 200 条 / items 非数组 / items 与顶层 artifactId 或 evidence 混传 / 两者皆无 返回 isError 且不写库", async () => {
     const { tool, calls } = makeArchiveTool();
     for (const params of [
       {},
@@ -134,6 +134,7 @@ describe("archive_artifact_for_reconciliation 批量模式（#2123）", () => {
       { items: "not-array" },
       { items: Array.from({ length: 201 }, (_, i) => ({ artifactId: `x-${i}`, evidence: "MERGED" })) },
       { artifactId: "a-1", evidence: "MERGED", items: [{ artifactId: "a-2", evidence: "MERGED" }] },
+      { evidence: "TOP-EVIDENCE", items: [{ artifactId: "a-9", evidence: "MERGED" }] },
     ]) {
       const res = await tool.execute("c1", params);
       expect(res.isError).toBe(true);

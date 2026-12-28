@@ -161,7 +161,8 @@ function entityKeyedToolSignature(toolName: string, a: Record<string, unknown>):
     const ids = a.items
       .map((it) => (it && typeof it === "object" ? (it as Record<string, unknown>).artifactId : undefined))
       .filter((x): x is string => typeof x === "string" && x.length > 0);
-    return `${toolName}: batch#${ids.length}#${contentDigest(ids.join("\n"))}`;
+    const sortedIds = ids.slice().sort();
+    return `${toolName}: batch#${sortedIds.length}#${contentDigest(sortedIds.join("\n"))}`;
   }
   const key = ENTITY_KEYED_TOOLS[toolName];
   return key ? entityToolSignature(toolName, key, a[key]) : null;

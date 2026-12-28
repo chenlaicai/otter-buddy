@@ -889,13 +889,21 @@ describe("F20261027cbfp：滑窗误伤修复（#1653）", () => {
 });
 
 describe("buildToolSignature —— #2123 archive_artifact_for_reconciliation 批量 items 签名", () => {
-  it("不同 items 批次签名不同（连续归档多批不触发同构 steer），同一批重发仍累计", () => {
-    const batch1 = { items: [{ artifactId: "a-1", evidence: "MERGED" }, { artifactId: "a-2", evidence: "MERGED" }], evidence: "x" };
+  it("不同 items 批次签名不同且与顺序无关（连续归档多批不触发同构 steer），同一批重发仍累计", () => {
+    const batch1 = { items: [{ artifactId: "a-1", evidence: "MERGED" }, { artifactId: "a-2", evidence: "MERGED" }] };
+    const batch1Reordered = { items: [{ artifactId: "a-2", evidence: "MERGED" }, { artifactId: "a-1", evidence: "MERGED" }] };
     const batch2 = { items: [{ artifactId: "a-3", evidence: "MERGED" }, { artifactId: "a-4", evidence: "MERGED" }] };
     const s1 = buildToolSignature("archive_artifact_for_reconciliation", batch1);
     const s2 = buildToolSignature("archive_artifact_for_reconciliation", batch2);
     expect(s1).not.toBe(s2);
+    expect(buildToolSignature("archive_artifact_for_reconciliation", batch1Reordered)).toBe(s1);
     expect(s1).toContain("archive_artifact_for_reconciliation: batch#2#");
+
+    // 大批次跑完后仅对失败子集换 evidence 重试：子集条数/集合变化 → 签名不同，不误计整批额度
+    const bigBatch = { items: Array.from({ length: 10 }, (_, i) => ({ artifactId: `f-${i}`, evidence: "MERGED" })) };
+    const retryFailedTwo = { items: [{ artifactId: "f-3", evidence: "补充 MERGED 证据A" }, { artifactId: "f-7", evidence: "补充 MERGED 证据B" }] };
+    expect(buildToolSignature("archive_artifact_for_reconciliation", retryFailedTwo))
+      .not.toBe(buildToolSignature("archive_artifact_for_reconciliation", bigBatch));
 
     const cb = new ToolCallCircuitBreaker(makeConfig(), "big-otter", createTestLogger());
     for (let i = 0; i < 8; i++) {

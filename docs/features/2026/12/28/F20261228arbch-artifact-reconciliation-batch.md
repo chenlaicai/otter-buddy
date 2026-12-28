@@ -1,7 +1,7 @@
 ---
 id: F20261228arbch
 title: 跨对话产物对账归档批量模式（archive_artifact_for_reconciliation items）
-summary: 为 archive_artifact_for_reconciliation 增加与单件模式互斥的批量 items 模式（单批 1-200 条，每项 { artifactId, evidence }），逐条复用原 archiveResourceForReconciliation 用例的类型/合入事实校验、状态迁移与审计三列写入；部分失败不阻断其余条目，返回 { total, archived, failed, results } 汇总与逐条结果；循环熔断签名对 items 批次按条数+ID 摘要区分；日报模板对账段入口改走批量并守 12800B 预算不增字节。
+summary: 为 archive_artifact_for_reconciliation 增加与单件模式互斥的批量 items 模式（单批 1-200 条，每项 { artifactId, evidence }），逐条复用原 archiveResourceForReconciliation 用例的类型/合入事实校验、状态迁移与审计三列写入；部分失败不阻断其余条目，返回 { total, archived, failed, results } 汇总与逐条结果；循环熔断签名对 items 批次按条数+ID 摘要区分；日报模板对账段入口改走批量（文件 12576B 低于 12800B 预算）。
 change_type: feature
 created_at: 2026-12-28
 created_in_conversation: a9260c50-cef6-412e-a0b4-282287a13103
@@ -31,7 +31,7 @@ intent:
 
 - 两种互斥模式：
   - **单件模式（向后兼容）**：顶层传非空 `artifactId` + `evidence`，返回原对象结构（`id/resourceType/conversationId/status/archivedByOtterId/archivedAt/archiveEvidence`）不变。顶层 `required` 移除，改由 `execute` 运行时精确校验（报错文案明确两种模式各自的必填项）。
-  - **批量模式**：传 `items: [{ artifactId, evidence }]`（1–200 条，schema `maxItems: 200` + 运行时同判）。与顶层 `artifactId` 同传视为混传报错（`isError: true`），避免静默忽略其中一边。
+  - **批量模式**：传 `items: [{ artifactId, evidence }]`（1–200 条，schema `maxItems: 200` + 运行时同判）。与顶层 `artifactId` 或顶层 `evidence` 同传均视为混传报错（`isError: true`），避免静默忽略其中一边。
 - **批量执行语义**：
   - 逐条顺序调用 `ctx.client.resource.archiveForReconciliation({ artifactId, operatorOtterId: ctx.otterId, evidence })`——与单件模式走**同一个** client/usecase 方法，类型闸、合入 fact 的 `checkMergeFactResource` 证据判据、`canTransitionArtifactStatus` 状态闸、`archiveEvidence` 审计三列全部原样复用，不旁路、不放宽。
   - 每条 `evidence` 独立传独立写审计，杜绝「一条共享 evidence 套全部 fact 导致 PR 号张冠李戴」。
@@ -41,12 +41,13 @@ intent:
 ### 2. 循环熔断签名（`src/frameworks/agent/tool-call-circuit-breaker.ts`）
 
 - `archive_artifact_for_reconciliation` 原签名取 `artifactId`；批量模式下 `artifactId` 为空会退化成裸工具名，导致连续发几批不同候选被误判「连续同构重复调用」而 steer。
-- 在 `entityKeyedToolSignature` 为 `items` 数组特化签名：`<tool>: batch#<ids数>#<contentDigest(ids.join("\n"))>`（沿用同文件 `get_memory_detail` 批量 `ids` 的 `<n>#<digest>` 先例）。不同批次签名不同，同一批原样重发仍累计并触发 steer。
+- 在 `entityKeyedToolSignature` 为 `items` 数组特化签名：`<tool>: batch#<ids数>#<contentDigest(排序后 ids.join("\n"))>`（沿用同文件 `get_memory_detail` 批量 `ids` 的 `<n>#<digest>` 先例）。IDs 先 `sort()` 再摘要，集合相同换序重发得到同一签名、不形成绕过；不同批次签名不同，同一批重发仍累计并触发 steer。
+- **签名刻意不含 `evidence`**（与单件 `artifactId` 签名忽略 evidence 一致）：`maxConsecutiveIdentical` 默认 5，换证据重试同一 ID 集合有 5 次余量；而真实对账失败重试通常只抽 failed 子集（条数与 ID 集合变化 → 签名自然改变），不消耗整批的连续计数。
 
 ### 3. 日报模板（`prompts/scheduled/daily-health-check.md`）
 
 - 「产物清单对账段 → 入口」一行改为：本对话走 `update_artifact_status`；跨对话走 `archive_artifact_for_reconciliation` 批量 `items`（每条附各自 evidence，单批 ≤200，核对返回 archived/failed）。
-- 模板字节数修改前后均为 **12517B**（< 12800B 预算，`lint:prompt-size` 0 超预算）。
+- 模板字节数 `origin/main` 为 **12517B**，修改后为 **12576B**（+59B，< 12800B 预算，`lint:prompt-size` 0 超预算）。
 
 ### 4. 明确不做的事
 
@@ -58,7 +59,7 @@ intent:
 
 - **红绿对照**：
   - 修复前（新增 4 个批量/签名测试后、实现前）：`vitest run tests/interface-adapters/artifact-tools.test.ts tests/frameworks/agent/tool-call-circuit-breaker.test.ts` → exit=1，`Tests 4 failed | 75 passed (79)`（`/tmp/2123-red.log`）。
-  - 修复后：上述 2 文件 + `manage-key-info-reconciliation.integration.test.ts` 共 3 文件 `107 passed (107)`（`/tmp/2123-green.log`）。
+  - 修复后：上述 2 文件 + `manage-key-info-reconciliation.integration.test.ts` 共 3 文件 `107 passed (107)`（首轮 `/tmp/2123-green.log`；首轮检视建议处置后扩展混传/换序/失败子集断言再跑仍 `107 passed (107)`，日志 `/tmp/2376-green2.log`）。
 - **真实 SQLite 集成覆盖**：`manage-key-info-reconciliation.integration.test.ts` 新增用例在两个不同来源 conversation 各 seed fact（其中一条故意给错 PR 号/非终态 evidence），一次 `items` 调用后查库核对：2 条 `status='archived'` 且 `archived_by_otter_id` / `archive_evidence` 各自对应正确，坏条保持 `active` 且审计列全 NULL。
 - **lint**：eslint 复杂度 ≤12 通过；`lint:tool-manifest`、`lint:prompt-size`、`tsc --noEmit` 通过。
 

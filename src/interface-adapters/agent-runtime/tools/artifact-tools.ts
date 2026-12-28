@@ -118,7 +118,7 @@ export function createArchiveArtifactForReconciliationTool(ctx: ToolContext): Ag
         evidence: { type: "string", description: "机器证据：pr/worktree/branch 如 gh pr view 1801 --json state → MERGED / worktree 路径不存在 / 分支 PR 已合入；fact 类含该 PR 号（#N 或 gh pr view <N>）+ MERGED/CLOSED 关键词即可" },
         items: {
           type: "array",
-          description: "批量模式：1-200 个 { artifactId, evidence }，逐条走同一对账归档用例与审计，不可与顶层 artifactId 同传",
+          description: "批量模式：1-200 个 { artifactId, evidence }，逐条走同一对账归档用例与审计，不可与顶层 artifactId 或 evidence 同传",
           maxItems: RECONCILIATION_BATCH_MAX,
           items: {
             type: "object",
@@ -133,8 +133,8 @@ export function createArchiveArtifactForReconciliationTool(ctx: ToolContext): Ag
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
       if (params.items !== undefined) {
-        if (params.artifactId !== undefined) {
-          return errorResponse("[错误] items 批量模式与顶层 artifactId 不可混传，请二选一");
+        if (params.artifactId !== undefined || params.evidence !== undefined) {
+          return errorResponse("[错误] items 批量模式与顶层 artifactId / evidence 不可混传，请二选一（每条 evidence 放进 items 元素内）");
         }
         return executeBatchArchiveForReconciliation(ctx, params.items);
       }
