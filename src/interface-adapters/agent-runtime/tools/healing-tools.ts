@@ -352,18 +352,20 @@ function queryParamError(p: Record<string, unknown>): string | null {
 async function handleQuery(params: Record<string, unknown>, healingRepo: HealingEventRepository): Promise<ToolResponse> {
   const err = queryParamError(params);
   if (err) return errorResponse(`[错误] ${err}`);
-  const keep = (e: HealingEvent) => (!params.errorType || e.errorType === params.errorType)
-    && (!params.filterSeverity || e.severity === params.filterSeverity)
-    && (params.includeProbe === true || !isHealingProbeEvent(e));
+  const keepFieldFilters = (e: HealingEvent) => (!params.errorType || e.errorType === params.errorType)
+    && (!params.filterSeverity || e.severity === params.filterSeverity);
   if (params.eventIds !== undefined) {
+    // 精确 ID 查询只应用显式给出的条件（status / includeProbe:false / errorType / filterSeverity），不套池级默认过滤
     const { expandedIds, parseErrors } = await expandEventIds(healingRepo, params.eventIds as string[]);
     if (parseErrors.length) return errorResponse(`[错误] query 的 eventIds 解析失败（fail-closed，未返回其他事件）：${parseErrors.join('; ')}`);
     const rows = await Promise.all([...new Set(expandedIds)].map(id => healingRepo.findById(id)));
-    const matched = rows.filter((e): e is HealingEvent => e !== null && (!params.status || e.status === params.status) && keep(e));
+    const matched = rows.filter((e): e is HealingEvent => e !== null && (!params.status || e.status === params.status)
+      && keepFieldFilters(e) && (params.includeProbe !== false || !isHealingProbeEvent(e)));
     return textResponse(JSON.stringify(matched.slice(0, 200), null, 2));
   }
-  // 有过滤条件时放宽拉取窗口再过滤，避免目标排在最近 50 条之外被静默漏掉
-  const wide = Boolean(params.errorType || params.filterSeverity) || params.includeProbe !== true;
+  // 仅在显式给了收窄条件时放宽拉取窗口再过滤，避免目标排在最近 50 条之外被静默漏掉
+  const wide = Boolean(params.errorType || params.filterSeverity || params.includeProbe === false);
+  const keep = (e: HealingEvent) => keepFieldFilters(e) && (params.includeProbe === true || !isHealingProbeEvent(e));
   const events = await healingRepo.findAll((params.status as 'open' | 'resolved' | 'dismissed') ?? 'open', wide ? 1000 : 50);
   return textResponse(JSON.stringify(events.filter(keep).slice(0, 50), null, 2));
 }
@@ -405,7 +407,7 @@ export function createManageHealingEventsTool(
   };
   return {
     name: "manage_healing_events",
-    description: "查询和管理 healing events（系统自愈问题记录）. When: 查看自愈检测到的问题 / 标记已解决或忽略 / 同族事件批量归口到 issue. Not for: 主动注入 healing 标记 → 走 speak 的 healing 参数（结构化字段，勿在 body 文本里写标签）. Output: 问题列表或处置确认（action: query/resolve/dismiss/batch_resolve/batch_bind）. query 默认过滤健康探针（includeProbe: true 可含）；query 支持 status/errorType/filterSeverity/eventIds（传 eventIds 未传 status 不限状态；filterStatus/filterErrorType 误传会报错指路）. batch_resolve: 按 filter 批量处置（filterErrorType/filterSeverity/filterRuleId/filterBoundIssue/filterCreatedBefore/filterCreatedAfter 至少一项；filterStatus 不能单独限定范围；不接受 query 的 errorType），单批上限 100，建议先 dryRun 预览再真实执行；响应含 truncated=true 时需再次执行处理剩余批次. batch_bind：按 filter 批量归口到 GitHub issue（bind≠resolve，事件保持 open 直到修复合入后收尾）——issueNumber 必填 + 至少一个过滤条件（防异质归口），guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<指纹> 分组归口；只作用未归口 open 事件；单批 100，truncated=true 需再次执行. GOTCHA: resolve/dismiss 的 eventIds 接受完整 UUID 或唯一前缀短锚（如处置简报样本行的前 8 位）——非完整 UUID 形态按前缀匹配展开，命中多条=歧义报错并列候选，零命中=不存在报错；解析失败与执行失败合并列明（部分失败语义不变）. resolve/dismiss 对不存在或已终态（非 open）的 eventId 返回 isError 并列明失败 ID（fail-closed——假成功曾致回执与库状态不一致；dismiss 仅作用 open 态——已终态的再 dismiss 同样报错，防重复处置静默吞）；部分失败时同样返回 isError——需检查响应中失败计数.",
+    description: "查询和管理 healing events（系统自愈问题记录）. When: 查看自愈检测到的问题 / 标记已解决或忽略 / 同族事件批量归口到 issue. Not for: 主动注入 healing 标记 → 走 speak 的 healing 参数（结构化字段，勿在 body 文本里写标签）. Output: 问题列表或处置确认（action: query/resolve/dismiss/batch_resolve/batch_bind）. query 默认过滤健康探针（includeProbe: true 可含）；query 支持 status/errorType/filterSeverity/eventIds（传 eventIds 未传 status/includeProbe 不套默认过滤；filterStatus/filterErrorType 误传会报错指路）. batch_resolve: 按 filter 批量处置（filterErrorType/filterSeverity/filterRuleId/filterBoundIssue/filterCreatedBefore/filterCreatedAfter 至少一项；filterStatus 不能单独限定范围；不接受 query 的 errorType），单批上限 100，建议先 dryRun 预览再真实执行；响应含 truncated=true 时需再次执行处理剩余批次. batch_bind：按 filter 批量归口到 GitHub issue（bind≠resolve，事件保持 open 直到修复合入后收尾）——issueNumber 必填 + 至少一个过滤条件（防异质归口），guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<指纹> 分组归口；只作用未归口 open 事件；单批 100，truncated=true 需再次执行. GOTCHA: resolve/dismiss 的 eventIds 接受完整 UUID 或唯一前缀短锚（如处置简报样本行的前 8 位）——非完整 UUID 形态按前缀匹配展开，命中多条=歧义报错并列候选，零命中=不存在报错；解析失败与执行失败合并列明（部分失败语义不变）. resolve/dismiss 对不存在或已终态（非 open）的 eventId 返回 isError 并列明失败 ID（fail-closed——假成功曾致回执与库状态不一致；dismiss 仅作用 open 态——已终态的再 dismiss 同样报错，防重复处置静默吞）；部分失败时同样返回 isError——需检查响应中失败计数.",
     parameters: {
       type: "object",
       properties: {
@@ -413,7 +415,7 @@ export function createManageHealingEventsTool(
         status: { type: "string", enum: ["open", "resolved", "dismissed"], description: "[query] 按状态筛选；batch_resolve 请用 filterStatus" },
         errorType: { type: "string", description: "[query] 按错误类型筛选；batch 请用 filterErrorType" },
         includeProbe: { type: "boolean", description: "true 时包含健康探针事件（默认过滤）。仅诊断探针落账时开启" },
-        eventIds: { type: "array", items: { type: "string" }, description: "[query/resolve/dismiss] event ID/短锚列表——query 精确返回这些事件；resolve/dismiss 一次传多个 ID 批量处理（歧义/不存在 fail-closed）" },
+        eventIds: { type: "array", items: { type: "string" }, description: "[query/resolve/dismiss] event ID/短锚列表——query 精确返回这些事件（不套默认状态/探针过滤）；resolve/dismiss 一次传多个 ID 批量处理（歧义/不存在 fail-closed）" },
         resolutionAction: { type: "string", enum: ["prompt_updated", "memory_added", "tool_fixed", "config_changed", "no_action", "deferred"], description: "修复行动" },
         resolutionNotes: { type: "string", description: "解决方式说明" },
         filterStatus: { type: "string", enum: ["open", "resolved", "dismissed"], description: "[batch_resolve] 按状态筛选，默认 open；不能单独使用" },

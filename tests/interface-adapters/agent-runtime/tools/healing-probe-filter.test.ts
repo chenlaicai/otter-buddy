@@ -5,7 +5,7 @@
  * 本文件测消费侧兜底：历史遗留的 open/dismissed 探针事件，
  * query 默认不返回，includeProbe: true 时返回（诊断通道）。
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { createTestDb } from '../../../helpers/db';
 import { SqliteHealingEventRepository } from '@frameworks/db/healing/sqlite-healing-event-repository';
@@ -166,6 +166,25 @@ describe('#2367 manage_healing_events query 过滤参数面', () => {
     const missing = await tool.execute('c4', { action: 'query', eventIds: ['ffffffff'] });
     expect(missing.isError).toBe(true);
     expect(missing.content[0].text).not.toContain('evt-unrelated');
+  });
+
+  it('按 eventIds 查探针事件不套默认探针过滤，显式 includeProbe:false 才过滤', async () => {
+    const probeUuid = '33333333-3333-4333-8333-333333333333';
+    await repo.create(seedProbeEvent({ id: probeUuid, status: 'open' }));
+    const res = await tool.execute('c6', { action: 'query', eventIds: [probeUuid.slice(0, 8)] });
+    const events = JSON.parse(res.content[0].text) as Array<{ id: string }>;
+    expect(events.map(e => e.id)).toEqual([probeUuid]);
+
+    const excluded = await tool.execute('c7', { action: 'query', eventIds: [probeUuid], includeProbe: false });
+    expect(JSON.parse(excluded.content[0].text)).toEqual([]);
+  });
+
+  it('默认无额外条件 query 保持拉取 50 条窗口，显式过滤时才放宽窗口', async () => {
+    const spy = vi.spyOn(repo, 'findAll');
+    await tool.execute('c8', { action: 'query' });
+    expect(spy).toHaveBeenLastCalledWith('open', 50);
+    await tool.execute('c9', { action: 'query', filterSeverity: 'low' });
+    expect(spy).toHaveBeenLastCalledWith('open', 1000);
   });
 
   it('errorType 过滤不受前 50 条非匹配事件挤出窗口影响', async () => {

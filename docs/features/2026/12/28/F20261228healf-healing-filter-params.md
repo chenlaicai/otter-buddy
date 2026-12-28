@@ -28,8 +28,8 @@ intent:
 ## 方案
 
 - `query` 参数白名单与显式校验：支持 `status` / `errorType` / `filterSeverity` / `eventIds` / `includeProbe`；传 `filterStatus`（指路 `status`）、`filterErrorType`（指路 `errorType`）、`severity`（指路 `filterSeverity`）或其他 batch 专用参数时返回 `isError=true`，绝不静默返回错误池数据。
-- `query` 的 `eventIds` 复用 `expandEventIds` 展开短锚；歧义/不存在/空白条目直接 fail-closed 报错且不夹带无关事件；未显式传 `status` 时不限状态（避免查已解决 ID 被默认 `open` 吞掉），显式传 `status` 则按状态过滤。
-- `query` 非 ID 查询在有 `errorType`/`filterSeverity`/探针过滤时把拉取窗口放宽到 1000 再过滤并截取前 50 条，消除 top-50 挤出漏检。
+- `query` 的 `eventIds` 复用 `expandEventIds` 展开短锚；歧义/不存在/空白条目直接 fail-closed 报错且不夹带无关事件；只应用显式给出的条件（未显式传 `status`/`includeProbe` 时不限状态、不套默认探针过滤），避免查已解决或探针 ID 被默认池级过滤吞掉。
+- `query` 非 ID 查询在显式给 `errorType`/`filterSeverity`/`includeProbe:false` 收窄条件时把拉取窗口放宽到 1000 再过滤并截取前 50 条（纯 status 查询保持原 50 窗口），消除 top-50 挤出漏检。
 - `batch_resolve` 放开 `filterSeverity`（计入最低过滤条件），`validateBatchParams` 对 `severity` 别名与 `eventIds` 给出具体替代写法（`action=resolve` 一次传多个 ID）；工具 description 与字段 schema 描述同步标注各参数适用动作。
 
 ## 验证
