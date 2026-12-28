@@ -94,7 +94,7 @@ category: technique
    - **必带 commit**：同时注明所读 commit，且必须是读文件当时实际定位所用的那个提交——`git rev-parse --short HEAD`；回查原时点则先 `git fetch` 再取该时点之前 `origin/main` 的最近一次提交（跨时区按 UTC 换算；对象为 worktree 分支时用该分支当时 HEAD），不得事后用「当前 main」宣判。格式：`<file>:<range> @ <commit短sha>`，回查命令 `git show <commit>:<file>`。
    - **range 必须包含支撑句本身**：`file:line` 范围必须包含支撑断言的那一行/段——不得只引测试名、相邻注释、闭合括号、或「调用点」代替「定义点」（现场：夹具顺序定义在 52-53，引用 62-64 却是 `<DmHeader …>` 组件；引 578 行是注释，校验在 579-580）。写锚点前先读原文件确认 range 内确含支撑句；支撑句在 range 外 = 范围错误，按失败处置。
 
-5. **独立核实**：不只检查开发者的结果。只读测试可在 worktree；会写产物的构建或测试去独立临时目录/单独 worktree，并记录位置与结果；无条件安全复跑时标「未核」，不污染作者工作区。
+5. **独立核实**：不只检查开发者的结果。只读测试可在 worktree；会写产物的构建或测试去独立临时目录/单独 worktree，并记录位置与结果；无条件安全复跑时标「未核」，不污染作者工作区。**复制 worktree 到临时目录防写穿**：`rsync -a` 会把 `.git` 指针文件（`gitdir: …/worktrees/<name>`）带进副本，使副本内 git 命令写穿原 worktree 的共享 index；须用 `rsync -a --exclude=.git <src>/ <dst>/` 并在副本内 `git init` 建独立仓库（或 `git clone --no-hardlinks`）。若已复制未剥离 `.git`，先移除或删除副本内的 .git 再执行其他命令——未剥离 `.git` 前禁止在副本内跑 `git status`/`checkout`/`reset` 等任何会写共享 index 的命令；只读核代码用 `git show <sha>:<path>`。
 
 6. **输出报告到 PR**：先将检视结论 post 到 PR（按步骤 6a 的 state 决策表带 request-changes/approve/comment），再在 otter 对话中发轻量通知。报告中的处置栏格式见 `references/author-response-protocol.md`；多轮审视的收敛判据与终止条件见 `references/review-loop.md`。
 

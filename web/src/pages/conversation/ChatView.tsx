@@ -7,6 +7,7 @@ import type { CardPreview } from './hooks/useCardBridge'
 import { MessageList } from './MessageList'
 import { ExecutionMachineModal } from './ExecutionMachineModal'
 import { MessageInput } from './MessageInput'
+import { FloatingMattersDock } from './FloatingMattersDock'
 import { useAttachmentStaging, type StagedAttachment } from './hooks/useAttachmentStaging'
 
 interface ChatViewProps {
@@ -119,6 +120,7 @@ export function ChatView(props: ChatViewProps) {
   /** 分割条拖动中的输入框高度——与输入内容无关（固定边界拍板），仅拖动/恢复时变化 */
   const [inputHeight, setInputHeight] = useState(INPUT_HEIGHT_DEFAULT)
   const [bottomSpacerPx, setBottomSpacerPx] = useState(0)
+  const [dockOpenSignal, setDockOpenSignal] = useState(0)
 
   /** mount/首帧：恢复持久化高度（需 overlay 已挂载才能 clamp 容器比例上限）。
    * -恢复也过卡片态收紧 clamp——卡片在场时存的旧高度（可能超收紧上限）
@@ -302,6 +304,7 @@ export function ChatView(props: ChatViewProps) {
         userName={props.userName}
         linkedResources={props.linkedResources}
         bottomSpacerPx={bottomSpacerPx}
+        onOpenMattersDock={() => setDockOpenSignal(n => n + 1)}
       />
 
       {/* Input：覆盖层 + 固定边界——absolute 悬浮底部，脱离
@@ -400,6 +403,19 @@ export function ChatView(props: ChatViewProps) {
         />
       )}
       </ReplyReader>
+      {/* 悬浮待办台挂在 <main> 直接子级（不进 ReplyReader 流内文档，不受消息滚动影响），
+          面板/FAB/toast 全部 absolute 锚定 <main>，bottom 吸附输入覆盖层实测高度 */}
+      {props.conversation && (
+        <FloatingMattersDock
+          conversationId={props.conversationId}
+          messages={props.messages}
+          otters={props.otters}
+          linkedResources={props.linkedResources}
+          onEnsureLoaded={props.onEnsureLoaded}
+          inputOverlayRef={overlayRef}
+          openSignal={dockOpenSignal}
+        />
+      )}
     </main>
   )
 }

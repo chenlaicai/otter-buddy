@@ -1,9 +1,3 @@
-import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { parseGitHubPrUrl } from "@usecases/conversation/github-pr-identity";
-import { parseCardLocation, parseMergeConfirmationTarget } from "@usecases/matter/merge-target";
-import type { Entry, EntryMetadata } from "@entities/conversation/entry";
 import type { Identity } from "../identity-middleware";
 import type { Context } from "hono";
 import type { QueryMessage } from "@usecases/conversation/query-message";
@@ -12,7 +6,6 @@ import type { QueryOtter } from "@usecases/otter/query-otter";
 import type { AgentInvoker } from "../../agent-runtime/agent-invoker";
 import type { Logger } from "@usecases/ports/logger";
 import type { MessageBroadcaster } from "@usecases/im/message-broadcaster";
-import { WEB_USER_SENDER_ID } from "@usecases/im/partner-resolver";
 import type { SSEEvent } from "@contract/sse/events";
 import type { DispatchChainEngine } from "@usecases/conversation/dispatch-chain-engine";
 import type { SignalRouter } from "@usecases/conversation/signal-router";
@@ -25,26 +18,6 @@ import { safeJsonBody } from "../parse-json-body";
 import type { SendMessageRequestDTO, MarkReadRequestDTO } from "../dto/message-dto";
 import { streamEvents } from "../sse-streamer";
 import { awaitTriggerAttemptsSettled } from "../sse-settle-waiter";
-
-function allowsCardConfirmation(c: Context, actor: Identity): boolean {
-  return actor.role !== 'guest' && c.req.header('sec-fetch-site') === 'same-origin';
-}
-
-function parseConfirmationLocation(cardId: unknown) {
-  return typeof cardId === 'string' && cardId.length <= 100 && /:\d+$/.test(cardId) ? parseCardLocation(cardId) : null;
-}
-
-function isOriginalCard(entry: Entry | null | undefined, conversationId: string): entry is Entry & { senderId: string } {
-  return entry?.conversationId === conversationId && entry.entryType === 'speak' && entry.senderType === 'otter'
-    && entry.status === 'completed' && typeof entry.senderId === 'string' && entry.senderId.length > 0;
-}
-
-async function resolveDefaultCardRepository(number: number): Promise<string> {
-  const { stdout } = await promisify(execFile)('gh', ['pr', 'view', String(number), '--json', 'url', '--jq', '.url'], { timeout: 10_000 });
-  const identity = parseGitHubPrUrl(stdout);
-  if (!identity || identity.prNumber !== number) throw new Error('GitHub did not identify the PR in the default repository');
-  return `${identity.owner}/${identity.repo}`;
-}
 
 function externalProfileForSource(source: string | null | undefined): 'restricted' | undefined {
   if (source === 'external') return 'restricted';
@@ -228,61 +201,10 @@ export class MessageController {
     }
   }
 
-  async confirmCard(c: Context): Promise<Response> {
-    try {
-      const actor = c.get("verifiedWebIdentity" as never) as Identity | undefined;
-      if (!actor || !allowsCardConfirmation(c, actor)) {
-        return c.json({ error: 'Card confirmation requires a signed-in Web user' }, 403);
-      }
-      const conversationId = param(c, 'id');
-      const request = await safeJsonBody<{ cardId?: unknown; pr?: unknown }>(c);
-      const location = parseConfirmationLocation(request.cardId);
-      if (!location) return c.json({ error: 'Invalid card reference' }, 400);
-      if (!this.settleEntryRepo) return c.json({ error: 'Card not found in this conversation' }, 404);
-      const original = await this.settleEntryRepo.getEntryById(location.originalEntryId);
-      if (!isOriginalCard(original, conversationId)) {
-        return c.json({ error: 'Card not found in this conversation' }, 404);
-      }
-      const target = parseMergeConfirmationTarget(original.body ?? '', location.fenceIndex);
-      if (!target || target.number !== request.pr) return c.json({ error: 'Card target changed or cannot be verified; request a new card' }, 409);
-      const cardId = `${original.id}:${location.fenceIndex}`;
-      const key = createHash('sha256').update(JSON.stringify([conversationId, cardId, original.body, actor.userId])).digest('hex');
-      const entryId = `card-confirm-${key}`;
-      const recorded = await this.settleEntryRepo.getEntryById(entryId);
-      if (recorded) return this.confirmationReadback(c, recorded);
-      const repository = target.repository ?? await resolveDefaultCardRepository(target.number);
-      const metadata: EntryMetadata = { verifiedMergeCard: { host: 'github.com', repository, number: target.number, cardId, actorId: actor.userId } };
-      const body = `${target.number}合入\n\n\`\`\`html-card-reply card="${cardId}"\n${JSON.stringify({ pr: target.number })}\n\`\`\``;
-      // entry senderId 必须走 web 渠道约定 WEB_USER_SENDER_ID（'user'）——事故锚：
-      // 误用 session 身份 actor.userId（'owner'）会被 PartnerResolver 判为访客，
-      // 名册注入「非我的搭档」、搭档专属判定全链污染。审计身份留在 metadata.actorId。
-      return await this.sendUserMessage(c, { senderId: WEB_USER_SENDER_ID, body, talkingStonePassedTo: [original.senderId] }, { entryId, metadata });
-    } catch (err) {
-      return handleError(c, err, this.logger);
-    }
-  }
-
-  private confirmationReadback(c: Context, entry?: Entry | null): Response {
-    const source = entry?.metadata?.verifiedMergeCard;
-    if (!entry || !source) return c.json({ error: 'Recorded confirmation could not be read' }, 409);
-    return c.json({ status: 'already_recorded', entry: {
-      entryId: entry.id, sequenceNum: entry.sequenceNum, senderId: entry.senderId, body: entry.body,
-      createdAt: entry.createdAt, yieldTargets: entry.yieldTargets, verifiedCardId: source.cardId,
-    } });
-  }
-
   async sendMessage(c: Context): Promise<Response> {
-    return this.sendUserMessage(c);
-  }
-
-  // eslint-disable-next-line complexity -- shared chat/confirmation ingress keeps validation and dispatch identical
-  private async sendUserMessage(c: Context, confirmedBody?: SendMessageRequestDTO,
-    confirmed?: { entryId: string; metadata: EntryMetadata }): Promise<Response> {
     try {
       const conversationId = param(c, "id");
-      const body = confirmedBody ?? await safeJsonBody<SendMessageRequestDTO>(c);
-      const recorded = confirmed && await this.settleEntryRepo?.getEntryById(confirmed.entryId);
-      if (recorded) return this.confirmationReadback(c, recorded);
+      const body = await safeJsonBody<SendMessageRequestDTO>(c);
       const source = body.source === 'external' ? 'external' : 'web';
 
       /** 1. 前置校验（请求体 + 附件 + Magic Word 全场急停）——response 非 null 即短路 */
@@ -299,7 +221,6 @@ export class MessageController {
        *  目标解析（默认派发/@提及）在 SendEntry 内完成；显式目标透传；talkingStonePassedTo 是点火依据。
        *  mode 透传（injectionMode）：目标 running 时 steer=打断（默认）/followUp=排队 */
       const sent = await this.sendEntry!.sendUserEntry({
-        ...confirmed,
         conversationId,
         senderId: body.senderId,
         body: body.body,
@@ -310,9 +231,6 @@ export class MessageController {
         ...(body.attachmentIds && body.attachmentIds.length > 0 && { attachmentIds: body.attachmentIds }),
       });
 
-      if (confirmed && sent.created === false) {
-        return this.confirmationReadback(c, await this.settleEntryRepo?.getEntryById(confirmed.entryId));
-      }
       const { entry: userEntry, talkingStonePassedTo, mentionFeedback } = sent;
 
       /** 附件关联（多模态）：user entry 挂附件（内存载荷仅降级直连链用） */
@@ -328,7 +246,6 @@ export class MessageController {
           // source 显式标 web：IM 出站通道消费 entry.user 时的防回环闸（只投 Web 来源）
           data: {
             entryId: userEntry.id, sequenceNum: userEntry.sequenceNum, senderId: body.senderId, body: body.body, createdAt: userEntry.createdAt, yieldTargets: talkingStonePassedTo, source,
-            ...(confirmed?.metadata.verifiedMergeCard && { verifiedCardId: confirmed.metadata.verifiedMergeCard.cardId }),
             ...(userEntry.senderName ? { senderName: userEntry.senderName } : {}),
             ...(userEntry.attachments && userEntry.attachments.length > 0 && { attachments: userEntry.attachments }),
           },

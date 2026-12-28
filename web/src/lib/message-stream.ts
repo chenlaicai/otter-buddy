@@ -237,8 +237,8 @@ export function mergeMessages(current: LocalMessage[], snapshot: LocalMessage[])
     return !sm.replyOrigin && local?.replyOrigin ? { ...sm, replyOrigin: local.replyOrigin } : sm
   })
   /** 多重集匹配：快照中每有一条等价消息只抵消一条 tmp */
-  // user 消息的 si 匹配键忽略发送者 ID：乐观 tmp 硬编码 si='user'，而确认卡（card-confirmations）
-  // 等后端链路写入的真实 senderId 是登录 userId（如 'owner'）——按 si 匹配会让 tmp 永不被抵消。
+  // user 消息的 si 匹配键忽略发送者 ID：乐观 tmp 硬编码 si='user'，而后端链路写入的真实
+  // senderId 可能与本地约定不同——按 si 匹配会让 tmp 永不被抵消。
   // 多重集计数仍防「连发两条同内容」误消。
   const dedupeKey = (m: LocalMessage) => `${m.st}|${m.st === 'user' ? '' : m.si}|${m.content}`
   const snapshotCounts = new Map<string, number>()

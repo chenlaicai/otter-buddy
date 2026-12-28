@@ -562,6 +562,7 @@ export default function ConversationPage() {
     if (targetIndex >= 0) {
       // 找到目标消息的 DOM 元素，滚动到可视区域
       const msgEl = document.querySelector(`[data-message-id="${messageId}"]`)
+        ?? document.querySelector(`[data-linked-entry-ids~="${messageId}"]`)
       if (msgEl) {
         msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
       }
@@ -988,7 +989,7 @@ export default function ConversationPage() {
     }
   }, [activeId, activeMessages.length, ackActiveRead])
 
-  const handleSend = useCallback(async (text: string, mentionOtterIds?: string[], attachments?: import('./hooks/useAttachmentStaging').StagedAttachment[], mode?: 'steer' | 'followUp', confirmation?: { cardId: string; pr: number }) => {
+  const handleSend = useCallback(async (text: string, mentionOtterIds?: string[], attachments?: import('./hooks/useAttachmentStaging').StagedAttachment[], mode?: 'steer' | 'followUp') => {
     if (!activeId) return
     /** 发言 = 已看完全部（聊天通用语义）——立即 ack 到当前最新 +
      *  强制回底部 + 清未读分隔线，消除「分隔线定位 × 自动滚底门控」竞争导致的视口上跳。
@@ -1017,15 +1018,25 @@ export default function ConversationPage() {
       [activeId]: (prev[activeId] || []).filter(m => m.id !== userMsg.id),
     }))
 
+    let failureToastShown = false
     try {
-      const response = confirmation ? await api.confirmMergeCard(activeId, confirmation) : await api.sendMessage(activeId, {
+      const response = await api.sendMessage(activeId, {
         senderId: 'user', talkingStonePassedTo: targetOtterIds, body: text,
         ...(mode && { mode }),
         ...(attachmentIds && attachmentIds.length > 0 && { attachmentIds }),
       })
-      /** 修复：失败 rethrow 给调用方（ChatView）——此前失败只 toast 不抛出，
-       *  ChatView 的 clearAll 无法区分成败，会在失败时也清空中转区、附件 blob 被 revoke、用户无法重试。 */
-      if (!response.ok) { removeTmpMsg(); showToast(confirmation ? '卡片确认未被受理，请刷新或让海獭重呈' : '发送失败', 'error'); throw new Error('sendMessage failed') }
+      /** 失败只弹一条带后端 error 详情（截断 160 字符）的 toast，并 rethrow 给 ChatView 保留输入/附件供重试 */
+      if (!response.ok) {
+        removeTmpMsg()
+        let detail = ''
+        try {
+          const errBody = await response.clone().json() as { error?: unknown }
+          if (typeof errBody.error === 'string') detail = errBody.error.trim().slice(0, 160)
+        } catch { /* 非 JSON 响应体忽略 */ }
+        failureToastShown = true
+        showToast(detail ? `发送失败（${response.status}）：${detail}` : `发送失败（${response.status}）`, 'error')
+        throw new Error('sendMessage failed')
+      }
 
       // test12：Magic Word「停下」全场急停——后端 202 { status: 'halted', halted }
       //（不落库不点火）；前端移除 tmp 气泡 + 提示，被停 invoke 的终态条目经常驻通道到达
@@ -1188,18 +1199,6 @@ export default function ConversationPage() {
         },
         'agent.idle': () => { /* 信息性事件 */ },
       }
-      if (confirmation && response.headers.get('content-type')?.includes('application/json')) {
-        const recorded = await response.json() as { status?: string; entry?: Record<string, unknown> }
-        if (recorded.status !== 'already_recorded' || !recorded.entry || recorded.entry.verifiedCardId !== confirmation.cardId) {
-          throw new Error('Missing recorded card confirmation')
-        }
-        // This is persistence readback only; do not restart the dispatch stream.
-        postHandlers['entry.user']!(recorded.entry)
-        removeTmpMsg()
-        showToast('确认已记录', 'info')
-        return
-      }
-
       consumeSSE(response, postHandlers, { onError: () => {
         showToast('SSE 连接中断', 'error')
         /** SSE 中断不代表发言停止（刷新≠停止）：拉取快照播种进行中消息，让轮询续看接管 */
@@ -1223,7 +1222,7 @@ export default function ConversationPage() {
     } catch (err) {
       console.error('Failed to send message:', err)
       removeTmpMsg()
-      showToast('发送失败', 'error')
+      if (!failureToastShown) showToast('发送失败', 'error')
       throw err // 失败信号传出，ChatView 据此跳过 clearAll、保留附件供重试
     }
   }, [activeId, ackActiveRead, refreshMessages, batchUpdateMessages, upsertOtterIfAbsent, syncInvokeStatesFromServer])
@@ -1232,8 +1231,8 @@ export default function ConversationPage() {
   const { cardPreview, confirmCardPreview, rejectCardPreview } = useCardBridge({
     activeId,
     messages: activeMessages,
-    onSendReply: (body, authorId, confirmation) => {
-      void handleSend(body, authorId ? [authorId] : undefined, undefined, undefined, confirmation).catch(() => { /* 已提示 */ })
+    onSendReply: (body, authorId) => {
+      void handleSend(body, authorId ? [authorId] : undefined).catch(() => { /* 已提示 */ })
     },
   })
 
