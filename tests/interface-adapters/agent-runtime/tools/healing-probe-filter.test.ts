@@ -115,3 +115,70 @@ describe('#751 manage_healing_events query 默认过滤探针', () => {
     expect(events[0].id).toBe('evt-real-tf');
   });
 });
+
+describe('#2367 manage_healing_events query 过滤参数面', () => {
+  let db: Database.Database;
+  let repo: SqliteHealingEventRepository;
+  let tool: ReturnType<typeof createManageHealingEventsTool>;
+
+  beforeEach(() => {
+    db = createTestDb();
+    repo = new SqliteHealingEventRepository(db);
+    tool = createManageHealingEventsTool(mockCtx, repo);
+  });
+  afterEach(() => { db.close(); });
+
+  it('filterSeverity 真正按严重度过滤，不混入其他严重度', async () => {
+    await repo.create(seedEvent({ id: 'evt-hi-1', severity: 'high' }));
+    await repo.create(seedEvent({ id: 'evt-med-1', severity: 'medium' }));
+    await repo.create(seedEvent({ id: 'evt-lo-1', severity: 'low' }));
+    const result = await tool.execute('c1', { action: 'query', filterSeverity: 'high' });
+    expect(result.isError).not.toBe(true);
+    const events = JSON.parse(result.content[0].text) as Array<{ id: string }>;
+    expect(events.map(e => e.id)).toEqual(['evt-hi-1']);
+  });
+
+  it.each([
+    [{ filterStatus: 'resolved' }, 'status'],
+    [{ filterErrorType: 'tool_failure' }, 'errorType'],
+    [{ filterCreatedAfter: '2026-12-01T00:00:00Z' }, 'filterCreatedAfter'],
+    [{ severity: 'high' }, 'filterSeverity'],
+  ])('query 收到不对应/异动作参数 %j 显式报错指路而非静默忽略', async (extra, expectedHint) => {
+    await repo.create(seedEvent({ id: 'evt-wrong-pool', severity: 'low' }));
+    const result = await tool.execute('c2', { action: 'query', ...extra });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(expectedHint);
+    expect(result.content[0].text).not.toContain('evt-wrong-pool');
+  });
+
+  it('query 支持 eventIds 短锚精确查询，未显式传 status 时不把已解决事件静默漏掉', async () => {
+    const uuidHi = '11111111-1111-4111-8111-111111111111';
+    const uuidResolved = '22222222-2222-4222-8222-222222222222';
+    await repo.create(seedEvent({ id: uuidHi, severity: 'high' }));
+    await repo.create(seedEvent({ id: uuidResolved, status: 'resolved', resolvedAt: new Date().toISOString() }));
+    await repo.create(seedEvent({ id: 'evt-unrelated' }));
+
+    const result = await tool.execute('c3', { action: 'query', eventIds: [uuidHi.slice(0, 8), uuidResolved.slice(0, 8)] });
+    expect(result.isError).not.toBe(true);
+    const events = JSON.parse(result.content[0].text) as Array<{ id: string }>;
+    expect(events.map(e => e.id)).toEqual([uuidHi, uuidResolved]);
+
+    const missing = await tool.execute('c4', { action: 'query', eventIds: ['ffffffff'] });
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0].text).not.toContain('evt-unrelated');
+  });
+
+  it('errorType 过滤不受前 50 条非匹配事件挤出窗口影响', async () => {
+    const base = Date.parse('2026-12-28T00:00:00Z');
+    await repo.create(seedEvent({ id: 'evt-old-target', errorType: 'tool_failure', createdAt: new Date(base).toISOString() }));
+    for (let i = 1; i <= 60; i++) {
+      await repo.create(seedEvent({
+        id: `evt-noise-${i}`, errorType: 'missing_context',
+        createdAt: new Date(base + i * 1000).toISOString(),
+      }));
+    }
+    const result = await tool.execute('c5', { action: 'query', errorType: 'tool_failure' });
+    const events = JSON.parse(result.content[0].text) as Array<{ id: string }>;
+    expect(events.map(e => e.id)).toEqual(['evt-old-target']);
+  });
+});
