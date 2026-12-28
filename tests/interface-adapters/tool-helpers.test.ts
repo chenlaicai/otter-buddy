@@ -512,6 +512,24 @@ describe("hasUnclosedCardFence（#2359 场景 B：未闭合/误闭合围栏检�
     expect(hasUnclosedCardFence('```html-card-reply card="m:0"\n{"a":1}')).toBe(false);
   });
 
+  it("教学卡四反引号内嵌三反引号示例行不误报（首轮检视建议1回归）", () => {
+    const t1 = '````html-card title="教程"\n<p>写法示例：</p>\n```html-card title="示例"\n<div>x</div>\n```\n````';
+    expect(hasUnclosedCardFence(t1)).toBe(false);
+    // 放在 <pre> 里的独立 [/html-card] 示例也不误报
+    const preDemo = '````html-card title="教程"\n<pre>```html-card\n[/html-card]</pre>\n````';
+    expect(hasUnclosedCardFence(preDemo)).toBe(false);
+  });
+
+  it("误闭合吞散文后被后续裸反引号围栏兜底闭合仍判未正常闭合（首轮检视建议2回归）", () => {
+    const t2 = '```html-card title="A"\n<div>a</div>\n[/html-card]\n\n这段散文会被吞进代码块\n\n```\n后面是普通代码块';
+    expect(hasUnclosedCardFence(t2)).toBe(true);
+  });
+
+  it("正常闭合卡片后续跟普通代码块不误报", () => {
+    const t3 = '```html-card title="A"\n<div>a</div>\n```\n正文\n```\ncode\n```';
+    expect(hasUnclosedCardFence(t3)).toBe(false);
+  });
+
   it("块引用与缩进卡片围栏：闭合与未闭合判定一致", () => {
     expect(hasUnclosedCardFence('> ```html-card title="q"\n> <p>a</p>\n> ```')).toBe(false);
     expect(hasUnclosedCardFence('> ```html-card title="q"\n> <p>a</p>\n> [/html-card]')).toBe(true);

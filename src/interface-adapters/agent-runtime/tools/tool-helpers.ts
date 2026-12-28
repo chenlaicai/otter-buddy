@@ -173,6 +173,18 @@ export function hasCardOutsideSpeak(turnAssistantText: string | undefined, clean
  * 但 value 里已吞入下一张卡的 ```html-card 开围栏行（前端只渲染出一张畸形卡，其余内容进代码块）。
  * 本判定只供 speak 成功回执附加非阻断提醒（搭档拍板软引导方向），不拒收发言。
  */
+/** 剥掉 <pre>/<code> 示例块后再扫围栏样行，避免教程卡内嵌演示源码被当成真实吞卡。 */
+function stripCardExampleBlocks(value: string): string {
+  return value.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, "").replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, "");
+}
+
+function cardFenceLineRe(char: string, minLen: number, infoHtmlCard: boolean): RegExp {
+  const fence = char === "`" ? "`{" + minLen + ",}" : "~{" + minLen + ",}";
+  return new RegExp(infoHtmlCard
+    ? "^\\s*" + fence + "html-card(?:-play)?(?:\\s|$)"
+    : "^" + fence + "$");
+}
+
 function isCardNodeClosedProperly(src: string, node: Code): boolean {
   const start = node.position?.start.offset;
   const end = node.position?.end.offset;
@@ -185,12 +197,13 @@ function isCardNodeClosedProperly(src: string, node: Code): boolean {
   if (lines.length < 2) return false;
   const openFence = lines[0].match(/^(`{3,}|~{3,})/)?.[1];
   if (!openFence) return false;
-  const closeRe = openFence[0] === "`"
-    ? new RegExp("^`{" + openFence.length + ",}$")
-    : new RegExp("^~{" + openFence.length + ",}$");
-  if (!closeRe.test(lines[lines.length - 1])) return false;
-  // 被后续裸闭合围栏兜底闭合、但中途吞进了下一张卡的围栏起始行
-  return !/^\s*(`{3,}|~{3,})html-card(?:-play)?(?:\s|$)/m.test(node.value ?? "");
+  if (!cardFenceLineRe(openFence[0], openFence.length, false).test(lines[lines.length - 1])) return false;
+  // 末行虽被后续裸围栏闭合，但 value 已吞入围栏异常证据（以下任一即视为未正常闭合）：
+  // 1) 吞进了长度不短于外层开围栏的下一张卡开围栏行（更短的内嵌围栏是四反引号教学卡的合法嵌套）；
+  // 2) 吞进了独立成行的 [/html-card] 误闭合标签。
+  const inner = stripCardExampleBlocks(node.value ?? "");
+  return !cardFenceLineRe(openFence[0], openFence.length, true).test(inner)
+    && !/^\s*\[\/html-card(?:-play)?\]\s*$/m.test(inner);
 }
 
 export function hasUnclosedCardFence(body: string): boolean {
