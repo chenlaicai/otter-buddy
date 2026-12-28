@@ -2,6 +2,7 @@ import { createTestExecutionMachineRegistry } from "../../helpers/execution-mach
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { PiSessionFactory } from "@frameworks/agent/pi-session-factory";
+import { SessionLockConflictError } from "@entities/errors";
 import { invokeEpochStorage } from "@frameworks/agent/invoke-epoch";
 import { SqliteOtterRepository } from "@frameworks/db/otter/sqlite-otter-repository";
 import { SqliteOtterConfigProvider } from "@frameworks/db/otter/sqlite-otter-config-provider";
@@ -196,5 +197,109 @@ describe("F20261027cnsv D2/D3 reliable delegated followUp", () => {
   it("普通用户 followUp 不受委托单飞行限制", async () => {
     await h.factory.followUp("otter-1", "delegated", { delegated: true });
     await expect(h.factory.followUp("otter-1", "user")).resolves.toBe(true);
+  });
+});
+
+describe("pool-unavailable 子原因可观测（#2318 阶段 1，不改行为）", () => {
+  function lastPoolUnavailableSubReason(h: Harness): unknown {
+    const ev = [...h.healing].reverse().find(e =>
+      (e.context as Record<string, unknown> | undefined)?.reason === "pool-unavailable");
+    return (ev?.context as Record<string, unknown> | undefined)?.subReason;
+  }
+
+  async function prepareLockTimeout(h: Harness) {
+    await h.hold();
+    h.db.prepare("DELETE FROM invokes WHERE id = 'holder-invoke'").run();
+  }
+
+  it("serialYield 跳过 followUp → subReason=serial-yield-skipped 且不调用 session.followUp", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      await expect(h.factory.invoke("otter-1", "交棒", { conversationId: "conv-1", serialYield: true, currentInvokeId: "w-serial" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(h.session.followUp).not.toHaveBeenCalled();
+      expect(lastPoolUnavailableSubReason(h)).toBe("serial-yield-skipped");
+    } finally { h.internals.pool.stop(); h.db.close(); }
+  });
+
+  it("池条目缺失 → subReason=pool-missing", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      h.internals.poolMeta.clear();
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-pool" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(lastPoolUnavailableSubReason(h)).toBe("pool-missing");
+    } finally { h.internals.pool.stop(); h.db.close(); }
+  });
+
+  it("池会话非流式运行中 → subReason=session-not-streaming", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      (h.session as unknown as { isStreaming: boolean }).isStreaming = false;
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-idle" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(lastPoolUnavailableSubReason(h)).toBe("session-not-streaming");
+    } finally { h.internals.pool.stop(); h.db.close(); }
+  });
+
+  it("执行机绑定闸不满足 → subReason=delegate-gate-mismatch", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", requiredExecutionMachineIds: ["m-x"], currentInvokeId: "w-machine" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(lastPoolUnavailableSubReason(h)).toBe("delegate-gate-mismatch");
+    } finally { h.internals.pool.stop(); h.db.close(); }
+  });
+
+  it("SDK followUp 返回非 queued → subReason=sdk-disposition-not-queued，且 followUp 公开返回布尔不变", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      vi.mocked(h.session.followUp).mockResolvedValueOnce("handled");
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-disp" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(lastPoolUnavailableSubReason(h)).toBe("sdk-disposition-not-queued");
+      expect(await h.factory.followUp("otter-1", "普通委托", { delegated: true })).toBe(true);
+    } finally { h.internals.pool.stop(); h.db.close(); }
+  });
+
+  it("超时判死后入队前置位 handoff（竞态窗口） → subReason=handoff-mode，且不调用 session.followUp", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      // 构造 acquire 抛出时 handoffMode=false（绕过前置 handoffAtTimeout 分支），
+      // 但在进入 enqueueDelegatedFollowUp 前标志已置位的真实竞态时序。
+      h.internals.lockManager.acquire = async (key: string) => {
+        const err = new SessionLockConflictError("Lock acquire timeout", false);
+        h.internals.lockManager.setHandoffMode(key, true);
+        throw err;
+      };
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-handoff-race" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(h.session.followUp).not.toHaveBeenCalled();
+      expect(lastPoolUnavailableSubReason(h)).toBe("handoff-mode");
+    } finally {
+      h.internals.lockManager.setHandoffMode("session:otter-1", false);
+      h.internals.pool.stop();
+      h.db.close();
+    }
+  });
+
+  it("SDK followUp 抛错 → subReason=sdk-followup-error，且公开 followUp 仍返回布尔 false", async () => {
+    const h = makeFactory();
+    try {
+      await prepareLockTimeout(h);
+      vi.mocked(h.session.followUp).mockRejectedValueOnce(new Error("sdk queue boom"));
+      await expect(h.factory.invoke("otter-1", "消息", { conversationId: "conv-1", currentInvokeId: "w-sdk-err" }))
+        .rejects.toThrow("目标海獭状态异常，消息未能送达，请稍后重试");
+      expect(lastPoolUnavailableSubReason(h)).toBe("sdk-followup-error");
+
+      vi.mocked(h.session.followUp).mockRejectedValueOnce(new Error("sdk boom again"));
+      expect(await h.factory.followUp("otter-1", "普通委托", { delegated: true })).toBe(false);
+    } finally { h.internals.pool.stop(); h.db.close(); }
   });
 });
