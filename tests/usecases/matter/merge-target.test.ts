@@ -5,7 +5,7 @@ import type { Matter, MatterMergeTarget } from '@entities/matter/matter';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
 import { RegisterMatter } from '@usecases/matter/register-matter';
 import { TransitionMatter } from '@usecases/matter/transition-matter';
-import { parseMergeConfirmationTarget, parseMergePresentationTarget } from '@usecases/matter/merge-target';
+import { parseMergePresentationTarget } from '@usecases/matter/merge-target';
 
 const PR_URL = 'https://github.com/chenlaicai/otter-buddy/pull/2128';
 const SOURCE_ID = '11111111-1111-4111-8111-111111111111';
@@ -126,38 +126,13 @@ describe('Matter merge_target 证据与写路径', () => {
     expect(result).toMatchObject({ title: '手工登记', mergeTarget: null });
   });
 
-  it('只有被点卡的明确编号参与确认，多个提交和对象属性顺序无关', () => {
-    const card = ['```html-card-play', 'empty', '```', '', '```html-card', '<style>p{color:#123}</style>',
-      '<div>PR #2128</div><script>', "otterCard.submit({data:{pr:2128},summary:'2128合入'}); otterCard.submit({summary:'暂缓'});", '</script>', '```'].join('\n');
-    expect(parseMergeConfirmationTarget(card, 0)).toBeNull();
-    expect(parseMergeConfirmationTarget(card, 1)).toEqual({ number: 2128 });
-    expect(parseMergeConfirmationTarget(card.replace('pr:2128', 'pr:2129'), 1)).toBeNull();
-    expect(parseMergeConfirmationTarget('~~~html-card\n<button>暂缓</button>\n~~~', 0)).toBeNull();
-  });
-
   it('自动标签只在编号和仓库唯一时绑定，接受内联链接、重复编号和 pr 声明', () => {
     expect(parseMergePresentationTarget(`可核对 [PR](${PR_URL})，也可见 PR #2128 及 pr: 2128`)).toEqual({ host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 2128 });
     expect(parseMergePresentationTarget(`${PR_URL} 或 PR #2129`)).toBeNull();
     expect(parseMergePresentationTarget('PR #2128')).toBeNull();
   });
 
-  it('卡面 issue 引用号不制造第二个 PR 号：含「关闭 #2306」的合入卡确认不误拦', () => {
-    const card = ['```html-card', '<div>关闭 #2306，无残留</div>',
-      '<button onclick="otterCard.submit({ summary: \'2352合入\', data: { pr: 2352 } })">合入</button>', '```'].join('\n');
-    const body = `https://github.com/chenlaicai/otter-buddy/pull/2352\n${card}`;
-    expect(parseMergeConfirmationTarget(body, 0)).toEqual({ number: 2352, repository: 'chenlaicai/otter-buddy' });
-  });
-
-  it('卡内出现两个不同的明确 PR 号仍拒判，裸井号只在零强来源时唯一采纳', () => {
-    const twoPrs = ['```html-card', '<div>修 PR 2128，关联 PR 2352</div>',
-      '<button onclick="otterCard.submit({ summary: \'2352合入\', data: { pr: 2352 } })">合入</button>', '```'].join('\n');
-    expect(parseMergeConfirmationTarget(twoPrs, 0)).toBeNull();
-    // 零强来源 + 唯一裸井号：采纳弱来源（目标号清晰可辨）
-    const bareOnly = '```html-card\n<div>关闭 #2306</div>\n<button>合入</button>\n```';
-    expect(parseMergeConfirmationTarget(bareOnly, 0)).toEqual({ number: 2306 });
-    const bareTwo = '```html-card\n<div>关闭 #2306 与 #2307</div>\n<button>合入</button>\n```';
-    expect(parseMergeConfirmationTarget(bareTwo, 0)).toBeNull();
-    // presentation 无 PR URL 仓库来源时静默不绑（返回 null），绝不猜测仓库
+  it('presentation 自动关联无 PR URL 仓库来源时返回 null，不猜测仓库', () => {
     expect(parseMergePresentationTarget('关闭 #2306，见仓库 issue')).toBeNull();
   });
 

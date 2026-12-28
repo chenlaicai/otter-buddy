@@ -500,19 +500,21 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
   })
 
   /** 新消息恢复跟随（回底跟随唯一自动触发）：floating 视觉贴底（追加前距底
-   *  ≤8px）+ 尾部 append → 回锚 + 贴底写入 + 清零。红绿锚：旧实现（无 re-pin 通路）在本
+   *  ≤阈值）+ 尾部 append → 回锚 + 贴底写入 + 清零。红绿锚：旧实现（无 re-pin 通路）在本
    *  用例必红——append 后不置 pin、不清零。距底判定用追加前几何（distToBottomRef 快照）：
-   *  8px 为阈值边界（≤8 判贴底）；若误用追加后实时几何（8+消息高）则必漏回锚 */
-  it('F20261029repin 新消息回锚：floating 视觉贴底（距底 8px 边界）+ 尾部 append → 回锚+贴底+清零', async () => {
+   *  若误用追加后实时几何（阈值+消息高）则必漏回锚。
+   *  阈值边界迁移：8px 原阈值小于最后气泡 mb-4 底外边距（16px），
+   *  导致气泡仍露在输入框上方的位置被判离底；校准为 32px 后边界迁移为 32px（≤32 判贴底） */
+  it('F20261029repin 新消息回锚：floating 视觉贴底（距底 32px 边界）+ 尾部 append → 回锚+贴底+清零', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, messages: [msg()], newMessagesCount: 3, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
     const { root, div, rerender } = renderList(opts)
     try {
       await sleep(40)
-      const st = instrumentRW(scrollerOf(), 2000, 1332) // 追加前距底 8px（边界：≤8 判贴底）
+      const st = instrumentRW(scrollerOf(), 2000, 1308) // 追加前距底 32px（边界：≤32 判贴底）
       pinRef.current = false // mount 重置已置 true——模拟上翻后滑回底部停住
-      fireScroll() // 采样 distToBottomRef = 8
+      fireScroll() // 采样 distToBottomRef = 32
       // 红锚（触发归属）：回锚只能由新消息触发——scroll 时刻必须仍是 floating、零清零。
       // 旧实现在此就地完成「到底即回锚+清零」，这两个断言必红（终态相同但触发源不同）
       expect(pinRef.current, 'scroll 不置 pin（到底即回锚已移除）').toBe(false)
@@ -550,18 +552,19 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
-  /** 不抢滚动条：floating 离底（追加前距底 >8px）+ append → 保持 floating、
-   *  零 scrollTop 写入（浮窗计数由父层 +1 保留，见 index.tsx 消息处理）。边界用 9px（>8 最小值） */
-  it('F20261029repin 新消息不抢滚动条：floating 离底 9px + append → 保持 floating、零写入、无清零', async () => {
+  /** 不抢滚动条：floating 离底（追加前距底 >阈值）+ append → 保持 floating、
+   *  零 scrollTop 写入（浮窗计数由父层 +1 保留，见 index.tsx 消息处理）。
+   *  边界随视觉贴底阈值校准迁移为 33px（>32 最小值） */
+  it('F20261029repin 新消息不抢滚动条：floating 离底 33px + append → 保持 floating、零写入、无清零', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, messages: [msg()], newMessagesCount: 2, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
     const { root, div, rerender } = renderList(opts)
     try {
       await sleep(40)
-      const st = instrumentRW(scrollerOf(), 2000, 1331) // 追加前距底 9px（阈值外最小值）
+      const st = instrumentRW(scrollerOf(), 2000, 1307) // 追加前距底 33px（阈值外最小值）
       pinRef.current = false
-      fireScroll() // 采样 distToBottomRef = 9
+      fireScroll() // 采样 distToBottomRef = 33
       const writesBefore = st.writes
       rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
       expect(pinRef.current, '追加前不在底部 → 不得抢滚动条回锚').toBe(false)
@@ -570,6 +573,80 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     } finally {
       act(() => { root.unmount() })
       div.remove()
+    }
+  })
+
+  /** 红锚①（衬垫死区实测复现）：bottomSpacerPx=148 时，距滚动容器最底 12px 的
+   *  位置最后气泡底边仍在输入覆盖层顶边上方 4px（mb-4 底外边距 16px 缓冲）——视觉上贴底，
+   *  旧 8px 阈值却判「离底」不恢复跟随，导致随后 append 的新消息沉进输入框背后。
+   *  本用例在旧代码必红；且断言 scroll 时刻仍 floating（scroll 永不置 pin 红线不动）。 */
+  it('视觉贴底死区回归：bottomSpacerPx=148 时距底 12px（气泡底边在输入框上方）+ 尾部 append → 回锚贴底', async () => {
+    const pinRef = { current: false }
+    let cleared = 0
+    const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], newMessagesCount: 1, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
+    const { root, div, rerender } = renderList(opts)
+    try {
+      await sleep(40)
+      // scrollHeight 2000、clientHeight 660 → max scrollTop = 1340；停留 12px 距滚动底 = top 1328
+      const st = instrumentRW(scrollerOf(), 2000, 1328)
+      pinRef.current = false // 模拟触控板微滚 12px 触发 wheel 脱锚后的状态
+      fireScroll() // 采样 distToBottomRef = 12
+      expect(pinRef.current, 'scroll 事件永不置 pin（F20261029repin 红线保留）').toBe(false)
+      expect(cleared, 'scroll 时刻不得清零计数').toBe(0)
+      rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
+      expect(pinRef.current, '最后气泡仍露在输入框上方（距底12px）→ 新消息到达应恢复跟随').toBe(true)
+      expect(cleared, '回锚转换应清零浮窗计数').toBe(1)
+      expect(st.top, '回锚应同步贴到底部（scrollTop = scrollHeight）').toBe(2000)
+    } finally {
+      act(() => { root.unmount() })
+      div.remove()
+    }
+  })
+
+  /** 红锚②（新视觉贴底阈值 32px 双侧边界）：≤32px（16px 气泡底外边距 + 16px 覆盖层
+   *  顶部分割条/呼吸带）append 回锚；33px（>32px）保持 floating、零写入、不清零。
+   *  上界 32px 用例在旧 8px 实现必红；下界 33px 用例在旧新实现均绿（防阈值向 100px 旧宽带漂移）。 */
+  it('视觉贴底 32px/33px 双侧边界：32px append 回锚，33px 不抢滚动条', async () => {
+    // 上界：距底 32px → 回锚
+    {
+      const pinRef = { current: false }
+      let cleared = 0
+      const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
+      const { root, div, rerender } = renderList(opts)
+      try {
+        await sleep(40)
+        instrumentRW(scrollerOf(), 2000, 1308) // 距底 32px
+        pinRef.current = false
+        fireScroll()
+        expect(pinRef.current).toBe(false)
+        rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
+        expect(pinRef.current, '距底 32px 仍在视觉贴底带内 → 新消息恢复跟随').toBe(true)
+        expect(cleared).toBe(1)
+      } finally {
+        act(() => { root.unmount() })
+        div.remove()
+      }
+    }
+    // 下界：距底 33px → 保持 floating 不打扰
+    {
+      const pinRef = { current: false }
+      let cleared = 0
+      const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
+      const { root, div, rerender } = renderList(opts)
+      try {
+        await sleep(40)
+        const st = instrumentRW(scrollerOf(), 2000, 1307) // 距底 33px
+        pinRef.current = false
+        fireScroll()
+        const writesBefore = st.writes
+        rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
+        expect(pinRef.current, '距底 33px 在视觉贴底带外 → 保持 floating').toBe(false)
+        expect(cleared).toBe(0)
+        expect(st.writes, '不抢滚动条：零 scrollTop 写入').toBe(writesBefore)
+      } finally {
+        act(() => { root.unmount() })
+        div.remove()
+      }
     }
   })
 
@@ -1250,9 +1327,11 @@ describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
     expect(container.textContent).not.toContain('交给 user')
   })
 
-  it('獭间交棒：保持「A → 交给 B」不变', () => {
+  it('獭间交棒：以轻量 down 注记呈现目标獭，不渲染居中玻璃胶囊', () => {
     renderMsgs([msg({ id: 'y-otter', entryType: 'yield', sn: '大獭', yieldTargets: ['小獭'] })])
-    expect(container.textContent).toContain('大獭 → 交给 小獭')
+    expect(container.textContent).toContain('交棒给 小獭')
+    expect(container.querySelector('.ux-signal-note.down')).not.toBeNull()
+    expect(container.querySelector('.glass-card')).toBeNull()
   })
 
   it('旧历史条目（无说明无 L2）→ 永远中性提示看汇报正文，不受后来新事项影响', () => {
@@ -1271,6 +1350,7 @@ describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
     expect(container.textContent).not.toContain('请你拍板')
     // 图标：中性灰箭头而非绿勾（绿勾只会出现在复制按钮上）
     expect(container.querySelector('.text-emerald-500')).toBeNull()
+    expect(container.querySelector('.glass-card')).toBeNull()
   })
 
   it('带说明的非拍板交棒 → 蓝色信息图标 + 说明原文 + 处理提示，不由系统替它保证「无需操作」', () => {
@@ -1283,6 +1363,7 @@ describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
     expect(container.textContent).toContain('如需处理或回复，直接在本对话回复即可')
     // 说明原文里用户自己写的「无需你操作」可见，但标题不是绿勾保证
     expect(container.querySelector('.text-emerald-500')).toBeNull()
+    expect(container.querySelector('.glass-card')).toBeNull()
   })
 
   it('L2 拍板无说明 → 兜底文案不空白干标题，带操作入口提示', () => {

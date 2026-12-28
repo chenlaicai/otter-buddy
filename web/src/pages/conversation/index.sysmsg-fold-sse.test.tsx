@@ -136,5 +136,6 @@ it('无接棒收尾：带真实 ID 的 completed SSE 渲染一次，纯统计终
     for (const e of [detail, end, detail]) xhr!.tick(`event: invoke.end\ndata: ${JSON.stringify(e)}\n\n`)
   })
   await act(async () => { await new Promise(r => setTimeout(r, 120)) })
-  expect(container.textContent?.match(/大獭先休息一下～/g)).toHaveLength(1)
+  expect(container.textContent?.match(/转入休息/g)).toHaveLength(1)
+  expect(container.querySelectorAll('[data-message-id="real-end-entry"]')).toHaveLength(1)
 })

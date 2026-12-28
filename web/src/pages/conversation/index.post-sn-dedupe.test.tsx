@@ -121,9 +121,9 @@ async function typeAndSend(text: string) {
   await act(async () => { await new Promise(r => setTimeout(r, 150)) })
 }
 
-/** 页面上全部 user 气泡（bubble-content 容器） */
+/** 页面上全部 user 正文容器（全局无气泡后为 .msg-content[data-sender-kind=user]） */
 function userBubbles(): HTMLElement[] {
-  return [...container.querySelectorAll('.bubble-user')] as HTMLElement[]
+  return [...container.querySelectorAll('.msg-content[data-sender-kind="user"]')] as HTMLElement[]
 }
 
 /** user 气泡所在消息行的显示名（header 的 font-semibold span） */

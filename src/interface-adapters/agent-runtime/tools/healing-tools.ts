@@ -4,7 +4,7 @@ import { parseHealingTimestamp } from "@entities/healing/healing-timestamp";
  */
 
 import type { HealingEventRepository, HealingEventBatchFilter } from "@usecases/healing/healing-event-repository";
-import type { HealingResolutionAction, HealingEventStatus, HealingErrorType, HealingSeverity } from "@entities/healing/healing-event";
+import type { HealingEvent, HealingResolutionAction, HealingEventStatus, HealingErrorType, HealingSeverity } from "@entities/healing/healing-event";
 import { healingAlertRegistry } from "@usecases/healing/healing-alert-registry";
 import { isHealingProbeEvent } from "@usecases/healing/constants";
 import type { Logger } from "@usecases/ports/logger";
@@ -204,7 +204,7 @@ const commonBatchFields = {
 const batchFields: Record<BatchAction, Record<string, (v: unknown) => boolean>> = {
   batch_resolve: {
     ...commonBatchFields,
-    filterStatus: oneOf('open', 'resolved', 'dismissed'), filterBoundIssue: positiveIssue,
+    filterStatus: oneOf('open', 'resolved', 'dismissed'), filterBoundIssue: positiveIssue, filterSeverity: oneOf('low', 'medium', 'high'),
     resolutionAction: oneOf('prompt_updated', 'memory_added', 'tool_fixed', 'config_changed', 'no_action', 'deferred'),
     resolutionNotes: isString,
   },
@@ -214,22 +214,28 @@ const batchFields: Record<BatchAction, Record<string, (v: unknown) => boolean>> 
   },
 };
 
+const BATCH_KEY_HINTS: Record<string, (action: BatchAction) => string> = {
+  errorType: a => `${a} 不接受 errorType；请用 filterErrorType`,
+  severity: a => `${a} 的严重度参数名是 filterSeverity（收到 severity）`,
+  eventIds: a => a === 'batch_resolve' ? 'batch_resolve 不接受 eventIds；已知 ID 集合请用 action=resolve 在 eventIds 中一次传多个 ID' : 'batch_bind 按过滤条件归口，不接受 eventIds',
+};
+function batchFieldValueError(key: string, value: unknown): string {
+  if (key === 'filterCreatedBefore' || key === 'filterCreatedAfter') return `${key} 必须是带明确时区、最多三位小数的 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${String(value)}`;
+  return key === 'issueNumber' ? 'issueNumber 必填且必须是正整数（GitHub issue 编号）' : `${key} 的值非法`;
+}
+
 /** 在参数转成仓库过滤之前拒绝被忽略的键和值；预览和写入口共用。 */
 function validateBatchParams(action: BatchAction, params: Record<string, unknown>): string | null {
   const fields = batchFields[action];
   for (const [key, value] of Object.entries(params)) {
-    if (key === 'errorType') return `${action} 不接受 errorType；请用 filterErrorType`;
+    if (Object.hasOwn(BATCH_KEY_HINTS, key)) return BATCH_KEY_HINTS[key](action);
     if (!Object.hasOwn(fields, key)) return `${action} 不接受参数 ${key}`;
-    if (fields[key](value)) continue;
-    if (key === 'filterCreatedBefore' || key === 'filterCreatedAfter') {
-      return `${key} 必须是带明确时区、最多三位小数的 ISO 8601 时间戳（如 2026-08-25T00:00:00Z），收到：${String(value)}`;
-    }
-    return key === 'issueNumber' ? 'issueNumber 必填且必须是正整数（GitHub issue 编号）' : `${key} 的值非法`;
+    if (!fields[key](value)) return batchFieldValueError(key, value);
   }
   if (action === 'batch_bind' && !Object.hasOwn(params, 'issueNumber')) return 'issueNumber 必填且必须是正整数（GitHub issue 编号）';
   const scope = action === 'batch_bind'
     ? ['filterErrorType', 'filterRuleId', 'filterSeverity']
-    : ['filterErrorType', 'filterRuleId', 'filterBoundIssue', 'filterCreatedBefore', 'filterCreatedAfter'];
+    : ['filterErrorType', 'filterRuleId', 'filterSeverity', 'filterBoundIssue', 'filterCreatedBefore', 'filterCreatedAfter'];
   if (!scope.some(key => Object.hasOwn(params, key))) return `${action} 需要至少一个过滤条件（${scope.join(' / ')}）`;
   return null;
 }
@@ -244,6 +250,7 @@ async function handleBatchResolve(
   const filter: HealingEventBatchFilter = {
     status: (params.filterStatus as string as HealingEventStatus) ?? 'open',
     errorType: params.filterErrorType as HealingErrorType | undefined,
+    severity: params.filterSeverity as HealingSeverity | undefined,
     createdBefore: params.filterCreatedBefore as string | undefined,
     createdAfter: params.filterCreatedAfter as string | undefined,
     // ruleId / boundIssue 透传——修复合入后的收尾环：
@@ -323,18 +330,44 @@ async function executeHealingBatchBind(
   }, null, 2));
 }
 
-/** query 动作——查池 + 可选 errorType 过滤 + 默认探针过滤（includeProbe 诊断通道） */
+const QUERY_KEYS = new Set(['action', 'status', 'errorType', 'filterSeverity', 'eventIds', 'includeProbe']);
+const QUERY_BAD_KEY_HINTS: Record<string, string> = {
+  filterStatus: 'query 的状态参数是 status（不是 filterStatus）',
+  filterErrorType: 'query 的错误类型参数是 errorType（不是 filterErrorType）',
+  severity: 'query 的严重度参数是 filterSeverity（不是 severity）',
+};
+function isQueryIdList(v: unknown): boolean {
+  return Array.isArray(v) && v.length >= 1 && v.length <= 200 && v.every(x => typeof x === 'string');
+}
+function queryParamError(p: Record<string, unknown>): string | null {
+  for (const k of Object.keys(p)) {
+    if (!QUERY_KEYS.has(k)) return `query 不支持参数 ${k}：${QUERY_BAD_KEY_HINTS[k] ?? 'batch 专用参数不适用于 query，请用 status / errorType / filterSeverity / eventIds'}`;
+  }
+  if (!oneOf('open', 'resolved', 'dismissed')(p.status ?? 'open')) return 'query 的 status 只能是 open/resolved/dismissed';
+  if (p.filterSeverity !== undefined && !oneOf('low', 'medium', 'high')(p.filterSeverity)) return 'query 的 filterSeverity 只能是 low/medium/high';
+  if (p.eventIds !== undefined && !isQueryIdList(p.eventIds)) return 'query 的 eventIds 必须是 1-200 个字符串 ID/短锚组成的数组';
+  return null;
+}
+/** query：支持 status/errorType/filterSeverity/eventIds。参数不符报错不静默降级；传 eventIds 未显式传 status 时不限状态。 */
 async function handleQuery(params: Record<string, unknown>, healingRepo: HealingEventRepository): Promise<ToolResponse> {
-  const status = (params.status as string) ?? 'open';
-  let events = await healingRepo.findAll(status as 'open' | 'resolved' | 'dismissed', 50);
-  const et = params.errorType as string | undefined;
-  if (et) events = events.filter(e => e.errorType === et);
-  // 默认过滤健康探针事件（哨兵 messageId/conversationId/otterId = probe-test）——
-  // 探针是管道心跳非真实问题，混在结果里会稀释真实事件（占展示位/干扰处置判断）。
-  // includeProbe: true 时不过滤，供诊断探针落账本身（如验证探针是否在正常写入）。
-  const includeProbe = (params.includeProbe as boolean) ?? false;
-  if (!includeProbe) events = events.filter(e => !isHealingProbeEvent(e));
-  return textResponse(JSON.stringify(events, null, 2));
+  const err = queryParamError(params);
+  if (err) return errorResponse(`[错误] ${err}`);
+  const keepFieldFilters = (e: HealingEvent) => (!params.errorType || e.errorType === params.errorType)
+    && (!params.filterSeverity || e.severity === params.filterSeverity);
+  if (params.eventIds !== undefined) {
+    // 精确 ID 查询只应用显式给出的条件（status / includeProbe:false / errorType / filterSeverity），不套池级默认过滤
+    const { expandedIds, parseErrors } = await expandEventIds(healingRepo, params.eventIds as string[]);
+    if (parseErrors.length) return errorResponse(`[错误] query 的 eventIds 解析失败（fail-closed，未返回其他事件）：${parseErrors.join('; ')}`);
+    const rows = await Promise.all([...new Set(expandedIds)].map(id => healingRepo.findById(id)));
+    const matched = rows.filter((e): e is HealingEvent => e !== null && (!params.status || e.status === params.status)
+      && keepFieldFilters(e) && (params.includeProbe !== false || !isHealingProbeEvent(e)));
+    return textResponse(JSON.stringify(matched.slice(0, 200), null, 2));
+  }
+  // 仅在显式给了收窄条件时放宽拉取窗口再过滤，避免目标排在最近 50 条之外被静默漏掉
+  const wide = Boolean(params.errorType || params.filterSeverity || params.includeProbe === false);
+  const keep = (e: HealingEvent) => keepFieldFilters(e) && (params.includeProbe === true || !isHealingProbeEvent(e));
+  const events = await healingRepo.findAll((params.status as 'open' | 'resolved' | 'dismissed') ?? 'open', wide ? 1000 : 50);
+  return textResponse(JSON.stringify(events.filter(keep).slice(0, 50), null, 2));
 }
 
 /** 创建 healing event 管理工具 */
@@ -374,21 +407,21 @@ export function createManageHealingEventsTool(
   };
   return {
     name: "manage_healing_events",
-    description: "查询和管理 healing events（系统自愈问题记录）. When: 查看自愈检测到的问题 / 标记已解决或忽略 / 同族事件批量归口到 issue. Not for: 主动注入 healing 标记 → 走 speak 的 healing 参数（结构化字段，勿在 body 文本里写标签）. Output: 问题列表或处置确认（action: query/resolve/dismiss/batch_resolve/batch_bind）. query 默认过滤健康探针心跳事件（includeProbe: true 可含，仅诊断用）. batch_resolve: 按 filter 批量处置（filterErrorType/filterRuleId/filterBoundIssue/filterCreatedBefore/filterCreatedAfter 至少一项；filterStatus 不能单独限定范围；不接受 query 的 errorType），单批上限 100，建议先 dryRun 预览再真实执行；响应含 truncated=true 时需再次执行处理剩余批次. batch_bind：按 filter 批量归口到 GitHub issue（bind≠resolve，事件保持 open 直到修复合入后收尾）——issueNumber 必填 + 至少一个过滤条件（防异质归口），guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<指纹> 分组归口；只作用未归口 open 事件；单批 100，truncated=true 需再次执行. GOTCHA: resolve/dismiss 的 eventIds 接受完整 UUID 或唯一前缀短锚（如处置简报样本行的前 8 位）——非完整 UUID 形态按前缀匹配展开，命中多条=歧义报错并列候选，零命中=不存在报错；解析失败与执行失败合并列明（部分失败语义不变）. resolve/dismiss 对不存在或已终态（非 open）的 eventId 返回 isError 并列明失败 ID（fail-closed——假成功曾致回执与库状态不一致；dismiss 仅作用 open 态——已终态的再 dismiss 同样报错，防重复处置静默吞）；部分失败时同样返回 isError——需检查响应中失败计数.",
+    description: "查询和管理 healing events（系统自愈问题记录）. When: 查看自愈检测到的问题 / 标记已解决或忽略 / 同族事件批量归口到 issue. Not for: 主动注入 healing 标记 → 走 speak 的 healing 参数（结构化字段，勿在 body 文本里写标签）. Output: 问题列表或处置确认（action: query/resolve/dismiss/batch_resolve/batch_bind）. query 默认过滤健康探针（includeProbe: true 可含）；query 支持 status/errorType/filterSeverity/eventIds（传 eventIds 未传 status/includeProbe 不套默认过滤；filterStatus/filterErrorType 误传会报错指路）. batch_resolve: 按 filter 批量处置（filterErrorType/filterSeverity/filterRuleId/filterBoundIssue/filterCreatedBefore/filterCreatedAfter 至少一项；filterStatus 不能单独限定范围；不接受 query 的 errorType），单批上限 100，建议先 dryRun 预览再真实执行；响应含 truncated=true 时需再次执行处理剩余批次. batch_bind：按 filter 批量归口到 GitHub issue（bind≠resolve，事件保持 open 直到修复合入后收尾）——issueNumber 必填 + 至少一个过滤条件（防异质归口），guard_intercept 事件族按 filterErrorType=guard_intercept + filterRuleId=<指纹> 分组归口；只作用未归口 open 事件；单批 100，truncated=true 需再次执行. GOTCHA: resolve/dismiss 的 eventIds 接受完整 UUID 或唯一前缀短锚（如处置简报样本行的前 8 位）——非完整 UUID 形态按前缀匹配展开，命中多条=歧义报错并列候选，零命中=不存在报错；解析失败与执行失败合并列明（部分失败语义不变）. resolve/dismiss 对不存在或已终态（非 open）的 eventId 返回 isError 并列明失败 ID（fail-closed——假成功曾致回执与库状态不一致；dismiss 仅作用 open 态——已终态的再 dismiss 同样报错，防重复处置静默吞）；部分失败时同样返回 isError——需检查响应中失败计数.",
     parameters: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["query", "resolve", "dismiss", "batch_resolve", "batch_bind"], description: "操作类型" },
-        status: { type: "string", enum: ["open", "resolved", "dismissed"], description: "按状态筛选" },
-        errorType: { type: "string", description: "按错误类型筛选" },
+        status: { type: "string", enum: ["open", "resolved", "dismissed"], description: "[query] 按状态筛选；batch_resolve 请用 filterStatus" },
+        errorType: { type: "string", description: "[query] 按错误类型筛选；batch 请用 filterErrorType" },
         includeProbe: { type: "boolean", description: "true 时包含健康探针事件（默认过滤）。仅诊断探针落账时开启" },
-        eventIds: { type: "array", items: { type: "string" }, description: "event ID 列表（完整 UUID 或唯一前缀短锚均可——歧义/不存在 fail-closed 报错）" },
+        eventIds: { type: "array", items: { type: "string" }, description: "[query/resolve/dismiss] event ID/短锚列表——query 精确返回这些事件（不套默认状态/探针过滤）；resolve/dismiss 一次传多个 ID 批量处理（歧义/不存在 fail-closed）" },
         resolutionAction: { type: "string", enum: ["prompt_updated", "memory_added", "tool_fixed", "config_changed", "no_action", "deferred"], description: "修复行动" },
         resolutionNotes: { type: "string", description: "解决方式说明" },
         filterStatus: { type: "string", enum: ["open", "resolved", "dismissed"], description: "[batch_resolve] 按状态筛选，默认 open；不能单独使用" },
         filterErrorType: { type: "string", description: "[batch_resolve/batch_bind] 按错误类型筛选。guard_intercept 归口用 filterErrorType=guard_intercept" },
         filterRuleId: { type: "string", description: "[batch_resolve/batch_bind] 按 context.ruleId 筛选（guard_intercept 指纹分类器字段）——同 ruleId = 同根因事件族，归口/收尾按此分组" },
-        filterSeverity: { type: "string", enum: ["low", "medium", "high"], description: "[batch_bind] 按 severity 筛选" },
+        filterSeverity: { type: "string", enum: ["low", "medium", "high"], description: "[query/batch_resolve/batch_bind] 按 severity 筛选" },
         filterBoundIssue: { type: "number", description: "[batch_resolve] 按归口 issue 编号筛选——修复合入后 batch_resolve + filterBoundIssue=<N> 收尾该 issue 归口的事件族" },
         filterCreatedBefore: { type: "string", description: "[batch_resolve/batch_bind] ISO 时间戳（带 Z 或明确偏移、最多三位小数），筛选 created_at < 此值的事件" },
         filterCreatedAfter: { type: "string", description: "[batch_resolve/batch_bind] ISO 时间戳（带 Z 或明确偏移、最多三位小数），筛选 created_at > 此值的事件" },

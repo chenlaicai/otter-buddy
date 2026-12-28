@@ -581,3 +581,263 @@ body.modal-open .scrim { backdrop-filter: none; -webkit-backdrop-filter: none; }
 @media (prefers-reduced-motion: reduce) {
   .animate-otter-breathe, .animate-otter-peek, .animate-otter-hop, .animate-otter-zz, .animate-otter-pop { animation: none }
 }
+
+/* ===== 悬浮待办台（对话区右下角 v6 定稿） =====
+   FAB 为常驻层，按 globals.css 性能宪法不叠 backdrop-filter，用 --overlay-bg 近实渐变；
+   浮层为瞬态阅读层，直接用 .glass-overlay 真玻璃（--overlay-* / --hairline token）。 */
+.ux-dock-fab {
+  position: absolute;
+  right: 20px;
+  z-index: 20;
+  height: 34px;
+  padding: 0 10px 0 11px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  background: var(--overlay-bg);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 6px 20px rgba(42, 32, 20, 0.10), 0 1px 3px rgba(42, 32, 20, 0.06), var(--edge-hi);
+  cursor: pointer;
+  outline: none;
+  transition: background .16s ease, box-shadow .16s ease;
+}
+.ux-dock-fab:hover {
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgba(42, 32, 20, 0.13), 0 1px 3px rgba(42, 32, 20, 0.07), var(--edge-hi);
+}
+.ux-dock-fab.is-open {
+  background: #ffffff;
+  box-shadow: 0 4px 12px rgba(42, 32, 20, 0.08), inset 0 0 0 1px rgba(42, 32, 20, 0.05);
+}
+.ux-dock-fab:focus-visible {
+  outline: 2px solid rgba(139, 111, 71, 0.42);
+  outline-offset: 2px;
+}
+.ux-fab-chev {
+  transition: transform .2s cubic-bezier(.2, .8, .2, 1);
+  color: #a8a29e;
+  display: inline-flex;
+}
+.ux-dock-fab.is-open .ux-fab-chev { transform: rotate(180deg); }
+
+.ux-dock-panel.glass-overlay {
+  /* 生产 LightningCSS 会把 .glass-overlay 中排在前面的未加前缀 backdrop-filter 去重成仅剩
+     -webkit-backdrop-filter，而 Chrome 生产包实测只认未加前缀值；此处补写未加前缀（仍引用
+     --overlay-blur token，prefers-reduced-transparency 下 token=none 自动降级实色），作用域只限本面板 */
+  backdrop-filter: var(--overlay-blur);
+  position: absolute;
+  right: 20px;
+  z-index: 30;
+  width: 376px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transform-origin: bottom right;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(8px) scale(.975);
+  transition: opacity .18s cubic-bezier(.2, .8, .2, 1), transform .2s cubic-bezier(.2, .8, .2, 1), visibility 0s linear .2s;
+}
+.ux-dock-panel.glass-overlay.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0) scale(1);
+  transition: opacity .18s cubic-bezier(.2, .8, .2, 1), transform .2s cubic-bezier(.2, .8, .2, 1);
+}
+
+.ux-dock-panel .ux-primary-btn {
+  background: linear-gradient(135deg, #B08963, #8B6F47);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  height: 29px;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: filter .15s ease, transform .1s ease;
+}
+.ux-dock-panel .ux-primary-btn:hover { filter: brightness(1.06); }
+.ux-dock-panel .ux-primary-btn:active { transform: translateY(0.5px); }
+.ux-dock-panel .ux-primary-btn.ux-dock-primary-sm { height: 25px; font-size: 11px; padding: 0 9px; flex-shrink: 0; }
+
+.ux-dock-panel .ux-ghost-btn {
+  background: rgba(255, 255, 255, 0.85);
+  color: #57534e;
+  border: 1px solid rgba(120, 113, 108, 0.2);
+  border-radius: 8px;
+  height: 29px;
+  padding: 0 10px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .15s ease;
+}
+.ux-dock-panel .ux-ghost-btn:hover { background: #fff; color: #292524; }
+
+.ux-dock-panel .ux-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: #a8a29e;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease;
+}
+.ux-dock-panel .ux-icon-btn:hover { background: rgba(120, 113, 108, 0.1); color: #44403c; }
+
+.ux-dock-panel .ux-seg-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: none;
+  cursor: pointer;
+  background: transparent;
+  color: #78716c;
+  transition: background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+.ux-dock-panel .ux-seg-tab.on { background: rgba(255, 255, 255, 0.95); color: #292524; font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.07); }
+
+.ux-dock-fab .ux-seg-num,
+.ux-dock-panel .ux-seg-num {
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 2.5px 5.5px;
+  border-radius: 999px;
+  background: rgba(120, 113, 108, 0.11);
+  color: #78716c;
+  font-weight: 500;
+}
+.ux-dock-fab .ux-seg-num.amber,
+.ux-dock-panel .ux-seg-tab.on .ux-seg-num.amber,
+.ux-dock-panel .ux-seg-num.amber { background: rgba(217, 119, 6, 0.14); color: #b45309; font-weight: 600; }
+
+.ux-dock-panel .ux-ctx-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  color: #78716c;
+  background: none;
+  border: none;
+  padding: 4px 6px;
+  margin-right: -6px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color .15s ease, background .15s ease;
+}
+.ux-dock-panel .ux-ctx-link:hover { color: #0f766e; background: rgba(20, 184, 166, 0.07); }
+
+.ux-dock-panel .ux-dock-card {
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(42, 32, 20, 0.07);
+  border-radius: 12px;
+  padding: 10px 11px 9px;
+  margin-bottom: 8px;
+  box-shadow: 0 1px 3px rgba(42, 32, 20, 0.04);
+}
+.ux-dock-panel .ux-dock-kind-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: #78716c;
+  background: rgba(120, 113, 108, 0.08);
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.ux-dock-panel .ux-dock-rec { font-size: 12px; color: #57534e; line-height: 1.5; margin-top: 4px; }
+.ux-dock-panel .ux-dock-brief {
+  font-size: 11px;
+  color: #78716c;
+  line-height: 1.5;
+  margin-top: 6px;
+  background: rgba(120, 113, 108, 0.055);
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+.ux-dock-panel .ux-dock-held-row {
+  background: rgba(255, 255, 255, 0.62);
+  border: 1px solid rgba(42, 32, 20, 0.06);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ux-dock-panel .ux-dock-muted-icon { color: #a8a29e; display: inline-flex; flex-shrink: 0; }
+.ux-dock-panel .ux-dock-text-btn {
+  font-size: 11px;
+  color: #78716c;
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px 4px;
+  flex-shrink: 0;
+}
+.ux-dock-panel .ux-dock-text-btn:hover { color: #292524; }
+.ux-dock-panel .ux-dock-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.ux-dock-panel .ux-art-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 8px;
+  border-radius: 10px;
+}
+.ux-dock-panel .ux-art-row:hover { background: rgba(120, 113, 108, 0.05); }
+
+details.ux-closed-sec summary { list-style: none; }
+details.ux-closed-sec summary::-webkit-details-marker { display: none; }
+details.ux-closed-sec[open] .ux-closed-chev { transform: rotate(90deg); }
+.ux-closed-chev { transition: transform .15s ease; display: inline-flex; }
+
+.ux-dock-scroll::-webkit-scrollbar { width: 5px; }
+.ux-dock-scroll::-webkit-scrollbar-thumb { background: rgba(139, 111, 71, 0.22); border-radius: 3px; }
+
+.ux-dock-toast {
+  position: absolute;
+  right: 20px;
+  z-index: 20;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  color: #44403c;
+  background: rgba(253, 251, 247, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 6px 18px rgba(42, 32, 20, 0.12), var(--edge-hi);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@keyframes uxDockFlash {
+  0%, 70% { outline-color: rgba(20, 184, 166, 0.55); box-shadow: 0 0 0 5px rgba(20, 184, 166, 0.12); }
+  100% { outline-color: rgba(20, 184, 166, 0); box-shadow: 0 0 0 5px rgba(20, 184, 166, 0); }
+}
+.ux-dock-flash {
+  border-radius: 12px;
+  outline: 2px solid rgba(20, 184, 166, 0.55);
+  outline-offset: 4px;
+  animation: uxDockFlash 2.4s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ux-dock-panel.glass-overlay, .ux-fab-chev { transition: none; }
+  .ux-dock-flash { animation: none; }
+}
+
+@media (max-width: 767px) {
+  .ux-dock-fab { right: 10px; }
+  .ux-dock-panel.glass-overlay { right: 10px; width: calc(100% - 20px); max-width: calc(100% - 20px); }
+  .ux-dock-toast { right: 10px; }
+}

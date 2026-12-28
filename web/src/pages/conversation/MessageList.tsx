@@ -5,9 +5,9 @@ import remarkGfm from 'remark-gfm'
 import type { Element as HastElement } from 'hast'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism'
-import { AlertTriangle, Square, Copy, Check, Clock, RotateCcw, FileText, Zap, Moon, ArrowRight, X, Wrench, Brain, MessageSquare, User, Info } from 'lucide-react'
+import { AlertTriangle, Square, Copy, Check, Clock, RotateCcw, FileText, X, Wrench, Brain, MessageSquare, User } from 'lucide-react'
 import type { LocalMessage as Message, LocalOtter as Otter, LocalAttachment } from '../../lib/mappers'
-import { deriveEntryType, centeredEntryText, classifyYieldPartner } from '../../lib/mappers'
+import type { FoldedStepDTO } from '@contract/api'
 import { OTTER_GRADIENT } from '../../lib/otter-colors'
 import { resolveOtterVisual } from '../../lib/otter-visual'
 import { getUserAvatar } from '../../lib/otter-avatars'
@@ -22,7 +22,8 @@ import { remarkAutolinkTrim } from '../../lib/remark-autolink-trim'
 import { HtmlCard } from './HtmlCard'
 import { SignalBadge } from './SignalBadge'
 import { UnfurlCard } from './UnfurlCard'
-import { ArtifactCard } from './ArtifactCard'
+import { InlineArtifactBar } from './ArtifactCard'
+import { buildTimelineProjection, type SignalNoteData } from './timeline-signals'
 import type { LocalLinkedResource } from '../../lib/mappers'
 import { resolveDisplayName } from './display-name'
 
@@ -211,20 +212,18 @@ const SENTINEL_ROOT_MARGIN_PX = 200
  *  解除通道：handleScroll 检测向下位移（用户离开顶部）即重置。故障模式=哨兵静默（同 lmld
  *  死锁形态），逃生口=可见按钮（手动通道不受限） */
 const AUTO_CHAIN_MAX_BATCHES = 3
-/** 新消息恢复跟随的视觉贴底阈值（px）：亚像素余量，任何可感知的上拉距离
- *  都远大于此。不用旧 100px 近底宽带——「宽松回锚=善意」假设已作废（搭档 10/29 裁决
- * 移除「到底即回锚」机制，归因见） */
-const NEWMSG_REPIN_PX = 8
+/** 新消息恢复跟随的视觉贴底阈值（px）：32 = 16px 气泡 mb-4 底外边距
+ *  + 16px 覆盖层顶部分割条/呼吸缓冲带。原 8px 量的是距 scrollHeight 最底（衬垫末尾）的距离，
+ *  小于贴底时最后气泡底边到输入覆盖层顶边的 16px 余量——导致距底 9~16px（气泡底边仍完全露在
+ *  输入框上方）的微脱锚位置被误判离底，新消息不回锚而沉进输入框背后。
+ *  仅在新尾部 append 时判定一次（scroll 事件永不置 pin）；远小于废止的 100px 近底宽带
+ *  （搭档 10/29 裁决移除「到底即回锚」；阈值数值属该裁决留给实现侧的 L1 细节）。 */
+const NEWMSG_REPIN_PX = 32
 
 /** scheduler 来源系统消息折叠阈值（字符）。低于此长度的短系统消息仍全文展示，
  *  避免琐碎消息也套一层点击成本。实测：未闭环扫撞 1.3k、健康检查 6.3k、issue 处理 3.9k——
  *  800 可全覆盖且不影响小任务（如补丁清单 814 也会折叠，它同样是完整任务指令）。 */
 const SCHEDULER_SYSMSG_FOLD_THRESHOLD = 800
-
-/** 混排时间线条目——消息气泡 or 文类产物摘要卡 */
-type TimelineItem =
-  | { kind: 'message'; ts: string; seq: number; message: Message }
-  | { kind: 'artifact'; ts: string; seq: -1; resource: LocalLinkedResource }
 
 interface MessageListProps {
   messages: Message[]
@@ -266,8 +265,10 @@ interface MessageListProps {
   highlightMessageId?: string | null
   /** 用户在设置中配置的称呼，用于消息气泡旁的名称显示 */
   userName?: string
-  /** 混排产物数据源（linked_resources，pr/file/fact/game 类型混排进时间轴；接入 game） */
+  /** 产物数据源（linked_resources，active 的 pr/file/fact/game 以轻量内联条挂到相关发言下方） */
   linkedResources?: LocalLinkedResource[]
+  /** 发言下方「请你拍板 / 在右下角悬浮台处理」注记点击唤起右下角悬浮待办台 */
+  onOpenMattersDock?: () => void
   /** 信号轨迹：服务端推导的投石信号投递状态（可选，未加载时不渲染轨迹） */
 }
 
@@ -276,12 +277,11 @@ export function MessageList({
   conversationId, pinRef, newMessagesCount = 0, bottomSpacerPx = 0, onJumpToBottom, onPinnedToBottom, onLoadMore,
   loadingMore, hasMoreBefore = false, loadMoreError = false,
   unreadSeparatorSeq, highlightMessageId,
-  userName, linkedResources,
+  userName, linkedResources, onOpenMattersDock,
 }: MessageListProps) {
-  /** 产物卡「钉住」逃生口——前端 UI 状态不落持久化（宪法 允许，
-   *  取舍见特性文档）：钉住的卡在「贴时间轴插入」的同时保持在视口底部附近可及——
-   *  实现取最简语义：钉住的卡渲染两份会违反时间轴纯净性，故钉住的卡从时间原位
-   *  高亮为「已钉住」状态即可（视觉标识 + 取消入口），不做空间位移 */
+  /** 产物「钉住」本地样式标记——前端 UI 状态不落持久化，仅切换宿主发言下
+   *  InlineArtifactBar 的高亮底色与描边（视觉标识 + 取消入口），不做空间位移、
+   *  不复制产物条、不保持在视口底部 */
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(new Set())
   const togglePin = useCallback((id: string) => {
     setPinnedIds(prev => {
@@ -300,31 +300,26 @@ export function MessageList({
       return next
     })
   }, [])
-  /** 混排时间线：消息 + 产物卡（文类）按时间序插到其登记位置（宪法：产物在其诞生位置插入）。
-   * 定位口径：linkedResource 无 entry 外键（不加列——避免 DB 迁移），用 createdAt 与
-   *  消息 ts 对比找首个不早于登记时间的消息插在其前；晚于全部消息则附末尾（=「最新消息位」）。
-   *  排序稳定性：message.seq 单调，资源 createdAt 兜底——同刻并列时资源在前（先登记后说话）。 */
-  const timeline = useMemo(() => {
-    const items: TimelineItem[] = messages.map(m => ({ kind: 'message', ts: m.ts, seq: m.seq ?? 0, message: m }))
-    // 窗口下界：消息分页拉取（首拉 50、上翻 20）而 linkedResources 一次全量——
-    // 不设下界时，早于窗口最早消息的产物会聚集在时间轴顶部（上翻到老区间
-    // 后视口内无诞生位置的卡，顶部悬浮一排旧卡冒充「最早」）。与消息分页语义对齐：
-    // 窗口外产物不显示，上翻加载到覆盖其诞生时刻时自然出现
-    const windowFloor = messages.length ? messages[0].ts : ''
-    const artifacts = (linkedResources ?? [])
-      .filter(r => ['pr', 'file', 'fact', 'game'].includes(r.type) && r.status === 'active')
-      .filter(r => (r.createdAt ?? '') >= windowFloor)
-    for (const r of artifacts) {
-      const ts = r.createdAt ?? ''
-      // 找首个 ts >= 资源 createdAt 的消息，插到它前面（诞生于该消息之前）
-      let insertIdx = items.length
-      for (let i = 0; i < items.length; i++) {
-        if (items[i].ts >= ts) { insertIdx = i; break }
-      }
-      items.splice(insertIdx, 0, { kind: 'artifact', ts, seq: -1, resource: r })
+  /** 时间线行投影：invoke/yield 边界与工具步折叠成上下缘注记与发言底部折叠条，
+   *  active 产物挂为相关发言下方的轻量内联条（不再居中混排独立卡片）。 */
+  const timeline = useMemo(
+    () => buildTimelineProjection(messages, otters, userName, linkedResources),
+    [messages, otters, userName, linkedResources],
+  )
+
+  /** 未读分隔线锚点：unreadSeparatorSeq 可能指向已折叠为注记的 invoke_start/yield。
+   *  取首个「自身或所挂边界注记覆盖该 seq」的渲染行放分隔线，确保未读起点不丢失、
+   *  也不会落在该行已挂接的未读注记之下。 */
+  const unreadDividerRowKey = useMemo(() => {
+    if (unreadSeparatorSeq == null) return null
+    const seqById = new Map(messages.map(m => [m.id, m.seq ?? 0]))
+    for (const row of timeline) {
+      let maxSeq = row.message.seq ?? 0
+      for (const id of row.linkedEntryIds) maxSeq = Math.max(maxSeq, seqById.get(id) ?? 0)
+      if (maxSeq >= unreadSeparatorSeq) return row.key
     }
-    return items
-  }, [messages, linkedResources])
+    return null
+  }, [timeline, messages, unreadSeparatorSeq])
   /** 全部 hooks 前置于任何条件 return——旧实现 no-llm/loading/empty 分支
    *  的早退位于 hooks 声明之前，同一挂载实例上 state 切换会导致 hooks 数量变化而崩溃 */
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -353,7 +348,7 @@ export function MessageList({
    * - 脱锚（pinned→floating）：仅用户意图——wheel 上滚 / touch 上翻 / 键盘上翻 /
    *   向上位移（滚动条上拖无专门事件，位移方向是其唯一可观测签名）
    * - 回锚（floating→pinned）：起仅两条路径——①新消息 append 且用户视觉
-   *   贴底（≤8px，见下方 re-pin effect）②显式动作（跳底按钮点按/用户发言）。
+   *   贴底（≤32px 视觉贴底带，见下方 re-pin effect）②显式动作（跳底按钮点按/用户发言）。
    *   「scroll 事件到底即回锚」机制已整体移除（搭档 10/29 裁决：不认可位置推断意图，
    * 自动回底只能由新消息触发——归因见 演化链）
    * - 高度变化：不改状态；pinned → 统一贴底补偿，floating → 不打扰
@@ -606,11 +601,11 @@ export function MessageList({
   }, [conversationId, pinRef])
 
   /** 新消息恢复跟随（回底跟随的唯一自动触发）：尾部 append 且用户视觉贴底
-   *  （≤8px）→ 回锚 pinned + 贴底 + 清浮窗计数。
+   *  （≤32px）→ 回锚 pinned + 贴底 + 清浮窗计数。
    *  语义裁决（搭档 10/29）：「到底即回锚」移除后，自动回底仅由新消息触发——
    *  用户停在哪都不被滚动事件打扰；只有新消息到来且人恰在底部，跟随才恢复。
-   *  阈值 8px：视觉贴底（亚像素余量），任何可感知的上拉距离都远大于此；不用 100px
-   * 近底宽带（旧设计「宽松回锚=善意」假设已作废，归因见）。
+   *  阈值 32px：16px 气泡 mb-4 底外边距 + 16px 覆盖层顶部缓冲带；
+   *  不用 100px 近底宽带，也不在 scroll 事件中触发（旧设计「宽松回锚=善意」已作废）。
    *  距底判定读 distToBottomRef（追加前几何快照）而非实时 DOM：useLayoutEffect 运行时
    *  新消息已入 DOM（React 先变异后跑 layout effect，与 paint 无关），实时距底已含追加
    *  量，会把贴底用户误判离底漏恢复跟随。
@@ -759,23 +754,42 @@ export function MessageList({
             </button>
           </div>
         )}
-        {/* 活动段分组（「新一轮」分隔线）已退役——彻底切换后无轮次概念，
-            时间线就是 entries 按序流，invoke 边界由居中条目（⚡/🌙/→）表达 */}
-        {/* 混排渲染——产物摘要卡（文类）插在其登记时间对应的消息位置 */}
-        {timeline.map(item => item.kind === 'artifact' ? (
-          <div key={`artifact-${item.resource.id}`} className="flex justify-center my-2 animate-slideIn">
-            <ArtifactCard resource={item.resource} pinned={pinnedIds.has(item.resource.id)} onTogglePin={togglePin} />
-          </div>
-        ) : (
-          <div key={item.message.id} data-message-id={item.message.id}>
-            {unreadSeparatorSeq != null && item.message.seq === unreadSeparatorSeq && (
-              <div className="flex items-center gap-2 my-2 mx-auto" style={{ maxWidth: '72%' }}>
+        {/* 发言流渲染——invoke/yield 边界以发言上下缘轻注记呈现，产物以轻量内联条挂在相关发言下方 */}
+        {timeline.map(row => (
+          <div
+            key={row.kind !== 'message' ? `sig-${row.message.id}` : row.message.id}
+            data-message-id={row.message.id}
+            data-linked-entry-ids={row.linkedEntryIds.join(' ')}
+          >
+            {unreadDividerRowKey != null && row.key === unreadDividerRowKey && (
+              <div className="flex items-center gap-2 my-2 px-2" data-testid="unread-separator">
                 <div className="flex-1 h-px bg-teal-400/40" />
                 <span className="text-[10px] text-teal-500 font-medium px-2">未读消息</span>
                 <div className="flex-1 h-px bg-teal-400/40" />
               </div>
             )}
-            <MessageItem message={item.message} otters={otters} onStopStream={onStopStream} onRetryMessage={onRetryMessage} highlighted={highlightMessageId === item.message.id} userName={userName} schedulerFold={{ expanded: expandedSchedulerMsgs, toggle: toggleSchedulerMsg }} />
+            {row.kind !== 'message' ? (
+              <div className="mb-4 px-2 animate-slideIn max-w-2xl">
+                <SignalNoteList notes={row.downNotes} direction="down" onOpenMattersDock={onOpenMattersDock} />
+              </div>
+            ) : (
+              <MessageItem
+                message={row.message}
+                otters={otters}
+                onStopStream={onStopStream}
+                onRetryMessage={onRetryMessage}
+                highlighted={highlightMessageId != null && row.linkedEntryIds.includes(highlightMessageId)}
+                userName={userName}
+                schedulerFold={{ expanded: expandedSchedulerMsgs, toggle: toggleSchedulerMsg }}
+                upNotes={row.upNotes}
+                downNotes={row.downNotes}
+                toolSteps={row.toolSteps}
+                artifacts={row.artifacts}
+                pinnedIds={pinnedIds}
+                onTogglePin={togglePin}
+                onOpenMattersDock={onOpenMattersDock}
+              />
+            )}
           </div>
         ))}
         {/* 底部衬垫——高度 = 输入覆盖层实高（bottomSpacerPx，ChatView
@@ -881,19 +895,19 @@ function AttachmentBlock({ atts, isUser }: { atts: LocalAttachment[]; isUser: bo
   return (
     <div className="mt-2 space-y-2">
       {images.length > 0 && (
-        <div className={`grid gap-1.5 ${images.length > 1 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+        <div className={`grid gap-3 items-start ${images.length > 1 ? 'grid-cols-2 w-full' : 'grid-cols-1 w-fit max-w-full'}`}>
           {images.map(a => (
             <button
               key={a.id}
               onClick={() => setLightbox({ src: withIdentity(`/api/attachments/${a.id}`), alt: a.originalName })}
-              className="block text-left cursor-zoom-in"
+              className="block w-full text-left cursor-zoom-in max-w-full self-start"
               aria-label={`放大查看 ${a.originalName}`}
             >
               <img
                 src={withIdentity(`/api/attachments/${a.id}`)}
                 alt={a.originalName}
                 loading="lazy"
-                className={`rounded-xl object-cover hover:opacity-90 transition ${images.length > 1 ? 'w-full aspect-square' : 'max-w-[260px] max-h-[260px]'} ${isUser ? 'border border-white/60' : 'border border-black/5'}`}
+                className={`block w-auto h-auto max-w-full max-h-[320px] rounded-xl object-contain bg-white/20 hover:opacity-90 transition ${isUser ? 'border border-black/10' : 'border border-black/5'}`}
               />
             </button>
           ))}
@@ -929,58 +943,101 @@ function AttachmentBlock({ atts, isUser }: { atts: LocalAttachment[]; isUser: bo
   )
 }
 
-function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlighted, userName, schedulerFold }: { message: Message; otters: Otter[]; onStopStream: (messageId: string) => void; onRetryMessage: (messageId: string) => void; highlighted?: boolean; userName?: string; schedulerFold?: { expanded: Set<string>; toggle: (id: string) => void } }) {
-  // invoke 边界/yield 居中条目（无气泡，图标+文字；与 system 同层但更轻量）
-  const entryKind = deriveEntryType(m)
-  if (entryKind === 'invoke_start' || entryKind === 'invoke_end' || entryKind === 'yield') {
-    const isYield = entryKind === 'yield'
-    // yield targets 历史路径是 otterId（mapEntryDTO 原样透出），渲染前映射显示名；
-    // 实时路径已由 index.tsx 映射，双重 map 幂等（名字不是 otterId 时原样返回）
-    const mappedTargets = m.yieldTargets?.map(t => otters.find(o => o.id === t)?.name || t)
-    // 首屏三态判定（纯条目字段，无外部实时清单）：拍板/带说明交棒/未附说明中性提示。
-    // 獭间交棒（不含 user）保持原「交给 xxx」形态
-    const partnerView = (m.yieldTargets ?? []).includes('user')
-      ? classifyYieldPartner(mappedTargets ? { ...m, yieldTargets: mappedTargets } : m)
-      : null
-    const text = partnerView ? partnerView.title : centeredEntryText(mappedTargets ? { ...m, yieldTargets: mappedTargets } : m)
-    const isPartnerDecisionYield = partnerView?.kind === 'decision'
-    const hasBody = !!(partnerView && (partnerView.note || partnerView.hint))
-    // 过程明细（foldedEvents 携带时渲染——开关打开 + 后端投影返回）
-    const steps = m.foldedEvents
-    return (
-      <div className="flex flex-col items-center my-1.5 animate-slideIn">
-        <div className={`glass-card px-3 py-1 ${hasBody ? 'rounded-2xl' : 'rounded-full'} flex flex-col ${hasBody ? 'items-stretch' : 'items-center'} gap-0.5 text-[11px] text-stone-500 max-w-[85%]`}>
-          <div className="flex items-center gap-1.5">
-            {partnerView && partnerView.kind === 'note' ? (
-              <Info className="w-3 h-3 flex-shrink-0 text-sky-500" />
-            ) : isYield ? (
-              <ArrowRight className={`w-3 h-3 flex-shrink-0 ${isPartnerDecisionYield ? 'text-amber-500' : 'text-stone-400'}`} />
-            ) : entryKind === 'invoke_start' ? (
-              <Zap className="w-3 h-3 flex-shrink-0 text-otter-400" />
-            ) : (
-              <Moon className="w-3 h-3 flex-shrink-0 text-stone-400" />
-            )}
-            <span className="truncate" title={text}>{text}</span>
-            <span className="msg-meta text-[10px] flex-shrink-0">{fmtTime(m.ts)}</span>
-          </div>
-          {partnerView?.note && (
-            <div className="text-[11.5px] text-stone-700 leading-snug whitespace-pre-wrap break-words pt-0.5" data-testid="yield-handoff-note">{partnerView.note}</div>
+/** 发言上下缘的轻量信号注记行（替代原居中玻璃胶囊） */
+function SignalNoteList({ notes, direction, onOpenMattersDock }: {
+  notes?: SignalNoteData[]
+  direction: 'up' | 'down'
+  onOpenMattersDock?: () => void
+}) {
+  if (!notes || notes.length === 0) return null
+  return (
+    <div className="w-full">
+      {notes.map(n => (
+        <div
+          key={n.key}
+          data-testid={direction === 'up' ? 'signal-note-up' : 'signal-note-down'}
+          data-source-entry-id={n.sourceEntryId}
+          className={`ux-signal-note ${direction} flex flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] leading-[1.45] ${direction === 'up' ? 'mb-[3px]' : 'mt-1.5'}`}
+          style={{ color: direction === 'up' ? '#b8b0a6' : '#a8a29e', maxWidth: '100%' }}
+        >
+          {direction === 'up' && <span className="font-semibold text-stone-300">↳</span>}
+          <span>{direction === 'up' ? n.lead.replace(/^↳\s*/, '') : n.lead}</span>
+          {n.actor && (
+            <span
+              className="font-medium"
+              style={{ color: n.actorTone === 'amber' ? '#b45309' : '#78716c' }}
+            >
+              {n.actor}
+            </span>
           )}
-          {partnerView?.hint && (
-            <div className="text-[10px] text-stone-400 leading-snug pt-0.5" data-testid="yield-action-hint">{partnerView.hint}</div>
+          {n.tail && <span>{n.tail}</span>}
+          {n.quote && (
+            <span className="truncate max-w-[240px] text-stone-300" title={n.quote}>「{n.quote}」</span>
+          )}
+          {n.openDock && onOpenMattersDock && (
+            <button
+              type="button"
+              data-testid="signal-open-dock"
+              onClick={onOpenMattersDock}
+              className="underline underline-offset-2 cursor-pointer bg-transparent border-0 p-0 ml-1 text-[11px]"
+              style={{ color: n.actorTone === 'amber' ? '#b45309' : '#0d9488' }}
+            >
+              在右下角悬浮台处理 →
+            </button>
+          )}
+          {n.partnerView?.note && (
+            <div className="w-full text-[11px] text-stone-500 leading-snug whitespace-pre-wrap break-words pt-0.5" data-testid="yield-handoff-note">{n.partnerView.note}</div>
+          )}
+          {n.partnerView?.hint && (
+            <div className="w-full text-[10px] text-stone-400 leading-snug pt-0.5" data-testid="yield-action-hint">{n.partnerView.hint}</div>
           )}
         </div>
-        {/* 工具调用过程明细（折叠步——call/think/speak/error/user 五形） */}
-        {steps && steps.length > 0 && (
-          <div className="mt-1.5 w-full max-w-md rounded-xl border border-stone-200/50 bg-stone-50/40 px-3 py-2 space-y-1">
-            <div className="text-[10px] text-stone-400 mb-1">过程明细（{steps.length} 步）</div>
-            {steps.map((s, i) => <FoldedStepRow key={i} step={s} />)}
-          </div>
-        )}
-      </div>
-    )
-  }
+      ))}
+    </div>
+  )
+}
 
+/** 本轮工具调用日志：默认收起为一行小字，点击在发言底部原位展开 */
+function ToolLogFold({ steps }: { steps: FoldedStepDTO[] }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className="mt-1.5 w-full max-w-xl" data-testid="speech-tool-fold">
+      <button
+        type="button"
+        data-toggle-fold="true"
+        data-testid="speech-tool-fold-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+        className="inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer text-[11px] text-stone-400 hover:text-stone-600"
+      >
+        <span>{open ? '▾' : '▸'}</span>
+        <span>本轮工具调用日志（{steps.length} 步）</span>
+      </button>
+      {open && (
+        <div className="mt-1.5 w-full rounded-xl border border-stone-200/50 bg-white/45 px-3 py-2 space-y-1" data-testid="speech-tool-fold-panel">
+          {steps.map((s, i) => <FoldedStepRow key={i} step={s} />)}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlighted, userName, schedulerFold, upNotes, downNotes, toolSteps, artifacts, pinnedIds, onTogglePin, onOpenMattersDock }: {
+  message: Message
+  otters: Otter[]
+  onStopStream: (messageId: string) => void
+  onRetryMessage: (messageId: string) => void
+  highlighted?: boolean
+  userName?: string
+  schedulerFold?: { expanded: Set<string>; toggle: (id: string) => void }
+  upNotes?: SignalNoteData[]
+  downNotes?: SignalNoteData[]
+  toolSteps?: FoldedStepDTO[]
+  artifacts?: LocalLinkedResource[]
+  pinnedIds?: ReadonlySet<string>
+  onTogglePin?: (id: string) => void
+  onOpenMattersDock?: () => void
+}) {
   // System 消息：居中显示，特殊样式，支持 markdown 渲染
   // scheduler 来源的长任务触发消息默认折叠——body 是给 LLM 的完整任务指令
   // （重启补扫依赖全文，后端不能截断），人只需要一行「⏰ 任务名 · 时间」；点开可看全文。
@@ -1035,8 +1092,6 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
   const userDisplayName = userName?.trim() || '我'
   // user 消息优先用快照名（飞书群聊多人识别），无快照回退全局名（单聊不变）
   // 远程消息（飞书等）无快照时显示中性标签，不回退全局名——避免快照缺失时把访客冒充成搭档
-  // test17：web 来源不算「外部」——remoteFallbackName 只对明确的外部 IM 来源生效，
-  // web/空 source 回退全局名（「我」）
   const snapshotName = isUser ? (m.sn || '').trim() : ''
   const remoteFallbackName = m.src === 'feishu' ? '飞书成员' : ''
   const name = isUser ? (snapshotName || remoteFallbackName || userDisplayName) : resolveDisplayName(m, otters)
@@ -1048,14 +1103,10 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
     color: m.scolor != null ? m.scolor : otterInfo?.color,
   })
   const nameColor = isUser ? 'text-stone-600' : color?.nameClass || 'text-otter-500'
-  const sideBar: CSSProperties = !isUser
-    ? { borderLeft: `3px solid ${color?.border || '#8B6F47'}`, '--otter-tint': color?.border || '#8B6F47' } as CSSProperties
-    /* 用户身份色用中性石灰系，避免与 o1 品牌棕撞色 */
-    : { borderRight: '3px solid #6B6157', '--otter-tint': '#8B7E72' } as CSSProperties
   const dur = m.dur ? ` · ${m.dur}` : ''
 
   return (
-    <div className={`flex gap-2.5 mx-auto mb-4 px-1 animate-slideIn ${isUser ? 'flex-row-reverse' : ''}`}>
+    <div className="flex gap-3 items-start mb-5 px-2 mx-auto animate-slideIn">
       {isUser ? (
         <img
           src={getUserAvatar()}
@@ -1068,8 +1119,9 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
           <OtterAvatar otterId={m.si} name={name} type={resolvedType} color={m.scolor != null ? m.scolor : otterInfo?.color} />
         </div>
       )}
-      <div className={`flex min-w-0 flex-col ${isUser ? 'items-end' : ''}`} style={{ maxWidth: '72%' }}>
-        <div className="flex items-center gap-1.5 mb-1 px-1 max-sm:flex-wrap">
+      <div className="flex min-w-0 flex-col items-start flex-1">
+        <SignalNoteList notes={upNotes} direction="up" onOpenMattersDock={onOpenMattersDock} />
+        <div className="flex items-center gap-1.5 mb-1 max-sm:flex-wrap">
           <span className={`text-xs font-semibold ${nameColor}`}>{name}</span>
           {m.src === 'feishu' && (
             <span className="text-[9px] px-1 py-0.5 rounded bg-blue-50 text-blue-600 font-medium">
@@ -1090,16 +1142,9 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
             </span>
           )}
         </div>
-        <div
-          className={`msg-content max-w-full rounded-3xl px-4 py-2.5 text-sm leading-relaxed text-stone-700 ${
-            isUser ? 'bubble-user' : 'bubble-otter'
-          } ${!isUser && inFlight ? 'bubble-live' : ''} ${highlighted ? 'highlight-message' : ''}`}
-          style={sideBar}
-        >
+        {/* 全局无气泡正文区：不套 rounded-3xl 气泡盒、不叠身份色底与侧边竖条，卡片/正文直接落在画布上 */}
+        <div data-sender-kind={isUser ? 'user' : 'otter'} className={`msg-content max-w-full w-full text-sm leading-relaxed text-stone-700 ${highlighted ? 'highlight-message rounded-xl' : ''}`}>
           {m.replyOrigin && <ReplyQuote origin={m.replyOrigin} />}
-          {/* 切换清扫：StreamingProcess 气泡内流式折叠区已退役——
-              流式过程不再嵌在消息气泡，统一在 Session 弹窗（点獭头像）展示。
-              后端已停发流式 SSE（1970b43b），历史 messages.events 不再渲染。 */}
           {/* 獭间信号徽章（消息原位渲染，<signal> 块剥离后的视觉表达） */}
           {!isUser && m.signals && m.signals.length > 0 && (
             <div className="mb-1.5">
@@ -1108,7 +1153,7 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
               ))}
             </div>
           )}
-          {/* F-multi-speak-bubble: 分段渲染 */}
+          {/* 多段发言分段渲染 */}
           {m.segments && m.segments.length > 0 ? (
             <div className="space-y-2">
               {m.segments
@@ -1138,8 +1183,6 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
               </div>
             </div>
           )}
-          {/* 多模态：附件块（图片网格 + 文件卡），正文后渲染 */}
-          {m.atts && m.atts.length > 0 && <AttachmentBlock atts={m.atts} isUser={isUser} />}
           {/* 进行中的消息（实时或刷新后重新进入）保留停止能力 */}
           {inFlight && (
             <div className="mt-1.5">
@@ -1164,20 +1207,21 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
             </div>
           )}
         </div>
-        {/* 收尾：user 气泡传递行在气泡外（下方一行小字）——气泡内只放说话内容。
-             yieldTargets = 发言石目标（实时路径 SSE entry.user 携带 / 历史路径 EntryDTO 透出，
-             otterId 在此映射显示名） */}
-        {isUser && m.yieldTargets && m.yieldTargets.length > 0 && (
-          <div className="mt-0.5 flex justify-end items-center gap-1 text-[10px] msg-meta pr-1">
-            <ArrowRight className="w-2.5 h-2.5 text-stone-300 flex-shrink-0" />
-            <span>{m.yieldTargets.map(t => otters.find(o => o.id === t)?.name || t).join('、')}</span>
+        {/* 多模态附件挂在正文下方（图片保持原始宽高比，不裁方框） */}
+        {m.atts && m.atts.length > 0 && <AttachmentBlock atts={m.atts} isUser={isUser} />}
+        {artifacts && artifacts.length > 0 && onTogglePin && (
+          <div className="flex flex-col items-start w-full">
+            {artifacts.map(r => (
+              <InlineArtifactBar key={r.id} resource={r} pinned={pinnedIds?.has(r.id) ?? false} onTogglePin={onTogglePin} />
+            ))}
           </div>
         )}
+        {toolSteps && toolSteps.length > 0 && <ToolLogFold steps={toolSteps} />}
+        <SignalNoteList notes={downNotes} direction="down" onOpenMattersDock={onOpenMattersDock} />
       </div>
     </div>
   )
 }
-
 
 /** 折叠后的工具调用步渲染（call/think/speak/error/user 五形——
  *  后端 foldInvokeEvents 投影，error 摘要 ≤200 字符，每 invoke ≤20 条） */
