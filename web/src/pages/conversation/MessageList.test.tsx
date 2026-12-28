@@ -573,6 +573,80 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
+  /** F20261228vbpin 红锚①（衬垫死区实测复现）：bottomSpacerPx=148 时，距滚动容器最底 12px 的
+   *  位置最后气泡底边仍在输入覆盖层顶边上方 4px（mb-4 底外边距 16px 缓冲）——视觉上贴底，
+   *  旧 8px 阈值却判「离底」不恢复跟随，导致随后 append 的新消息沉进输入框背后。
+   *  本用例在旧代码必红；且断言 scroll 时刻仍 floating（scroll 永不置 pin 红线不动）。 */
+  it('F20261228vbpin 视觉贴底死区回归：bottomSpacerPx=148 时距底 12px（气泡底边在输入框上方）+ 尾部 append → 回锚贴底', async () => {
+    const pinRef = { current: false }
+    let cleared = 0
+    const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], newMessagesCount: 1, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
+    const { root, div, rerender } = renderList(opts)
+    try {
+      await sleep(40)
+      // scrollHeight 2000、clientHeight 660 → max scrollTop = 1340；停留 12px 距滚动底 = top 1328
+      const st = instrumentRW(scrollerOf(), 2000, 1328)
+      pinRef.current = false // 模拟触控板微滚 12px 触发 wheel 脱锚后的状态
+      fireScroll() // 采样 distToBottomRef = 12
+      expect(pinRef.current, 'scroll 事件永不置 pin（F20261029repin 红线保留）').toBe(false)
+      expect(cleared, 'scroll 时刻不得清零计数').toBe(0)
+      rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
+      expect(pinRef.current, '最后气泡仍露在输入框上方（距底12px）→ 新消息到达应恢复跟随').toBe(true)
+      expect(cleared, '回锚转换应清零浮窗计数').toBe(1)
+      expect(st.top, '回锚应同步贴到底部（scrollTop = scrollHeight）').toBe(2000)
+    } finally {
+      act(() => { root.unmount() })
+      div.remove()
+    }
+  })
+
+  /** F20261228vbpin 红锚②（新视觉贴底阈值 32px 双侧边界）：≤32px（16px 气泡底外边距 + 16px 覆盖层
+   *  顶部分割条/呼吸带）append 回锚；33px（>32px）保持 floating、零写入、不清零。
+   *  上界 32px 用例在旧 8px 实现必红；下界 33px 用例在旧新实现均绿（防阈值向 100px 旧宽带漂移）。 */
+  it('F20261228vbpin 视觉贴底 32px/33px 双侧边界：32px append 回锚，33px 不抢滚动条', async () => {
+    // 上界：距底 32px → 回锚
+    {
+      const pinRef = { current: false }
+      let cleared = 0
+      const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
+      const { root, div, rerender } = renderList(opts)
+      try {
+        await sleep(40)
+        instrumentRW(scrollerOf(), 2000, 1308) // 距底 32px
+        pinRef.current = false
+        fireScroll()
+        expect(pinRef.current).toBe(false)
+        rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
+        expect(pinRef.current, '距底 32px 仍在视觉贴底带内 → 新消息恢复跟随').toBe(true)
+        expect(cleared).toBe(1)
+      } finally {
+        act(() => { root.unmount() })
+        div.remove()
+      }
+    }
+    // 下界：距底 33px → 保持 floating 不打扰
+    {
+      const pinRef = { current: false }
+      let cleared = 0
+      const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
+      const { root, div, rerender } = renderList(opts)
+      try {
+        await sleep(40)
+        const st = instrumentRW(scrollerOf(), 2000, 1307) // 距底 33px
+        pinRef.current = false
+        fireScroll()
+        const writesBefore = st.writes
+        rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
+        expect(pinRef.current, '距底 33px 在视觉贴底带外 → 保持 floating').toBe(false)
+        expect(cleared).toBe(0)
+        expect(st.writes, '不抢滚动条：零 scrollTop 写入').toBe(writesBefore)
+      } finally {
+        act(() => { root.unmount() })
+        div.remove()
+      }
+    }
+  })
+
   it('账本归因核心回归锚：程序贴底写入引发的 scroll 不脱锚（旧机制在此翻 false 停摆）', async () => {
     const pinRef = { current: true }
     const { root, div } = renderList({ pinRef })
