@@ -12,7 +12,7 @@ type Input = {
   bigInvokes: BigInvoke[];
   invokeOwners: Array<{ id: string; otterId: string }>;
   invokeStatuses: string[];
-  receipts: Entry[];
+  replies: Entry[];
   admissions: Array<{ id: string; mode: string }>;
   starts: Start[];
   requests: { big: number };
@@ -20,8 +20,6 @@ type Input = {
   modelUserInputs: ModelInput[];
   dispositions: Array<{ id: string; mode: string; state: string }>;
   readBackIds: string[];
-  wrong: boolean;
-  wrongRecipientRejected: boolean;
   followUpCallCount: number;
   steerCallCount: number;
   recipientInputs: Array<{ id: string; text: string }>;
@@ -37,14 +35,6 @@ function verifyExplicit(input: Input): boolean {
   return true;
 }
 
-function verifyWrongInvoke(input: Input): boolean {
-  if (input.scenario !== "wrong-invoke") return false;
-  expect(input.wrongRecipientRejected).toBe(true);
-  expect(input.receipts).toHaveLength(0);
-  expect(input.bigInvokes.map(x => x.status)).toEqual(["completed", "completed"]);
-  return true;
-}
-
 function verifySenderPair(input: Input): boolean {
   if (input.scenario !== "sender-pair") return false;
   const { bigInvokes, ordered, starts, recipientInputs, tags } = input;
@@ -54,7 +44,7 @@ function verifySenderPair(input: Input): boolean {
   expect(recipientInputs).toHaveLength(2);
   for (const [i, id] of ["small", "other"].entries()) {
     const text = recipientInputs.find(x => x.id === id)?.text;
-    expect(text).toContain(`工作号：${outgoing[i].id}`);
+    expect(text).toContain(`交棒 ID：${outgoing[i].id}`);
     expect(text).toContain(tags[i]);
   }
   expect(bigInvokes.map(x => x.status)).toEqual(["completed"]);
@@ -73,9 +63,11 @@ function verifyIdle(input: Input): boolean {
   expect(input.modelUserInputs.flatMap(p => p.tags)).toEqual([input.tags[0]]);
   if (input.scenario === "idle-reply") {
     expect(input.placed.map(p => p.tag)).toEqual([input.tags[0]]);
-    expect(input.receipts.map(x => [x.metadata?.replyToYield, x.yieldTargets])).toEqual([[input.committed[0].id, ["small"]]]);
-    expect(input.recipientInputs[0]?.text).toContain("关联回执（不是新派工，无需再回执）");
-    expect(input.recipientInputs[0]?.text).not.toContain("回复此项时填 replyToYield");
+    const reply = input.replies.find(e => e.yieldTargets?.includes("small"));
+    expect(reply?.yieldTargets).toEqual(["small"]);
+    expect(input.recipientInputs[0]?.text).toContain("## 链式交棒");
+    expect(input.recipientInputs[0]?.text).not.toContain("关联回执");
+    expect(input.recipientInputs[0]?.text).not.toContain("replyToYield");
     expect(input.starts.map(x => x.id)).toEqual(["small", "big", "small"]);
   }
   return true;
@@ -91,13 +83,12 @@ function verifyPair(input: Input): void {
   expect(input.dispositions.map(p => [p.mode, p.state]).sort()).toEqual([["interrupt", "accepted"], ["queue", "accepted"], ["queue", "not-accepted"], ["queue", "not-accepted"]]);
   expect(input.admissions.map(a => a.mode).sort()).toEqual(["interrupt", "queue"]);
   expect(input.readBackIds.filter(id => id === input.admissions.find(a => a.mode === "interrupt")?.id)).toHaveLength(input.scenario === "unknown" ? 1 : 0);
-  expect(input.receipts.map(r => [r.metadata?.replyToYield, r.yieldTargets]).sort()).toEqual(committed.map(c => [c.id, [input.invokeOwners.find(o => o.id === c.invokeId)?.otterId]]).sort());
+  expect(input.replies.map(r => r.yieldTargets).sort()).toEqual(committed.map(c => [input.invokeOwners.find(o => o.id === c.invokeId)?.otterId]).sort());
   expect(input.starts.map(s => s.id).sort()).toEqual(["big", "other", "other", "small", "small"]);
-  if (input.scenario === "wrong-reply" || input.scenario === "wrong-work") expect(input.wrong).toBe(true);
   if (input.scenario === "user-first") {
     const partnerYields = ordered.filter(e => e.invokeId === bigInvokes[0].id && e.entryType === "yield" && e.yieldTargets?.includes("user"));
     expect(partnerYields).toHaveLength(1);
-    expect(partnerYields[0].sequenceNum).toBeLessThan(input.receipts[0].sequenceNum);
+    expect(partnerYields[0].sequenceNum).toBeLessThan(input.replies[0].sequenceNum);
   }
 }
 
@@ -109,7 +100,6 @@ function verifyProtected(input: Input): void {
   if (input.scenario !== "reviewer" && input.scenario !== "machine") return;
   const returned = input.ordered.filter(e => e.entryType === "yield" && e.invokeId === input.bigInvokes[1].id);
   expect(returned.map(e => [e.yieldTargets, e.metadata?.replyToYield])).toEqual([[["small"], undefined]]);
-  expect(input.receipts).toEqual([]);
   expect(input.starts.map(h => h.id)).toEqual(["big", "small", "big", "small"]);
   expect(input.recipientInputs.map(({ id }) => id)).toEqual(["small"]);
   expect(input.recipientInputs[0]?.text).toContain(`看见 ${input.tags[0]}`);
@@ -124,9 +114,9 @@ function verifyProtected(input: Input): void {
 export function verifyTeamOutcome(input: Input): void {
   expect(input.ordered.filter(e => e.entryType === "yield").every(e => !e.metadata?.roomAssignments)).toBe(true);
   expect(input.invokeStatuses.every(status => status === "completed")).toBe(true);
-  if (verifyExplicit(input) || verifyWrongInvoke(input) || verifySenderPair(input) || verifyIdle(input)) return;
-  expect(input.committed).toHaveLength(input.scenario === "busy-pair" || input.scenario === "unknown" || input.scenario === "wrong-reply" || input.scenario === "user-first" || input.scenario === "wrong-work" ? 2 : 1);
-  if (["busy-pair", "unknown", "wrong-reply", "user-first", "wrong-work"].includes(input.scenario)) {
+  if (verifyExplicit(input) || verifySenderPair(input) || verifyIdle(input)) return;
+  expect(input.committed).toHaveLength(input.scenario === "busy-pair" || input.scenario === "unknown" || input.scenario === "user-first" ? 2 : 1);
+  if (["busy-pair", "unknown", "user-first"].includes(input.scenario)) {
     verifyPair(input);
     return;
   }

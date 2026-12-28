@@ -8,23 +8,10 @@
  *   - 后闸：merge_pr 工具执行前 fail-closed 调用（合入点物理拦截）
  *   - 前闸：CI 在 pull_request 时调用（断环在呈拍板前即红，不等到合入才爆炸）
  *
- * 闭环谓词（四条同时成立，机械锚点全部来自 gh 服务端数据，不依赖作者自报）：
- *   1. head 覆盖   —— 存在 review.commit.oid === headRefOid（检视覆盖了当前版本）
- *   2. 通过语义   —— 「## 审查结论」段含通过/闭环结论词，且不含「需要修改」
- *   3. 处置确认   —— 覆盖回执含「上轮处置确认」段或逐条处置核实语义（空段即断环）
- *   4. 审查者署名 —— 覆盖回执含审查者名号（reviewer- / ## 审查者 / 检视獭）
- *
- * 结论判定限定在「## 审查结论」段：不得对整篇回执做通过/未通过子串匹配——
- * 「上轮处置确认」段必然枚举上一轮「需要修改」的发现，整篇匹配会把合法 delta 复核
- * 回执误拒为 needs_changes。
- *
- * docs-only 豁免：diff 全部落在 docs/ 或仓根标准文档时豁免（不要求检视回执），
- * 与 check-pr-evidence 的豁免集合同源——纯文档改动不改变系统行为面。
- *
- * 已知局限（第一版，详见特性文档「设计取舍」节）：独立检视的真证据
- * 是 yield 检视派工 trace（DB 侧），脚本拿不到——「审查者署名」是脚本能判的最硬
- * 代理，署名真实性与「回执语义真实」由对抗审视 抽样兜底（与 check-pr-evidence
- * 同构：机械闸不判真实，判结构；真实归检视獭）。
+ * GitHub 原生 APPROVED / 检视评论回执双路径判定，不要求固定段名或签名格式；
+ * 最新检视若要求修改或回执无明确结论，均不沿用之前的通过（fail-closed）。
+ * docs-only 豁免不变：仅在文件清单能证明整个 diff 都是文档时生效。
+ * 共享 GitHub 账号下脚本不依赖登录名判异体——异体由编排层（独立检视獭 + 异模型）保证。
  *
  * 退出码：0 闭环（含 docs-only 豁免）/ 1 断环 / 2 拒判（数据不足或查询失败——fail-closed 同态）。
  * 用法：
@@ -41,46 +28,22 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// 提示与解析共用段名；不把推荐回执骨架变成额外的必填格式。
-const REVIEWER_SECTION = "审查者";
-const CONCLUSION_SECTION = "审查结论";
-const DISPOSITION_SECTION = "上轮处置确认";
-const RECEIPT_GUIDE = [
-  "请由独立检视者复核当前 head 后提交回执（推荐格式）：",
-  `## ${REVIEWER_SECTION} — 填写检视者名号`,
-  `## ${CONCLUSION_SECTION} — 填写实际复核结论（也接受首行粗体结论）`,
-  `## ${DISPOSITION_SECTION} — 说明如何逐条验证上轮发现的处置`,
-];
-
-/** 通过结论词（「## 审查结论」段内） */
-const PASS_RE = /(通过|闭环|复核确认|至此闭合|均已处置|全部落实)/;
-/** 未通过结论词（「## 审查结论」段内，优先于 PASS_RE 判定） */
-const FAIL_RE = /(需要修改|存在以下问题|request[ _-]?changes)/i;
-/** PASS 负向排除（防「未通过/没有通过/未闭环」等否定式误受） */
-const PASS_NEG_RE = /(未通过|没有通过|不通过|尚未通过|未闭环|未均已处置|未全部落实)/;
-/** 审查者署名（防 self-PASS——字符串在场，真实性由 抽样兜底） */
-const REVIEWER_RE = new RegExp(`(##\\s*${REVIEWER_SECTION}|reviewer-[\\w-]+|检视獭)`);
-/** 处置确认段/逐条核实语义（上轮处置确认——空段即断环） */
-const DISPOSITION_RE = new RegExp(`(##\\s*(${DISPOSITION_SECTION}|处置确认|发现处置|逐条处置核实)|逐条(核实|处置|确认)|处置核实|均已处置|全部(正确|处置|落实))`);
-
-/** 提取指定二级标题段（标题到下一个 ## 或文末；标题行允许带后缀）。 */
-export function extractSection(body, titlePattern) {
-  const re = new RegExp(`^##\\s*${titlePattern}[^\\n]*$`, "mi");
-  const m = body.match(re);
-  if (!m) return null;
-  const rest = body.slice(m.index + m[0].length);
-  const next = rest.search(/^##\s/m);
-  return next === -1 ? rest : rest.slice(0, next);
-}
-
-/** 结论提取：兼容旧二级标题段与新首行格式；只取结论本身，不扫整篇回执。 */
-function extractConclusion(body) {
-  const section = extractSection(body, CONCLUSION_SECTION);
-  if (section) return section;
-  const firstLine = body.split("\n").find((line) => line.trim());
-  const inline = firstLine?.match(new RegExp(`^\\*\\*${CONCLUSION_SECTION}[：:]\\s*([^*]+)\\*\\*`));
-  return inline ? inline[1] : null;
-}
+const RECEIPT_GUIDE = "请由独立检视者复核当前 head，并在 GitHub 提交通过 review；共享账号时可用注明检视身份与结论的 review 评论。";
+const REVIEW_ROLE_RE = /(?:检视獭|审查者|审视者|复核人|\breviewer\b)/i;
+// 否定形态宽匹配：否定词与「通过」间允许夹 0-4 字（不能/未予/未能通过…），
+// 以及「通过不了/通过条件不满足」「待处置/存在问题」等含「通过」字样的拒收表达。
+const NOT_PASS_RE = new RegExp([
+  '需要修改',
+  '(?:不|未|没|无|勿|莫|难)[^\\s。；，]{0,4}通过',
+  '通过\\s*(?:不了|不满足|不成立)',
+  '通过条件[^。；]{0,12}(?:不满足|不成立)',
+  '待处置',
+  '存在[^。；]{0,12}问题',
+  '未予采纳',
+  '否决',
+  '不予放行',
+  '暂缓',
+].join('|'));
 
 /** docs-only 豁免集合（与 check-pr-evidence isDocOnlyPath 同源） */
 export function isDocOnlyPath(p) {
@@ -94,84 +57,81 @@ export function isDocOnlyDiff(paths) {
   return paths.every((p) => isDocOnlyPath(p));
 }
 
-/**
- * 纯判定函数（可单测）——闭环谓词四条件，结论判定限定「## 审查结论」段。
- * @param {{headRefOid?: string|null, author?: {login?: string}|null, reviews?: Array<{commit?: {oid?: string|null}|null, body?: string|null, state?: string|null, author?: {login?: string}|null}>}} pr
- * @returns {{ok: boolean, status: string, reasons: string[]}}
- */
-export function checkReviewClosure(pr) {
-  const reasons = [];
-  const headRefOid = pr?.headRefOid ?? null;
-  const reviews = Array.isArray(pr?.reviews) ? pr.reviews : [];
-
-  if (!headRefOid) {
-    reasons.push("无法取得 PR headRefOid（数据不完整）");
-    return { ok: false, status: "undeterminable", reasons };
-  }
-  if (reviews.length === 0) {
-    reasons.push("PR 无任何 review 记录——从未走过独立检视");
-    return { ok: false, status: "no_review", reasons };
-  }
-
-  // 1. head 覆盖：检视覆盖了当前版本（commit.oid === headRefOid）
-  const covering = reviews.filter((r) => r?.commit?.oid === headRefOid);
-  if (covering.length === 0) {
-    const lastOid = reviews.at(-1)?.commit?.oid;
-    reasons.push(
-      `当前 head ${headRefOid.slice(0, 7)} 无检视覆盖——最近一条 review 覆盖停在 ${lastOid ? lastOid.slice(0, 7) : "未知"}，` +
-        "检视通过后 head 又前移（新增 commit），旧证书已失效，需补 delta 复核",
-    );
-    return { ok: false, status: "head_not_covered", reasons };
-  }
-
-  // 覆盖 head 的最后一条回执（多次覆盖取最新语义）
-  const last = covering.at(-1);
-  const body = String(last?.body ?? "");
-
-  // 2. 通过语义：仅判定「## 审查结论」段（不整篇匹配，避免上轮处置确认的「需要修改」误伤）
-  const conclusion = extractConclusion(body);
-  if (!conclusion) {
-    reasons.push("覆盖 head 的回执无「## 审查结论」段——结论段是判定器可解析输入，缺失即断环");
-    return { ok: false, status: "no_conclusion", reasons };
-  }
-  if (FAIL_RE.test(conclusion)) {
-    reasons.push("覆盖 head 的回执「审查结论」段为「需要修改 / 存在以下问题」——发现未处置，不能视作闭环");
-    return { ok: false, status: "needs_changes", reasons };
-  }
-  if (PASS_NEG_RE.test(conclusion)) {
-    reasons.push("覆盖 head 的回执「审查结论」段含否定式（未通过 / 不通过 / 未闭环等）——不能视作通过");
-    return { ok: false, status: "neg_pass", reasons };
-  }
-  if (!PASS_RE.test(conclusion)) {
-    reasons.push("覆盖 head 的回执「审查结论」段无通过/闭环结论词（通过（delta 复核）/ 闭环 / 复核确认）");
-    return { ok: false, status: "no_pass_semantics", reasons };
-  }
-
-  // 3. 处置确认：上轮发现的处置核实语义在场（对整篇 body 匹配）
-  if (!DISPOSITION_RE.test(body)) {
-    reasons.push("覆盖 head 的回执无「上轮处置确认」段或逐条处置核实语义——发现处置无回执，空段即断环");
-    return { ok: false, status: "no_disposition", reasons };
-  }
-
-  // 4. 审查者署名：挡住「无署名」的 self-PASS（字符串在场是脚本能判的最硬代理，真实性由 兜底）
-  if (!REVIEWER_RE.test(body)) {
-    reasons.push("覆盖 head 的回执无审查者署名（## 审查者 / reviewer- 名号）——无署名回执不构成独立检视");
-    return { ok: false, status: "no_reviewer", reasons };
-  }
-
-  return { ok: true, status: "closed", reasons: [] };
+function verdictFromLine(text) {
+  if (NOT_PASS_RE.test(text)) return "changes";
+  return /通过/.test(text) ? "pass" : null;
 }
 
-/** 从 gh CLI 拉 PR 数据（headRefOid / baseRefName / reviews）。查询失败抛错——调用方 fail-closed。
- *  --repo：目标仓库（owner/name）——跨仓 PR 合入时 tool-factory 传入，gh 显式按仓解析 PR 号；
- *  缺省 = gh 进程 cwd 所属仓（本仓 CI/本地调用零变化）。 */
-export function fetchPrReviewData(prNumber, repo, compareTarget = false) {
+/** 在自然文字中找明确检视结论，不把「测试通过」等旁证误认作验收结论。 */
+function commentVerdict(body) {
+  if (!REVIEW_ROLE_RE.test(body)) return null;
+  const lines = body.split("\n").map(line => line.trim()).filter(Boolean);
+  const index = lines.findIndex(line => /^(?:#+\s*|\*\*)?(?:审查|检视|审视|复核)结论(?=$|[\s：:—*])/.test(line));
+  if (index >= 0) {
+    const next = lines[index + 1];
+    return verdictFromLine(lines[index]) ?? (next && !next.startsWith("#") ? verdictFromLine(next) : null);
+  }
+  const plain = body.match(/(?:审查|检视|审视|复核)\s*(?:[：:]\s*)?(?:通过|需要修改|未通过|不通过)/i)?.[0];
+  return plain ? verdictFromLine(plain) : null;
+}
+
+/** 判定当前 head 的最后一份有效检视结论。REST reviews 按时间升序返回。 */
+export function checkReviewClosure(pr) {
+  const headRefOid = pr?.headRefOid;
+  const reviews = pr?.reviews;
+  if (!headRefOid || !Array.isArray(reviews)) {
+    return { ok: false, status: "undeterminable", reasons: ["无法取得 PR head 或 review 列表（数据不完整）"] };
+  }
+
+  let covered = false;
+  for (const r of [...reviews].reverse()) {
+    if (r?.commit?.oid !== headRefOid) continue;
+    covered = true;
+    // 共享账号只靠编排证明异体（独立检视獭 + 异模型），脚本不依赖登录名；
+    // 原生 APPROVED / CHANGES_REQUESTED 状态是 GitHub 的客观判定，同一账号提交也照算。
+    if (r.state === "APPROVED") return { ok: true, status: "closed", reasons: [] };
+    if (r.state === "CHANGES_REQUESTED") {
+      return { ok: false, status: "needs_changes", reasons: ["缺当前 head 的独立通过 review：最新原生 review 要求修改"] };
+    }
+    if (r.state === "COMMENTED") {
+      const body = r.body ?? "";
+      // 普通讨论评论（无检视身份）不参与判定，继续找更早的回执。
+      if (!REVIEW_ROLE_RE.test(body)) continue;
+      const verdict = commentVerdict(body);
+      if (verdict === "pass") return { ok: true, status: "closed", reasons: [] };
+      if (verdict === "changes") {
+        return { ok: false, status: "needs_changes", reasons: ["缺当前 head 的独立通过 review：最新检视要求修改"] };
+      }
+      // 带检视身份但读不出明确结论：fail-closed，绝不沿用更早的通过（防旧证书覆盖新否决）。
+      return { ok: false, status: "unclear_verdict", reasons: ["缺当前 head 的独立通过 review：最新检视回执无明确结论，不沿用更早的通过"] };
+    }
+  }
+  const status = reviews.length === 0 ? "no_review" : !covered ? "head_not_covered" : "no_pass";
+  return { ok: false, status, reasons: [`缺当前 head 的独立通过 review（${headRefOid.slice(0, 7)}）`] };
+}
+
+/** PR 元数据来自 gh；不把可能截断的 GraphQL reviews 当完整列表。 */
+function fetchPrSnapshot(prNumber, repo, compareTarget) {
+  const fields = compareTarget ? "number,url,headRefOid,baseRefOid,changedFiles,author" : "number,url,headRefOid,baseRefName,author";
   const stdout = execFileSync(
-    "gh",
-    ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", compareTarget ? "number,url,headRefOid,baseRefOid,changedFiles,author,reviews" : "headRefOid,baseRefName,author,reviews"],
+    "gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", fields],
     { encoding: "utf8", timeout: 30_000, maxBuffer: 1024 * 1024 },
   );
   return JSON.parse(stdout);
+}
+
+function fetchReviews(prNumber, repo) {
+  const pages = JSON.parse(execFileSync(
+    "gh", ["api", "--hostname", "github.com", "--paginate", "--slurp", `repos/${repo}/pulls/${prNumber}/reviews?per_page=100`],
+    { encoding: "utf8", timeout: 30_000, maxBuffer: 4 * 1024 * 1024 },
+  ));
+  if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) throw new Error("GitHub 返回的 review 分页形态不完整");
+  return pages.flat().map(r => ({ commit: { oid: r.commit_id }, author: r.user, state: r.state, body: r.body }));
+}
+
+export function fetchPrReviewData(prNumber, repo, compareTarget = false) {
+  const pr = fetchPrSnapshot(prNumber, repo, compareTarget);
+  return { ...pr, reviews: fetchReviews(prNumber, resolveSnapshotRepository(repo, prNumber, pr)) };
 }
 
 /** --pr-number 模式下判断 docs-only：git diff base...head --name-only 全 docs/ 即豁免。 */
@@ -210,10 +170,13 @@ function fetchTargetChangedPaths(repo, pr) {
   });
 }
 
-function validateExplicitTarget(repo, prNumber, pr) {
-  if (pr?.number !== Number(prNumber) || pr?.url?.toLowerCase() !== `https://github.com/${repo.toLowerCase()}/pull/${prNumber}`) {
+function resolveSnapshotRepository(repo, prNumber, pr) {
+  const actual = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)$/.exec(pr?.url ?? "");
+  if (!actual || pr.number !== Number(prNumber) || actual[2] !== String(prNumber)
+      || (repo && actual[1].toLowerCase() !== repo.toLowerCase())) {
     throw new Error("GitHub 返回的 PR 与指定目标仓或编号不符");
   }
+  return actual[1];
 }
 
 /** CLI 入口：--pr-number / --json-file；退出码 0/1/2。 */
@@ -240,8 +203,8 @@ export function main(argv = process.argv.slice(2)) {
       }
       if (presentation && repo && baseIdx >= 0) throw new Error("--repo 的文件查询固定按 PR base/head，不支持同时指定本地 --base");
       const targetRepo = presentation ? repo : undefined;
-      pr = fetchPrReviewData(prNumber, repo, !!targetRepo);
-      if (targetRepo) validateExplicitTarget(targetRepo, prNumber, pr);
+      pr = fetchPrSnapshot(prNumber, repo, !!targetRepo);
+      const actualRepository = resolveSnapshotRepository(repo, prNumber, pr);
       // 仅呈递的显式仓使用目标仓证据；合入与 CI 保持原有本地 diff。
       const baseRef = baseIdx >= 0 ? argv[baseIdx + 1] : "origin/main";
       const headRefOid = pr?.headRefOid;
@@ -258,6 +221,7 @@ export function main(argv = process.argv.slice(2)) {
           console.error(`[check-pr-review-closure] 警告：${presentation ? "文件查询" : "diff 判断"}失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
         }
       }
+      pr.reviews = fetchReviews(prNumber, actualRepository);
     } else if (jsonFileIdx >= 0) {
       const file = argv[jsonFileIdx + 1];
       if (!file) {
@@ -279,13 +243,13 @@ export function main(argv = process.argv.slice(2)) {
 
   const result = checkReviewClosure(pr);
   if (result.ok) {
-    console.log("✅ 检视闭环：当前 head 持有有效独立检视通过回执（覆盖 + 结论段通过 + 处置确认 + 审查者署名）");
+    console.log("✅ 检视闭环：当前 head 有独立检视通过记录");
     process.exitCode = 0;
   } else {
     console.log(`❌ 检视断环（status=${result.status}）：`);
     for (const r of result.reasons) console.log(`   - ${r}`);
-    if (presentation && result.status !== "undeterminable") console.log(RECEIPT_GUIDE.join("\n"));
-    process.exitCode = 1;
+    if (presentation && result.status !== "undeterminable") console.log(RECEIPT_GUIDE);
+    process.exitCode = result.status === "undeterminable" ? 2 : 1;
   }
 }
 

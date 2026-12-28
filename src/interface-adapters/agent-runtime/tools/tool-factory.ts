@@ -1,3 +1,4 @@
+import { SPEAK_REPLY_ORIGIN, type ReplyOrigin, type SpeakReplyProof } from "@usecases/ports/reply-origin";
 /* eslint-disable max-lines -- 合并 main 分支 contentType + recruiting createdAfter 后行数增加 */
 import type { MemoryContentType } from "@entities/memory/memory-entry";
 import type { EdgeType } from "@entities/memory/memory-edge";
@@ -118,8 +119,8 @@ function recordSpeakCommitted(ctx: ToolContext, entryId: string, cleanBody: stri
   ctx.speakBodiesThisTurn?.push(cleanBody);
 }
 
-async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Promise<{
-  entry?: { id: string; entryType: string; sequenceNum: number; createdAt: string };
+async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string, replyOrigin?: ReplyOrigin): Promise<{
+  entry?: { id: string; entryType: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin };
   error?: string;
 }> {
   const invokeId = ctx.currentInvokeId;
@@ -130,6 +131,7 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
       invokeId,
       otterId: ctx.otterId,
       body: cleanBody,
+        ...(replyOrigin && { replyOrigin }),
       // 含 html-card 的条目写入 schemaVersion（保留字段）
       ...(hasCardFences(cleanBody) ? { metadata: { cardSchemaVersion: CARD_SCHEMA_VERSION } } : {}),
     });
@@ -142,11 +144,12 @@ async function createTrackedSpeakEntry(ctx: ToolContext, cleanBody: string): Pro
 
 async function buildSpeakSuccessResponse(
   ctx: ToolContext,
-  speakEntry: { id: string; entryType: string; sequenceNum: number; createdAt: string },
+  speakEntry: { id: string; entryType: string; sequenceNum: number; createdAt: string; replyOrigin?: ReplyOrigin },
   cleanBody: string,
   restricted: boolean,
-  logger?: Logger,
+  extra?: { logger?: Logger; unsupportedSelection?: boolean },
 ): Promise<ReturnType<typeof textResponse> & { terminate: boolean; details: Record<string, unknown> }> {
+  const { logger, unsupportedSelection } = extra ?? {};
   await (restricted ? Promise.resolve() : autoRegisterPlayableCards(ctx, cleanBody, speakEntry.id)).catch((err) =>
     logger?.warn?.(`playable-card register failed: ${err instanceof Error ? err.message : String(err)}`),
   );
@@ -160,12 +163,11 @@ async function buildSpeakSuccessResponse(
     ? "提示：你当前这条助手消息文本里含有 html-card 围栏，但本次 speak body 未包含卡片（搭档只看到文字未看到卡片）。若本意发卡片，请再用一次 speak(body) 发出完整 ```html-card 围栏；若只想发纯文字或该围栏只是代码示例/引用说明，可忽略本提示。"
     : "";
   return {
-    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${cardOutsideHint}${agendaNote}`),
+    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${unsupportedSelection ? "（所选来源未验证，未挂引用。）" : ""}${cardOutsideHint}${agendaNote}`),
     terminate: false,
-    details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt },
+    details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt, ...(speakEntry.replyOrigin && { replyOrigin: speakEntry.replyOrigin }) },
   };
 }
-
 function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository, logger?: Logger): AgentTool {
   /** 受限外部会话标记（invoke 级，来自 session 工厂） */
   const restricted = ctx.externalRestricted === true;
@@ -179,6 +181,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       type: "object",
       properties: {
         body: { type: "string", description: "发言内容（进展/结论，会即时呈现给搭档）" },
+        replyToEntryId: { description: "可选：只能选本次列出的可引用条目 ID；null 不挂引用。" },
         healing: SPEAK_HEALING_PARAM_SCHEMA,
         signal: SPEAK_SIGNAL_PARAM_SCHEMA,
       },
@@ -189,7 +192,6 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
     execute: async (_id: string, params: Record<string, unknown>) => {
       if (!ctx.currentInvokeId) return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法发言。");
 
-      const rawBody = params.body as string;
       // 受限外部会话的 speak 参数面收窄——healing/signal 是内部台账，
       // 落库后会在后续全权档轮次被当提醒回注（跳会话污染），外部档机械拒。
       if (restricted) {
@@ -203,7 +205,7 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       // 剥离 body 末尾混入的工具调用序列化泄漏（模型在
       // 「speak 后紧跟 yield」时把第二个调用写进本参数）。剥离而非拒绝——正文已完整，
       // 截断保留正文即可正常落账，避免模型重试死循环。
-      const { body: cleanBody, leaked } = stripToolCallSerializationLeak(rawBody);
+      const { body: cleanBody, leaked } = stripToolCallSerializationLeak(params.body as string);
       if (leaked) logger?.warn?.(`[speak] 工具调用序列化泄漏已剥离（invoke=${ctx.currentInvokeId}）`);
       // 受限外部会话禁活类卡——
       // ①它会被 autoRegisterPlayableCards 自动登记进全局产物库并写记忆索引（绕过 send-entry 的外部判断）；
@@ -216,9 +218,10 @@ function createSpeakTool(ctx: ToolContext, healingRepo?: HealingEventRepository,
       const bodyError = runSpeakBodyChecks(ctx.getTurnAssistantText?.(), cleanBody);
       if (bodyError) return errorResponse(bodyError);
 
-      const tracked = await createTrackedSpeakEntry(ctx, cleanBody);
+      const proof = !restricted && (params as { [SPEAK_REPLY_ORIGIN]?: SpeakReplyProof })[SPEAK_REPLY_ORIGIN] || undefined;
+      const tracked = await createTrackedSpeakEntry(ctx, cleanBody, proof?.origin);
       if (!tracked.entry) return errorResponse(tracked.error ?? "[错误] 发言落库失败，请重试。");
-      return buildSpeakSuccessResponse(ctx, tracked.entry, cleanBody, restricted, logger);
+      return buildSpeakSuccessResponse(ctx, tracked.entry, cleanBody, restricted, { logger, unsupportedSelection: proof?.unsupportedSelection });
     },
   };
 }
@@ -282,12 +285,6 @@ function validateYieldMode(params: Record<string, unknown>): string | null {
   return null;
 }
 
-function invalidYieldReply(params: Record<string, unknown>, restricted: boolean): boolean {
-  const { to, assignmentRole, expects_partner_decision: decision, replyToYield } = params;
-  return replyToYield !== undefined && (restricted || typeof replyToYield !== "string" || !replyToYield.trim() ||
-    !Array.isArray(to) || to.length !== 1 || to[0] === "user" || assignmentRole !== undefined || decision !== undefined || params.mode !== undefined);
-}
-
 function legacyYieldParamError(params: Record<string, unknown>): string | null {
   if (params.outcome !== undefined) return "[错误] yield 只指定收件人：outcome 参数已移除，交回搭档用 {to: ['user']}；要搭档动手时用 expects_partner_decision 打 L2 标。";
   if (params.assignmentRole !== undefined && params.assignmentRole !== "reviewer") return "[错误] assignmentRole 目前仅支持 reviewer（独立检视派工）。";
@@ -301,9 +298,6 @@ export function validateYieldParams(params: Record<string, unknown>, restricted:
     return errorResponse("[错误] terminate 只接受布尔值，受限档不可指定。");
   }
   const { to, assignmentRole, expects_partner_decision: decision, reason } = params;
-  if (invalidYieldReply(params, restricted)) {
-    return errorResponse("[错误] 回复工作须填写 replyToYield 工作号，只交给原派工方，不附派工或拍板参数。");
-  }
   if (!Array.isArray(to) || to.some(name => typeof name !== "string" || !name.trim())) {
     // to 缺失/畸形同属截断症状面（首键不是 to 时整个 to 丢失），同样附引导+实收回显
     return errorResponse(`[错误] to 必须是参与者名称数组。${buildYieldTransmissionLossHint(Object.keys(params))}`);
@@ -428,23 +422,12 @@ async function resolveYieldMergeTarget(
       boundIds.delete(sourceRef);
       return null;
     }
-    // Why: URL 与固定字面量提交来自同一条原始 speak，只提供自动绑定的词法提示。
+    // 标签只提供自动绑定提示，不作为点卡授权证据。
     return { ...identity, sourceRef };
-  } catch (error) {
+  } catch {
     boundIds.delete(sourceRef);
-    throw error;
+    return null;
   }
-}
-
-function hasUnboundMergeCard(ctx: ToolContext, speakEntryId: string | undefined, reason: string): boolean {
-  if (speakEntryId && ctx.mergeTargetBoundSpeakIds?.has(speakEntryId)) return false;
-  const body = readBoundSpeakBody(ctx, speakEntryId) ?? '';
-  const hasMergeCard = cardFenceValues(body).some(card => card.includes('otterCard.submit') && card.includes('合入'));
-  if (!hasMergeCard || !reason.includes('合入') || reason.includes('不合入')) return false;
-  const target = parseMergePresentationTarget(body);
-  if (!target) return true;
-  const repo = target.repository.toLowerCase();
-  return collectReasonPrRefs(reason, repo).has(`${repo}#${target.number}`);
 }
 
 /** 呈递议程附注（拆出控复杂度，导出供行为单测）：按对话隔离原则，只提出本对话其他待拍板事项
@@ -458,8 +441,11 @@ export async function buildPartnerDecisionAgenda(
 ): Promise<string> {
   if (opts.forOtterType === 'small' || !opts.conversationId) return '';
   try {
-    const waiting = (await repo.findWaitingOnPartner()).filter(
-      m => m.conversationId === opts.conversationId && m.id !== justRegisteredId,
+    // 只列本对话的 WAITING_PARTNER：DPC 是交付收尾确认，不是待拍板决策点，不进「并入本次决策卡」议程
+    // （SQL 保留 DPC 属左栏「等待中」合法口径，但拍板议程必须只含真拍板项；会话过滤由
+    // findWaitingOnPartner 的 SQL 下推承担，此处再按 conversationId 收敛一次兜底）
+    const waiting = (await repo.findWaitingOnPartner(opts.conversationId)).filter(
+      m => m.conversationId === opts.conversationId && m.id !== justRegisteredId && m.state === 'WAITING_PARTNER',
     );
     if (waiting.length === 0) return '';
     const now = Date.now();
@@ -468,7 +454,7 @@ export async function buildPartnerDecisionAgenda(
       const days = Math.max(0, Math.floor((now - new Date(since).getTime()) / 86_400_000));
       return `- ${matterShortAnchor(m.id)}「${m.title}」(${m.state}${m.mergeTarget ? ` · PR #${m.mergeTarget.number}` : ''} · 已等 ${days} 天)`;
     });
-    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请连同本次呈请一并提出（在正文逐条列出并附建议），让搭档一次看清本对话欠账。注意：议题总览不等于合并授权——其中每个需授权合入的 PR 仍须各自单独一条消息呈递（一条消息只含一个 PR 链接与一个对应该 PR 的合入按钮，不突破单次卡片预算），不要把多个 PR 链接或合入按钮放进同一条消息：\n${lines.join('\n')}`;
+    return `\n\n【本对话等你拍板的其他事项（${waiting.length} 件）】以下属于当前对话待办，请连同本次呈请一并提出（在正文逐条列出并附建议），让搭档一次看清本对话欠账。注意：议题总览不等于合并授权——每个合入授权按钮所在的卡片只声明一个 PR；若需要自动关联单件待办，推荐单独呈递：\n${lines.join('\n')}`;
   } catch {
     return '';
   }
@@ -485,12 +471,11 @@ async function registerMatterOnTaggedYield(
     return '';
   }
   let boundSourceRef: string | undefined;
-  let matterWritten = false;
   try {
     const register = new RegisterMatter(ctx.matterRepo);
     const reason = taggedMatterReason(params);
     const mergeTarget = await resolveYieldMergeTarget(ctx, sourceRef, reason).catch(() => null);
-    if (mergeTarget?.sourceRef) boundSourceRef = mergeTarget.sourceRef;
+    boundSourceRef = mergeTarget?.sourceRef;
     const matter = await register.execute({
       ...(mergeTarget ? { mergeTarget } : {}),
       conversationId: ctx.conversationId,
@@ -504,15 +489,15 @@ async function registerMatterOnTaggedYield(
       // 简报内容单源：payload 存 reason 全文——板上详情/ P2 简报卡渲染的数据源
       payload: JSON.stringify({ brief: reason }),
     });
-    matterWritten = true;
-    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, { sourceRef, mergeTarget, reason });
+    if (matter.mergeTarget) boundSourceRef = undefined;
+    return await buildTaggedMatterNote(ctx.matterRepo, matter.id, ctx, matter.mergeTarget);
   } catch (err) {
-    // 仅事项未写库成功时回滚本次合入卡占位；已落库的事项保持绑定，不因后续注记异常重复绑卡
-    if (boundSourceRef && !matterWritten) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
     // 登记失败不阻断交棒——台账是审计面不是交棒前置条件（与 halt 落账同模式）。
     // 文案必须写清「本次拍板未入台账」——含糊的「登记失败」会让獭以为已登而不再处置。
     const detail = err instanceof Error ? err.message : String(err);
     return `\n[待办] 登记失败（不阻断交棒，但本次拍板未入台账——该决定不会出现在等待清单）：${detail}`;
+  } finally {
+    if (boundSourceRef) ctx.mergeTargetBoundSpeakIds?.delete(boundSourceRef);
   }
 }
 
@@ -526,14 +511,9 @@ async function buildTaggedMatterNote(
   repo: MatterRepository,
   matterId: string,
   ctx: ToolContext,
-  opts: { sourceRef: string | undefined; mergeTarget: MatterMergeTarget | null; reason: string },
+  mergeTarget: MatterMergeTarget | null,
 ): Promise<string> {
-  const { sourceRef, mergeTarget, reason } = opts;
-  const binding = mergeTarget
-    ? ` merge_target=已绑定（PR #${mergeTarget.number}）。`
-    : hasUnboundMergeCard(ctx, sourceRef, reason)
-      ? ' merge_target=未绑定；搭档提交后，人工核对回执确为搭档亲手提交，再用 get_message 取 html-card-reply 回执条目 ID，由 owner/搭档调用 transition_matter 的同态 merge_target 补证，source_ref 填该回执条目 ID；系统只校验引用一致性，点击真伪归人工核验，sweep 会继续点名未绑定。'
-      : '';
+  const binding = mergeTarget ? ` merge_target=已绑定（PR #${mergeTarget.number}）。` : '';
   // 呈递议程附注：只列本对话其他待拍板事项（跨对话零出现，与对话隔离规则一致）；
   // 仅 big 型；查询失败内部静默降级返回空串，不影响登记回执。
   const agenda = await buildPartnerDecisionAgenda(repo, matterId, { forOtterType: ctx.otterType, conversationId: ctx.conversationId });
@@ -541,26 +521,74 @@ async function buildTaggedMatterNote(
 }
 
 
+type YieldEntryEventResult = {
+  yieldEntry: { id: string; sequenceNum?: number; createdAt?: string };
+  invokeEndEntry?: { id: string };
+};
+type YieldPresentation = { handoffNote?: string; expectsPartnerDecision?: boolean };
+
+/** 面向搭档的展示字段（数据边界）：handoffNote/expectsPartnerDecision 仅限交棒给搭档
+ *  （resolvedIds 含 'user'）且非 interrupt——獭间 reason 是内部语境，不进用户可取的元数据。
+ *  落库（execute）与 SSE（publishYieldPresentation）同源此 helper，避免两处逻辑漂移。
+ *  交棒条目只表达本条交棒自身携带的事实（是否拍板 + 交棒说明），会话待办由左栏状态
+ *  与右侧待办面板承载——不把会话级事项清单混进单条历史交棒。 */
+function extractHandoffNote(params: Record<string, unknown>): string | undefined {
+  const raw = typeof params.reason === 'string' ? params.reason.trim() : '';
+  return raw ? raw.slice(0, 300) : undefined;
+}
+
+function buildYieldPresentation(params: Record<string, unknown>, resolvedIds: string[]): YieldPresentation {
+  const toPartner = resolvedIds.includes('user') && params.mode !== 'interrupt';
+  if (!toPartner) return {};
+  const note = extractHandoffNote(params);
+  return {
+    ...(note && { handoffNote: note }),
+    ...(params.expects_partner_decision === true && { expectsPartnerDecision: true }),
+  };
+}
+
+/** 可选展示字段映射（落库与 SSE 同源 presentation 的投影） */
+function applyYieldPresentation(data: Record<string, unknown>, presentation: YieldPresentation | undefined): void {
+  if (presentation?.handoffNote) data.handoffNote = presentation.handoffNote;
+  if (presentation?.expectsPartnerDecision) data.expectsPartnerDecision = true;
+}
+
+function buildYieldEventData(
+  ctx: ToolContext,
+  yieldResult: YieldEntryEventResult,
+  resolvedIds: string[],
+  presentation: YieldPresentation | undefined,
+  yieldOtter: { name?: string; type?: string; color?: string | null } | null,
+): Record<string, unknown> {
+  const data: Record<string, unknown> = {
+    entryId: yieldResult.yieldEntry.id,
+    entryType: "yield",
+    sequenceNum: yieldResult.yieldEntry.sequenceNum,
+    createdAt: yieldResult.yieldEntry.createdAt || new Date().toISOString(),
+    invokeId: ctx.currentInvokeId!,
+    otterId: ctx.otterId,
+    otterName: yieldOtter?.name || ctx.otterId,
+    // 实体在手直透出生色（大獭 color=null，前端 type 判定品牌棕）
+    otterType: yieldOtter?.type,
+    otterColor: yieldOtter?.color ?? null,
+    yieldTargets: resolvedIds,
+  };
+  applyYieldPresentation(data, presentation);
+  if (yieldResult.invokeEndEntry) data.invokeEndEntryId = yieldResult.invokeEndEntry.id;
+  return data;
+}
+
 /** SSE entry.yield 发射（前端时间线 yield 条目依赖此事件；拆出控 createYieldTool 行数） */
 async function emitYieldEvent(
   ctx: ToolContext,
-  yieldResult: { yieldEntry: { id: string }; invokeEndEntry?: { id: string } },
+  yieldResult: YieldEntryEventResult,
   resolvedIds: string[],
+  presentation?: YieldPresentation,
 ): Promise<void> {
   const yieldOtter = await ctx.client.otter.getById(ctx.otterId).catch(() => null);
   ctx.emitEvent?.({
     event: "entry.yield",
-    data: {
-      entryId: yieldResult.yieldEntry.id,
-      invokeId: ctx.currentInvokeId!,
-      otterId: ctx.otterId,
-      otterName: yieldOtter?.name ?? ctx.otterId,
-      // 实体在手直透出生色（大獭 color=null，前端 type 判定品牌棕）
-      otterType: yieldOtter?.type,
-      otterColor: yieldOtter?.color ?? null,
-      yieldTargets: resolvedIds,
-      ...(yieldResult.invokeEndEntry && { invokeEndEntryId: yieldResult.invokeEndEntry.id }),
-    },
+    data: buildYieldEventData(ctx, yieldResult, resolvedIds, presentation, yieldOtter),
   });
 }
 
@@ -587,14 +615,16 @@ async function publishYieldPresentation(
   params: Record<string, unknown>,
   targets: string[],
   result: Awaited<ReturnType<ToolContext["client"]["conversation"]["entry"]["createYieldEntry"]>>,
-  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & { invokeId: string; speakEntryId?: string; logger?: Logger },
+  origin: Pick<ToolContext, "conversationId" | "emitEvent" | "onYieldCommitted"> & {
+    invokeId: string; speakEntryId?: string; logger?: Logger; presentation: YieldPresentation;
+  },
 ): Promise<string> {
   const report = (error: unknown) => origin.logger?.warn("[yield] committed; auxiliary action failed", { yieldEntryId: result.yieldEntry.id, error: String(error) });
   try { origin.onYieldCommitted?.(result.yieldEntry.id, undefined); } catch (err) { report(err); }
   const mergeTargetBoundSpeakIds = ctx.mergeTargetBoundSpeakIds ?? (ctx.mergeTargetBoundSpeakIds = new Set<string>());
   const committedCtx = { ...ctx, currentInvokeId: origin.invokeId, conversationId: origin.conversationId, emitEvent: origin.emitEvent, mergeTargetBoundSpeakIds };
-  const note = ctx.externalRestricted || params.replyToYield ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
-  await emitYieldEvent(committedCtx, result, targets).catch(report);
+  const note = ctx.externalRestricted ? "" : await finalizeYieldSideEffects(committedCtx, params, targets, result, origin.speakEntryId).catch(report);
+  await emitYieldEvent(committedCtx, result, targets, origin.presentation).catch(report);
   return note ?? "";
 }
 
@@ -629,11 +659,11 @@ const FULL_YIELD_PARAMETERS = {
     to: {
       type: "array",
       items: { type: "string" },
-      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象。子任务交回召唤者，检视按流程回传；给自己是实际排队续跑，不是收尾。",
+      description: "实际接棒的参与者名字或 'user'；每一轮收尾都必须写明对象。需要谁接着干活就填谁；给自己是实际排队续跑，不是收尾。",
     },
     reason: {
       type: "string",
-      description: "给 user 接棒时建议填写：交给搭档的是什么（不会作为用户气泡展示，需在 speak 正文说清）。mode=interrupt 时必填：作为打断理由注入接收獭上下文。",
+      description: "交棒给搭档（to 含 'user'）时建议填写 reason：一句话写明本次是「仅告知/无需你操作」还是「需要搭档做什么、怎么回复（含非 L2 补充信息）」。它会原样显示在时间线交棒条目上。若不填，条目只显示中性提示让搭档看上方汇报正文，不替你做无需操作的保证；拍板事项可另设 expects_partner_decision: true。纯告知的事项干完直接用 transition_matter 到 CLOSED。mode=interrupt 时必填：作为打断理由注入接收獭上下文。",
     },
     mode: {
       type: "string", enum: ["queue", "interrupt"],
@@ -644,7 +674,6 @@ const FULL_YIELD_PARAMETERS = {
       description: "本次派工角色；派给独立检视者时传 reviewer。角色随本次 yield 传递，完成交回后系统自动累计检视轮次，无需额外上报。",
     },
     terminate: { type: "boolean", description: "默认 false，仅路由。确定本次调用没有后续工作时，可单独调用 yield 并设 true 请求结束。不要与其他工具并行调用。" },
-    replyToYield: { type: "string", description: "按本次派工指引：支持关联回执时填原派工的交棒 ID，只交给原派工者；指引为普通回报时不填。" },
     expects_partner_decision: {
       type: "boolean",
       description: "（仅 to 包含 'user' 时有意义）true = 本交棒是 L2 显式拍板项（必须等搭档显式动作，不是默认通过模式）——系统自动登记 matter 到本对话待办板（state=WAITING_PARTNER，owner=你），板上钉住不被消息流顶走。R8 默认通过模式（『我推荐 X，今天内无异议就开工』）与待办互斥：携带默认通过语义的 yield 不打标、不登记。",
@@ -657,7 +686,7 @@ const ROUTED_YIELD_PARAMETERS = {
   ...FULL_YIELD_PARAMETERS,
   properties: {
     ...FULL_YIELD_PARAMETERS.properties,
-    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。子任务交回召唤者，检视按流程回传；真需搭档答复或审批时用 expects_partner_decision 打 L2 标。" },
+    to: { ...FULL_YIELD_PARAMETERS.properties.to, minItems: 1, description: "实际接棒的参与者名字或 'user'。需要谁接着干活就填谁；真需搭档答复或审批时用 expects_partner_decision 打 L2 标。" },
   },
 };
 
@@ -681,8 +710,8 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
     description: legacyUserReturn
       ? "路由工具——指定回合交给谁（本受限档只能交回 to: ['user']）。只负责路由交棒，不强制先 speak。可多次使用；交棒后还有事就继续做。"
       : routedOnly
-        ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。子任务交回召唤者；检视结果交给流程下一位。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
-        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。yield 指定交给谁（搭档用 to: ['user']；派工/回传交具体獭）。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']，不要试图用参数表达「要不要他看到」——列表状态由待办与未读负责。小獭交回召唤者、检视交回流程下一位；真实獭间派工/自续只填 to，不确定名册先查 get_active_participants。处理 followUp 投递时：每处理完一条派工，speak 结果并 yield 交还该条的派工方。但收到的是别人交还回来的结果时，它就是终点——自己接着推进或自然停手，不要再交还，否则双方互认派工会无限循环。",
+        ? "路由工具——指定回合交给谁（to）。只负责路由交棒，不强制先 speak；需要对方看到正文时再用 speak 发送。可多次使用，本回合结束前至少一次 yield；交棒后还有事就继续做。需要谁接着干活就把 to 填谁。真需搭档答复或审批时，to 含 user 并加 expects_partner_decision: true（自动登记待办），正文说清具体动作。獭间交棒只填实际收件人；目标忙碌时默认用 harness 原生 followUp，显式 interrupt 用 steer。"
+        : "路由工具——把行动权交给指定参与者，可多次使用，本回合结束前至少一次（缺了会被系统提醒）。yield 只负责路由交棒：不强制先 speak、不因未 speak 文本拒绝；需要对方看到正文时再用 speak 发送。speak 用来回答问题、说结论——内容留在对话里，谁需要谁看，不需要额外交回谁；yield 用来指定接下来让谁干活（to 填下一个干活的獭，或 user）——谁该接着干由当前任务决定。默认不终结回合——交棒后还有可执行、可验证或要落到指定位置的步骤，就接着做；全部做完自然停手（不再调用任何工具）即结束回合。确实只能等外部条件时，说清等什么、由谁处理、续跑安排实际落在哪里。要搭档动手（拍板/授权/提供信息）：L2 加 expects_partner_decision: true 自动登记待办；非 L2 按 matter 准入纪律登记待办。仅告知时直接 to: ['user']（可在 reason 写一句「无需你操作」的说明展示在交棒条目上；列表状态仍由待办与未读负责），仅告知结果的事项干完直接闭环，不要挂「待确认收尾」。需要谁接着干活就把 to 填谁；不确定名册先查 get_active_participants。",
     parameters,
 
     // eslint-disable-next-line complexity -- yield execute 含内容校验/PR 复核/收发双方校验多防线
@@ -702,26 +731,25 @@ function createYieldTool(ctx: ToolContext, _healingRepo?: HealingEventRepository
       if (!invokeId) {
         return errorResponse("[错误] 系统错误：当前 invoke ID 未设置，无法交棒。");
       }
+      // presentation 构建一次后复用：createYieldEntry 落库与 SSE 同源同对象
+      const presentation = buildYieldPresentation(params, resolvedIds);
       let yieldResult;
       try {
-        const replyToYield = params.replyToYield as string | undefined;
-        if (replyToYield && !(await ctx.verifyPlacedTeamInput?.(replyToYield, invokeId))) {
-          return errorResponse("[错误] 本轮未能证实对应工作已放置，未交回。");
-        }
         yieldResult = await ctx.client.conversation.entry.createYieldEntry({
-          ...(replyToYield && { replyToYield }),
           ...(params.terminate === true && { terminate: true }),
           // 工具层 yield 与 speak 解耦：落库不带历史 speak 锚点，链引擎用本次交棒 reason/说明投递
           conversationId, invokeId, otterId, yieldTargets: resolvedIds,
           assignmentRole: params.assignmentRole === "reviewer" ? "reviewer" : undefined,
           yieldMode: params.mode === "interrupt" ? "interrupt" : undefined,
           yieldReason: typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined,
+          handoffNote: presentation.handoffNote,
+          expectsPartnerDecision: presentation.expectsPartnerDecision,
         }, signal, isHostAborted);
       } catch (err) {
         return errorResponse(`[错误] 交棒未提交：${err instanceof Error ? err.message : String(err)}。`);
       }
       const matterNote = await publishYieldPresentation(ctx, params, resolvedIds, yieldResult, {
-        invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger,
+        invokeId, speakEntryId, conversationId, emitEvent, onYieldCommitted, logger, presentation,
       });
       if (params.terminate === true && !yieldResult.roomHandover) {
         return { ...textResponse(`[系统控制信号] 交棒已提交，已请求结束当前调用。${matterNote}`), terminate: true };
@@ -1261,13 +1289,21 @@ export function resolveTargetRepo(raw: unknown): { repo?: string; urlPrNumber?: 
   return { repo: text };
 }
 
+function repositoryFromPrUrl(url: string | undefined, prNumber: number): string {
+  const identity = parseGitHubPrUrl(url ?? "");
+  if (!identity || identity.prNumber !== prNumber) throw new Error("无法识别默认仓库中的目标 PR URL");
+  return `${identity.owner}/${identity.repo}`;
+}
+
 /** merge_pr 子步骤：PR 状态门——返回 null 放行执行，否则返回终态响应（幂等/错误）。 */
-async function checkPrMergeable(prNumber: number, repo?: string): Promise<{ state: string; createdAt: string } | { terminal: ReturnType<typeof textResponse> | ReturnType<typeof errorResponse> }> {
+async function checkPrMergeable(prNumber: number, repo?: string): Promise<{ createdAt: string; repo: string } | { terminal: ReturnType<typeof textResponse> | ReturnType<typeof errorResponse> }> {
   let prState: string;
   let prCreatedAt: string;
+  let targetRepo: string;
   try {
-    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "state,createdAt"], { timeout: 30_000 });
-    const pr = JSON.parse(stdout) as { state: string; createdAt: string };
+    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "state,createdAt,url"], { timeout: 30_000 });
+    const pr = JSON.parse(stdout) as { state: string; createdAt: string; url?: string };
+    targetRepo = repo ? repo.toLowerCase() : repositoryFromPrUrl(pr.url, prNumber);
     prState = pr.state;
     prCreatedAt = pr.createdAt;
   } catch (err) {
@@ -1275,7 +1311,7 @@ async function checkPrMergeable(prNumber: number, repo?: string): Promise<{ stat
   }
   if (prState === "MERGED") return { terminal: textResponse(`PR #${prNumber} 已合入（幂等），无需重复操作`) };
   if (prState !== "OPEN") return { terminal: errorResponse(`[错误] PR #${prNumber} 状态为 ${prState}，不可合入`) };
-  return { state: prState, createdAt: prCreatedAt };
+  return { createdAt: prCreatedAt, repo: targetRepo };
 }
 
 /** merge_pr 原话校验——规范化文本（对称去包裹引号 + 去空白）。
@@ -1304,19 +1340,6 @@ function hasSubstantiveChars(text: string): boolean {
   return /[\p{Script=Han}\p{L}\p{N}]/u.test(text);
 }
 
-/** 短引用（<4 实义字符）须整条等值——防否定句断章。
- *  搭档独立回「好」/「合吧」= 整条即授权，放行；从「先不合入」里抠「合入」二字 = 断章，
- *  整条等值不成立 → 拒。>=4 字的引用靠子串 + 审计锚点事后核对。 */
-function shortApprovalRequiresWholeEntry(needle: string): boolean {
-  return countSubstantive(needle) < 4;
-}
-
-/** 实义字符计数（汉字/字母/数字） */
-function countSubstantive(text: string): number {
-  const matches = text.match(/[\p{Script=Han}\p{L}\p{N}]/gu);
-  return matches ? matches.length : 0;
-}
-
 /** 去空白比对下的否定断章加固：needle 在 hay 的命中起点紧邻否定字（不/别/勿/没/莫/非）
  *  则拒——「不同意 合入」去空白后「不同意合入」，从「同意」起抠「同意合入」= 跨空白
  *  接缝断章。前邻检查（hay[开始前一字符] 是否定字）可封住此类接缝变体；后邻不查
@@ -1333,8 +1356,8 @@ function hasCardReplyFence(body: string | null): boolean {
     && collectMarkdownCodeNodes(body).some(node => node.lang?.toLowerCase() === 'html-card-reply');
 }
 
-function matchesCardApproval(card: { host: string; repository: string; number: number }, target: { number: number; repo?: string }, needle: string): boolean {
-  return card.host === 'github.com' && card.repository === target.repo?.toLowerCase()
+function matchesCardApproval(card: { host: string; repository: string; number: number }, target: { number: number; repo: string }, needle: string): boolean {
+  return card.host === 'github.com' && card.repository === target.repo
     && card.number === target.number && needle === `${card.number}合入`;
 }
 
@@ -1349,7 +1372,7 @@ function matchesCardApproval(card: { host: string; repository: string; number: n
 async function verifyPartnerApproval(
   ctx: ToolContext,
   partnerApproval: string,
-  target: { number: number; repo?: string },
+  target: { number: number; repo: string },
 ): Promise<{ hit: { id: string; sequenceNum: number; createdAt: string; body: string } } | { error: ToolResponse }> {
   let entries: unknown;
   try {
@@ -1386,14 +1409,13 @@ async function verifyPartnerApproval(
     const stripped = stripHtmlCardFences(e.body ?? '');
     const hay = normalizeApprovalText(stripped);
     if (hay.length === 0 || !hasSubstantiveChars(hay)) return false;
-    if (shortApprovalRequiresWholeEntry(needle)) return hay === needle;
     return hay.includes(needle) && !isNegatedHit(hay, needle);
   });
   if (!hit) {
     return {
       error: errorResponse(
         `[错误] partnerApproval 未在搭档历史消息中命中——“${partnerApproval}”不是搭档任何一条消息的逐字片段` +
-        '（容忍空白/引号形态差异；短引用须整条等值；卡片回执 JSON 围栏不作授权源）。' +
+        '（容忍空白/引号形态差异；卡片回执 JSON 围栏不作授权源）。' +
         '原话不得伪装：推断/拼接/转述都不算授权。无授权原话时先呈终审简报（决策简报卡）请搭档拍板，拿到原话后重试。',
       ),
     };
@@ -1403,8 +1425,7 @@ async function verifyPartnerApproval(
 
 /** merge_pr 子步骤：审计双通道落痕（linked_resources 主 + warn 日志跨对话兜底）。
  *  审计附原话命中锚点（entryId/seq/createdAt）——事后可回查授权语境。
- * 泛化为 merge 授权事件双通道——拒绝路径（原话未命中/时间闸/
- *  短话术闸）同落 linked_resources（content 首 token AUTHORIZATION_REJECTED + 拒绝码，
+ * 泛化为 merge 授权事件双通道——拒绝路径（原话未命中/时间闸）同落 linked_resources（content 首 token AUTHORIZATION_REJECTED + 拒绝码，
  *  与成功授权同 category=merge-authorization，单 PR 授权全景一次查全）；判定语义零改动
  *  （fail-closed 不变），审计写入失败不阻断主行为（拒绝仍是拒绝，合入仍继续——non-fatal
  *  同既有模式）。 */
@@ -1481,22 +1502,17 @@ function buildMergeAuditRecord(
   };
 }
 
-/** 授权时效/精确性闸（方案 A + C）。
- *  时间维度：命中消息必须严格晚于 PR 创建——过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝。
- * 事故锚：2026-10-10 被 36 分钟前针对 的原话「合入了，你继续」误授权合入（原话真实存在但指向别的 PR）。
- *  通用短话术：「合入了」「继续」等短话术天然易跨 PR 误配——含目标 PR 号才算精确授权。
- * 返回结构化拒绝（reasonCode 供审计落痕 + 用户文案原样）；null = 放行。
- *  判定语义零改动——只是把「只落 warn 日志」的拒绝事件补上 linked_resources 审计通道。 */
+/** 授权时效：真实授权必须发生在目标 PR 创建之后。 */
 interface ApprovalGateRejection {
   reasonCode: string;
   userMessage: string;
 }
-function checkApprovalGates(
+function checkApprovalTime(
   ctx: ToolContext,
   logger: Logger | undefined,
-  info: { prNumber: number; partnerApproval: string; approvalAt: string; prCreatedAt: string },
+  info: { prNumber: number; approvalAt: string; prCreatedAt: string },
 ): ApprovalGateRejection | null {
-  const { prNumber, partnerApproval, approvalAt, prCreatedAt } = info;
+  const { prNumber, approvalAt, prCreatedAt } = info;
   const hitMs = Date.parse(approvalAt);
   const prMs = Date.parse(prCreatedAt);
   // 解析异常（NaN）同样拒：fail-open 会静默跳过时间闸，与 fail-closed 承诺矛盾
@@ -1505,15 +1521,6 @@ function checkApprovalGates(
     return {
       reasonCode: "stale_or_unparseable_approval",
       userMessage: `[错误] 无法确认授权原话时间（${approvalAt}）严格晚于 PR 创建时间（${prCreatedAt}）——疑似针对其他 PR 的过期授权或时间数据异常，拒绝合入（未执行）。请搭档针对本 PR 显式确认（带 PR 号，如「${prNumber}合入」）后重试。`,
-    };
-  }
-  // 含号判定用数字边界匹配：「1437合」不算命中目标 （数字子串方向 fail-close）
-  const hasPrecisePrRef = new RegExp(`(?<!\\d)${prNumber}(?!\\d)`).test(partnerApproval);
-  if (countSubstantive(partnerApproval) < 6 && !hasPrecisePrRef) {
-    logger?.warn(`[merge_pr] AUTHORIZATION_REJECTED vague_short_approval prNumber=${prNumber} otter=${ctx.otterId} partnerApproval=${JSON.stringify(partnerApproval)}`);
-    return {
-      reasonCode: "vague_short_approval",
-      userMessage: `[错误] 「${partnerApproval}」是通用短话术且未提及本 PR（#${prNumber}）——短话术跨 PR 误配风险高，请搭档显式确认（带 PR 号，如「${prNumber}合入」）后重试。`,
     };
   }
   return null;
@@ -1548,7 +1555,7 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<
         `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
         `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
         `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
-        `补 delta 复核（检视者覆盖当前 head 的通过回执）或搭档显式豁免后重试；` +
+        `请补当前 head 的独立通过 review 后重试；` +
         `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
       ),
     };
@@ -1598,56 +1605,6 @@ async function buildMergeFailureResponse(prNumber: number, err: unknown, repo?: 
       details: { mergeStateStatus: "UNKNOWN", failedChecks: [], diagnosticError },
     };
   }
-}
-
-/** 定稿编号日期顺延判定（纯函数，时钟可注入测试）。
- *  返回 null = 放行（标题无 F 类特性编号，或编号日期 = 合入当日）；否则返回拒绝信息。
- *  根因：跨日 PR 编号停创建日、合入后 main 历史永久带错日期，两次靠搭档人眼兜底——
- *  定稿改名规程只活在检视/终审/文档三处人执行面，合入执行点无机械闸。
- *  语义：编号日期必须严格等于合入当日（Asia/Shanghai）——同日/已顺延放行，跨日未顺延拒绝。 */
-export function checkFeatureIdDateOnMerge(title: string, now: Date = new Date()): { idDate: string; todayStr: string } | null {
-  // 与日期校验脚本同一正则——只认标题首段的 F 类特性编号（如 [F + 8 位日期 + 后缀]）。
-  const match = title.match(/^\[F([0-9]{8})/);
-  if (!match) return null; // 无 F 编号（chore/dependabot/R 类）→ 跳过硬校验
-  const idDate = match[1];
-  const { year, month, day } = datePartsInZone(now, "Asia/Shanghai");
-  const todayStr = `${year}${String(month).padStart(2, "0")}${String(day).padStart(2, "0")}`;
-  return idDate === todayStr ? null : { idDate, todayStr };
-}
-
-/** 指定时区的年/月/日（Intl.DateTimeFormat.formatToParts，与日期校验脚本同型）。
- *  Why: 不用 toLocaleString 字符串解析（roundtrip 有理论漂移）；不写死 UTC。 */
-function datePartsInZone(date: Date, timeZone: string): { year: number; month: number; day: number } {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
-  let year = 0, month = 0, day = 0;
-  for (const { type, value } of parts) {
-    if (type === "year") year = Number(value);
-    else if (type === "month") month = Number(value);
-    else if (type === "day") day = Number(value);
-  }
-  return { year, month, day };
-}
-
-/** 定稿编号日期顺延闸——merge_pr 合入执行前比对 PR 标题特性编号日期 vs 合入当日（Asia/Shanghai）。
- *  跨日未顺延 → 拒绝并给出改名指引；同日/已顺延/无编号 → 放行。fail-closed（查询标题失败即拒）。 */
-async function checkPrIdDateGate(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
-  let title: string;
-  try {
-    const { stdout } = await execFileAsync("gh", ["pr", "view", String(prNumber), ...(repo ? ["--repo", repo] : []), "--json", "title"], { timeout: 30_000 });
-    title = (JSON.parse(stdout) as { title?: string }).title ?? "";
-  } catch (err) {
-    return { terminal: errorResponse(`[错误] 定稿编号日期闸查询 PR #${prNumber} 标题失败（fail-closed，已拒绝合入）：${err instanceof Error ? err.message : String(err)}。请稍后重试。`) };
-  }
-  const gate = checkFeatureIdDateOnMerge(title, new Date());
-  if (!gate) return {};
-  const y = gate.todayStr.slice(0, 4), m = gate.todayStr.slice(4, 6), d = gate.todayStr.slice(6, 8);
-  return {
-    terminal: errorResponse(
-      `[错误] 定稿编号日期闸拒绝合入（fail-closed）：PR #${prNumber} 标题特性编号日期 ${gate.idDate} 与合入当日 ${gate.todayStr}（Asia/Shanghai）不一致——跨日 PR 需在 squash 合入前把编号顺延到合入当天（定稿改名规程）。\n` +
-      `改名指引（三处一致）：① PR 标题 [F${gate.idDate}xxx] → [F${gate.todayStr}xxx]；② 特性文档路径与 frontmatter id/created_at 顺延至 docs/features/${y}/${m}/${d}/F${gate.todayStr}xxx-*.md（git mv + 改 frontmatter）；③ 改名产生的提交需重新过检视闭环（head 变更后旧回执失效）。完成后重试合入。\n` +
-      `本闸仅机械校验 PR 标题特性编号日期；文档/commit/分支名三处一致由检视维度与定稿规程保证。`,
-    ),
-  };
 }
 
 interface MergedPrEvidence {
@@ -1719,7 +1676,7 @@ async function buildMatterDispositionHint(
   }
 }
 
-/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 定稿日期闸 → 审计 → merge。 */
+/** 授权通过后的合入执行段（抽出控复杂度）——检视闭环闸 → 审计 → merge。 */
 async function performMerge(
   ctx: ToolContext,
   logger: Logger | undefined,
@@ -1735,9 +1692,6 @@ async function performMerge(
   // 检视闭环闸（授权通过后、合入执行前）——当前 head 必须被独立检视回执覆盖。
   const closureCheck = await checkReviewClosureOnPr(prNumber, repo);
   if (closureCheck.terminal) return closureCheck.terminal;
-  // 定稿编号日期顺延闸（合入执行前）——跨日 PR 标题特性编号日期须已顺延到合入当天。
-  const dateGate = await checkPrIdDateGate(prNumber, repo);
-  if (dateGate.terminal) return dateGate.terminal;
   // 审计先落（执行失败也留有授权依据记录），再执行合入。
   // 工具内部 exec 通道——不过 bash 守卫，与 halt_otter 等管理工具同型。
   await writeMergeAudit(ctx, logger, { prNumber, strategy, partnerApproval, approvalAnchor, repo });
@@ -1763,7 +1717,7 @@ function resolveMergeTarget(params: Record<string, unknown>, prNumber: number): 
 function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
   return {
     name: "merge_pr",
-    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR——partnerApproval 必须原样引用搭档的授权原话（如「1095合入」「1431合入」；通用短话术如「合入了」「继续」须带目标 PR 号才算精确授权），不得转述/概括/编造. When: PR 审视通过且搭档已拍板合入时. Not for: 搭档尚未拍板 → 先呈终审简报（决策简报卡），不得调用本工具. Output: 合入结果（mergedAt/mergeCommit）+ 审计记录确认（含原话命中锚点）. GOTCHA: 原话经机械校验——partnerApproval 必须逐字命中当前对话中搭档（user）历史消息的连续片段（容忍空白/引号形态差异；短引用不足4实义字须整条等值，防否定句断章；纯标点拒绝），未命中直接拒绝合入（无原话不允许使用）；时间维度：命中消息的 createdAt 必须严格晚于 PR 创建时间，过期授权（针对更早 PR 的原话，含重放/注入区历史消息）一律拒绝；通用短话术（实义字 <6）不含目标 PR 号同样拒绝并引导带 PR 号重试. 卡片确认必须有服务端来源且绑定准确 repo 和 PR；引用确认显示的「编号合入」，并显式传 repo。仅有回执正文不作授权源. 授权原话落审计双通道（linked_resources + 日志，附命中锚点），伪造留痕可追责.",
+    description: "合并指定 PR（搭档授权闸）. Precondition: 搭档已显式同意合入该 PR；partnerApproval 原样引用授权原话，不得转述、截取相反意思、拼接或编造. When: 当前 PR 已通过独立检视且搭档已拍板. Not for: 搭档未拍板，或上下文不能明确授权指向该 PR → 先呈终审简报请搭档确认. Output: 合入结果及原话命中审计. GOTCHA: 文字原话须命中本对话搭档消息的连续片段且严格晚于 PR 创建；卡片须有服务端来源并与目标仓库和编号一致，引用确认显示的「编号合入」，仅有回执正文不算授权。跨仓显式传 repo；省略时从进程默认仓库中的 PR 确定目标仓并用于后续核验与合入。",
     parameters: {
       type: "object",
       properties: {
@@ -1778,17 +1732,18 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
       const prNumber = params.prNumber as number;
       const partnerApproval = (params.partnerApproval as string)?.trim();
       const strategy = ((params.strategy as string) || "squash");
-      if (!prNumber || prNumber <= 0) {
+      if (!Number.isSafeInteger(prNumber) || prNumber <= 0) {
         return errorResponse("[错误] prNumber 必须是正整数");
       }
       // 跨仓解析：owner/name 或整条 PR URL；URL 形态带号时与 prNumber 核对防错配
-      const { repo, terminal: repoTerminal } = resolveMergeTarget(params, prNumber);
+      const { repo: requestedRepo, terminal: repoTerminal } = resolveMergeTarget(params, prNumber);
       if (repoTerminal) return repoTerminal;
       if (!partnerApproval) {
         return errorResponse("[错误] partnerApproval 为空——必须原样引用搭档的授权原话。搭档尚未拍板时先呈终审简报（决策简报卡），不得调用本工具。");
       }
-      const gate = await checkPrMergeable(prNumber, repo);
+      const gate = await checkPrMergeable(prNumber, requestedRepo);
       if ("terminal" in gate) return gate.terminal;
+      const { repo } = gate;
       // 原话校验闸（物理闸）——逐字命中搭档历史消息才放行，否则拒绝；
       // 位于 PR 状态门之后、审计/执行之前——未命中不执行 merge；起拒绝也落审计（REJECTED approval_not_found）+ warn 日志。
       const approvalCheck = await verifyPartnerApproval(ctx, partnerApproval, { number: prNumber, repo });
@@ -1799,10 +1754,9 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
         await writeMergeAudit(ctx, logger, { prNumber, strategy, partnerApproval, rejected: { reasonCode: "approval_not_found", reasonBrief: notFoundBrief }, repo });
         return approvalCheck.error;
       }
-      // 时间维度闸 + 通用短话术闸（方案 A + C）：过期授权/短话术误配一律拒绝（细节见 checkApprovalGates）。
-      const gateRejection = checkApprovalGates(ctx, logger, {
+      // 时间维度闸：拒绝早于或等于 PR 创建时间的授权。
+      const gateRejection = checkApprovalTime(ctx, logger, {
         prNumber,
-        partnerApproval,
         approvalAt: approvalCheck.hit.createdAt,
         prCreatedAt: gate.createdAt,
       });
@@ -1831,7 +1785,7 @@ function createMergePrTool(ctx: ToolContext, logger?: Logger): AgentTool {
 function createDissolveOtterTool(ctx: ToolContext): AgentTool {
   return {
     name: "dissolve_otter",
-    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已交接、无在途或排队工作且无需保留时，收尾直接解散；搭档明确指示清理同一合格目标，不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场或保留回执；目标物理执行中、或绑定/状态不能核实时保留，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 原执行体不可恢复；会话归档，不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
+    description: "解散指定 Otter. When: 召唤者按 otter-summon 核实本对话、本任务的临时小獭已收工即可直接解散；未闭环待办、在途派工不拦截解散——待办自动转回待重派，名下派工记录落终态。目标正在执行中的会话会被终止（abort）后完成解散。搭档明确指示清理同一合格目标时不再索取批准。Not for: 取消在途工作或清理工作树；保留身份换 session → restart_otter. Output: 退场回执；仅当执行体停止失败（未发生任何解散写入）、目标归属核实失败（如跨对话目标）或真实异常时报错，错误信息就是实际原因，不要改用强制手段。退场成功再用 get_active_participants 回查。GOTCHA: 解散不改写定时任务本体——名下定时任务保持原状，到点时因执行体已不在名册而跳过并留 skipped/pending 台账，需要搭档或大獭手动改派或删除；原执行体不可恢复；会话归档不删除历史。BOUNDARY: 仅本对话本人召唤的临时小獭；不可解散自己、大獭或跨对话目标。",
     parameters: {
       type: "object",
       properties: {

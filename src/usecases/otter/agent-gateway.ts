@@ -1,3 +1,4 @@
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { OtterPromptConfig } from "@contract/api/otter";
 
 /** Agent 配置（create 时传入） */
@@ -27,12 +28,15 @@ export interface SteerSessionOptions {
   requiresImagePayload?: boolean;
   /** Only trusted user Steer may end an executing wait, and only in the originating conversation. */
   wakeWaitInConversationId?: string;
+  replyInput?: ReplyInput;
 }
 
 /** Agent 生命周期网关接口（由 frameworks/agent/ 实现） */
 export interface AgentGateway {
   create(otterId: string, config: AgentConfig): Promise<void>;
   destroy(otterId: string): Promise<void>;
+  /** 仅停内存运行体（abort/evict/映射），不碰数据库删除。可选——未实现时解散链路降级走 destroy（兼容 mock）。 */
+  stopRuntime?(otterId: string): Promise<void>;
   /** Hold ordinary generation-write ownership across the app row and durable writes. */
   withGenerationWrite?<T>(otterId: string, write: () => Promise<T>, resetChannel?: AgentResetChannel): Promise<T>;
   /** If an exclusive owner exists, it must never adopt an unexplained generation. */

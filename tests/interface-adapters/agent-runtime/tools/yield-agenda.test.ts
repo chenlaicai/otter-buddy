@@ -134,7 +134,7 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     expect(await buildPartnerDecisionAgenda(repo, only.id, { conversationId: 'conv-1' })).toBe('');
   });
 
-  it('多件待授权 PR 并存：议程全列议题且明确要求各 PR 独立消息授权（不破坏唯一 PR 合入证据绑定）', async () => {
+  it('多件待授权 PR 并存：议程列全，点卡确认互不串绑，待办标签不猜', async () => {
     const evA = 'ee000051-0000-4000-8000-000000000001';
     const evB = 'ee000052-0000-4000-8000-000000000001';
     const urlA = 'https://github.com/chenlaicai/otter-buddy/pull/7001';
@@ -147,10 +147,9 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     const agenda = await buildPartnerDecisionAgenda(repo, 'not-this-turn', { conversationId: 'conv-1' });
     expect(agenda).toContain('授权合入 7001');
     expect(agenda).toContain('授权合入 7002');
-    expect(agenda).toContain('各自单独一条消息呈递');
-    expect(agenda).toContain('一条消息只含一个 PR 链接');
+    expect(agenda).toContain('卡片只声明一个 PR');
 
-    // 生产授权证据解析器实证：两条独立消息各自可绑定；塞进同一条消息后即便点其中一张卡也无法绑定
+    // 生产授权证据解析器实证：合在同一条消息不猜待办标签，但每张独立卡片仍可确认自己的 PR
     const bodyA = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evA) as { body: string }).body;
     const bodyB = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evB) as { body: string }).body;
     expect(parseMergePresentationTarget(bodyA)?.number).toBe(7001);
@@ -158,8 +157,8 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
 
     const combined = `${urlA}\n${urlB}\n\n` + bodyA.slice(bodyA.indexOf('```html-card')) + '\n\n' + bodyB.slice(bodyB.indexOf('```html-card'));
     expect(parseMergePresentationTarget(combined)).toBeNull();
-    expect(parseMergeConfirmationTarget(combined, 0)).toBeNull();
-    expect(parseMergeConfirmationTarget(combined, 1)).toBeNull();
+    expect(parseMergeConfirmationTarget(combined, 0)?.number).toBe(7001);
+    expect(parseMergeConfirmationTarget(combined, 1)?.number).toBe(7002);
   });
 
   it('small 型不生成议程（权限闸保持）', async () => {
@@ -167,6 +166,47 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     seedEvidence(ev, 'conv-1', 4201);
     await register.execute({ ...baseInput, mergeTarget: target(4201, ev), originMessageId: 'yield-1' });
     expect(await buildPartnerDecisionAgenda(repo, 'other-id', { conversationId: 'conv-1', forOtterType: 'small' })).toBe('');
+  });
+
+  it('议程查询下推 conversationId：仓储仅在收到本对话 ID 时返回数据（否则抛错触发降级）', async () => {
+    const ev = 'ee000061-0000-4000-8000-000000000001';
+    seedEvidence(ev, 'conv-1', 6101);
+    const old = await register.execute({ ...baseInput, title: '本对话旧决策', mergeTarget: target(6101, ev), originMessageId: 'yield-old' });
+    // 模拟 SQL 已按 conversationId 过滤的仓储契约：未传或传错会话 ID 即抛错，议程降级返回空串；
+    // 因此返回非空议程等价于仓储收到正确的 conversationId 并返回了该会话数据。
+    const scopedRepo = {
+      findWaitingOnPartner: async (conversationId?: string) => {
+        if (conversationId !== 'conv-1') throw new Error('missing conversation scope');
+        return [old];
+      },
+    } as unknown as MatterRepository;
+
+    const agenda = await buildPartnerDecisionAgenda(scopedRepo, 'not-this-turn', { conversationId: 'conv-1' });
+    expect(agenda).toContain('本对话旧决策');
+    expect(agenda).not.toContain('其他会话');
+  });
+
+  it('S3（F20261224yvisx）：只有 DPC 存量时议程为空串——确认收尾不进拍板议程', async () => {
+    seedEvidence('ee000004-0000-4000-8000-000000000001', 'conv-1', 4301);
+    const dpc = await register.execute({ ...baseInput, title: '交付收尾确认', mergeTarget: target(4301, 'ee000004-0000-4000-8000-000000000001'), originMessageId: 'yield-1' });
+    db.prepare("UPDATE matters SET state = 'DONE_PENDING_CONFIRM' WHERE id = ?").run(dpc.id);
+    seedEvidence('ee000004-0000-4000-8000-000000000002', 'conv-1', 4302);
+    const fresh = await register.execute({ ...baseInput, title: '本次呈请 4302', mergeTarget: target(4302, 'ee000004-0000-4000-8000-000000000002'), originMessageId: 'yield-2' });
+    expect(await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' })).toBe('');
+  });
+
+  it('S3：DPC 与 WAITING_PARTNER 并存时只列 WAITING_PARTNER', async () => {
+    seedEvidence('ee000005-0000-4000-8000-000000000001', 'conv-1', 4401);
+    const dpc = await register.execute({ ...baseInput, title: '交付收尾确认', mergeTarget: target(4401, 'ee000005-0000-4000-8000-000000000001'), originMessageId: 'yield-1' });
+    db.prepare("UPDATE matters SET state = 'DONE_PENDING_CONFIRM' WHERE id = ?").run(dpc.id);
+    seedEvidence('ee000005-0000-4000-8000-000000000002', 'conv-1', 4402);
+    const wp = await register.execute({ ...baseInput, title: '真拍板项', mergeTarget: target(4402, 'ee000005-0000-4000-8000-000000000002'), originMessageId: 'yield-2' });
+    seedEvidence('ee000005-0000-4000-8000-000000000003', 'conv-1', 4403);
+    const fresh = await register.execute({ ...baseInput, title: '本次呈请 4403', mergeTarget: target(4403, 'ee000005-0000-4000-8000-000000000003'), originMessageId: 'yield-3' });
+    const agenda = await buildPartnerDecisionAgenda(repo, fresh.id, { conversationId: 'conv-1' });
+    expect(agenda).toContain('真拍板项');
+    expect(agenda).not.toContain('交付收尾确认');
+    expect(agenda).not.toContain(wp.id);
   });
 
   it('仓储查询异常：返回空串不抛错（best-effort 注记，不阻断登记主流程）', async () => {

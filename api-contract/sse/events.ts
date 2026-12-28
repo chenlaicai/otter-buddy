@@ -21,7 +21,7 @@ export type SSEEventMap = {
    *  单事件携带全量 body 一次性渲染完整气泡。原 entry.start 伪事件已退役（与 entry.speak 背靠背同数据，纯冗余）。
    * attachments 预留字段——speak 工具暂无附件写入源（speak 侧上传就绪后发射点带值），
    *  IM 出站通道消费时 data.attachments 缺失则按 entryId 补拉（entry 读出链自带投影） */
-  "entry.speak": { entryId: string; invokeId: string; otterId?: string; body: string; otterName?: string; createdAt?: string; otterType?: string; otterColor?: string | null; attachments?: import("../api/entry").EntryAttachmentDTO[] };
+  "entry.speak": { replyOrigin?: import("../api/entry").ReplyOriginDTO; entryId: string; invokeId: string; otterId?: string; body: string; otterName?: string; createdAt?: string; otterType?: string; otterColor?: string | null; attachments?: import("../api/entry").EntryAttachmentDTO[] };
   /** invoke 终态失败（invoke_end entry 对应投影） */
   "entry.failed": { entryId: string; invokeId: string; otterId: string; otterName?: string; body?: string; otterType?: string; otterColor?: string | null };
   /** invoke 内自动重试（系统提醒 + 前端状态回退） */

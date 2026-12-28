@@ -129,13 +129,24 @@ describe('拆闸后闭环行为（2026-12-23 搭档拍板移除触发者/宣告�
     expect(updated.resolvedBy).toBe(`otter:${OWNER}`);
   });
 
-  it('迁移矩阵仍是唯一守卫：矩阵外迁移拒绝', async () => {
-    await repo.create(makeMatter({ state: 'OPEN', waitingOn: null }));
+  it('迁移矩阵仍是唯一守卫：矩阵外迁移拒绝（终态 ABANDONED 不可直转 CLOSED）', async () => {
+    await repo.create(makeMatter({ state: 'ABANDONED', waitingOn: null }));
     await expect(transition.execute({
       conversationId: 'conv-1',
       matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
-      resolution: '跳过认领直接关',
+      resolution: '废弃事项直接改关闭',
     })).rejects.toThrow(/非法迁移/);
+  });
+
+  it('OPEN → CLOSED 直接闭环放行（事项交付不再强制经待确认态）', async () => {
+    await repo.create(makeMatter({ state: 'OPEN', waitingOn: 'partner' }));
+    const closed = await transition.execute({
+      conversationId: 'conv-1',
+      matterId: makeMatter().id, to: 'CLOSED', actor: OWNER,
+      resolution: '本地验证完成并汇报，无需搭档确认',
+    });
+    expect(closed.state).toBe('CLOSED');
+    expect(closed.waitingOn).toBeNull();
   });
 
   it('迁移时补标 closureKind 持久化（留痕标注保留）', async () => {

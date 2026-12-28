@@ -116,6 +116,55 @@ async function loadProviderApi(providerType: string, apiFormat?: "responses" | "
   throw new Error(`Unsupported LLM provider type: ${providerType}`);
 }
 
+/**
+ * api.kimi.com Responses 端点实测档位（curl 实测）：
+ * low / medium / high / max 均 200，minimal 400，none 400（不支持关思考）。
+ * off:null 让 pi-ai clamp 把 off 抬到 low，并在 reasoning 缺省时跳过 effort:"none" 兜底；
+ * medium 映射为 "medium"（responses 实测支持），避免 medium 被 clamp 到 high 抬升计费档。
+ */
+const KIMI_RESPONSES_THINKING_LEVEL_MAP: Record<string, string | null> = {
+  off: null,
+  minimal: null,
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: null,
+  max: "max",
+};
+
+/**
+ * 目录未收录自定义模型的 thinkingLevelMap 兜底。
+ * 空表 {} 会让 pi-ai openai-responses 在 reasoning 缺省 / off 时回落到 `map.off ?? "none"`，
+ * 向 api.kimi.com 发出 reasoning.effort:"none" → 400。
+ * 已知拒收 none 的 host（api.kimi.com）按协议给真实能力表；未知 host 仍保持空表不猜能力。
+ */
+async function resolveFallbackThinkingLevelMap(
+  modelApi: "openai-completions" | "openai-responses" | undefined,
+  apiBaseUrl: string | undefined,
+  modelId: string,
+): Promise<Record<string, string | null>> {
+  if (!apiBaseUrl) return {};
+  let host: string;
+  try {
+    host = new URL(apiBaseUrl).host;
+  } catch {
+    return {};
+  }
+  if (host !== "api.kimi.com") return {};
+  if (modelApi === "openai-responses") {
+    return { ...KIMI_RESPONSES_THINKING_LEVEL_MAP };
+  }
+  if (modelApi !== "openai-completions") {
+    // anthropic-messages（modelApi undefined）等其他协议未经本表实测，保持空表原语义
+    return {};
+  }
+  const modelsMod = await import("@earendil-works/pi-ai/providers/kimi-coding.models");
+  const dict = modelsMod.KIMI_CODING_MODELS as unknown as Record<string, { id?: string; thinkingLevelMap?: Record<string, string | null> }>;
+  const entries = Object.values(dict);
+  const hit = entries.find(m => m.id === modelId) ?? entries.find(m => m.thinkingLevelMap);
+  return hit?.thinkingLevelMap ? { ...hit.thinkingLevelMap } : {};
+}
+
 /** 构造自定义 provider（使用 createProvider）。 */
 async function loadCustomProvider(
   piAi: PiAiModule,
@@ -144,8 +193,9 @@ async function loadCustomProvider(
   if (!hasModel) {
     const template = modelsArray[0] as Record<string, unknown> | undefined;
     if (template) {
+      const thinkingLevelMap = await resolveFallbackThinkingLevelMap(modelApi, options.apiBaseUrl, modelId);
       // eslint-disable-next-line no-console
-      console.warn(`[models-factory] Model "${modelId}" not found in ${providerType} models dict, using template from "${template.id}" but with empty compat/thinkingLevelMap. Available models: ${modelsArray.map(m => (m as Record<string, unknown>).id).join(', ')}`);
+      console.warn(`[models-factory] Model "${modelId}" not found in ${providerType} models dict, using template from "${template.id}" with empty compat and ${Object.keys(thinkingLevelMap).length > 0 ? "host-matched" : "empty"} thinkingLevelMap. Available models: ${modelsArray.map(m => (m as Record<string, unknown>).id).join(', ')}`);
       modelsArray.push({
         id: modelId,
         name: modelId,
@@ -153,9 +203,9 @@ async function loadCustomProvider(
         provider: alias, // 用 alias 作为 provider 字段，确保 SDK auth 解析正确
         baseUrl: options.apiBaseUrl ?? template.baseUrl,
         reasoning: template.reasoning,
-        // 不继承 thinkingLevelMap，避免意外行为；Chat 使用 system，兼容拒绝 developer 角色的网关。
+        // 不继承模板 thinkingLevelMap，避免 OpenAI 模板误配；已知拒收 none 的 host 用实测/目录能力表。Chat 使用 system，兼容拒绝 developer 角色的网关。
         compat: modelApi === "openai-completions" ? { supportsDeveloperRole: false } : {},
-        thinkingLevelMap: {},
+        thinkingLevelMap,
         // 多模态 config 显式 input 优先，缺省回退 provider 模板值
         input: options.input ?? template.input,
         cost: (template as Record<string, unknown>).cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

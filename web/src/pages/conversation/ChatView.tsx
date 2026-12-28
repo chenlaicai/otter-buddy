@@ -1,3 +1,4 @@
+import { JumpToMyLastButton, MyMessagesButton, ReplyReader } from "./ReplyReader"
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {Archive, ShieldAlert, Activity, GripHorizontal, Cpu} from 'lucide-react'
 import type { LocalConversation as Conversation, LocalOtter as Otter, LocalMessage as Message, LocalLinkedResource as LinkedResource } from '../../lib/mappers'
@@ -29,6 +30,7 @@ interface ChatViewProps {
   /** 回锚清零——MessageList floating→pinned 转换时透传（清 newMessagesCount） */
   onPinnedToBottom?: () => void
   onLoadMore?: () => void
+  onEnsureLoaded?: (messageId: string, maxBatches?: number) => Promise<boolean>
   loadingMore?: boolean
   hasMoreBefore?: boolean
   /** 加载历史失败态（透传给 MessageList 加载入口） */
@@ -204,6 +206,7 @@ export function ChatView(props: ChatViewProps) {
     }
   }
 
+  const chatRoot = useRef<HTMLElement>(null)
   const runningNames = props.runningInvokes?.map(invoke =>
     props.otters.find(otter => otter.id === invoke.otterId)?.name || invoke.otterName || '海獭'
   ).join('、')
@@ -214,7 +217,8 @@ export function ChatView(props: ChatViewProps) {
     // 属性只留 -webkit-（不建 CB）→ 覆盖层漂到外层 wrapper 底、探出 main 13px、死区 38px
     // （CI 实测，检视獭发现；本地 dev 25px 绿是环境差异掩盖的断言失实）。relative 使两
     // 环境一致锚 main，不依赖 backdrop-filter 副作用。
-    <main className="relative min-w-0 flex-1 glass rounded-3xl flex flex-col overflow-hidden">
+    <main ref={chatRoot} className="relative min-w-0 flex-1 glass rounded-3xl flex flex-col overflow-hidden">
+      <ReplyReader key={props.conversationId} conversationId={props.conversationId} messages={props.messages} chatRoot={chatRoot} pinRef={props.pinRef} ensureLoaded={props.onEnsureLoaded}>
       {/* Chat Header */}
       <div className="px-1 py-3 flex items-center justify-between gap-1 border-b border-white/40 flex-shrink-0">
         <div className="flex min-w-0 items-center gap-2">
@@ -234,6 +238,7 @@ export function ChatView(props: ChatViewProps) {
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {props.panelControls}
+          {c && <MyMessagesButton />}
           {c && (
             <>
               {/* 过程明细开关——内存态，刷新回默认关闭 */}
@@ -314,7 +319,7 @@ export function ChatView(props: ChatViewProps) {
           ⚠️ 容器不加 overflow-hidden：分割条热区（h-2 -mt-2）靠负 margin 探出 overlay 顶沿
           8px，容器级裁切会把热区连同 hit-test 一起裁掉（拖拽失效，e2e 场景 2/3 实证）；
           溢出收敛由卡片自身 min-h-0 + overflow-hidden 承担（flex 收缩不需要容器裁切） */}
-      <div ref={overlayRef} className="absolute bottom-0 left-0 right-0 z-10 max-h-[60%] flex flex-col">
+      <div ref={overlayRef} data-chat-input-overlay className="absolute bottom-0 left-0 right-0 z-10 max-h-[60%] flex flex-col">
         {/* 分割条热区：输入区顶沿，拖动改变固定高度（仅拖动可变——输入内容不改变边界）。
             卡片在分割条下方：分割条永远在整个输入区（含卡片）的顶沿，拖动语义不变 */}
         <div
@@ -385,6 +390,7 @@ export function ChatView(props: ChatViewProps) {
           onPickFiles={staging.addFiles}
           uploadError={staging.uploadError}
           onDismissUploadError={() => staging.setUploadError(null)}
+          toolbarExtra={<JumpToMyLastButton />}
         />
       </div>
       {showMachineModal && (
@@ -393,6 +399,7 @@ export function ChatView(props: ChatViewProps) {
           onClose={() => setShowMachineModal(false)}
         />
       )}
+      </ReplyReader>
     </main>
   )
 }

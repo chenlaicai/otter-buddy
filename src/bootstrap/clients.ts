@@ -205,15 +205,18 @@ export function buildOtterToolClient(
             otterId: params.otterId,
             body: params.body,
             metadata: params.metadata,
+            replyOrigin: params.replyOrigin,
           });
           // 契约收口：返回 sequenceNum/createdAt——SSE 投影必含字段，
           // 消费方（已读游标/排序）不再依赖发射点各自手拼
-          return { id: entry.entry.id, entryType: entry.entry.entryType, body: entry.entry.body ?? '', sequenceNum: entry.entry.sequenceNum, createdAt: entry.entry.createdAt };
+          return { id: entry.entry.id, entryType: entry.entry.entryType, body: entry.entry.body ?? '', sequenceNum: entry.entry.sequenceNum, createdAt: entry.entry.createdAt, replyOrigin: entry.entry.replyOrigin };
         },
         createYieldEntry: async (params, signal, isHostAborted) => {
           const result = await uc.sendEntry.createYieldEntry(params, signal, isHostAborted);
           return {
-            yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [] },
+            // 契约收口：返回 sequenceNum/createdAt——SSE 投影必含字段，消费方（前端 live handler）
+            // 不再用发射时间顶替创建时间、也不丢序号（时序透传）
+            yieldEntry: { id: result.yieldEntry.id, entryType: result.yieldEntry.entryType, yieldTargets: result.yieldEntry.yieldTargets ?? [], sequenceNum: result.yieldEntry.sequenceNum, createdAt: result.yieldEntry.createdAt },
             ...(result.invokeEndEntry && { invokeEndEntry: { id: result.invokeEndEntry.id, entryType: result.invokeEndEntry.entryType } }),
             invoke: {
               id: result.invoke.id,

@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, type ReactNode } from 'react'
 import { ArrowUp, Paperclip, X, FileText } from 'lucide-react'
 import type { LocalOtter as Otter } from '../../lib/mappers'
 import { OTTER_GRADIENT } from '../../lib/otter-colors'
@@ -24,9 +24,11 @@ interface MessageInputProps {
   onPickFiles: (files: File[]) => void
   uploadError?: UploadErrorInfo | null
   onDismissUploadError?: () => void
+  /** 输入框玻璃条内附加工具按钮（渲染在 MagicWordHelp 左侧，不新增外层高度） */
+  toolbarExtra?: ReactNode
 }
 
-export function MessageInput({ onSend, disabled, placeholder = '输入消息... Enter 发送, @ 提及小獭', otters, conversationId, inputHeight, staged, onRemoveAttachment, onPickFiles, uploadError, onDismissUploadError }: MessageInputProps) {
+export function MessageInput({ onSend, disabled, placeholder = '输入消息... Enter 发送, @ 提及小獭', otters, conversationId, inputHeight, staged, onRemoveAttachment, onPickFiles, uploadError, onDismissUploadError, toolbarExtra }: MessageInputProps) {
   const { draft, saveDraft, clearDraft } = useDraftCache(conversationId)
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   /** 弹层选中过的獭 ID（Slack 模式——选中即绑定身份，不再从文本反解析）。
@@ -263,6 +265,7 @@ export function MessageInput({ onSend, disabled, placeholder = '输入消息... 
             placeholder={placeholder}
             className="min-w-0 flex-1 bg-transparent text-base sm:text-sm text-stone-700 placeholder-stone-400 resize-none outline-none h-full leading-relaxed disabled:opacity-50 overflow-y-auto"
           />
+          {toolbarExtra}
           <MagicWordHelp />
           {/* 双发送模式——主=steer（打断插话，默认）/ 副=followUp（排队等这轮
               说完再接，不打断）。mode 经 onSend 透传 sendMessage 请求体，signal-router

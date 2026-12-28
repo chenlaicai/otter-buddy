@@ -38,7 +38,7 @@ const types = '(Feature Update|BugFix|New Feature|Refactor|Design)';
 // 模块位词表（F20260924mseu）：与 src/entities/document/module-tags.ts 单一真相源同步——
 // hook 无法 import ts，人工内联镜像；tests/entities/document/module-tags.test.ts
 // 元测试从本源码提取清单与真相源字符级比对，单侧改动立即变红。
-// 开放集：清单外的合法词允许提交仅提示；黑名单自指/无边界词硬拒（agent 已除名）。
+// 开放集：清单外合法词允许提交仅提示；黑名单自指/无边界词仅提示不阻断（F20261224flpgr 由硬拒降为提示）。
 const moduleRecommended = ['loop','session','guard','context','web','im','conversation','memory','scheduler','skill','prompt','health','ci','docs','otterbar'];
 const moduleBanned = ['agent','runtime','core','system','general','misc','other'];
 const f = new RegExp('^\\\\[F' + id + '\\\\]\\\\[[a-z]+\\\\]\\\\[' + types + '\\\\](\\\\[Incompatible\\\\])?\\\\s+.+' + cjk + '.*$');
@@ -59,12 +59,12 @@ if (!(f.test(title) || r.test(title))) {
 " "$first_line")
 case "$is_template_valid" in
   banned:*)
-    echo "错误：模块位 [${is_template_valid#banned:}] 在黑名单中——自指/无边界词作为模块标签信息量趋零（agent 已除名，F20260924mseu）。"
-    echo "请按「改了哪个子系统的行为」选词。推荐词表（开放集，清单外合法词可用）："
+    echo "提示：模块位 [${is_template_valid#banned:}] 在黑名单中——自指/无边界词作为模块标签信息量趋零（F20260924mseu），仅提示不阻断。"
+    echo "建议按「改了哪个子系统的行为」选词。推荐词表（开放集，清单外合法词可用）："
     echo "  loop/session/guard/context/web/im/conversation/memory/scheduler/skill/prompt/health/ci/docs/otterbar"
     echo "各词用法详见 src/entities/document/module-tags.ts"
     echo "当前首行: $first_line"
-    exit 1
+    is_template_valid=yes
     ;;
   unlisted:*)
     echo "提示：模块位 [${is_template_valid#unlisted:}] 不在推荐清单——开放集不拦截，继续提交。"
@@ -78,7 +78,7 @@ if [ "$is_template_valid" != "yes" ]; then
   echo "或 [R...][module] 中文标题（R=research，类型字段可省略）"
   echo "说明：ID 前缀 F=feature/bugfix（须带变更类型），R=research。[Incompatible] 仅在存在不兼容更新时出现。"
   echo "日期后固定 5 位小写字母（如 F20261027abcde）；历史旧形态仅识别，新写不接受中划线/数字/其它长度。"
-  echo "module 为小写字母的子系统名（推荐 loop/session/guard/context/web/im/conversation/memory/scheduler/skill/prompt/health/ci/docs/otterbar；清单外开放；自指/兜底词 agent/runtime/core/system/general/misc/other 禁用，F20260924mseu）"
+  echo "module 为小写字母的子系统名（推荐 loop/session/guard/context/web/im/conversation/memory/scheduler/skill/prompt/health/ci/docs/otterbar；清单外开放；自指/兜底词 agent/runtime/core/system/general/misc/other 仅提示不建议）"
   echo "当前首行: $first_line"
   exit 1
 fi
@@ -89,13 +89,8 @@ fi
 # commit 标题会被抹掉，只有 PR 标题进 main 历史，阻断是纯摩擦（#789 处置被误拦实证）；
 # bad_date（非法日期）仍硬拦，凭印象编日期的笔误仍会被拦下。
 
-# F20261119claim: issue 认领 commit 闸——message 引用 #N 时核验 otter-claim
-# （协议顺序：认领 → worktree → commit；网络失败 fail-open，CI 闸兜底）。
-# 置于下方 F/R 分流之前：认领协议不区分 F/R，R 类提交引用 #N 同样核验——
-# 分流后的提前 exit 曾让 R 类绕过本闸（kimi检视獭-1954 MINOR-2）。
-# 「|| exit 1」必须保留：sh 无 set -e，中间命令退出码会被后续命令覆盖
-# （曾实证：闸 exit 1 但 hook 继续跑完 exit 0 → 拒 commit 失效、commit 照常落地）。
-node scripts/commit-msg-claim-gate.mjs "$1" || exit 1
+# F20261119claim: issue 认领 commit 闸已拆（F20261224flpgr：格式硬拦误伤真实提交，
+# 认领纪律归 skill 文本与异体审把关）。
 
 if ! echo "$first_line" | grep -q '^\[F'; then
   exit 0
@@ -107,7 +102,8 @@ if [ $date_exit -ne 0 ]; then
   exit 1
 fi
 
-# F20261106gtagl: Modification-Class 词表闸（方案 A）——声明值必须在五值词表内。
+# F20261106gtagl: Modification-Class 词表闸（方案 A）——声明值超五值词表时仅提示不阻断
+# （F20261224flpgr 由 exit 1 硬拒降为提示；五值词表保留作建议集）。
 # 只管「值合法」，不管「存在/分类正确」——存在性与声明-diff 一致性归 B4 异体审（adversarial-review SKILL B4 段）。
 # 行内匹配容忍历史惯用形态：值后带括号说明（narrow-fix（既有语义内））、值后缀组合（narrow-fix + deletion）。
 # 声明值取首个 token；无声明行放行（占位文件脚本形态、chore 类合法无声明提交不受阻）。
@@ -120,13 +116,11 @@ if [ -n "$modclass_line" ]; then
     narrow-fix|scope-reduction|deletion|mechanism-addition|docs-config)
       ;;
     *)
-      echo "错误：Modification-Class 声明值「$modclass_value」不在词表内。"
-      echo "合法值（与 worktree-isolation skill 步骤 4 声明表对应，F20260908pgrd）："
+      echo "提示：Modification-Class 声明值「$modclass_value」不在词表内，仅提示不阻断（F20261224flpgr）。"
+      echo "建议值（与 worktree-isolation skill 步骤 4 声明表对应，F20260908pgrd）："
       echo "  narrow-fix / scope-reduction / deletion / mechanism-addition / docs-config"
       echo "值后可带括号说明（如 narrow-fix（既有语义内）），不影响的取首个词。"
-      echo "词表外自造值（bugfix/refactor/test-only 等）= 声明纪律失守现场（#1782「bugfix」实证），请对表重选。"
       echo "当前声明行: $modclass_line"
-      exit 1
       ;;
   esac
 fi

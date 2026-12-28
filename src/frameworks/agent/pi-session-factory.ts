@@ -1,4 +1,5 @@
 import type { RoomUserAttempt } from "@usecases/conversation/entry-repository";
+import type { ReplyInput } from "@usecases/ports/reply-origin";
 import type { LiveYieldDisposition, LiveYieldInput } from "@usecases/ports/yield-routing";
 /**
  * PiSessionFactory：基于 pi-durable 1.6.1 Harness 的 AgentGateway 实现。
@@ -288,6 +289,8 @@ export interface InvokeOptions {
   scheduledEvidence?: ScheduledExecutionEvidenceHandle;
   /** Committed yield fallback must not be silently re-admitted in another mode on lock timeout. */
   serialYield?: boolean;
+  replyInput?: ReplyInput;
+  suppressReplyEvidence?: boolean;
   serialYieldId?: string;
   yieldHolderExcluded?: boolean;
   /** 发出獭决定的忙碌时投递方式（yield 的 mode 参数逐层透传）：interrupt=目标忙碌时 steer 打断，
@@ -311,7 +314,8 @@ export interface InvokeOptions {
 function buildPromptOptions(options: InvokeOptions | undefined): DurablePromptOptions | undefined {
   const images = options?.images?.length ? options.images : undefined;
   const beforeSubmit = options?.beforeDurableSubmit;
-  if (images || beforeSubmit) return { images, beforeSubmit };
+  const reply = replyPromptOptions(options);
+  if (images || beforeSubmit || reply.replyInput || reply.suppressReplyEvidence) return { images, beforeSubmit, ...reply };
   return undefined;
 }
 
@@ -585,13 +589,27 @@ export class PiSessionFactory implements AgentGateway {
   async destroy(otterId: string): Promise<void> {
     const release = await this.lockManager.acquire(`session:${otterId}`);
     try {
-      await this._destroyInternal(otterId);
+      await this._stopRuntimeInternal(otterId);
+      // 删除持久化数据（不删除 session 文件，保留用于审计）
+      this.cfg.db.transaction(() => { this.sessionStore.delete(otterId); this.cfg.otterConfigProvider.deleteConfig(otterId); })();
     } finally {
       release();
     }
   }
 
-  private async _destroyInternal(otterId: string): Promise<void> {
+  /** 仅停内存运行体（abort/evict/映射），不碰任何数据库删除。
+   *  解散链路用这个：删库动作（会话映射 + 配置）由解散事务统一原子提交，
+  //  避免「配置已删、事务回滚」的半态（三路拆闸三审发现的隐患根治）。 */
+  async stopRuntime(otterId: string): Promise<void> {
+    const release = await this.lockManager.acquire(`session:${otterId}`);
+    try {
+      await this._stopRuntimeInternal(otterId);
+    } finally {
+      release();
+    }
+  }
+
+  private async _stopRuntimeInternal(otterId: string): Promise<void> {
     const poolKeys = [...this.poolMeta.keys()].filter(key => key === otterId || this.poolMeta.get(key)?.otterId === otterId);
     for (const key of poolKeys) {
       this.pool.evict(key);
@@ -602,8 +620,6 @@ export class PiSessionFactory implements AgentGateway {
       try { await entry.abort(); } catch { /* abort 失败不阻塞销毁 */ }
       this.activeSessions.delete(key);
     }
-    // 删除持久化数据（不删除 session 文件，保留用于审计）
-    this.cfg.db.transaction(() => { this.sessionStore.delete(otterId); this.cfg.otterConfigProvider.deleteConfig(otterId); })();
     this.pendingIdentity.delete(otterId);
     this.legacySessionOtters.delete(otterId);
   }
@@ -1644,6 +1660,7 @@ export class PiSessionFactory implements AgentGateway {
       abort: () => session.abort(),
       steer: (text, options) => session.steer(text, BACKGROUND_CONTEXT, {
         wakeWait: conversationId !== undefined && options?.wakeWaitInConversationId === conversationId,
+        ...(options?.replyInput ? { replyInput: getScopedReplyInput(conversationId, options.replyInput) } : {}),
       }),
       toolCallCount: 0,
       epoch,
@@ -1838,7 +1855,6 @@ export class PiSessionFactory implements AgentGateway {
       onHaltFirstBlock: this.cfg.onHaltFirstBlock as never,
       ...this.roomSessionOptions(room, conversationId, otterId),
     });
-    toolContext.verifyPlacedTeamInput = (yieldId, invokeId) => session.verifyPlacedTeamInput(yieldId, invokeId);
     this.logger.info('Durable session opened', { otterId, modelAlias: resolvedAlias, sessionFile, executionMode: room?.mode ?? 'per-otter' });
 
     const poolKey = this.poolKey(otterId, options?.conversationId);
@@ -1923,7 +1939,7 @@ export class PiSessionFactory implements AgentGateway {
   }
 
   /** Both modes borrow the same live lock owner, never an otter-wide active session scan. */
-  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text }: LiveYieldInput): Promise<LiveYieldDisposition> {
+  async admitCommittedYield({ conversationId, otterId, yieldEntryId, mode, text, replyInput }: LiveYieldInput): Promise<LiveYieldDisposition> {
     const refused = { state: "not-accepted" } as const;
     const holder = this.findLiveHolder(otterId, conversationId);
     const readBack = async () => await (holder?.session ?? this.poolMeta.get(this.poolKey(otterId, conversationId))?.session)
@@ -1934,7 +1950,7 @@ export class PiSessionFactory implements AgentGateway {
     try {
       // Native admission rejects an idle race. Unlike the human path, steer does not wake wait.
       const current = () => this.findLiveHolder(otterId, conversationId)?.invokeId === invokeId;
-      await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId }, current);
+      await session.admitLegacyTeamInput({ yieldEntryId, mode, text, invokeId, ...(getScopedReplyInput(conversationId, replyInput) ? { replyInput: getScopedReplyInput(conversationId, replyInput) } : {}) }, current);
     } catch (error) {
       if (error instanceof ConversationIdle) return refused;
       try {
@@ -1977,10 +1993,10 @@ export class PiSessionFactory implements AgentGateway {
    * 双路径设计（终审）：本方法从 poolMeta 取池级 session（idle 期队列追加，
    *  SDK 原生排队）；旧 per-otter steer 走 activeSessions 前缀扫描（invoke 运行期实时
    *  打断）——两条注入路径的 session 取源不同是设计意图，非遗漏 */
-  followUp(otterId: string, text: string): Promise<boolean>;
+  followUp(otterId: string, text: string, options?: { replyInput?: ReplyInput }): Promise<boolean>;
   followUp(otterId: string, text: string, options: { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean>;
-  followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
-    if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text);
+  followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions; replyInput?: ReplyInput }): Promise<boolean> {
+    if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text, options?.replyInput);
     const conversationId = options.delegatedOptions?.conversationId;
     const poolKey = this.poolKey(otterId, conversationId);
     // 也不向交接旧世排队；false 让链回退锁等待，由 统一处理超时。
@@ -2047,11 +2063,12 @@ export class PiSessionFactory implements AgentGateway {
       lockTimeout ? '等锁超时，消息已转交当前 session 的 followUp 队列。' : '链式派工已注入持有者队列；持有者异常早退时消息随 session 生命周期处理。');
   }
 
-  private async enqueueUserFollowUp(otterId: string, text: string): Promise<boolean> {
+  private async enqueueUserFollowUp(otterId: string, text: string, replyInput?: ReplyInput): Promise<boolean> {
     const pooled = this.poolMeta.get(otterId);
     if (!pooled || !pooled.session.isStreaming) return false;
     try {
-      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT);
+      const source = getScopedReplyInput(pooled.toolContext.conversationId, replyInput);
+      const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, undefined, source);
       return disposition === "queued";
     } catch (err) {
       if (!(err instanceof ConversationIdle)) {
@@ -2080,19 +2097,19 @@ export class PiSessionFactory implements AgentGateway {
   async steerSession(otterId: string, text: string, options?: SteerSessionOptions): Promise<SteerSessionResult> {
     const conversationId = options?.wakeWaitInConversationId;
     if (conversationId && this.roomRuntime.isRoom(conversationId)) {
-      return options?.requiresImagePayload ? false : this.steerRoomUser(otterId, conversationId, text);
+      return options?.requiresImagePayload ? false : this.steerRoomUser(otterId, conversationId, text, getScopedReplyInput(conversationId, options?.replyInput));
     }
     return this.steerLegacySession(otterId, text, options);
   }
 
-  private async steerRoomUser(otterId: string, conversationId: string, text: string): Promise<SteerSessionResult> {
+  private async steerRoomUser(otterId: string, conversationId: string, text: string, replyInput?: ReplyInput): Promise<SteerSessionResult> {
     const holder = this.findLiveHolder(otterId, conversationId);
     if (!holder) return false;
     try {
       return await holder.session.steerRoomUser(text, () => {
         const current = this.findLiveHolder(otterId, conversationId);
         return current?.session === holder.session && current.invokeId === holder.invokeId;
-      });
+      }, replyInput);
     } catch (error) {
       if (error instanceof ConversationIdle) return false;
       // No second invoke when a transport/storage failure could follow admission.
@@ -2173,4 +2190,14 @@ export async function initAgentSessionFactory(config: AgentSessionFactoryConfig,
     promptAssetRoot: config.promptAssetRoot,
     synthesisFallbackAlias: config.synthesisFallbackAlias,
   }, logger);
+}
+
+function replyPromptOptions(options: InvokeOptions | undefined): Pick<DurablePromptOptions, "replyInput" | "suppressReplyEvidence"> {
+  const suppressReplyEvidence = !!(options?.externalProfile || options?.suppressReplyEvidence);
+  const replyInput = suppressReplyEvidence ? undefined : getScopedReplyInput(options?.conversationId, options?.replyInput);
+  return { ...(replyInput ? { replyInput } : {}), ...(suppressReplyEvidence ? { suppressReplyEvidence: true } : {}) };
+}
+
+function getScopedReplyInput(conversationId: string | undefined, input: ReplyInput | undefined): ReplyInput | undefined {
+  return conversationId && input?.conversationId === conversationId ? input : undefined;
 }

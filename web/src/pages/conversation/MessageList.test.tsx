@@ -1216,3 +1216,88 @@ describe('F20261104ssfde 补充：折叠阈值 800 精确边界', () => {
     expect(container.querySelector('[data-testid="scheduler-sysmsg-fold"]')).toBeTruthy()
   })
 })
+
+describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
+  function renderMsgs(msgs: LocalMessage[]) {
+    const ref = { current: true }
+    act(() => {
+      root.render(
+        <MessageList messages={msgs} state="normal" onStopStream={() => {}}
+          onRetryMessage={() => {}} onRetry={() => {}} onGoToSettings={() => {}}
+          otters={[]} conversationId="conv-1" pinRef={ref} />,
+      )
+    })
+  }
+
+  it('仅告知带 handoffNote：完整展示说明文字，不出现「交给 user」', () => {
+    renderMsgs([msg({
+      id: 'y-info', entryType: 'yield', yieldTargets: ['user'],
+      handoffNote: '本地验证已完成，无需你操作，可以直接继续安排下一件事',
+    })])
+    expect(container.textContent).toContain('本地验证已完成，无需你操作，可以直接继续安排下一件事')
+    expect(container.textContent).toContain('交棒给搭档')
+    expect(container.textContent).not.toContain('交给 user')
+    expect(container.querySelector('[data-testid="yield-handoff-note"]')).toBeTruthy()
+  })
+
+  it('显式拍板：显示「请你拍板」', () => {
+    renderMsgs([msg({
+      id: 'y-dec', entryType: 'yield', yieldTargets: ['user'],
+      expectsPartnerDecision: true, handoffNote: '请授权合入',
+    })])
+    expect(container.textContent).toContain('请你拍板')
+    expect(container.textContent).toContain('请授权合入')
+    expect(container.textContent).not.toContain('交给 user')
+  })
+
+  it('獭间交棒：保持「A → 交给 B」不变', () => {
+    renderMsgs([msg({ id: 'y-otter', entryType: 'yield', sn: '大獭', yieldTargets: ['小獭'] })])
+    expect(container.textContent).toContain('大獭 → 交给 小獭')
+  })
+
+  it('旧历史条目（无说明无 L2）→ 永远中性提示看汇报正文，不受后来新事项影响', () => {
+    renderMsgs([msg({ id: 'y-only', entryType: 'yield', sn: '大獭', yieldTargets: ['user'] })])
+    expect(container.textContent).toContain('本次交棒未附说明，请以上方汇报正文为准')
+    expect(container.textContent).not.toContain('仅交接 · 无需你操作')
+    expect(container.textContent).not.toContain('无需拍板')
+  })
+
+  it('未附说明（含历史条目）→ 中性灰箭头「交棒给搭档」+ 中性提示，绝无绿勾/琥珀/系统断言', () => {
+    renderMsgs([msg({ id: 'y-plain', entryType: 'yield', sn: '大獭', yieldTargets: ['user'] })])
+    expect(container.textContent).toContain('本次交棒未附说明，请以上方汇报正文为准')
+    expect(container.textContent).toContain('若汇报正文请你处理或确认，直接在本对话回复；纯告知则无需操作')
+    // 系统不做「无需你操作」类断言（旧版绿勾「仅交接 · 无需你操作」已退役）
+    expect(container.textContent).not.toContain('仅交接 · 无需你操作')
+    expect(container.textContent).not.toContain('请你拍板')
+    // 图标：中性灰箭头而非绿勾（绿勾只会出现在复制按钮上）
+    expect(container.querySelector('.text-emerald-500')).toBeNull()
+  })
+
+  it('带说明的非拍板交棒 → 蓝色信息图标 + 说明原文 + 处理提示，不由系统替它保证「无需操作」', () => {
+    renderMsgs([msg({
+      id: 'y-note', entryType: 'yield', sn: '大獭', yieldTargets: ['user'],
+      handoffNote: '仅告知结果，无需你操作',
+    })])
+    expect(container.textContent).toContain('交棒给搭档')
+    expect(container.querySelector('[data-testid="yield-handoff-note"]')!.textContent).toBe('仅告知结果，无需你操作')
+    expect(container.textContent).toContain('如需处理或回复，直接在本对话回复即可')
+    // 说明原文里用户自己写的「无需你操作」可见，但标题不是绿勾保证
+    expect(container.querySelector('.text-emerald-500')).toBeNull()
+  })
+
+  it('L2 拍板无说明 → 兜底文案不空白干标题，带操作入口提示', () => {
+    renderMsgs([msg({ id: 'y-dec-empty', entryType: 'yield', sn: '大獭', yieldTargets: ['user'], expectsPartnerDecision: true })])
+    expect(container.textContent).toContain('请你拍板')
+    expect(container.querySelector('[data-testid="yield-handoff-note"]')!.textContent).toContain('请查看上方本轮汇报，确认要你拍板的具体事项')
+  })
+
+  it('带说明的非拍板交棒附操作提示，不由系统替它保证「无需操作」', () => {
+    renderMsgs([msg({
+      id: 'y-note', entryType: 'yield', sn: '大獭', yieldTargets: ['user'],
+      handoffNote: '明细已整理，请过目',
+    })])
+    expect(container.textContent).toContain('交棒给搭档')
+    expect(container.textContent).toContain('如需处理或回复，直接在本对话回复即可')
+    expect(container.textContent).not.toContain('仅交接 · 无需你操作')
+  })
+})

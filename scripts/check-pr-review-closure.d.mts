@@ -18,7 +18,6 @@ export interface PrReviewData {
   reviews?: PrReview[];
 }
 
-export declare function extractSection(body: string, titlePattern: string): string | null;
 
 export declare function isDocOnlyPath(p: string): boolean;
 

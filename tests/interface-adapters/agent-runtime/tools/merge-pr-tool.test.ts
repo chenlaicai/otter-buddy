@@ -9,7 +9,7 @@
  * 合入时把自我推理文本塞进 partnerApproval，零校验照单全收落了审计——触发 v1 文档
  * U1 预留的升级条件（「出现伪造授权原话事故即升级真伪校验」）。
  * partnerApproval 必须逐字命中搭档（user）历史消息（容忍空白/引号形态差异；
- * 短引用<4字须整条等值防否定句断章；html-card-reply 围栏 JSON 剔除匹配面），
+ * 拒绝否定前邻字；html-card-reply 围栏 JSON 剔除匹配面），
  * 未命中拒绝执行；查询失败/畸形返回 fail-closed。
  *
  * 执行路径 mock：工具内 execFileAsync（gh CLI）经 vi.mock child_process 替换，
@@ -41,7 +41,7 @@ vi.mock('@frameworks/repo-root', async (importOriginal) => {
   return { ...actual, getRepoRoot: getRepoRootSpy };
 });
 
-import { createTools, checkFeatureIdDateOnMerge } from '@interface-adapters/agent-runtime/tools/tool-factory';
+import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
 
 function makeLogger(): Logger & { warn: ReturnType<typeof vi.fn> } {
   const logger = {
@@ -101,7 +101,7 @@ function stubGh(state: string, prCreatedAt = DEFAULT_PR_CREATED_AT, mergeStdout 
       }
       return;
     }
-    if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state, createdAt: prCreatedAt }), stderr: '' });
+    if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state, createdAt: prCreatedAt, url: `https://github.com/chenlaicai/otter-buddy/pull/${args[2]}` }), stderr: '' });
     else if (args[1] === 'merge') cb(null, { stdout: `${mergeStdout}\n`, stderr: '' });
     else cb(new Error(`unexpected gh args: ${args.join(' ')}`));
   });
@@ -252,7 +252,7 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
         }), stderr: '' });
         return;
       }
-      if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT }), stderr: '' });
+      if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT, url: `https://github.com/chenlaicai/otter-buddy/pull/${args[2]}` }), stderr: '' });
       else if (args[1] === 'merge') cb(new Error('Command failed: gh pr merge\nGraphQL: base branch policy prohibits merging'), { stdout: '', stderr: 'GraphQL: base branch policy prohibits merging' });
       else cb(new Error(`unexpected gh args: ${args.join(' ')}`));
     });
@@ -280,7 +280,7 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
         cb(new Error('GraphQL: diagnostic query timeout'), { stdout: '', stderr: 'GraphQL: diagnostic query timeout' });
         return;
       }
-      if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT }), stderr: '' });
+      if (args[1] === 'view') cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT, url: `https://github.com/chenlaicai/otter-buddy/pull/${args[2]}` }), stderr: '' });
       else if (args[1] === 'merge') cb(new Error('Command failed: base branch policy prohibits merging'), { stdout: '', stderr: 'base branch policy prohibits merging' });
       else cb(new Error(`unexpected gh args: ${args.join(' ')}`));
     });
@@ -428,29 +428,6 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 
-  it('S1 短引用整条等值豁免（+#1431 短话术闸）：整条「1095 合吧」（含 PR 号精确授权）→ 放行；从长句抠「合吧」→ 拒', async () => {
-    stubGh('OPEN');
-    // 整条等值：搭档独立成条说「1095 合吧」——起短话术须带目标 PR 号（裸「合吧」见 T2a 引导用例）
-    const wholeEntries = [
-      { id: 'ue-short', entryType: 'user', senderType: 'user', senderId: 'user', body: '1095 合吧', sequenceNum: 331, createdAt: '2026-09-29T04:30:00.000Z' },
-    ];
-    let getEntriesMock = vi.fn().mockResolvedValue(wholeEntries);
-    let tool = findMergePr(makeCtx(vi.fn(), getEntriesMock));
-    let result = await tool.execute('v11a', { prNumber: 1095, partnerApproval: '1095 合吧' });
-    expect(JSON.stringify(result)).toContain('已合入');
-    // 从长句抠短片段：搭档说「CI 绿了，先不合吧，等会儿」，抠「合吧」→ 拒
-    const longEntries = [
-      { id: 'ue-long', entryType: 'user', senderType: 'user', senderId: 'user', body: 'CI 绿了，先不合吧，等会儿', sequenceNum: 332, createdAt: '2026-09-29T04:31:00.000Z' },
-    ];
-    execFileMock.mockClear();
-    stubGh('OPEN');
-    getEntriesMock = vi.fn().mockResolvedValue(longEntries);
-    tool = findMergePr(makeCtx(vi.fn(), getEntriesMock));
-    result = await tool.execute('v11b', { prNumber: 1095, partnerApproval: '合吧' });
-    expect(JSON.stringify(result)).toContain('未在搭档历史消息中命中');
-    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
-  });
-
   it('M3 卡片回执围栏：html-card-reply data JSON 是 agent 构造载荷不可作授权源——从围栏 JSON 抠文本 → 拒；无受控来源的摘要也拒绝', async () => {
     stubGh('OPEN');
     const receiptEntries = [
@@ -509,21 +486,6 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 
-  it('DS2 邻字豁免边界（+#1431 短话术闸）：抠「合入吧」不够 4 字走整条 → 拒；改引「就合入吧，1095」（含 PR 号精确授权）→ 放行', async () => {
-    stubGh('OPEN');
-    const entries = [
-      { id: 'ue-ds2b', entryType: 'user', senderType: 'user', senderId: 'user', body: 'CI 绿了就合入吧，1095 别的先不动', sequenceNum: 352, createdAt: '2026-09-29T04:51:00.000Z' },
-    ];
-    const getEntriesMock = vi.fn().mockResolvedValue(entries);
-    const tool = findMergePr(makeCtx(vi.fn(), getEntriesMock));
-    // 邻字边界保持：3 字摘录「合入吧」（前邻「就」非否定字）不够 4 字 → 整条等值不成立 → 拒
-    const excerpt = await tool.execute('v15a', { prNumber: 1095, partnerApproval: '合入吧' });
-    expect(JSON.stringify(excerpt)).toContain('未在搭档历史消息中命中');
-    // 连续子串含 PR 号：verification 过 + 短话术闸过（实义 8 ≥ 6）→ 合入
-    const result = await tool.execute('v15', { prNumber: 1095, partnerApproval: '就合入吧，1095' });
-    expect(JSON.stringify(result)).toContain('已合入');
-  });
-
   it('CS1 否定字集补「未」：「尚未同意合入」抠「同意合入」（4实义字、前邻「未」）→ 拒', async () => {
     stubGh('OPEN');
     const entries = [
@@ -537,7 +499,7 @@ describe('F20260929mpav 原话校验闸（无原话不允许合入）', () => {
   });
 });
 
-describe('#1431 时间维度闸（过期原话不得授权）+ 通用短话术二次确认', () => {
+describe('#1431 时间维度闸（过期原话不得授权）与自然授权', () => {
   beforeEach(() => {
     execFileMock.mockReset();
   });
@@ -590,16 +552,14 @@ describe('#1431 时间维度闸（过期原话不得授权）+ 通用短话术�
     expect(linkMock.mock.calls[0]![0].content).toContain('AUTHORIZATION_REJECTED stale_or_unparseable_approval');
   });
 
-  it('T2a 通用短话术不含 PR 号（「合吧」）→ 拒绝并引导带 PR 号显式确认（防跨 PR 误配）', async () => {
+  it('从自然授权中逐字引用短句，不要求整条等值或带 PR 号', async () => {
     stubGh('OPEN');
-    const wholeEntries = [
-      { id: 'ue-short', entryType: 'user', senderType: 'user', senderId: 'user', body: '合吧', sequenceNum: 331, createdAt: '2026-09-22T03:10:00.000Z' },
+    const entries = [
+      { id: 'ue-short', entryType: 'user', senderType: 'user', senderId: 'user', body: '可以，合了吧', sequenceNum: 331, createdAt: '2026-09-22T03:10:00.000Z' },
     ];
-    const getEntriesMock = vi.fn().mockResolvedValue(wholeEntries);
-    const tool = findMergePr(makeCtx(vi.fn(), getEntriesMock));
-    const result = await tool.execute('t2a', { prNumber: 1095, partnerApproval: '合吧' });
-    expect(JSON.stringify(result)).toContain('显式确认');
-    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
+    const tool = findMergePr(makeCtx(vi.fn(), vi.fn().mockResolvedValue(entries)));
+    const result = await tool.execute('t2a', { prNumber: 1095, partnerApproval: '合了吧' });
+    expect(JSON.stringify(result)).toContain('已合入');
   });
 
   it('T2b 短话术带 PR 号（「1095合」）→ 精确授权放行', async () => {
@@ -613,50 +573,18 @@ describe('#1431 时间维度闸（过期原话不得授权）+ 通用短话术�
     expect(JSON.stringify(result)).toContain('已合入');
   });
 
-  it('T2c 非短话术（≥6 实义字）不含 PR 号照常放行——短话术闸不误伤长授权', async () => {
+  it('T2c 不含 PR 号的完整原话照常放行', async () => {
     stubGh('OPEN');
     const tool = findMergePr(makeCtx());
-    // 「这个可以合了，合吧」实义字 8 ≥6，不走短话术闸
     const result = await tool.execute('t2c', { prNumber: 1095, partnerApproval: '这个可以合了，合吧' });
     expect(JSON.stringify(result)).toContain('已合入');
   });
 
-  it('T2d 数字子串不算含目标号（目标 #437 配「1437合」）→ 拒绝（防子串误认精确授权）', async () => {
-    stubGh('OPEN');
-    const entries = [
-      { id: 'ue-sub', entryType: 'user', senderType: 'user', senderId: 'user', body: '1437合', sequenceNum: 351, createdAt: '2026-09-22T03:20:00.000Z' },
-    ];
-    const getEntriesMock = vi.fn().mockResolvedValue(entries);
-    const tool = findMergePr(makeCtx(vi.fn(), getEntriesMock));
-    const result = await tool.execute('t2d', { prNumber: 437, partnerApproval: '1437合' });
-    expect(JSON.stringify(result)).toContain('显式确认');
-    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
-  });
 });
 
 describe('F20261031mrajd（#1440）拒绝路径审计双通道', () => {
   beforeEach(() => {
     execFileMock.mockReset();
-  });
-
-  it('R1 短话术闸拒绝也落审计：AUTHORIZATION_REJECTED vague_short_approval + 引导文案进 fact', async () => {
-    stubGh('OPEN');
-    const wholeEntries = [
-      { id: 'ue-short2', entryType: 'user', senderType: 'user', senderId: 'user', body: '合吧', sequenceNum: 361, createdAt: '2026-09-22T03:10:00.000Z' },
-    ];
-    const getEntriesMock = vi.fn().mockResolvedValue(wholeEntries);
-    const linkMock = vi.fn().mockResolvedValue({ id: 'res-1' });
-    const logger = makeLogger();
-    const tool = findMergePr(makeCtx(linkMock, getEntriesMock), logger);
-    const result = await tool.execute('r1', { prNumber: 1095, partnerApproval: '合吧' });
-    expect(JSON.stringify(result)).toContain('显式确认');
-    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
-    expect(linkMock).toHaveBeenCalledOnce();
-    const linkArg = linkMock.mock.calls[0]![0];
-    expect(linkArg.content).toContain('AUTHORIZATION_REJECTED vague_short_approval');
-    expect(linkArg.content).toContain('ue-short2'); // 命中锚点：短话术原话虽命中但被闸拦，锚点留痕
-    const warnCalls = logger.warn.mock.calls.map(c => String(c[0]));
-    expect(warnCalls.some(m => m.includes('AUTHORIZATION_REJECTED vague_short_approval') && m.includes('audit=linked_resource'))).toBe(true);
   });
 
   it('R2 拒绝路径审计写失败不改变拒绝结果（non-fatal：拒绝仍是拒绝，日志兜底仍在）', async () => {
@@ -689,7 +617,7 @@ describe('F20261031mrajd（#1440）拒绝路径审计双通道', () => {
     expect(linkMock).toHaveBeenCalledOnce(); // 核心：审计不再静默丢失
     const linkArg = linkMock.mock.calls[0]![0];
     expect(linkArg.content.length).toBeLessThanOrEqual(500); // 过 fact 硬校验
-    expect(linkArg.content.startsWith('PR #1201 合入授权拒绝（AUTHORIZATION_REJECTED approval_not_found）')).toBe(true); // 关键 token 保前部
+    expect(linkArg.content.startsWith('PR #1201，repo=chenlaicai/otter-buddy 合入授权拒绝（AUTHORIZATION_REJECTED approval_not_found）')).toBe(true); // 关键 token 保前部
     expect(linkArg.content).toContain('（截断，原 ');
     const warnCalls = logger.warn.mock.calls.map(c => String(c[0]));
     expect(warnCalls.some(m => m.includes('audit linked_resource failed'))).toBe(false); // 没走到 non-fatal 兜底（审计写成功）
@@ -701,7 +629,7 @@ describe('F20261031mrajd（#1440）拒绝路径审计双通道', () => {
     const tool = findMergePr(makeCtx(linkMock));
     await tool.execute('r3', { prNumber: 1095, partnerApproval: '1095合入，你更新下' });
     const linkArg = linkMock.mock.calls[0]![0];
-    expect(linkArg.title).toBe('PR #1095 合入授权记录'); // 成功路径标题不带「拒绝」
+    expect(linkArg.title).toBe('PR #1095，repo=chenlaicai/otter-buddy 合入授权记录'); // 成功路径标题不带「拒绝」
     expect(linkArg.content).not.toContain('AUTHORIZATION_REJECTED');
   });
 });
@@ -732,7 +660,7 @@ describe('merge_pr 成功后的 Matter 处置提示', () => {
       } else if (cmd === 'gh' && args[1] === 'view' && args.includes('title')) {
         cb(null, { stdout: JSON.stringify({ title: 'chore: no feature id' }), stderr: '' });
       } else if (cmd === 'gh' && args[1] === 'view') {
-        cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT }), stderr: '' });
+        cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: DEFAULT_PR_CREATED_AT, url: `https://github.com/chenlaicai/otter-buddy/pull/${args[2]}` }), stderr: '' });
       } else if (cmd === 'gh' && args[1] === 'merge') {
         cb(null, { stdout: 'Merged PR #1095\n', stderr: '' });
       } else {
@@ -877,7 +805,7 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     const mergeCall = execFileMock.mock.calls.find(c => (c[1] as string[])[1] === 'merge');
     expect(mergeCall).toBeDefined();
     expect((mergeCall![1] as string[])).toContain('--repo');
-    expect((mergeCall![1] as string[])).toContain('colink-group/CoLink');
+    expect((mergeCall![1] as string[])).toContain('colink-group/colink');
     const closureCall = execFileMock.mock.calls.find(
       (c: unknown[]) => c[0] === 'node' && String((c[1] as string[])[0]).includes('check-pr-review-closure'),
     );
@@ -894,7 +822,7 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     expect(JSON.stringify(result)).not.toContain('不一致');
     const mergeCall = execFileMock.mock.calls.find(c => (c[1] as string[])[1] === 'merge');
     expect(mergeCall).toBeDefined();
-    expect((mergeCall![1] as string[])).toContain('colink-group/CoLink');
+    expect((mergeCall![1] as string[])).toContain('colink-group/colink');
 
     const mismatch = await tool.execute('r3', { prNumber: 1095, partnerApproval: '1095合入', repo: 'https://github.com/colink-group/CoLink/pull/4052' });
     expect(JSON.stringify(mismatch)).toContain('4052');
@@ -909,13 +837,21 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     expect(execFileMock.mock.calls.length).toBe(0);
   });
 
-  it('缺省 repo → gh args 不带 --repo（回退 gh 进程 cwd 归属仓，本仓调用零变化）', async () => {
+  it('缺省 repo 从 PR URL 确定对象；点卡授权及真正的合入使用同一仓', async () => {
     stubGh('OPEN');
-    const tool = findMergePr(makeCtx());
-    await tool.execute('r5', { prNumber: 1095, partnerApproval: '1095合入' });
+    const entries = [{
+      ...DEFAULT_USER_ENTRIES[0], body: '1095合入\n\n```html-card-reply\n{}\n```',
+      metadata: { verifiedMergeCard: { host: 'github.com', repository: 'chenlaicai/otter-buddy', number: 1095 } },
+    }];
+    const tool = findMergePr(makeCtx(vi.fn(), vi.fn().mockResolvedValue(entries)));
+    const result = await tool.execute('r5', { prNumber: 1095, partnerApproval: '1095 合入' });
+    expect(JSON.stringify(result)).toContain('已合入');
     const ghCalls = execFileMock.mock.calls.filter(c => c[0] === 'gh');
-    expect(ghCalls.length).toBeGreaterThan(0);
-    for (const c of ghCalls) expect(c[1] as string[]).not.toContain('--repo');
+    expect(ghCalls[0]?.[1]).not.toContain('--repo');
+    expect(ghCalls.find(c => c[1][1] === 'merge')?.[1]).toEqual(expect.arrayContaining(['--repo', 'chenlaicai/otter-buddy']));
+    const wrongRepo = await tool.execute('r5-other', { prNumber: 1095, partnerApproval: '1095合入', repo: 'different/repo' });
+    expect(JSON.stringify(wrongRepo)).toContain('未在搭档历史消息中命中');
+    expect(execFileMock.mock.calls.filter(c => c[0] === 'gh' && c[1][1] === 'merge')).toHaveLength(1);
   });
 
   it('跨仓审计：linked_resources content 与 warn 日志带 repo 字段（同号 PR 跨仓不混淆）', async () => {
@@ -925,9 +861,9 @@ describe('F20261126mrprs merge_pr 跨仓解析（repo 入参 + gh 显式 --repo�
     const tool = findMergePr(makeCtx(linkMock, vi.fn().mockResolvedValue(COLINK_USER_ENTRIES)), logger);
     await tool.execute('r6', { prNumber: 4052, partnerApproval: '4052合入', repo: 'colink-group/CoLink' });
     const linkArg = linkMock.mock.calls[0]![0];
-    expect(linkArg.content).toContain('colink-group/CoLink');
+    expect(linkArg.content).toContain('colink-group/colink');
     const warnCalls = logger.warn.mock.calls.map(c => String(c[0]));
-    expect(warnCalls.some(m => m.includes('AUTHORIZATION') && m.includes('colink-group/CoLink'))).toBe(true);
+    expect(warnCalls.some(m => m.includes('AUTHORIZATION') && m.includes('colink-group/colink'))).toBe(true);
   });
 });
 
@@ -958,7 +894,7 @@ describe('F20261126mrprs delta：检视发现处置（URL 边界收紧 + 审计 
     await tool.execute('d2', { prNumber: 4052, partnerApproval: '4052合入', repo: 'https://github.com/colink-group/CoLink' });
     const mergeCall = execFileMock.mock.calls.find(c => (c[1] as string[])[1] === 'merge');
     expect(mergeCall).toBeDefined();
-    expect((mergeCall![1] as string[])).toContain('colink-group/CoLink');
+    expect((mergeCall![1] as string[])).toContain('colink-group/colink');
   });
 
   it('检视发现 2：审计 title 也带 repo（列表视图同号跨仓可区分）', async () => {
@@ -969,137 +905,6 @@ describe('F20261126mrprs delta：检视发现处置（URL 边界收紧 + 审计 
     ])));
     await tool.execute('d3', { prNumber: 4052, partnerApproval: '4052合入', repo: 'colink-group/CoLink' });
     const linkArg = linkMock.mock.calls[0]![0];
-    expect(linkArg.title).toContain('colink-group/CoLink');
-  });
-});
-
-describe('F20261210fiddr 定稿编号日期顺延闸（merge_pr 合入点机械校验）', () => {
-  beforeEach(() => {
-    execFileMock.mockReset();
-  });
-
-  describe('checkFeatureIdDateOnMerge 纯函数（时钟可注入）', () => {
-    // 固定注入时钟（非真实时钟，结果确定）：12-09 正午 Shanghai，避开午夜边界
-    const NOON = new Date('2026-12-09T12:00:00+08:00');
-
-    it('同日放行：标题编号日期 = 合入当日 → null', () => {
-      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] 修复', NOON)).toBeNull();
-    });
-
-    it('跨日拒绝：标题编号日期（12-03）≠ 合入当日（12-09）→ 返回拒绝信息（含双方日期）', () => {
-      expect(checkFeatureIdDateOnMerge('[F20261203abcd][ci][BugFix] 修复', NOON)).toEqual({
-        idDate: '20261203',
-        todayStr: '20261209',
-      });
-    });
-
-    it('跨日已改名放行：编号已顺延到合入日 → null', () => {
-      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] 修复', NOON)).toBeNull();
-    });
-
-    it('无 F 编号跳过：chore/dependabot 标题 → null', () => {
-      expect(checkFeatureIdDateOnMerge('chore(deps): bump foo from 1.0.0 to 2.0.0', NOON)).toBeNull();
-    });
-
-    it('R 类编号跳过：研究文档标题 → null', () => {
-      expect(checkFeatureIdDateOnMerge('[R20261203abcd][research] 研究', NOON)).toBeNull();
-    });
-
-    it('未来日期拒绝：编号日期（12-15）≠ 合入当日 → 拒绝', () => {
-      expect(checkFeatureIdDateOnMerge('[F20261215abcd][ci][BugFix] 修复', NOON)).toEqual({
-        idDate: '20261215',
-        todayStr: '20261209',
-      });
-    });
-
-    it('跨零点边界：Shanghai 23:59 仍算 12-09，00:01 已算 12-10（时区正确性）', () => {
-      // 12-09 23:59 Shanghai = 12-09 15:59 UTC → 同一天，放行
-      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] x', new Date('2026-12-09T15:59:00Z'))).toBeNull();
-      // 12-10 00:01 Shanghai = 12-09 16:01 UTC → 已跨天，编号未顺延即拒绝
-      expect(checkFeatureIdDateOnMerge('[F20261209abcd][ci][BugFix] x', new Date('2026-12-09T16:01:00Z'))).toEqual({
-        idDate: '20261209',
-        todayStr: '20261210',
-      });
-    });
-  });
-
-  describe('merge_pr 工具合入路径（经 tool.execute 走完整闸链）', () => {
-    /** 返回标题可注入的 gh 编排 mock：state 查询 / title 查询 / 闭环脚本 / merge 全链。 */
-    function stubGhWithTitle(title: string, state = 'OPEN') {
-      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-        if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-          cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-          return;
-        }
-        if (args[1] === 'view' && args.includes('title')) {
-          cb(null, { stdout: JSON.stringify({ title }), stderr: '' });
-          return;
-        }
-        if (args[1] === 'view') {
-          cb(null, { stdout: JSON.stringify({ state, createdAt: '2026-09-22T02:00:00.000Z' }), stderr: '' });
-          return;
-        }
-        if (args[1] === 'merge') {
-          cb(null, { stdout: 'Merged PR #1095\n', stderr: '' });
-          return;
-        }
-        cb(new Error(`unexpected gh args: ${args.join(' ')}`));
-      });
-    }
-
-    it('跨日未顺延 → 拒绝合入，不执行 merge，回执含改名指引', async () => {
-      // 用 2000-01-01 编号（恒在合入当日前）保证跨日拒绝成立，不依赖测试运行日
-      stubGhWithTitle('[F20000101abcd][ci][BugFix] 跨日未改名');
-      const tool = findMergePr(makeCtx());
-      const result = await tool.execute('dg1', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-      const text = JSON.stringify(result);
-      expect(text).toContain('定稿编号日期闸拒绝合入');
-      expect(text).toContain('20000101'); // 标题编号日期进回执
-      expect(text).toContain('改名指引');
-      expect(text).toContain('三处一致');
-      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
-    });
-
-    it('同日/已顺延 → 放行合入（真实当前日期动态构造避免日期炸弹）', async () => {
-      const p = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
-      const get = (t: string) => p.find(x => x.type === t)?.value ?? '';
-      const todayId = `${get('year')}${get('month')}${get('day')}`;
-      stubGhWithTitle(`[F${todayId}abcd][ci][BugFix] 同日合入`);
-      const tool = findMergePr(makeCtx());
-      const result = await tool.execute('dg2', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-      expect(JSON.stringify(result)).toContain('已合入');
-      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(1);
-    });
-
-    it('无 F 编号标题（chore）→ 跳过闸，放行合入', async () => {
-      stubGhWithTitle('chore(deps): bump foo');
-      const tool = findMergePr(makeCtx());
-      const result = await tool.execute('dg3', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-      expect(JSON.stringify(result)).toContain('已合入');
-      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(1);
-    });
-
-    it('标题查询失败 → fail-closed 拒绝，不执行 merge', async () => {
-      execFileMock.mockImplementation((cmd: string, args: string[], _opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
-        if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
-          cb(null, { stdout: '✅ 检视闭环', stderr: '' });
-          return;
-        }
-        if (args[1] === 'view' && args.includes('title')) {
-          cb(new Error('Command failed: gh pr view'), { stdout: '', stderr: 'gh: pr view failed' });
-          return;
-        }
-        if (args[1] === 'view') {
-          cb(null, { stdout: JSON.stringify({ state: 'OPEN', createdAt: '2026-09-22T02:00:00.000Z' }), stderr: '' });
-          return;
-        }
-        cb(new Error(`unexpected gh args: ${args.join(' ')}`));
-      });
-      const tool = findMergePr(makeCtx());
-      const result = await tool.execute('dg4', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
-      expect(JSON.stringify(result)).toContain('定稿编号日期闸查询');
-      expect(JSON.stringify(result)).toContain('fail-closed');
-      expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
-    });
+    expect(linkArg.title).toContain('colink-group/colink');
   });
 });

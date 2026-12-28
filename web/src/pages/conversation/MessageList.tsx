@@ -1,12 +1,13 @@
+import { ReplyQuote } from "./ReplyReader"
 import { useEffect, useLayoutEffect, useRef, useState, useCallback, createContext, useContext, useMemo, isValidElement, type CSSProperties, type ComponentProps, type RefObject } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Element as HastElement } from 'hast'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneLight } from 'react-syntax-highlighter/dist/esm/styles/prism'
-import { AlertTriangle, Square, Copy, Check, Clock, RotateCcw, FileText, Zap, Moon, ArrowRight, X, Wrench, Brain, MessageSquare, User } from 'lucide-react'
+import { AlertTriangle, Square, Copy, Check, Clock, RotateCcw, FileText, Zap, Moon, ArrowRight, X, Wrench, Brain, MessageSquare, User, Info } from 'lucide-react'
 import type { LocalMessage as Message, LocalOtter as Otter, LocalAttachment } from '../../lib/mappers'
-import { deriveEntryType, centeredEntryText } from '../../lib/mappers'
+import { deriveEntryType, centeredEntryText, classifyYieldPartner } from '../../lib/mappers'
 import { OTTER_GRADIENT } from '../../lib/otter-colors'
 import { resolveOtterVisual } from '../../lib/otter-visual'
 import { getUserAvatar } from '../../lib/otter-avatars'
@@ -733,6 +734,7 @@ export function MessageList({
         key={conversationId}
         ref={scrollRef}
         onScroll={handleScroll}
+        data-reply-reader-scroll
         className="flex-1 overflow-y-auto"
       >
         {/* 内容包裹 div——ResizeObserver 观测目标。
@@ -935,21 +937,38 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
     // yield targets 历史路径是 otterId（mapEntryDTO 原样透出），渲染前映射显示名；
     // 实时路径已由 index.tsx 映射，双重 map 幂等（名字不是 otterId 时原样返回）
     const mappedTargets = m.yieldTargets?.map(t => otters.find(o => o.id === t)?.name || t)
-    const text = centeredEntryText(mappedTargets ? { ...m, yieldTargets: mappedTargets } : m)
+    // 首屏三态判定（纯条目字段，无外部实时清单）：拍板/带说明交棒/未附说明中性提示。
+    // 獭间交棒（不含 user）保持原「交给 xxx」形态
+    const partnerView = (m.yieldTargets ?? []).includes('user')
+      ? classifyYieldPartner(mappedTargets ? { ...m, yieldTargets: mappedTargets } : m)
+      : null
+    const text = partnerView ? partnerView.title : centeredEntryText(mappedTargets ? { ...m, yieldTargets: mappedTargets } : m)
+    const isPartnerDecisionYield = partnerView?.kind === 'decision'
+    const hasBody = !!(partnerView && (partnerView.note || partnerView.hint))
     // 过程明细（foldedEvents 携带时渲染——开关打开 + 后端投影返回）
     const steps = m.foldedEvents
     return (
       <div className="flex flex-col items-center my-1.5 animate-slideIn">
-        <div className="glass-card px-3 py-1 rounded-full flex items-center gap-1.5 text-[11px] text-stone-500 max-w-[80%]">
-          {isYield ? (
-            <ArrowRight className="w-3 h-3 flex-shrink-0 text-otter-400" />
-          ) : entryKind === 'invoke_start' ? (
-            <Zap className="w-3 h-3 flex-shrink-0 text-otter-400" />
-          ) : (
-            <Moon className="w-3 h-3 flex-shrink-0 text-stone-400" />
+        <div className={`glass-card px-3 py-1 ${hasBody ? 'rounded-2xl' : 'rounded-full'} flex flex-col ${hasBody ? 'items-stretch' : 'items-center'} gap-0.5 text-[11px] text-stone-500 max-w-[85%]`}>
+          <div className="flex items-center gap-1.5">
+            {partnerView && partnerView.kind === 'note' ? (
+              <Info className="w-3 h-3 flex-shrink-0 text-sky-500" />
+            ) : isYield ? (
+              <ArrowRight className={`w-3 h-3 flex-shrink-0 ${isPartnerDecisionYield ? 'text-amber-500' : 'text-stone-400'}`} />
+            ) : entryKind === 'invoke_start' ? (
+              <Zap className="w-3 h-3 flex-shrink-0 text-otter-400" />
+            ) : (
+              <Moon className="w-3 h-3 flex-shrink-0 text-stone-400" />
+            )}
+            <span className="truncate" title={text}>{text}</span>
+            <span className="msg-meta text-[10px] flex-shrink-0">{fmtTime(m.ts)}</span>
+          </div>
+          {partnerView?.note && (
+            <div className="text-[11.5px] text-stone-700 leading-snug whitespace-pre-wrap break-words pt-0.5" data-testid="yield-handoff-note">{partnerView.note}</div>
           )}
-          <span className="truncate" title={text}>{text}</span>
-          <span className="msg-meta text-[10px] flex-shrink-0">{fmtTime(m.ts)}</span>
+          {partnerView?.hint && (
+            <div className="text-[10px] text-stone-400 leading-snug pt-0.5" data-testid="yield-action-hint">{partnerView.hint}</div>
+          )}
         </div>
         {/* 工具调用过程明细（折叠步——call/think/speak/error/user 五形） */}
         {steps && steps.length > 0 && (
@@ -1077,6 +1096,7 @@ function MessageItem({ message: m, otters, onStopStream, onRetryMessage, highlig
           } ${!isUser && inFlight ? 'bubble-live' : ''} ${highlighted ? 'highlight-message' : ''}`}
           style={sideBar}
         >
+          {m.replyOrigin && <ReplyQuote origin={m.replyOrigin} />}
           {/* 切换清扫：StreamingProcess 气泡内流式折叠区已退役——
               流式过程不再嵌在消息气泡，统一在 Session 弹窗（点獭头像）展示。
               后端已停发流式 SSE（1970b43b），历史 messages.events 不再渲染。 */}

@@ -154,7 +154,8 @@ function parseClosureKindParam(params: Record<string, unknown>): TransitionMatte
   return kind === 'fact' || kind === 'decision' ? kind : undefined;
 }
 
-function parseMergeTargetParam(raw: unknown): MatterMergeTarget {
+function parseMergeTargetParam(raw: unknown): MatterMergeTarget | null {
+  if (raw === null) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw as MatterMergeTarget;
   const candidate = raw as Record<string, unknown>;
   return {
@@ -223,7 +224,7 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
   };
   return {
     name: "transition_matter",
-    description: "迁移本对话一件待办的状态（matters 表——状态迁移走 usecase 单入口）. When: 通道 A 对话直复——搭档回复了某件 open matter 的裁决，獭代执行板上迁移并复述确认（on_behalf_of='partner'）；或獭认领 OPEN 事项（→WAITING_OTTER）、宣称完成（→DONE_PENDING_CONFIRM）. Not for: 查清单（用 list_matters）/ 跨对话迁移（守卫拒绝）. Output: 迁移确认（新状态 + 结果/等待方回显）. GOTCHA: ①迁移矩阵守卫（非法组合拒绝——矩阵内迁移任何獭/搭档均可触发，无触发者身份限制）；②闭环类迁移必须填 resolution；③代执行（on_behalf_of 非空）任何迁移都必须填 resolution——写明「代搭档执行：<原话>」留痕（on_behalf_of 仅作留痕语义，不再过身份守卫）.",
+    description: "迁移本对话一件待办的状态（matters 表——状态迁移走 usecase 单入口）. When: 通道 A 对话直复——搭档回复了某件 open matter 的裁决，獭代执行板上迁移并复述确认（on_behalf_of='partner'）；或獭认领 OPEN 事项（→WAITING_OTTER）. 交付闭环：工作办完或结果仅告知时直接迁 CLOSED（resolution 写交付证据），不要推进 DONE_PENDING_CONFIRM 制造悬空确认项——DONE_PENDING_CONFIRM 仅保留给「搭档已拍板、执行完只差最后确认收尾」的窄场景，且不用于纯汇报. Not for: 查清单（用 list_matters）/ 跨对话迁移（守卫拒绝）. Output: 迁移确认（新状态 + 结果/等待方回显）. GOTCHA: ①迁移矩阵守卫（非法组合拒绝——矩阵内迁移任何獭/搭档均可触发，无触发者身份限制）；②闭环类迁移必须填 resolution；③代执行（on_behalf_of 非空）任何迁移都必须填 resolution——写明「代搭档执行：<原话>」留痕（on_behalf_of 仅作留痕语义，不再过身份守卫）.",
     parameters: {
       type: "object",
       properties: {
@@ -234,13 +235,13 @@ export function createTransitionMatterTool(ctx: ToolContext, matterRepo: MatterR
         carrier_kind: { type: "string", enum: ["scheduled_task", "issue", "partner_board"], description: "载体补救（可选——给无载体祖父件补登记载体）：传时 partner_board 自动清空 ref，scheduled_task/issue 必须携 carrier_ref；不传=不改存量载体" },
         carrier_ref: { type: "string", description: "载体引用（与 carrier_kind 搭配）：scheduled_task=任务 UUID/短锚；issue=#号；partner_board 不填" },
         merge_target: {
-          type: "object",
-          description: "同会话同态人工补证（to 必须等于当前非终态状态）：唯一合入 PR 及原始证据。source_ref 可填本对话原始 speak（唯一 canonical PR + 固定脚本/按钮 otterCard.submit 字面量，summary/data.pr 同号），或 html-card-reply 用户回执条目（按浏览器口径联合编号 html-card/html-card-play，回查原 speak、卡序号、PR 与 pr）。回执不能走 RegisterMatter 自动绑定；只能 owner/搭档人工核对点击真伪后显式 transition_matter，系统只校验引用一致性。不可夹带 closure_kind/resolution 等字段，不可清空旧关联或改写闭环留痕。",
+          type: ["object", "null"],
+          description: "可选的只读 PR 标签，可随合法迁移设置或按当前状态单独更新；null 清空，不传保持原值。source_ref 指向本对话存在的条目。标签不代表合入授权，不会自动关账。",
           properties: {
             host: { type: "string", enum: ["github.com"] },
             repository: { type: "string", description: "owner/name" },
             number: { type: "number", description: "PR 正整数编号" },
-            source_ref: { type: "string", description: "本对话原始证据条目 entries.id" },
+            source_ref: { type: "string", description: "本对话条目 entries.id" },
           },
           required: ["host", "repository", "number", "source_ref"],
         },

@@ -17,12 +17,15 @@ export interface EntryAttachmentDTO {
   height?: number | null;
 }
 
+export type ReplyOriginDTO = { entryId: string; kind: "declared_reply" | "direct_input" | "handoff" };
+
 /** 时间线条目 DTO */
 export interface EntryDTO {
   id: string;
   conversationId: string;
   sequenceNum: number;
   entryType: EntryTypeDTO;
+  replyOrigin?: ReplyOriginDTO;
   senderType: "user" | "otter" | "system" | null;
   senderId: string | null;
   body: string | null;
@@ -63,3 +66,16 @@ export interface EntriesResponseDTO {
   entries: EntryDTO[];
   hasMore: boolean;
 }
+
+/** Dedicated reader projection; do not send card/attachment bodies or internal metadata. */
+export interface ReplyReaderEntryDTO {
+  id: string;
+  author: string;
+  mine: boolean;
+  createdAt: string;
+  text: string;
+  kind?: ReplyOriginDTO["kind"];
+}
+
+export interface ReplyReaderPageDTO { items: ReplyReaderEntryDTO[]; next?: number }
+export interface ReplyReaderWindowDTO { anchor: ReplyReaderEntryDTO; around: ReplyReaderEntryDTO[] }

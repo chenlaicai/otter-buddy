@@ -74,7 +74,7 @@ describe('MattersPanel 只读透明窗口', () => {
   it('排序确定可复现：状态优先级（WP→DPC→其他），同状态按等待起点最久在前（全序，四轮检视教训保留）', async () => {
     // 数据混排入参：DPC / WP（新）/ WP（久）——期望渲染序：久等待 → 新等待 → 等确认
     stubHookZeroRender([
-      matter({ id: 'cccc3333-0000-4000-8000-0000000000ff', title: '丙-等确认', state: 'DONE_PENDING_CONFIRM', createdAt: '2026-12-01T00:00:00.000Z' }),
+      matter({ id: 'cccc3333-0000-4000-8000-0000000000ff', title: '丙-等确认', state: 'DONE_PENDING_CONFIRM', waitingFor: null, createdAt: '2026-12-01T00:00:00.000Z' }),
       matter({ id: 'cccc3333-0000-4000-8000-0000000000ee', title: '乙-新等待', state: 'WAITING_PARTNER', createdAt: '2026-12-03T00:00:00.000Z' }),
       matter({ id: 'cccc3333-0000-4000-8000-0000000000dd', title: '甲-久等待', state: 'WAITING_PARTNER', createdAt: '2026-12-01T00:00:00.000Z' }),
     ])
@@ -111,6 +111,68 @@ describe('MattersPanel 只读透明窗口', () => {
     expect(container.textContent).toContain('示例事项')
     expect(container.textContent).toContain('等你决定')
     expect(container.textContent).toContain('等你：拍板是否合入 —— 到对话区说一句即可处理')
+  })
+
+  it('DONE_PENDING_CONFIRM 显示为交付知会而非「等你拍板」', async () => {
+    stubHookZeroRender([
+      matter({ id: 'dddd4444-0000-4000-8000-000000000099', state: 'DONE_PENDING_CONFIRM', title: '本地验证已跑完', resolution: '测试全绿' }),
+    ])
+    renderPanel()
+    await act(async () => { await Promise.resolve() })
+    const item = container.querySelector('[data-state="DONE_PENDING_CONFIRM"]')
+    expect(item).toBeTruthy()
+    expect(item!.textContent).toContain('已交付·待确认')
+    // 主标题用交付结果，不拿旧方案选择标题当确认对象；旧标题降级为关联事项行
+    expect(container.querySelector('[data-testid="matter-dpc-headline"]')!.textContent).toBe('已交付收尾：测试全绿')
+    expect(item!.textContent).toContain('关联事项：本地验证已跑完')
+    // 不再说「无异议无需回复」——确认收尾是可操作请求
+    expect(item!.textContent).toContain('待确认：拍板是否合入')
+    expect(item!.textContent).toContain('仅确认已交付收尾（非批准新方案，确认后也不会开始下一步）')
+    expect(item!.textContent).not.toContain('无需回复')
+    expect(item!.textContent).not.toContain('等你决定')
+    expect(item!.textContent).not.toContain('待你确认收尾')
+  })
+
+  it('D3 反证：title=旧方案标题、resolution=交付结果 → 主标题含「已交付收尾」/交付结果，不以旧方案标题作主标题', async () => {
+    stubHookZeroRender([
+      matter({ id: 'dddd4444-0000-4000-8000-000000000097', state: 'DONE_PENDING_CONFIRM', title: '选择方案 B', resolution: '已完成本地 Pi 验证报告', waitingFor: '确认本次验证收尾' }),
+    ])
+    renderPanel()
+    await act(async () => { await Promise.resolve() })
+    const item = container.querySelector('[data-state="DONE_PENDING_CONFIRM"]')!
+    const headline = container.querySelector('[data-testid="matter-dpc-headline"]')!
+    expect(headline.textContent).toBe('已交付收尾：已完成本地 Pi 验证报告')
+    // 主标题不再是旧方案选择标题（首行 span 不等于 title）
+    expect(headline.textContent).not.toContain('选择方案 B')
+    // waitingFor 与主标题 label 不同 → 保留「待确认」行；固定说明仍在
+    expect(item.textContent).toContain('待确认：确认本次验证收尾')
+    expect(item.textContent).toContain('仅确认已交付收尾（非批准新方案，确认后也不会开始下一步）')
+  })
+
+  it('D3：DPC 无 resolution → 主标题回退 waitingFor；关联事项行不重复', async () => {
+    stubHookZeroRender([
+      matter({ id: 'dddd4444-0000-4000-8000-000000000096', state: 'DONE_PENDING_CONFIRM', title: '纯汇报收尾', waitingFor: '纯汇报收尾', resolution: null }),
+    ])
+    renderPanel()
+    await act(async () => { await Promise.resolve() })
+    expect(container.querySelector('[data-testid="matter-dpc-headline"]')!.textContent).toBe('已交付收尾：纯汇报收尾')
+    expect(container.textContent).not.toContain('关联事项：')
+  })
+
+  it('DONE_PENDING_CONFIRM：waitingFor 与 resolution 皆空 → 主标题固定兜底，title 只进关联事项行', async () => {
+    stubHookZeroRender([
+      matter({ id: 'dddd4444-0000-4000-8000-000000000098', state: 'DONE_PENDING_CONFIRM', title: '选择旧方案B', waitingFor: null, resolution: null }),
+    ])
+    renderPanel()
+    await act(async () => { await Promise.resolve() })
+    const item = container.querySelector('[data-state="DONE_PENDING_CONFIRM"]')!
+    const headline = container.querySelector('[data-testid="matter-dpc-headline"]')!
+    // 主标题绝不使用旧方案标题
+    expect(headline.textContent).toBe('已交付收尾：待补充交付结果说明')
+    expect(headline.textContent).not.toContain('选择旧方案B')
+    // 旧方案标题只在关联事项行出现；固定确认说明仍在
+    expect(item.textContent).toContain('关联事项：选择旧方案B')
+    expect(item.textContent).toContain('仅确认已交付收尾')
   })
 
   it('交互元素全部移除：无输入框/原回执合成导出（写入口只留对话区）', async () => {

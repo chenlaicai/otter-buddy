@@ -56,9 +56,9 @@ describe("commit-msg Modification-Class 词表闸（F20261106gtagl）", () => {
     "Modification-Class: doc-fix",
     "Modification-Class: 机制变更（新增 reset 渠道路由）",
     "Modification-Class: new-feature",
-  ])("拒绝词表外值：%s", (body) => {
+  ])("词表外值仅提示不阻断：%s", (body) => {
     const result = runHook(body);
-    expect(result.status).toBe(1);
+    expect(result.status).toBe(0);
     expect(result.stdout).toContain("不在词表内");
   });
 

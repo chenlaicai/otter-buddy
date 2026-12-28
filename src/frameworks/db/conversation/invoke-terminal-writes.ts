@@ -45,7 +45,6 @@ function routingBindings(yieldEntry: Entry, endEntry?: Entry | null) {
     role,
     externalAllowed: targets.length === 1 && targets[0] === 'user' && !role ? 1 : 0,
     yieldReason: yieldEntry.metadata?.yieldReason ?? null,
-    yieldReply: yieldEntry.metadata?.replyToYield ?? null,
     endPresent: Number(Boolean(endEntry)),
   };
 }
@@ -63,7 +62,6 @@ const YIELD_WHERE = `    WHERE i.id = @invokeId AND i.conversation_id = @convers
           AND prev.entry_type = 'yield'
           AND COALESCE(prev.yield_targets, '') = COALESCE(@targets, '')
           AND COALESCE(json_extract(prev.metadata, '$.yieldReason'), '') = COALESCE(@yieldReason, '')
-          AND COALESCE(json_extract(prev.metadata, '$.replyToYield'), '') = COALESCE(@yieldReply, '')
           AND NOT EXISTS (
             SELECT 1 FROM entries later WHERE later.conversation_id = i.conversation_id AND later.invoke_id = i.id
               AND later.sequence_num > prev.sequence_num AND later.entry_type <> 'invoke_end'
@@ -82,18 +80,7 @@ export function claimYieldCommit(db: Database.Database, { endEntry, otterId, yie
         WHEN @role IS NULL THEN json_remove(metadata, '$.yieldAssignmentRole')
         ELSE json_set(COALESCE(metadata, '{}'), '$.yieldAssignmentRole', @role) END
     ${YIELD_WHERE}
-      AND (@reply IS NULL OR (@now IS NULL AND @role IS NULL AND i.status='running'
-        AND json_extract(i.metadata,'$.externalProfile') IS NULL
-        AND EXISTS (SELECT 1 FROM entries y JOIN invokes source ON source.id=y.invoke_id
-          WHERE y.id=@reply AND y.conversation_id=i.conversation_id AND y.entry_type='yield' AND y.status='completed'
-            AND source.conversation_id=i.conversation_id AND @targets=json_array(source.otter_id)
-            AND json_extract(y.metadata,'$.replyToYield') IS NULL AND json_extract(y.metadata,'$.assignmentRole') IS NULL
-            AND EXISTS (SELECT 1 FROM json_each(y.yield_targets) WHERE value=i.otter_id))
-        AND NOT EXISTS (SELECT 1 FROM entries prior JOIN invokes receiver ON receiver.id=prior.invoke_id
-          WHERE prior.conversation_id=i.conversation_id AND receiver.otter_id=i.otter_id
-            AND prior.entry_type='yield' AND json_extract(prior.metadata,'$.replyToYield')=@reply)))
       AND ((@team IS NOT NULL AND @now IS NULL AND i.status='running' AND json_extract(i.metadata, '$.executionMode')=@roomMode AND json_extract(i.metadata, '$.externalProfile') IS NULL)
-        OR (@reply IS NOT NULL AND @now IS NULL)
         OR (@attempt IS NULL AND @now IS NULL AND i.status = 'running' AND json_extract(i.metadata, '$.executionMode') IS NOT @roomMode)
         OR (@attempt IS NULL AND @now IS NULL AND @teamTargets=1 AND i.status='running' AND json_extract(i.metadata, '$.executionMode')=@roomMode)
         OR (@attempt IS NULL AND @now IS NOT NULL AND json_extract(i.metadata, '$.executionMode') = @roomMode)
@@ -119,7 +106,7 @@ export function claimYieldCommit(db: Database.Database, { endEntry, otterId, yie
           AND json_extract(y.metadata, '$.roomAssignments') IS NOT NULL))
     RETURNING *
   `).get({
-    team: roomTeamAttempt ?? null, reply: yieldEntry.metadata?.replyToYield ?? null, now: endEntry?.createdAt ?? null, attempt: roomUserAttempt ? JSON.stringify(roomUserAttempt) : null, previousAttempt: previousRoomUserAttempt ? JSON.stringify(previousRoomUserAttempt) : null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId,
+    team: roomTeamAttempt ?? null, now: endEntry?.createdAt ?? null, attempt: roomUserAttempt ? JSON.stringify(roomUserAttempt) : null, previousAttempt: previousRoomUserAttempt ? JSON.stringify(previousRoomUserAttempt) : null, roomMode: ROOM_EXECUTION_MODE, invokeId: yieldEntry.invokeId, conversationId: yieldEntry.conversationId, otterId,
     teamTargets: recipients.length ? 1 : 0, members: JSON.stringify([otterId, ...recipients]),
     ...routingBindings(yieldEntry, endEntry),
   }) as InvokeRow | undefined;

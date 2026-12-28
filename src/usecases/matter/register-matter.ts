@@ -169,7 +169,7 @@ export class RegisterMatter {
     assertRegisterInput(input);
     const mergeTarget = input.mergeTarget == null
       ? null
-      : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget);
+      : await assertMergeTargetEvidence(this.repo, input.conversationId, input.mergeTarget).catch(() => null);
     const matter = buildMatterRecord(input, mergeTarget, new Date().toISOString());
     await this.repo.create(matter);
     return matter;

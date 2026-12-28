@@ -13,6 +13,7 @@ import type { Hono } from "hono";
 import { loadConfig, initConfig, resolveConfigPath, type AppConfig } from "@frameworks/config";
 import { createServiceTokenVerifier, resolveServiceToken } from "@interface-adapters/http/auth/service-token";
 import { getRepoRoot } from "@frameworks/repo-root";
+import { createAgentSessionStore } from "@frameworks/agent/agent-session-store";
 import { PinoLogger } from "@frameworks/logger";
 import type { Logger } from "@usecases/ports/logger";
 import type { ModelPool } from "@frameworks/llm/model-pool";
@@ -485,7 +486,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     repos, entryRepo: repos.entry, invokeRepo: repos.invoke, agentGateway,
     embeddingService: queryEmbedding, memoryIndex, appConfig: config, logger,
     workspaceGateway, otterConfigProvider, modelPool,
-    routineRetirement: new RoutineRetirement(new SqliteRoutineRetirement(db), agentGateway),
+    routineRetirement: new RoutineRetirement(new SqliteRoutineRetirement(db, (otterId) => {
+      // 解散事务内的宿主绑定删除：agent_sessions 映射 + otter 配置行，与归档/退场/状态
+      // 同一原子事务——回滚时配置不丢（三审发现的「配置已删、事务回滚」半态根治）。
+      createAgentSessionStore(db).delete(otterId);
+      otterConfigProvider.deleteConfig(otterId);
+    }), agentGateway),
     onEntryProjectionEnqueued: () => {
       const worker = projectionWorkerRef.current;
       if (!worker) return;

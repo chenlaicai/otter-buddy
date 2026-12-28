@@ -168,6 +168,17 @@ describe("F20261111synth #1850 叙事合成 thinking 能力/预算/兜底/档案
     expect(openCalls[0].thinkingLevel).toBe("off");
   });
 
+  it("F1 补：kimi host 未收录新模型 id（k3.2-flash）空表兜底继承 host 目录能力表，选档 low（#2346）", async () => {
+    const uncatalogedModel = { ...KIMI_CUSTOM_MODEL, id: "k3.2-flash", thinkingLevelMap: {} } as unknown as Model<Api>;
+    const { resolveSynthesisThinkingLevelMap } = await import("@frameworks/agent/synthesis-thinking-capability");
+
+    const map = await resolveSynthesisThinkingLevelMap(uncatalogedModel);
+
+    expect(map).toBeDefined();
+    expect(map?.off).toBeNull();
+    expect(pickSynthesisThinkingLevel(map)).toBe("low");
+  });
+
   it("F1 选档：pickSynthesisThinkingLevel 全序取最低可表达档；off 可表达/空表/off:null 全序命中", () => {
     // kimi 真值：off 不可表达 → low（全序第一个字符串档）
     expect(pickSynthesisThinkingLevel({ off: null, minimal: null, low: "low", medium: null, high: "high", max: "max" })).toBe("low");

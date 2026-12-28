@@ -1,3 +1,4 @@
+import type { ReplyOriginDTO } from "@contract/api/entry";
 /** Entry 实体：时间线中的一个条目，取代 Message */
 
 /** 发送者类型 */
@@ -17,6 +18,8 @@ import type { AttachmentRef } from "./attachment";
 
 /** 条目元数据 */
 export interface EntryMetadata {
+  /** Verified HTTP identity at write time (never supplied by a send payload). */
+  authoredByUserId?: string;
   /** Written only by the server Web card-confirmation path. */
   verifiedMergeCard?: { host: 'github.com'; repository: string; number: number; cardId: string; actorId: string };
   /** 外部去重 ID */
@@ -36,6 +39,7 @@ export interface EntryMetadata {
 
 /** 条目实体 */
 export interface Entry {
+  replyOrigin?: ReplyOriginDTO;
   id: string;
   conversationId: string;
   /** 会话内全局序号（时间序） */

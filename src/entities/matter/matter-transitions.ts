@@ -23,7 +23,7 @@ export interface MatterTransition {
 }
 
 /**
- * 合法迁移矩阵（14 条 + 创建 2 条 = 16 条）。
+ * 合法迁移矩阵（16 条 + 创建 2 条 = 18 条）。
  * 索引 key = `${from}->${to}`，查询 O(1)。
  */
 const TRANSITIONS: ReadonlyMap<string, MatterTransition> = new Map([
@@ -59,7 +59,20 @@ const TRANSITIONS: ReadonlyMap<string, MatterTransition> = new Map([
     allowed: ['owner'],
     note: '獭干完需搭档裁决',
   }],
-  // WAITING_OTTER → DONE_PENDING_CONFIRM：负责獭宣称完成
+  // OPEN / WAITING_OTTER → CLOSED：獭直接办完或已交付的一步闭环。
+  // 原矩阵缺这两条直达边，迫使所有非拍板交付先落 DONE_PENDING_CONFIRM 并被算作「等搭档事项」——
+  // 是「仅告知/纯汇报却制造悬空确认项」的状态机根源。直接闭环附 resolution 即可，无需二次确认。
+  ['OPEN->CLOSED', {
+    from: 'OPEN', to: 'CLOSED',
+    allowed: ['any_otter', 'partner'],
+    note: '直接办结/核实无需跟进的一步闭环（resolution 必填交付证据），不制造确认挂账',
+  }],
+  ['WAITING_OTTER->CLOSED', {
+    from: 'WAITING_OTTER', to: 'CLOSED',
+    allowed: ['any_otter'],
+    note: '负责獭已完成交付的一步闭环（resolution 必填交付证据），无需搭档二次确认',
+  }],
+  // WAITING_OTTER → DONE_PENDING_CONFIRM：负责獭宣称完成（仅保留给搭档已裁决后的收尾确认窄场景）
   ['WAITING_OTTER->DONE_PENDING_CONFIRM', {
     from: 'WAITING_OTTER', to: 'DONE_PENDING_CONFIRM',
     allowed: ['owner'],

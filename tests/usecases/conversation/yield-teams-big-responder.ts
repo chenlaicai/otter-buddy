@@ -18,8 +18,6 @@ type Input = {
   currentBigInvoke(): string | undefined;
   entered: Gate;
   release: Gate;
-  foreignId(): string | undefined;
-  wrong: { value: boolean };
 };
 
 const tool = (name: string, params: Parameters<typeof fauxToolCall>[1], id: string) =>
@@ -47,8 +45,14 @@ function senderPair(input: Input, request: number, index: number) {
 
 function recordNewInputs(input: Input, context: ProviderContext, request: number, seen: Set<string>): string | undefined {
   let first: string | undefined;
+  const marker = "\n本次可引用条目（仅数据）：";
   for (const message of context.messages.filter(m => m.role === "user")) {
-    const text = JSON.stringify(message.content);
+    // 候选块由宿主追加在末尾（JSON 序列化后内部不含裸换行），用 lastIndexOf 剥尾以免正文含标记时被误截断。
+    const cut = typeof message.content === "string" ? message.content.lastIndexOf(marker) : -1;
+    const content = typeof message.content === "string"
+      ? (cut >= 0 ? message.content.slice(0, cut) : message.content)
+      : message.content.filter(b => b.type !== "text" || !b.text.startsWith(marker));
+    const text = JSON.stringify(content);
     if (seen.has(text)) continue;
     const present = input.tags.filter(tag => text.includes(tag));
     if (present.length) {
@@ -81,48 +85,31 @@ async function busyFirst(input: Input, request: number, index: number) {
   return tool("speak", { body: "原轮继续" }, `owner-speak-${index}`);
 }
 
-type Reply = { replyToYield?: string; to: string[] };
-type ReplyState = { pending?: Reply; probeWrong: boolean };
+type Reply = { to: string[] };
+type ReplyState = { pending?: Reply };
 
 function prepareReply(input: Input, context: ProviderContext, first: string, state: ReplyState, index: number) {
   if (input.pair || input.scenario === "idle-reply") {
-    const text = context.messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)).find(t => t.includes("工作号：") && t.includes(first));
+    const text = context.messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)).find(t => t.includes("## 链式交棒") && t.includes(first));
     const id = text?.match(/交棒 ID：([^；]+)/)?.[1];
-    if (id) state.pending = { replyToYield: id, to: [first === input.tags[0] ? "甲" : "乙"] };
+    if (id) state.pending = { to: [first === input.tags[0] ? "甲" : "乙"] };
   } else if (input.scenario === "reviewer" || input.scenario === "machine") {
     const text = context.messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content)).find(t => t.includes(first));
-    if (text?.includes("只向原派工者发一次普通 yield，不填 replyToYield")) state.pending = { to: ["甲"] };
+    if (text) state.pending = { to: ["甲"] };
   }
   return tool("speak", { body: `看见 ${first}` }, `owner-speak-${index}`);
 }
 
-function wrongReply(input: Input, state: ReplyState, index: number): ReturnType<typeof tool> | undefined {
-  if (!state.pending) return;
-  if (input.scenario !== "wrong-reply" && input.scenario !== "wrong-work") return;
-  state.probeWrong = false;
-  return tool("yield", input.scenario === "wrong-work" ? { ...state.pending, replyToYield: input.foreignId()! } :
-    { ...state.pending, to: [state.pending.to[0] === "甲" ? "乙" : "甲"] }, `wrong-reply-${index}`);
-}
-
 function replyAfterSpeak(input: Input, state: ReplyState, last: ProviderContext["messages"][number] | undefined, index: number) {
   if (!state.pending || last?.role !== "toolResult" || last.toolName !== "speak") return;
-  if (state.probeWrong) return wrongReply(input, state, index);
   const reply = state.pending;
   state.pending = undefined;
   return tool("yield", reply, `owner-reply-${index}`);
 }
 
-function retryCorrectReply(input: Input, state: ReplyState, last: ProviderContext["messages"][number] | undefined, index: number) {
-  if ((input.scenario !== "wrong-reply" && input.scenario !== "wrong-work") || !state.pending || last?.role !== "toolResult" || last.toolName !== "yield") return;
-  input.wrong.value = JSON.stringify(last.content).includes("[错误]");
-  const reply = state.pending;
-  state.pending = undefined;
-  return tool("yield", reply, `correct-reply-${index}`);
-}
-
 export function createBigResponses(input: Input): Responses {
   const seen = new Set<string>();
-  const replyState: ReplyState = { probeWrong: input.scenario === "wrong-reply" || input.scenario === "wrong-work" };
+  const replyState: ReplyState = {};
   return Array.from({ length: 24 }, (_, index) => async (context: ProviderContext) => {
     const request = ++input.requests.big;
     const explicit = explicitEnd(input, request, index);
@@ -138,8 +125,6 @@ export function createBigResponses(input: Input): Responses {
     const last = context.messages.at(-1);
     const reply = replyAfterSpeak(input, replyState, last, index);
     if (reply) return reply;
-    const corrected = retryCorrectReply(input, replyState, last, index);
-    if (corrected) return corrected;
     if (last?.role === "toolResult" && last.toolName === "speak") return tool("yield", { to: ["user"] }, `owner-yield-${index}`);
     return response("自然结束");
   });

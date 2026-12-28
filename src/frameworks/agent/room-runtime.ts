@@ -23,6 +23,7 @@ export interface RoomSessionAttachment {
   readonly conversation: Conversation;
   isCurrent(): boolean;
   steerUser(text: string, owns: PermissionCheck, context: Context): Promise<SubmissionId | undefined>;
+  readonly appConversationId: string;
   release(): Promise<void>;
 }
 
@@ -70,11 +71,13 @@ export class RoomRuntimeManager {
       // 换世在驻留期即产生新 stale 绑定，冷开墓碑化每段驻留只跑一次——对「本驻留期首见的 獭:世代」补扫。
       await this.#sweepStaleOnNewAttachment(entry, input);
       const current = this.#authorization(input.conversationId, input.otterId, input.generation);
+      let released = false;
       const sameRoute = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch;
       return {
         harness: entry.harness,
         conversation,
-        isCurrent: () => !entry.closing && sameRoute() && current(),
+        appConversationId: input.conversationId,
+        isCurrent: () => !released && !entry.closing && sameRoute() && current(),
         steerUser: (text, owns, context) => this.#run(entry, () => entry.harness.commit(async tx => {
           const eligible = () => routeEpoch !== undefined && this.route(input.conversationId)?.epoch === routeEpoch && current() && owns();
           if (!eligible()) return;
@@ -86,7 +89,7 @@ export class RoomRuntimeManager {
           if (error === ROOM_STEER_STALE) return undefined;
           throw error;
         }),
-        release: () => this.#release(file, entry),
+        release: () => { released = true; return this.#release(file, entry); },
       };
     } catch (error) {
       await this.#release(file, entry);

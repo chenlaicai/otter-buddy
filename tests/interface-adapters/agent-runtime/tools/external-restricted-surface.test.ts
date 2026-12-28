@@ -8,13 +8,14 @@
  * 4) 标签面：外部发送者不得被标成「搭档」
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createTools } from '@interface-adapters/agent-runtime/tools/tool-factory';
 import type { ToolContext } from '@usecases/ports/agent-tools';
 import type { OtterToolClient } from '@usecases/ports/otter-tool-client';
 import { buildInvokeSystemPrompt, RESTRICTED_EXTERNAL_IDENTITY } from '@frameworks/agent/session-helpers';
 import { resolveSignalSenderLabel } from '@usecases/conversation/signal-router';
 import { AgentInvoker } from '@interface-adapters/agent-runtime/agent-invoker';
+import { SPEAK_REPLY_ORIGIN } from '@usecases/ports/reply-origin';
 import { CONVERSATION_KINDS, isConversationKind } from '@entities/conversation/conversation';
 
 function makeClient(): OtterToolClient {
@@ -65,7 +66,19 @@ describe('受限外部会话：speak 参数面与副作用', () => {
     expect(params.required).toEqual(['body']);
     // 普通档仍保留 healing/signal（回归）
     const normal = tool(makeCtx(), 'speak').parameters as { properties: Record<string, unknown> };
-    expect(Object.keys(normal.properties).sort()).toEqual(['body', 'healing', 'signal']);
+    expect(Object.keys(normal.properties).sort()).toEqual(['body', 'healing', 'replyToEntryId', 'signal']);
+  });
+
+  it('restricted speak preserves body without persisting a supplied or host-shaped reply', async () => {
+    const ctx = makeCtx(true);
+    const create = vi.spyOn(ctx.client.conversation.entry, 'createSpeakEntry');
+    const speak = tool(ctx, 'speak');
+    const result = await speak.execute('c1', { body: '合成普通正文', replyToEntryId: 'arbitrary',
+      [SPEAK_REPLY_ORIGIN]: { origin: { entryId: 'arbitrary', kind: 'declared_reply' } },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(create.mock.calls[0][0]).toMatchObject({ body: '合成普通正文' });
+    expect(create.mock.calls[0][0]).not.toHaveProperty('replyOrigin');
   });
 
   it('显式传 healing/signal → 拒绝且不落账', async () => {

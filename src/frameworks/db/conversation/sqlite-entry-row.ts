@@ -15,6 +15,8 @@ export interface EntryRow {
   source: string | null;
   metadata: string | null;
   sender_name: string;
+  reply_origin_target_id?: string | null;
+  reply_origin_kind?: NonNullable<Entry["replyOrigin"]>["kind"] | null;
   context_tokens: number | null;
   context_tokens_max: number | null;
   created_at: string;
@@ -35,6 +37,7 @@ export function rowToEntry(row: EntryRow): Entry {
     status: row.status as EntryStatus,
     source: (row.source ?? null) as EntrySource,
     metadata: row.metadata ? JSON.parse(row.metadata) as EntryMetadata : null,
+    ...(row.reply_origin_target_id && row.reply_origin_kind && { replyOrigin: { entryId: row.reply_origin_target_id, kind: row.reply_origin_kind } }),
     senderName: row.sender_name ?? "",
     contextTokens: row.context_tokens,
     contextTokensMax: row.context_tokens_max,

@@ -426,7 +426,7 @@ describe("SignalRouter 绑定信号热池旁路（F20261224schof S1）", () => {
 
 describe("SignalRouter wait wake intent", () => {
   it.each([
-    ["user entry", {}, { wakeWaitInConversationId: "conv-1" }],
+    ["user entry", {}, { wakeWaitInConversationId: "conv-1", replyInput: { entryId: "entry-u1", conversationId: "conv-1", type: "user", excerpt: "帮我看看", roomEligible: true } }],
     ["system entry", { senderType: "system", entryType: "system" }, undefined],
     ["another conversation", { conversationId: "conv-other" }, undefined],
   ] as const)("only a same-conversation user entry authorizes wake: %s", async (_label, overrides, expected) => {

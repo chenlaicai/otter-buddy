@@ -1,190 +1,95 @@
-/**
- * check-pr-review-closure 机械闸可持续测试。
- *
- * 覆盖闭环谓词四条件（head 覆盖 / 结论段通过语义 / 处置确认 / 审查者署名）的正反路径，
- * 及断环①（检视覆盖后 head 前移）、断环②（alpha 修复 commit 无 review 覆盖）的
- * 真实形态回归——实证 的两处断环均由「覆盖后 head 前移」触发本闸。
- * 另覆盖结论判定限定「审查结论」段（上轮处置确认的「需要修改」不误伤）与
- * 否定式「未通过」误受的修复回归，以及 docs-only 豁免集合。
- */
-import { describe, it, expect } from "vitest";
-import {
-  checkReviewClosure,
-  extractSection,
-  isDocOnlyPath,
-  isDocOnlyDiff,
-  type PrReview,
-} from "../../scripts/check-pr-review-closure.mjs";
+import { describe, expect, it } from "vitest";
+import { checkReviewClosure, isDocOnlyPath, isDocOnlyDiff } from "../../scripts/check-pr-review-closure.mjs";
 
-/** 构造一条 review：commit oid 可空，body 可定制 */
-function review(oid: string | null, body: string): PrReview {
-  return { commit: oid ? { oid } : null, body, state: "COMMENTED", author: { login: "chenlaicai" } };
-}
-
-/** 覆盖 head 的通过回执（满足四条件） */
-const PASS_BODY = [
-  "## 审查者",
-  "reviewer-1902-dspro",
-  "",
-  "## 审查结论",
-  "**通过（delta 复核）**",
-  "",
-  "## 上轮处置确认",
-  "- minor-1 修复 ✓ 已复核",
-  "- alpha 两处修复 ✓ 已复核",
-].join("\n");
-
-describe("checkReviewClosure 闭环谓词四条件", () => {
-  it("四条件齐备 → closed", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      author: { login: "chenlaicai" },
-      reviews: [review("aaa1111", PASS_BODY)],
-    });
-    expect(r).toEqual({ ok: true, status: "closed", reasons: [] });
-  });
-
-  it("无 headRefOid → undeterminable（数据不完整拒判）", () => {
-    const r = checkReviewClosure({ headRefOid: null, reviews: [review("aaa1111", PASS_BODY)] });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("undeterminable");
-  });
-
-  it("无 reviews → no_review（从未走过独立检视）", () => {
-    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [] });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("no_review");
-  });
-
-  it("head 前移无覆盖 → head_not_covered（实证断环①②的核心形态）", () => {
-    const r = checkReviewClosure({
-      headRefOid: "ccc3333",
-      author: { login: "chenlaicai" },
-      reviews: [review("aaa1111", PASS_BODY)], // 检视覆盖停在旧 commit，head 已前移
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("head_not_covered");
-    expect(r.reasons[0]).toContain("无检视覆盖");
-  });
-
-  it("覆盖回执结论段「需要修改」→ needs_changes（优先于通过词判定）", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      reviews: [
-        review(
-          "aaa1111",
-          "## 审查者\nreviewer-1\n## 审查结论\n**需要修改**\n## 上轮处置确认\n- x",
-        ),
-      ],
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("needs_changes");
-  });
-
-  it("覆盖回执无「审查结论」段 → no_conclusion", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      reviews: [review("aaa1111", "## 审查者\nreviewer-1\n## 上轮处置确认\n- x")],
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("no_conclusion");
-  });
-
-  it("结论段无通过结论词 → no_pass_semantics", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      reviews: [review("aaa1111", "## 审查者\nreviewer-1\n## 审查结论\n看起来不错\n## 上轮处置确认\n- x")],
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("no_pass_semantics");
-  });
-
-  it("覆盖回执无处置确认段 → no_disposition", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      reviews: [review("aaa1111", "## 审查者\nreviewer-1\n## 审查结论\n**通过（delta 复核）**\n看起来不错")],
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("no_disposition");
-  });
-
-  it("覆盖回执无审查者署名 → no_reviewer", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      reviews: [review("aaa1111", "## 审查结论\n**通过（delta 复核）**\n## 上轮处置确认\n- x")],
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("no_reviewer");
-  });
-
-  it("多条 review：旧 head 断环、覆盖 head 的最后一条通过 → closed", () => {
-    const r = checkReviewClosure({
-      headRefOid: "ccc3333",
-      reviews: [
-        review("aaa1111", PASS_BODY),
-        review("bbb2222", "## 审查者\nreviewer-2\n## 审查结论\n**需要修改**\n## 上轮处置确认\n- 还有问题"),
-        review("ccc3333", PASS_BODY),
-      ],
-    });
-    expect(r.ok).toBe(true);
-  });
-
-  it("结论=通过但上轮处置确认含「需要修改」→ closed（不再误拒）", () => {
-    const body = [
-      "## 审查者",
-      "reviewer-1",
-      "## 审查结论",
-      "**通过（delta 复核）**",
-      "## 上轮处置确认",
-      "| 上轮发现 | 处置终态 | 证据 |",
-      "| 发现1（需要修改）→ 已修复 | 修复+delta 确认 | file:line |",
-    ].join("\n");
-    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [review("aaa1111", body)] });
-    expect(r).toEqual({ ok: true, status: "closed", reasons: [] });
-  });
-
-  it("结论段否定式「没有通过」→ neg_pass 拒绝", () => {
-    const r = checkReviewClosure({
-      headRefOid: "aaa1111",
-      reviews: [
-        review("aaa1111", "## 审查者\nreviewer-1\n## 审查结论\n我没有通过完整回归，但基本通过\n## 上轮处置确认\n- x"),
-      ],
-    });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("neg_pass");
-  });
-
-  it("覆盖 head 的回执 body 为空 → no_conclusion", () => {
-    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [review("aaa1111", "")] });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("no_conclusion");
-  });
+const HEAD = "a".repeat(40);
+const pr = { headRefOid: HEAD, author: { login: "author" } };
+const review = (state: string, body = "", login = "reviewer", head = HEAD) => ({
+  state, body, author: { login }, commit: { oid: head },
 });
 
-describe("首行审查结论格式兼容", () => {
-  it("首行粗体通过结论 + 处置与署名 → closed", () => {
-    const body = "**审查结论：通过（delta 复核）**\n## 审查者\n检视獭-2137\n## 上轮处置确认\n- 两项均已处置";
-    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [review("aaa1111", body)] });
-    expect(r).toEqual({ ok: true, status: "closed", reasons: [] });
+describe("当前 head 独立检视", () => {
+  it("接受其他账号在当前 head 的原生 APPROVED，不要求正文", () => {
+    expect(checkReviewClosure({ ...pr, reviews: [review("APPROVED")] })).toMatchObject({ ok: true });
   });
 
-  it("首行粗体需要修改 → needs_changes", () => {
-    const body = "**审查结论：需要修改**\n## 审查者\n检视獭-2137\n## 上轮处置确认\n- 严重发现待修";
-    const r = checkReviewClosure({ headRefOid: "aaa1111", reviews: [review("aaa1111", body)] });
-    expect(r.ok).toBe(false);
-    expect(r.status).toBe("needs_changes");
-  });
-});
-
-describe("extractSection 结论段提取", () => {
-  it("提取「## 审查结论」到下一个 ## 之间的内容", () => {
-    const body = "## 审查者\nreviewer-1\n## 审查结论\n**通过**\n## 上轮处置确认\n- x";
-    const s = extractSection(body, "审查结论");
-    expect(s).toBe("\n**通过**\n");
+  it("同账号的检视通过回执不依赖固定段名、处置词和签名格式", () => {
+    expect(checkReviewClosure({ ...pr, reviews: [review("COMMENTED", "复核人：检视獭甲。当前版本复核通过。", "author")] })).toMatchObject({ ok: true });
   });
 
-  it("无该段 → null", () => {
-    expect(extractSection("## 审查者\nreviewer-1", "审查结论")).toBeNull();
+  it.each(["检视獭：检视结论：未通过", "审查结论：测试通过，但需要修改\n检视獭", "审查结论：尚不通过\n检视獭"])("不把否定回执当通过：%s", body => {
+    expect(checkReviewClosure({ ...pr, reviews: [review("COMMENTED", body, "author")] })).toMatchObject({ ok: false });
+  });
+
+  it("无检视身份的自评评论不算通过；作者本人原生 APPROVED 在共享账号下计入通过", () => {
+    expect(checkReviewClosure({ ...pr, reviews: [review("COMMENTED", "自测通过", "author")] })).toMatchObject({ ok: false });
+    expect(checkReviewClosure({ ...pr, reviews: [review("APPROVED", "", "author")] })).toMatchObject({ ok: true, status: "closed" });
+  });
+
+  it("旧 head 的 review 不通过；无检视身份的评论不参与判定（不依赖登录名）", () => {
+    expect(checkReviewClosure({ ...pr, reviews: [review("APPROVED", "", "reviewer", "old-head")] })).toMatchObject({ ok: false, status: "head_not_covered" });
+    expect(checkReviewClosure({ ...pr, reviews: [review("COMMENTED", "**审查结论：通过**\n检视獭-1", "")] })).toMatchObject({ ok: true, status: "closed" });
+  });
+
+  it("最新独立检视要求修改时拒绝；后续重新通过则放行", () => {
+    const reviews = [review("APPROVED"), review("CHANGES_REQUESTED")];
+    expect(checkReviewClosure({ ...pr, reviews })).toMatchObject({ ok: false, status: "needs_changes" });
+    expect(checkReviewClosure({ ...pr, reviews: [...reviews, review("APPROVED")] })).toMatchObject({ ok: true });
+  });
+
+  it("旧通过不覆盖最近的共享账号修改要求；带检视身份的无结论回执 fail-closed", () => {
+    const old = review("COMMENTED", "**审查结论：通过**\n检视獭甲", "author");
+    const blocking = review("COMMENTED", "## 审查者\n检视獭甲\n## 审查结论\n\n仍需要修改。", "author");
+    expect(checkReviewClosure({ ...pr, reviews: [old, blocking] })).toMatchObject({ ok: false, status: "needs_changes" });
+    // 普通讨论（无检视身份字样）不参与判定，通过回执仍有效
+    const chatter = review("COMMENTED", "收到，我看看部署日志再同步。", "author");
+    expect(checkReviewClosure({ ...pr, reviews: [old, chatter] })).toMatchObject({ ok: true, status: "closed" });
+  });
+
+  it("结论行已明确通过时，不因下一段复述旧问题而误拦", () => {
+    const receipt = review("COMMENTED", "**审查结论：通过**\n旧结论为需要修改，现已修复。\n检视獭甲", "author");
+    expect(checkReviewClosure({ ...pr, reviews: [receipt] })).toMatchObject({ ok: true });
+  });
+
+  it("区分没有当前 head 通过记录和查询数据不完整", () => {
+    expect(checkReviewClosure({ ...pr, reviews: [] })).toMatchObject({ ok: false, status: "no_review", reasons: [expect.stringContaining("缺当前 head 的独立通过 review")] });
+    expect(checkReviewClosure({ ...pr })).toMatchObject({ ok: false, status: "undeterminable" });
+  });
+
+  it("夹字否定结论不判通过：不能/未予/未能/不予通过均 fail-closed", () => {
+    for (const word of ["不能通过", "未予通过", "未能通过", "不予通过", "通过不了", "通过条件不满足"]) {
+      expect(checkReviewClosure({ ...pr, reviews: [review("COMMENTED", `**审查结论：${word}**\n检视獭-1`)] }))
+        .toMatchObject({ ok: false, status: "needs_changes" });
+    }
+  });
+
+  it("最新回执结论待处置/存在问题时不沿用更早的通过", () => {
+    const older = review("COMMENTED", "**审查结论：通过**\n检视獭-1", "x", HEAD);
+    const latestPending = review("COMMENTED", "**审查结论：待处置（仅建议发现）**\n检视獭-2");
+    const latestIssues = review("COMMENTED", "## 审查者\n检视獭-2\n## 审查结论\n存在以下问题\n");
+    expect(checkReviewClosure({ ...pr, reviews: [older, latestPending] })).toMatchObject({ ok: false });
+    expect(checkReviewClosure({ ...pr, reviews: [older, latestIssues] })).toMatchObject({ ok: false });
+  });
+
+  it("共享账号的原生 CHANGES_REQUESTED 不被跳过，不沿用之前的通过", () => {
+    const older = review("COMMENTED", "**审查结论：通过**\n检视獭-1", "x", HEAD);
+    const sameLoginCr = review("CHANGES_REQUESTED", "需要修改", "author");
+    expect(checkReviewClosure({ ...pr, reviews: [older, sameLoginCr] })).toMatchObject({ ok: false, status: "needs_changes" });
+  });
+
+  it("共享账号的原生 APPROVED 同样计入通过", () => {
+    expect(checkReviewClosure({ ...pr, reviews: [review("APPROVED", "", "author")] })).toMatchObject({ ok: true, status: "closed" });
+  });
+
+  it("带检视身份但无明确结论的回执 fail-closed，不沿用更早的通过", () => {
+    const older = review("COMMENTED", "**审查结论：通过**\n检视獭-1", "x", HEAD);
+    const unclear = review("COMMENTED", "检视獭-2 收到，正在复核中");
+    expect(checkReviewClosure({ ...pr, reviews: [older, unclear] })).toMatchObject({ ok: false, status: "unclear_verdict" });
+  });
+
+  it("无检视身份的普通讨论评论不参与判定，不影响更早通过回执", () => {
+    const older = review("COMMENTED", "**审查结论：通过**\n检视獭-1", "x", HEAD);
+    const chatter = review("COMMENTED", "好的，我看看部署日志");
+    expect(checkReviewClosure({ ...pr, reviews: [older, chatter] })).toMatchObject({ ok: true, status: "closed" });
   });
 });
 
