@@ -16,11 +16,11 @@
  * 退出码：0 闭环（含 docs-only 豁免）/ 1 断环 / 2 拒判（数据不足或查询失败——fail-closed 同态）。
  * 用法：
  *   node scripts/check-pr-review-closure.mjs --pr-number <n> [--repo <owner/name>] [--base <ref>]
- *     默认合入/CI 检查：--repo 只指定 PR 的仓库，文件比对使用当前 Git 仓库的本地对象。
+ *     合入/CI 检查：显式传 --repo 且不传 --base 时，在目标仓按该 PR 固定 base/head SHA
+ *     查询文件清单（不依赖进程 cwd 的本地仓库持有目标仓提交）；不传 --repo 或显式传 --base
+ *     时使用本地 git diff。查不到完整清单不作纯文档豁免，仍检查检视回执。
  *   node scripts/check-pr-review-closure.mjs --presentation --pr-number <n> [--repo <owner/name>]
- *     从本仓手动核对另一仓 PR：显式传 --repo，不同时传 --base。
- *     在目标仓按该 PR 的固定提交查询文件清单，不需要把目标仓拉到本地。
- *     查不到完整清单就不作纯文档豁免，仍检查检视回执。此模式只读，不代替合入检查。
+ *     从本仓手动核对另一仓 PR：显式传 --repo，不同时传 --base。只读呈递核对，不代替合入检查。
  *   node scripts/check-pr-review-closure.mjs --json-file <path>                读本地 JSON（CI/测试注入，跳过 docs-only）
  * 环境变量：GH_TOKEN（CI 拉 gh 用，本地已登录可省略）。
  */
@@ -202,23 +202,24 @@ export function main(argv = process.argv.slice(2)) {
         return;
       }
       if (presentation && repo && baseIdx >= 0) throw new Error("--repo 的文件查询固定按 PR base/head，不支持同时指定本地 --base");
-      const targetRepo = presentation ? repo : undefined;
-      pr = fetchPrSnapshot(prNumber, repo, !!targetRepo);
+      const useTargetCompare = !!repo && baseIdx < 0;
+      pr = fetchPrSnapshot(prNumber, repo, presentation || useTargetCompare);
       const actualRepository = resolveSnapshotRepository(repo, prNumber, pr);
-      // 仅呈递的显式仓使用目标仓证据；合入与 CI 保持原有本地 diff。
+      // 显式 --repo（merge_pr 与 CI）且未指定本地 --base 时，在目标仓按固定 SHA 比较：
+      // 跨仓合入的 cwd 是中枢仓，本地 diff 既解析不到目标仓 head，也可能拿错仓对象。
       const baseRef = baseIdx >= 0 ? argv[baseIdx + 1] : "origin/main";
       const headRefOid = pr?.headRefOid;
-      if (headRefOid && baseRef) {
+      if (useTargetCompare || (headRefOid && baseRef)) {
         try {
-          const paths = targetRepo ? fetchTargetChangedPaths(targetRepo, pr) : fetchChangedPaths(baseRef, headRefOid);
+          const paths = useTargetCompare ? fetchTargetChangedPaths(actualRepository, pr) : fetchChangedPaths(baseRef, headRefOid);
           if (isDocOnlyDiff(paths)) {
             console.log("✅ docs-only 豁免：diff 全部为 docs/ 或仓根文档，无需检视回执");
             process.exitCode = 0;
             return;
           }
         } catch (err) {
-          // diff 失败（未 fetch base 等）不豁免——fail-closed 继续走 review 判定
-          console.error(`[check-pr-review-closure] 警告：${presentation ? "文件查询" : "diff 判断"}失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
+          // 文件清单查询/diff 失败（未 fetch base、超 300 文件等）不豁免——fail-closed 继续走 review 判定
+          console.error(`[check-pr-review-closure] 警告：${useTargetCompare ? "目标仓文件查询" : "diff 判断"}失败，跳过 docs-only 豁免：${err instanceof Error ? err.message : String(err)}`);
         }
       }
       pr.reviews = fetchReviews(prNumber, actualRepository);

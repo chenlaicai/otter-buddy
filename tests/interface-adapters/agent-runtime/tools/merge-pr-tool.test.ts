@@ -200,7 +200,39 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
     expect(JSON.stringify(result)).toContain('head_not_covered');
     // 事实前置：退出码与子进程输出在语义说明之前
     expect(JSON.stringify(result)).toContain('子进程退出码 1');
-    expect(JSON.stringify(result)).toContain('—— 子进程输出（前 6 行）——');
+    expect(JSON.stringify(result)).toContain('—— 子进程输出');
+    expect(JSON.stringify(result)).toContain('head_not_covered');
+    expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
+  });
+
+  it('检视闭环闸：stderr 仅有 diff 警告时不遮蔽 stdout 的断环结论，原因列表不被前 6 行截断（#2365）', async () => {
+    stubGh('OPEN');
+    const prevImpl = execFileMock.getMockImplementation();
+    const longStdout = [
+      '❌ 检视断环（status=no_review）：',
+      '   - 缺当前 head 的独立通过 review（1234567）',
+      '   - 补充说明第 3 行',
+      '   - 补充说明第 4 行',
+      '   - 补充说明第 5 行',
+      '   - 补充说明第 6 行',
+      '   - 第 7 行仍须保留的原因：请复核人提交当前 head 回执',
+    ].join('\n');
+    const stderrWarn = '[check-pr-review-closure] 警告：diff 判断失败，跳过 docs-only 豁免：fatal: Invalid symmetric difference expression';
+    execFileMock.mockImplementation((cmd: string, args: string[], opts: unknown, cb: (e: Error | null, r?: { stdout: string; stderr: string }) => void) => {
+      if (cmd === 'node' && String(args[0]).includes('check-pr-review-closure')) {
+        const err = Object.assign(new Error('Command failed'), { code: 1, stdout: longStdout, stderr: stderrWarn }) as Error & { code?: number; stdout?: string; stderr?: string };
+        cb(err, { stdout: longStdout, stderr: stderrWarn });
+        return;
+      }
+      return prevImpl?.(cmd, args, opts, cb);
+    });
+    const tool = findMergePr(makeCtx(vi.fn().mockResolvedValue({ id: 'res-x' })));
+    const result = await tool.execute('t7b', { prNumber: 1095, partnerApproval: '1095合入，你更新下', strategy: 'squash' });
+    const text = JSON.stringify(result);
+    expect(text).toContain('❌ 检视断环（status=no_review）');
+    expect(text).toContain('缺当前 head 的独立通过 review（1234567）');
+    expect(text).toContain('第 7 行仍须保留的原因');
+    expect(text).toContain('Invalid symmetric difference expression');
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 
@@ -231,6 +263,7 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
     expect(moduleIdx).toBeGreaterThan(-1);
     expect(closureIdx).toBeGreaterThan(-1);
     expect(moduleIdx).toBeLessThan(closureIdx);
+    expect(text).toContain('[stderr]');
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 

@@ -1534,6 +1534,24 @@ function checkApprovalTime(
  *  dist/interface-adapters（实际是 dist/src/interface-adapters，深一层），
  *  拼出不存在的 dist/scripts 路径，首次真实合入即崩且被 fail-closed
  *  包装成「无有效检视回执」误导排障方向。 */
+/** 子进程失败输出摘要：脚本结论在 stdout（❌ 检视断环），diff 警告在 stderr。
+ *  不能用 stderr || stdout 二选一（一行 stderr 警告就会整段吞掉 stdout 结论），
+ *  两段分别限行限长保留，避免长原因列表在固定前 N 行处被截断。 */
+function formatReviewClosureFailureOutput(e: { stdout?: string; stderr?: string }): string {
+  const clip = (raw: string | undefined, maxLines: number, maxChars: number): string => {
+    const text = String(raw ?? "").trim();
+    if (!text) return "";
+    const lines = text.split("\n");
+    let out = lines.slice(0, maxLines).join("\n");
+    let truncated = lines.length > maxLines;
+    if (out.length > maxChars) { out = out.slice(0, maxChars); truncated = true; }
+    return truncated ? `${out}\n…（输出已截断）` : out;
+  };
+  const stdoutPart = clip(e.stdout, 24, 2400);
+  const stderrPart = clip(e.stderr, 10, 1200);
+  return [stdoutPart, stderrPart ? `[stderr]\n${stderrPart}` : ""].filter(Boolean).join("\n");
+}
+
 async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
   try {
     const scriptPath = resolve(getRepoRoot(), "scripts", "check-pr-review-closure.mjs");
@@ -1545,15 +1563,14 @@ async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<
     return {}; // exit 0 = 闭环放行
   } catch (err) {
     const e = err as { code?: number | string; stdout?: string; stderr?: string };
-    const output = String(e.stderr || e.stdout || "").trim();
-    const brief = output.split("\n").slice(0, 6).join("\n");
+    const brief = formatReviewClosureFailureOutput(e);
     // 事实前置：退出码与子进程原始输出放首行——基础设施错误（如 module not found）
     // 与检视断环的退出码可能同为 1，靠语义文案猜方向会误导排障，原始输出不猜。
     const exitCode = typeof e.code === "number" ? String(e.code) : "非数字（可能为 spawn 失败/超时）";
     return {
       terminal: errorResponse(
         `[错误] 检视闭环闸拒绝合入（fail-closed），子进程退出码 ${exitCode}。\n` +
-        `—— 子进程输出（前 6 行）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
+        `—— 子进程输出（stdout 结论 + stderr 诊断）——\n${brief || "（无输出）"}\n—— 语义说明 ——\n` +
         `若上方输出为检视缺口描述：PR #${prNumber} 当前 head 未持有有效独立检视通过回执，` +
         `请补当前 head 的独立通过 review 后重试；` +
         `若上方输出为基础设施错误（如 module not found / 超时）：先修复环境后重试，勿按检视断环排障。`,
