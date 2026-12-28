@@ -263,6 +263,7 @@ describe('F20260922pmgd merge_pr 工具（PR 合入搭档授权闸）', () => {
     expect(moduleIdx).toBeGreaterThan(-1);
     expect(closureIdx).toBeGreaterThan(-1);
     expect(moduleIdx).toBeLessThan(closureIdx);
+    expect(text).toContain('[stderr]');
     expect(execFileMock.mock.calls.filter(c => (c[1] as string[])[1] === 'merge')).toHaveLength(0);
   });
 

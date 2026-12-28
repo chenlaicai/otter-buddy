@@ -1549,7 +1549,7 @@ function formatReviewClosureFailureOutput(e: { stdout?: string; stderr?: string 
   };
   const stdoutPart = clip(e.stdout, 24, 2400);
   const stderrPart = clip(e.stderr, 10, 1200);
-  return [stdoutPart, stderrPart ? (stdoutPart ? `[stderr]\n${stderrPart}` : stderrPart) : ""].filter(Boolean).join("\n");
+  return [stdoutPart, stderrPart ? `[stderr]\n${stderrPart}` : ""].filter(Boolean).join("\n");
 }
 
 async function checkReviewClosureOnPr(prNumber: number, repo?: string): Promise<{ terminal?: ReturnType<typeof errorResponse> }> {
