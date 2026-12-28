@@ -487,3 +487,57 @@ describe("archiveResourceForReconciliation（#1835）", () => {
     }
   });
 });
+describe("archive_artifact_for_reconciliation 批量跨对话归档落库与审计（#2123）", () => {
+  it("一次 items 调用跨两个来源对话归档合入 fact：好的归档且审计三列按各自 evidence 写入，坏的保留 active 并回报原因", async () => {
+    const db = createTestDb();
+    try {
+      const now = new Date().toISOString();
+      const convA = "conv-src-a";
+      const convB = "conv-src-b";
+      for (const id of [convA, convB]) {
+        db.prepare("INSERT INTO conversations (id, title, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(id, id, "active", now, now);
+      }
+      const repo = new SqliteConversationRepository(db);
+      const memoryIndex = { indexLinkedResource: async () => {} } as unknown as MemoryIndexGateway;
+      const uc = new ManageKeyInfo(repo, memoryIndex);
+      const client = { resource: buildResourceClient({ manageKeyInfo: uc } as never) } as unknown as OtterToolClient;
+      const tool = createArchiveArtifactForReconciliationTool({
+        client, otterId: "otter-recon", conversationId: "conv-recon", currentMessageId: "msg-b",
+      });
+      const seed = (id: string, conv: string, prNum: number) => repo.linkResource({
+        id, conversationId: conv, resourceType: "fact", url: null,
+        title: `里程碑交付完成（#${prNum} 已合入）`, content: null, category: null, userFlagged: false,
+        metadata: null, linkedBy: "test", otterId: null, autoLinked: false,
+        createdAt: now, status: "active", groupId: null, supersededBy: null,
+        archivedByOtterId: null, archivedAt: null, archiveEvidence: null,
+      });
+      await seed("batch-1", convA, 2101);
+      await seed("batch-2", convB, 2102);
+      await seed("batch-bad", convA, 2103);
+
+      const res = await tool.execute("call-batch", {
+        items: [
+          { artifactId: "batch-1", evidence: "gh pr view 2101 --json state → MERGED" },
+          { artifactId: "batch-bad", evidence: "gh pr view 9998 --json state → OPEN（非终态）" },
+          { artifactId: "batch-2", evidence: "gh pr view 2102 --json state → MERGED" },
+        ],
+      });
+      expect(res.isError).toBeFalsy();
+      const body = JSON.parse(res.content[0].text);
+      expect(body).toMatchObject({ total: 3, archived: 2, failed: 1 });
+
+      const rows = db.prepare(
+        "SELECT id, status, archived_by_otter_id, archive_evidence FROM linked_resources WHERE id IN ('batch-1','batch-2','batch-bad') ORDER BY id",
+      ).all() as Array<{ id: string; status: string; archived_by_otter_id: string | null; archive_evidence: string | null }>;
+      expect(rows.find(r => r.id === "batch-1")).toMatchObject({ status: "archived", archived_by_otter_id: "otter-recon" });
+      expect(rows.find(r => r.id === "batch-1")!.archive_evidence).toContain("2101");
+      expect(rows.find(r => r.id === "batch-2")).toMatchObject({ status: "archived", archived_by_otter_id: "otter-recon" });
+      expect(rows.find(r => r.id === "batch-2")!.archive_evidence).toContain("2102");
+      expect(rows.find(r => r.id === "batch-bad")).toMatchObject({
+        status: "active", archived_by_otter_id: null, archive_evidence: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+});

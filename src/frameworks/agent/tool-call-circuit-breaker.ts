@@ -156,6 +156,14 @@ const ENTITY_KEYED_TOOLS: Record<string, string> = {
 };
 
 function entityKeyedToolSignature(toolName: string, a: Record<string, unknown>): string | null {
+  // 对账批量归档：不同批次 items 是不同操作，签名按条数+ID 摘要区分；同一批重发仍累计。
+  if (toolName === "archive_artifact_for_reconciliation" && Array.isArray(a.items)) {
+    const ids = a.items
+      .map((it) => (it && typeof it === "object" ? (it as Record<string, unknown>).artifactId : undefined))
+      .filter((x): x is string => typeof x === "string" && x.length > 0);
+    const sortedIds = ids.slice().sort();
+    return `${toolName}: batch#${sortedIds.length}#${contentDigest(sortedIds.join("\n"))}`;
+  }
   const key = ENTITY_KEYED_TOOLS[toolName];
   return key ? entityToolSignature(toolName, key, a[key]) : null;
 }
