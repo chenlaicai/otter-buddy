@@ -1069,23 +1069,31 @@ export class PiSessionFactory implements AgentGateway {
   private async degradeLockTimeout(otterId: string, message: string, options: InvokeOptions | undefined, handoffAtTimeout: boolean): Promise<AgentRunResult> {
     // 受限外部正文在任何锁降级路径都不得进入普通池；新事件必须重新建立独立授权与生命周期。
     if (options?.externalProfile === 'restricted') {
-      await this.recordLockDegradation(otterId, options, 'restricted-lock-conflict', false, '受限外部会话等待执行锁失败，消息未送达，也未注入普通池。');
+      await this.recordLockDegradation(otterId, options, 'restricted-lock-conflict', { queued: false }, '受限外部会话等待执行锁失败，消息未送达，也未注入普通池。');
       throw new Error('受限外部会话正在等待另一项执行，消息未送达，请由外部系统重新发送新事件');
     }
     if (handoffAtTimeout) {
-      await this.recordLockDegradation(otterId, options, 'handoff', false, '交接冻结窗口超时，拒绝向即将换世的旧 session 注入。');
+      await this.recordLockDegradation(otterId, options, 'handoff', { queued: false }, '交接冻结窗口超时，拒绝向即将换世的旧 session 注入。');
       throw new Error('目标海獭正在交接，消息未能送达，请稍后重试');
     }
-    const queued = !options?.serialYield && await this.followUp(otterId, message, { delegated: true, reason: 'lock-timeout', delegatedOptions: options });
-    if (queued) {
+    const outcome = options?.serialYield
+      ? { ok: false as const, subReason: 'serial-yield-skipped' }
+      : await this.enqueueDelegatedFollowUp(otterId, message, { reason: 'lock-timeout', delegatedOptions: options });
+    if (outcome.ok) {
       this.logger.info('Lock timeout delegated (queued)', { otterId, queued: true });
       return { text: '', queued: true };
     }
-    await this.recordLockDegradation(otterId, options, 'pool-unavailable', false, '锁被占用但池内 session 不可注入，消息未送达。');
+    await this.recordLockDegradation(otterId, options, 'pool-unavailable', { queued: false, subReason: outcome.subReason }, '锁被占用但池内 session 不可注入，消息未送达。');
     throw new Error('目标海獭状态异常，消息未能送达，请稍后重试');
   }
 
-  private async recordLockDegradation(otterId: string, options: InvokeOptions | undefined, reason: string, queued: boolean, description: string): Promise<void> {
+  private async recordLockDegradation(
+    otterId: string,
+    options: InvokeOptions | undefined,
+    reason: string,
+    state: { queued: boolean; subReason?: string },
+    description: string,
+  ): Promise<void> {
     try {
       await this.cfg.healingRepo?.create({
         id: randomUUID(),
@@ -1095,8 +1103,8 @@ export class PiSessionFactory implements AgentGateway {
         errorType: 'other',
         severity: 'medium',
         description,
-        suggestion: queued ? '观察持有者 drain；error/abort 早退时按已知生命周期边界处理。' : '重试前核实 session 池与 invoke 状态，避免并发重复派工。',
-        context: { layer: 'session-lock', reason, queued, handoffMode: reason === 'handoff' },
+        suggestion: state.queued ? '观察持有者 drain；error/abort 早退时按已知生命周期边界处理。' : '重试前核实 session 池与 invoke 状态，避免并发重复派工。',
+        context: { layer: 'session-lock', reason, ...(state.subReason ? { subReason: state.subReason } : {}), queued: state.queued, handoffMode: reason === 'handoff' },
         status: 'open', resolution: null, createdAt: new Date().toISOString(), resolvedAt: null,
       });
     } catch (err) {
@@ -1997,37 +2005,50 @@ export class PiSessionFactory implements AgentGateway {
   followUp(otterId: string, text: string, options: { delegated: true; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean>;
   followUp(otterId: string, text: string, options?: { delegated?: boolean; reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions; replyInput?: ReplyInput }): Promise<boolean> {
     if (!options?.delegated) return this.enqueueUserFollowUp(otterId, text, options?.replyInput);
-    const conversationId = options.delegatedOptions?.conversationId;
-    const poolKey = this.poolKey(otterId, conversationId);
     // 也不向交接旧世排队；false 让链回退锁等待，由 统一处理超时。
-    if (this.lockManager.isHandoffMode(`session:${poolKey}`)) return Promise.resolve(false);
-    return this.enqueueDelegatedFollowUp(otterId, text, options);
+    return this.enqueueDelegatedFollowUp(otterId, text, options).then((outcome) => outcome.ok);
   }
 
-  /** 的可靠投递变体：await SDK disposition，失败不冒充 queued。 */
-  private async enqueueDelegatedFollowUp(otterId: string, text: string, options: { reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions }): Promise<boolean> {
+  /** 的可靠投递变体：await SDK disposition，失败不冒充 queued；失败子原因仅供锁降级 healing 诊断（context.subReason）。 */
+  private async enqueueDelegatedFollowUp(
+    otterId: string,
+    text: string,
+    options: { reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions },
+  ): Promise<{ ok: true } | { ok: false; subReason: string }> {
     const poolKey = this.poolKey(otterId, options.delegatedOptions?.conversationId);
+    if (this.lockManager.isHandoffMode(`session:${poolKey}`)) return { ok: false, subReason: 'handoff-mode' };
     const pooled = this.poolMeta.get(poolKey);
-    if (!pooled || !pooled.session.isStreaming) return false;
-    if (!this.canDelegateInput(pooled.toolContext, options.delegatedOptions)) return false;
+    if (!pooled) return { ok: false, subReason: 'pool-missing' };
+    if (!pooled.session.isStreaming) return { ok: false, subReason: 'session-not-streaming' };
+    if (!this.canDelegateInput(pooled.toolContext, options.delegatedOptions)) return { ok: false, subReason: 'delegate-gate-mismatch' };
     // 队列多点：同獭可挂多条排队委托（不再限 1）——SDK 原生队列 FIFO 消化；注入文本只带派工方归因，消化后是否交还由接收獭按上下文自决。
     // in-flight 标记语义降为「本 session 有排队委托」：清理闸仍由原 prompt settle（= 队列 drain 完成）统一触发。
+    return this.sendDelegatedFollowUpToSession(poolKey, pooled, otterId, text, options);
+  }
+
+  private async sendDelegatedFollowUpToSession(
+    poolKey: string,
+    pooled: { session: DurableSession; toolContext: ToolContext; register: InvokeRegister; epoch?: InvokeEpoch; delegatedFollowUpInFlight?: string; delegatedOwnerEpoch?: InvokeEpoch },
+    otterId: string,
+    text: string,
+    options: { reason?: 'chain' | 'lock-timeout'; delegatedOptions?: InvokeOptions },
+  ): Promise<{ ok: true } | { ok: false; subReason: string }> {
     pooled.delegatedFollowUpInFlight = pooled.delegatedFollowUpInFlight ?? randomUUID();
     pooled.delegatedOwnerEpoch = pooled.delegatedOwnerEpoch ?? pooled.epoch;
     try {
       const disposition = await pooled.session.followUp(text, BACKGROUND_CONTEXT, this.delegatedRoomOwner(poolKey, pooled));
       if (disposition !== "queued") {
         this.clearDelegation(poolKey, pooled.delegatedOwnerEpoch);
-        return false;
+        return { ok: false, subReason: 'sdk-disposition-not-queued' };
       }
       await this.recordDelegatedFollowUp(otterId, pooled, options);
-      return true;
+      return { ok: true };
     } catch (err) {
       if (this.poolMeta.get(poolKey) === pooled && pooled.delegatedFollowUpInFlight) {
         this.clearDelegation(poolKey, pooled.delegatedOwnerEpoch);
       }
       this.logger.warn('delegated followUp failed', { otterId, error: err instanceof Error ? err.message : String(err) });
-      return false;
+      return { ok: false, subReason: 'sdk-followup-error' };
     }
   }
 
@@ -2059,7 +2080,7 @@ export class PiSessionFactory implements AgentGateway {
     const recordOptions = lockTimeout
       ? options.delegatedOptions
       : { currentInvokeId: pooled.register.currentInvokeId, conversationId };
-    await this.recordLockDegradation(otterId, recordOptions, lockTimeout ? 'lock-timeout' : 'chain-delegated', true,
+    await this.recordLockDegradation(otterId, recordOptions, lockTimeout ? 'lock-timeout' : 'chain-delegated', { queued: true },
       lockTimeout ? '等锁超时，消息已转交当前 session 的 followUp 队列。' : '链式派工已注入持有者队列；持有者异常早退时消息随 session 生命周期处理。');
   }
 
