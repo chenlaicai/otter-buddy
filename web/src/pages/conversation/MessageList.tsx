@@ -882,19 +882,19 @@ function AttachmentBlock({ atts, isUser }: { atts: LocalAttachment[]; isUser: bo
   return (
     <div className="mt-2 space-y-2">
       {images.length > 0 && (
-        <div className={`grid gap-3 ${images.length > 1 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+        <div className={`grid gap-3 items-start ${images.length > 1 ? 'grid-cols-2 w-full' : 'grid-cols-1 w-fit max-w-full'}`}>
           {images.map(a => (
             <button
               key={a.id}
               onClick={() => setLightbox({ src: withIdentity(`/api/attachments/${a.id}`), alt: a.originalName })}
-              className="block text-left cursor-zoom-in max-w-full"
+              className="block w-full text-left cursor-zoom-in max-w-full self-start"
               aria-label={`放大查看 ${a.originalName}`}
             >
               <img
                 src={withIdentity(`/api/attachments/${a.id}`)}
                 alt={a.originalName}
                 loading="lazy"
-                className={`rounded-xl aspect-auto object-contain max-h-[320px] bg-white/20 hover:opacity-90 transition ${images.length > 1 ? 'w-full' : 'max-w-full'} ${isUser ? 'border border-black/10' : 'border border-black/5'}`}
+                className={`block w-auto h-auto max-w-full max-h-[320px] rounded-xl object-contain bg-white/20 hover:opacity-90 transition ${isUser ? 'border border-black/10' : 'border border-black/5'}`}
               />
             </button>
           ))}

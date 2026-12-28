@@ -117,7 +117,7 @@ intent:
 - `MessageItem` 的用户/海獭分支移除 `bubble-otter` / `bubble-user` / `bubble-live`、`rounded-3xl px-4 py-2.5` 玻璃盒与左右 3px 身份色竖条，消息宽度上限由 `maxWidth: 72%` 放开为整行自适应（头像 + 内容列 `flex-1 min-w-0`）。
 - 用户与海獭统一左侧头像（去掉 `flex-row-reverse` 右侧气泡排布），名字/时间/token 行、`up` 注记置于 `msg-content` 上方，`msg-content` 直接落原生画布——HTML 卡片自带的单层圆角细边框成为唯一外框，不再出现「框中框」。
 - `globals.css` 的 `.bubble-otter` / `.bubble-user` CSS 规则保留未删（不波及其他潜在消费方与材质测试），JSX 不再引用；流式进行中靠时间旁「正在回复...」与原有停止按钮表达，不给纯文本套发光气泡。
-- 多图附件网格改 `gap-3`，图片类由 `aspect-square object-cover` 改为 `aspect-auto object-contain max-h-[320px]`，保留原始宽高比不裁方；点击放大 lightbox 不变。
+- 多图附件网格改 `gap-3`，图片类去掉 `aspect-square object-cover`，改为 `w-auto h-auto max-w-full max-h-[320px]` 配合 `grid items-start`，保留原始宽高比不裁方；点击放大 lightbox 不变。
 - 消息外层仍保留且每个可见发言行唯一一个 `data-message-id`（供回复跳转、`ReplyReader`、悬浮台定位与 e2e 计数契约复用）。
 
 ### 2. invoke / yield 居中胶囊 → 发言上下缘轻注记（`timeline-signals.ts` 纯投影）
