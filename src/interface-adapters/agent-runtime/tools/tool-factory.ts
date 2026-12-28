@@ -11,7 +11,7 @@ import { createGetHtmlCardContractTool } from "./html-card-contract-tool";
 import { createGetMessageTool, createListMessagesTool, createSearchMessagesTool } from "./message-tools";
 /** 前后端共享常量，单一真相源在 @contract/api/html-card */
 import { CARD_SCHEMA_VERSION } from "@contract/api/html-card";
-import { validateSpeakBody, hasCardFences, hasCardOutsideSpeak, cardFenceValues, extractPlayableCardSummary, stripToolCallSerializationLeak } from "./tool-helpers";
+import { validateSpeakBody, hasCardFences, hasCardOutsideSpeak, hasUnclosedCardFence, cardFenceValues, extractPlayableCardSummary, stripToolCallSerializationLeak } from "./tool-helpers";
 import { recordTurnPrUrls, verifyTurnPrsOnYield, recordRegisteredPr, factPrUrlHint } from "./speak-pr-remind";
 import type { HealingEventRepository } from "@usecases/healing/healing-event-repository";
 
@@ -72,7 +72,7 @@ function validateAndPersistSpeakParams(
   return null;
 }
 
-/** speak 侧内容校验（空 body / 卡片预算与体积 / base64；卡片外写改回执提醒见 hasCardOutsideSpeak）。 */
+/** speak 侧内容校验（空 body / 卡片预算与体积 / base64；卡片外写与未闭合围栏改回执提醒，见 hasCardOutsideSpeak / hasUnclosedCardFence）。 */
 function runSpeakBodyChecks(turnAssistantText: string | undefined, cleanBody: string): string | null {
   return validateSpeakBody(turnAssistantText, cleanBody);
 }
@@ -162,8 +162,11 @@ async function buildSpeakSuccessResponse(
   const cardOutsideHint = hasCardOutsideSpeak(ctx.getTurnAssistantText?.(), cleanBody)
     ? "提示：你当前这条助手消息文本里含有 html-card 围栏，但本次 speak body 未包含卡片（搭档只看到文字未看到卡片）。若本意发卡片，请再用一次 speak(body) 发出完整 ```html-card 围栏；若只想发纯文字或该围栏只是代码示例/引用说明，可忽略本提示。"
     : "";
+  const unclosedCardHint = hasUnclosedCardFence(cleanBody)
+    ? "提示：html-card 围栏未闭合或闭合异常（闭合须另起一行只写不少于开围栏长度的反引号 ``` 或波浪线 ~~~，不能写成 [/html-card]）——它会把后面的正文或其他卡片吞进同一个代码块，搭档端不会正常渲染成卡片。本条发言已照常保存；如需发卡片，请用正确的反引号闭合后重新 speak 发出（若只是在代码示例中演示围栏写法，可忽略本提示）。"
+    : "";
   return {
-    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${unsupportedSelection ? "（所选来源未验证，未挂引用。）" : ""}${cardOutsideHint}${agendaNote}`),
+    ...textResponse(`[系统控制信号] 已记录发言，继续工作。${unsupportedSelection ? "（所选来源未验证，未挂引用。）" : ""}${cardOutsideHint}${unclosedCardHint}${agendaNote}`),
     terminate: false,
     details: { __speakIntermediate: true, body: cleanBody, entryId: speakEntry.id, entryType: speakEntry.entryType, sequenceNum: speakEntry.sequenceNum, createdAt: speakEntry.createdAt, ...(speakEntry.replyOrigin && { replyOrigin: speakEntry.replyOrigin }) },
   };

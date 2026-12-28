@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { truncateToolResult, textResponse, MAX_TOOL_RESULT_CHARS } from "@usecases/ports/agent-tools";
-import { validateSpeakBody, hasCardOutsideSpeak, hasCardFences, extractPlayableCardSummary, stripToolCallSerializationLeak } from "../../src/interface-adapters/agent-runtime/tools/tool-helpers";
+import { validateSpeakBody, hasCardOutsideSpeak, hasCardFences, hasUnclosedCardFence, extractPlayableCardSummary, stripToolCallSerializationLeak } from "../../src/interface-adapters/agent-runtime/tools/tool-helpers";
 
 /** validateSpeakBody 新校验逻辑测试 */
 describe("validateSpeakBody（F20260915hcel 弹性化）", () => {
@@ -465,5 +465,71 @@ it("剥离后为空串（整段都是泄漏）→ 由 validateSpeakBody 空检�
     const r = stripToolCallSerializationLeak(body);
     expect(r.leaked).toBe(false);
     expect(r.body).toBe(body);
+  });
+});
+
+describe("hasUnclosedCardFence（#2359 场景 B：未闭合/误闭合围栏检测，只用于非阻断提醒）", () => {
+  it("正常三反引号闭合卡片不误报", () => {
+    expect(hasUnclosedCardFence('前言\n```html-card title="A"\n<div>a</div>\n```\n后记')).toBe(false);
+  });
+
+  it("波浪线闭合正常卡片不误报", () => {
+    expect(hasUnclosedCardFence('~~~html-card title="A"\n<div>a</div>\n~~~')).toBe(false);
+  });
+
+  it("误写 [/html-card] 闭合——判为未闭合（B 现场形态）", () => {
+    const body = '前言\n```html-card title="清单"\n<table><tr><td>1</td></tr></table>\n[/html-card]\n\n板上还有几件等你';
+    expect(hasUnclosedCardFence(body)).toBe(true);
+  });
+
+  it("完全没写闭合围栏直到 EOF——判为未闭合", () => {
+    expect(hasUnclosedCardFence('```html-card title="A"\n<div>a</div>\n后续正文也被吞进来')).toBe(true);
+  });
+
+  it("第一张用 [/html-card]、第二张正常开围栏——第一张未闭合把第二张吞进代码块，判为未闭合", () => {
+    const body = '```html-card title="A"\n<div>a</div>\n[/html-card]\n\n说明\n\n```html-card title="B"\n<div>b</div>\n```';
+    expect(hasUnclosedCardFence(body)).toBe(true);
+  });
+
+  it("四反引号开围栏只写三个反引号闭合——按 CommonMark 未闭合处理；四个反引号闭合则不误报", () => {
+    const inner = '````html-card title="嵌套"\n<p>a</p>\n```\ncode\n```\n';
+    expect(hasUnclosedCardFence(inner)).toBe(true);
+    expect(hasUnclosedCardFence(inner + '````')).toBe(false);
+  });
+
+  it("波浪线开围栏用反引号闭合不算闭合（CommonMark 围栏字符须一致）", () => {
+    expect(hasUnclosedCardFence('~~~html-card title="A"\n<div>a</div>\n```')).toBe(true);
+    expect(hasUnclosedCardFence('~~~html-card title="A"\n<div>a</div>\n~~~')).toBe(false);
+  });
+
+  it("已正确闭合的卡内包含 [/html-card] 文本或短反引号示例不误报", () => {
+    const body = '````html-card title="教程"\n<p>不要用 [/html-card] 闭合，要用 ``` 闭合</p>\n<pre>```</pre>\n````';
+    expect(hasUnclosedCardFence(body)).toBe(false);
+  });
+
+  it("html-card-play 未闭合判为未闭合；html-card-reply 未闭合不算卡片围栏", () => {
+    expect(hasUnclosedCardFence('```html-card-play title="游戏"\n<canvas></canvas>\n[/html-card]')).toBe(true);
+    expect(hasUnclosedCardFence('```html-card-reply card="m:0"\n{"a":1}')).toBe(false);
+  });
+
+  it("块引用与缩进卡片围栏：闭合与未闭合判定一致", () => {
+    expect(hasUnclosedCardFence('> ```html-card title="q"\n> <p>a</p>\n> ```')).toBe(false);
+    expect(hasUnclosedCardFence('> ```html-card title="q"\n> <p>a</p>\n> [/html-card]')).toBe(true);
+    expect(hasUnclosedCardFence('  ```html-card title="i"\n  <p>a</p>\n  ```')).toBe(false);
+  });
+});
+
+describe("#2359 A/C 场景回归：SVG 卡与连续纯文本不再被「卡片写在 speak 之外」硬拒", () => {
+  it("A：含内嵌 <svg> 的 html-card 合法通过校验，不报「写在 speak 之外」", () => {
+    const svgCard = '```html-card title="图解" importance="high"\n<svg viewBox="0 0 100 40"><rect width="20" height="20"/></svg>\n```';
+    expect(validateSpeakBody(undefined, svgCard)).toBeNull();
+    // 即便同条助手消息草稿文本里也有围栏，也不硬拒
+    expect(validateSpeakBody(svgCard, svgCard)).toBeNull();
+  });
+
+  it("C：前一条含卡 speak 后，助手文本残留 html-card 围栏而本次 body 为纯文本——放行不硬拒", () => {
+    const turnText = '我先写个草稿：\n```html-card title="草稿"\n<div>x</div>\n```';
+    expect(validateSpeakBody(turnText, "另外报备一件纯文字事项，没有任何围栏。")).toBeNull();
+    expect(validateSpeakBody(turnText, "再补充一句纯文字，也不含任何围栏。")).toBeNull();
   });
 });

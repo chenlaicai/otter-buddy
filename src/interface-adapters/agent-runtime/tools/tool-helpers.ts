@@ -167,6 +167,39 @@ export function hasCardOutsideSpeak(turnAssistantText: string | undefined, clean
   return hasCardFences(turnAssistantText);
 }
 
+/**
+ * 是否存在未正常闭合的 html-card / html-card-play 围栏（误写 [/html-card]、缺闭合行、用更短或异种字符闭合）。
+ * 后果分两种：①延伸到 EOF 未闭合——末行不是闭合围栏；②被后续某条裸反引号围栏兜底闭合——
+ * 但 value 里已吞入下一张卡的 ```html-card 开围栏行（前端只渲染出一张畸形卡，其余内容进代码块）。
+ * 本判定只供 speak 成功回执附加非阻断提醒（搭档拍板软引导方向），不拒收发言。
+ */
+function isCardNodeClosedProperly(src: string, node: Code): boolean {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) return true; // 无位置信息 fail-open 不误报
+  const lines = src
+    .slice(start, end)
+    .split("\n")
+    .map((l) => l.replace(/^(?:\s*>\s*)+/, "").trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) return false;
+  const openFence = lines[0].match(/^(`{3,}|~{3,})/)?.[1];
+  if (!openFence) return false;
+  const closeRe = openFence[0] === "`"
+    ? new RegExp("^`{" + openFence.length + ",}$")
+    : new RegExp("^~{" + openFence.length + ",}$");
+  if (!closeRe.test(lines[lines.length - 1])) return false;
+  // 被后续裸闭合围栏兜底闭合、但中途吞进了下一张卡的围栏起始行
+  return !/^\s*(`{3,}|~{3,})html-card(?:-play)?(?:\s|$)/m.test(node.value ?? "");
+}
+
+export function hasUnclosedCardFence(body: string): boolean {
+  if (!body.includes("html-card")) return false;
+  // micromark 偏移基于剥 BOM 后的串，先剥 BOM 再切片防偏移错位（与 stripHtmlCardFences 同口径）
+  const src = body.charCodeAt(0) === 0xfeff ? body.slice(1) : body;
+  return collectCardFenceNodes(src).some((node) => !isCardNodeClosedProperly(src, node));
+}
+
 /** body 中是否含 html-card 围栏（用于 speak 入库时写入 cardSchemaVersion metadata） */
 export function hasCardFences(body: string): boolean {
   return countCardFences(body) > 0;
