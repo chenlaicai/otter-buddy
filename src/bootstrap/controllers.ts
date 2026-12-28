@@ -45,6 +45,8 @@ import { MatterController } from "@interface-adapters/http/controllers/matter-co
 import { UnfurlController } from "@interface-adapters/http/controllers/unfurl-controller";
 import { ConnectionController } from "@interface-adapters/http/controllers/connection-controller";
 import { RhiController } from "@interface-adapters/http/controllers/rhi-controller";
+import { RsiController } from "@interface-adapters/http/controllers/rsi-controller";
+import type { RsiScanService } from "@usecases/rsi/scan-service";
 import { WorkLedgerController } from "@interface-adapters/http/controllers/work-ledger-controller";
 import { WorkLedgerReportBuilder } from "@usecases/health/work-ledger-report";
 import { WorkDetailReportBuilder } from "@usecases/health/work-detail-report";
@@ -105,6 +107,8 @@ export interface ControllerDeps {
   queryOtterProfile?: QueryOtterProfile;
   /** RHI 面板 API 依赖（worker + 两个 repo） */
   rhiScanWorker: RhiScanWorker;
+  /** RSI v1 独立软指标扫描服务（app.ts 注入；测试未传则不挂 rsi 路由） */
+  rsiScanService?: RsiScanService;
   signalRepo: SignalRepository;
   healthSnapshotRepo: HealthSnapshotRepository;
   /** 消息徽章数据源（signal_events 表，与 RHI 的 health 语义池区分） */
@@ -355,6 +359,7 @@ export function initControllers(deps: ControllerDeps, logger: Logger) {
       featureRepo, researchRepo, embeddingGateway, nodeFs, rootDir, logger, deps.getEmbeddingHealth,
     ),
     rhi: new RhiController(healthSnapshotRepo, signalRepo, rhiScanWorker, logger), workLedger: buildWorkLedgerController(repos, healthSnapshotRepo, logger),
+    rsi: deps.rsiScanService ? new RsiController(deps.rsiScanService, logger) : undefined,
     inbound: processInboundRecruit && inboundApiKey
       ? new InboundController(
           inboundApiKey,

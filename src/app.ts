@@ -90,6 +90,8 @@ import { SignalPipeline } from "@usecases/health/signal-pipeline";
 import { SignalAgingWorker } from "@usecases/signal/signal-aging-worker";
 import { RhiSignalAgingWorker } from "@usecases/health/rhi-signal-aging-worker";
 import { PatrolWorker } from "@usecases/health/patrol-worker";
+import { RsiScanService } from "@usecases/rsi/scan-service";
+import { formatSkillsForPrompt } from "@earendil-works/pi-coding-agent";
 import { collectHealingEvents } from "@usecases/health/healing-collector";
 import type { AgentSessionSource } from "@usecases/health/cost-output-collector";
 import type { CreateSnapshotRow } from "@usecases/health/snapshot-rows";
@@ -414,7 +416,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // "Cannot access 'schedulerService' before initialization"（9/30 启动日志实证）。
   // retry worker 缺失告警限频擂脏（每 patrol 周期 1h 最多一条）
   let lastRetryWorkerNullWarnAt = 0;
+  // RSI v1 独立软指标服务（只读本地快照 + 独立 data/rsi 存储；不作硬闸，不动 health_snapshots）
+  let rsiSkillsIndexFn: (() => string) | null = null;
+  const rsiScanService = new RsiScanService({
+    rootDir: process.cwd(),
+    dataDir,
+    logger,
+    getModelThresholds: () => config.llm.models.map((m) => ({
+      alias: m.alias,
+      contextWindow: modelPool?.getContextWindow(m.alias) ?? m.contextWindow ?? 0,
+      handoffThresholdTokens: modelPool?.getHandoffThresholdTokens(m.alias) ?? m.handoffThresholdTokens,
+      sdkOverflowReserveTokens: config.contextQuality?.sdkOverflowReserveTokens ?? 50_000,
+    })),
+    getSkillsIndexText: () => (rsiSkillsIndexFn ? rsiSkillsIndexFn() : ""),
+    getToolDescriptions: () => listAllToolSummaries(),
+  });
   const patrolWorker = new PatrolWorker([
+    // RSI 放最末位：1h 巡检串行收尾才跑全量扫描（12–20s 子进程不占主循环），避免阻塞其他台账职责
     { name: 'scheduler-reconcile', run: () => schedulerService.reconcileMissedWindowsNow() },
     { name: 'signal-aging', run: async () => { await signalAgingWorker.scanOnce(); } },
     // RHI 信号老化（聚合限流 + 孤儿 healing 清理）——并入巡检循环
@@ -449,6 +467,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       }
       await w.tickNow();
     } },
+    { name: 'rsi-scan', run: async () => { await rsiScanService.scanOnce(); } },
   ], logger);
   // 启动窗口期孤儿 invoke 兜底——延迟 10s 补跑一次 reconcile（pid 归属判据，
   //  旧进程晚写入的孤儿不再被时间戳守卫跳过）；fire-and-forget 不阻塞启动，失败仅日志。
@@ -688,6 +707,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   // PR-2：创建 profile 聚合 use case（warmup 后 ResourceLoader 可用）
   const resourceLoader = agentGateway.getResourceLoader();
+  rsiSkillsIndexFn = resourceLoader ? () => formatSkillsForPrompt(resourceLoader.getSkills().skills) : null;
   const statsQuery = new SqliteStatsQuery(db);
   const queryOtterProfile = new QueryOtterProfile(repos.otter, otterConfigProvider, modelPool, logger, { resourceLoader: resourceLoader as any, statsQuery });
 
@@ -732,6 +752,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   };
 
   const controllers = initControllers({
+    rsiScanService,
     uc, repos, agentInvoker, appConfig: config, modelPool, settingsRepo: repos.settings,
     /** 默认模型写回的目标路径（与读路径同源） */
     configPath: resolvedConfigPath,

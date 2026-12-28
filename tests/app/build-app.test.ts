@@ -108,6 +108,7 @@ describe("buildApp 组装根启动", () => {
       staticRoot: false,
       syncAuth: false,
       startScheduler: false,
+      startRhiWorker: false, // 关闭后台巡检（含 RSI 全量扫描 duty），避免拆卸等待子进程扫描
     });
     // 真实装配的 app 也注入默认身份（否则被鉴权层 401）
     withIdentity(built.app);

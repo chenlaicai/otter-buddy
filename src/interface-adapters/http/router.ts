@@ -17,6 +17,7 @@ import type { ScheduledTaskController } from "./controllers/scheduled-task-contr
 import type { ConnectionController } from "./controllers/connection-controller";
 import type { HealthController } from "./controllers/health-controller";
 import type { RhiController } from "./controllers/rhi-controller";
+import type { RsiController } from "./controllers/rsi-controller";
 import type { WorkLedgerController } from "./controllers/work-ledger-controller";
 import type { AttachmentController } from "./controllers/attachment-controller";
 import type { WorkspaceController } from "./controllers/workspace-controller";
@@ -75,6 +76,8 @@ export interface Controllers {
   connection: ConnectionController;
   health: HealthController;
   rhi: RhiController;
+  /** RSI v1 软指标独立面板（可选装配，未注入则不挂 /api/rsi/*） */
+  rsi?: RsiController;
   /** 工作账本 + 模型效率（只读报告） */
   workLedger?: WorkLedgerController;
   /** 多模态：附件端点（上传 + 文件流） */
@@ -169,6 +172,15 @@ function registerBackgroundRoutes(app: Hono, c: Controllers): void {
   app.delete("/api/settings/background", (ctx) => c.background.delete(ctx));
 }
 
+/** RSI v1 独立面板端点（/api/rsi/*，不改 /api/health/*） */
+function registerRsiRoutes(app: Hono, c: Controllers): void {
+  if (!c.rsi) return;
+  app.get("/api/rsi/overview", (ctx) => c.rsi!.overview(ctx));
+  app.get("/api/rsi/history", (ctx) => c.rsi!.history(ctx));
+  app.get("/api/rsi/detail", (ctx) => c.rsi!.detail(ctx));
+  app.post("/api/rsi/scan", (ctx) => c.rsi!.scan(ctx));
+}
+
 function registerDataRoutes(app: Hono, c: Controllers): void {
   app.get("/api/health/memory", (ctx) => c.health.memory(ctx));
 
@@ -194,6 +206,7 @@ function registerDataRoutes(app: Hono, c: Controllers): void {
     app.get("/api/health/model-efficiency", (ctx) => workLedger.modelEfficiency(ctx));
   }
   registerRhiWriteRoutes(app, c);
+
   registerMemoryRoutes(app, c);
   app.get("/api/conversations/:id/key-resources", (ctx) => c.keyInfo.getKeyResources(ctx));
   app.post("/api/conversations/:id/resources", (ctx) => c.keyInfo.linkResource(ctx));
@@ -390,6 +403,7 @@ export function createRouter(ctrl: Controllers, logger: Logger, plumbing?: Route
   if (ctrl.mahjong) registerMahjongRoutes(app, ctrl);
   registerOtterRoutes(app, ctrl);
   registerDataRoutes(app, ctrl);
+  registerRsiRoutes(app, ctrl);
   registerScheduledTaskRoutes(app, ctrl);
   registerMatterRoutes(app, ctrl);
   registerUnfurlRoutes(app, ctrl);
