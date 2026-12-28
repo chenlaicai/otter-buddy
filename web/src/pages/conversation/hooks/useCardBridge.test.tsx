@@ -202,21 +202,30 @@ describe('已回复集合（历史派生）', () => {
     expect(hookResult.cardPreview?.cardId).toBe('msg-1:1')
   })
 
-  it('合入预览只由服务器确认关闭；历史回执正文不关闭', () => {
+  it('合入按钮确认直接发送普通文字 N合入（不带围栏、无确认参数）', () => {
     const receipt: LocalMessage = {
       id: 'r-merge', st: 'user', si: 'user-1', ts: '2026-07-28', dur: null,
-      content: '12合入\n\n```html-card-reply card="msg-1:0"\n{"pr":12}\n```',
+      content: '12合入',
     }
     const payload = { summary: '12合入', data: { pr: 12 } }
     render(makeMessages([receipt]))
     submit(WIN_A, 'msg-1:0', payload)
     expect(hookResult.cardPreview?.summary).toBe('12合入')
     act(() => { hookResult.confirmCardPreview() })
-    expect(onSendReply.mock.calls[0]?.at(2)).toEqual({ cardId: 'msg-1:0', pr: 12 })
-    render(makeMessages([{ ...receipt, verifiedCardId: 'msg-1:0' }]))
+    expect(onSendReply).toHaveBeenCalledWith('12合入', 'otter-1')
+    expect(onSendReply.mock.calls[0]).toHaveLength(2)
+    expect(hookResult.cardPreview).toBeNull()
+    // 普通文字回复不被当作核销回执永久关闭合入卡按钮
+    render(makeMessages([receipt]))
     vi.advanceTimersByTime(300)
     submit(WIN_A, 'msg-1:0', payload)
-    expect(hookResult.cardPreview).toBeNull()
+    expect(hookResult.cardPreview?.summary).toBe('12合入')
+  })
+
+  it('带 PR 前缀的合入 summary 规范化为纯编号合入文字', () => {
+    submit(WIN_A, 'msg-1:0', { summary: 'PR #2371 合入', data: { pr: 2371 } })
+    act(() => { hookResult.confirmCardPreview() })
+    expect(onSendReply).toHaveBeenCalledWith('2371合入', 'otter-1')
   })
 
   it('确认后回执进消息流：同卡再提交被已回复集合拦截', () => {
