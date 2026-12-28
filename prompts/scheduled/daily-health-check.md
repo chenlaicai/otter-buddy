@@ -35,7 +35,7 @@ budget_bytes: 12800
    - **pr 类**：解析 PR 号 → `gh pr view <N> --json state` 为 MERGED/CLOSED → archived；解析不出跳过不判
    - **worktree 类**：url 路径不存在 / PR 已合入 → archived；**branch 类**：PR 已合入 → archived
    - **「合入事实」类 fact**：title 含「合入」且 PR 已合入 → archived
-   - **入口**：当前对话走 `update_artifact_status`，其他对话走 `archive_artifact_for_reconciliation`（evidence=机器证据）。
+   - **入口**：本对话走 `update_artifact_status`；跨对话走 `archive_artifact_for_reconciliation` 批量 `items`（每条附各自 evidence，单批 ≤200，核对返回 archived/failed）。
 2. **纪律类**：file/fact/url 类单对话 > 10 → 日报清单提醒大獭归档
 3. **报告**（产出表固定行）：`产物对账: 归档 N ｜ 存量 active M ｜ 待人工 K`
 

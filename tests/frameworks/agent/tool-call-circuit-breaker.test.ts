@@ -887,3 +887,25 @@ describe("F20261027cbfp：滑窗误伤修复（#1653）", () => {
     expect(repeatOffenderSeenAt).toBe(1); // 第 2 个周期即标记（逃逸窗口从无界降到 ~2 周期）
   });
 });
+
+describe("buildToolSignature —— #2123 archive_artifact_for_reconciliation 批量 items 签名", () => {
+  it("不同 items 批次签名不同（连续归档多批不触发同构 steer），同一批重发仍累计", () => {
+    const batch1 = { items: [{ artifactId: "a-1", evidence: "MERGED" }, { artifactId: "a-2", evidence: "MERGED" }], evidence: "x" };
+    const batch2 = { items: [{ artifactId: "a-3", evidence: "MERGED" }, { artifactId: "a-4", evidence: "MERGED" }] };
+    const s1 = buildToolSignature("archive_artifact_for_reconciliation", batch1);
+    const s2 = buildToolSignature("archive_artifact_for_reconciliation", batch2);
+    expect(s1).not.toBe(s2);
+    expect(s1).toContain("archive_artifact_for_reconciliation: batch#2#");
+
+    const cb = new ToolCallCircuitBreaker(makeConfig(), "big-otter", createTestLogger());
+    for (let i = 0; i < 8; i++) {
+      expect(cb.check("archive_artifact_for_reconciliation", {
+        items: [{ artifactId: `b-${i}-1`, evidence: "MERGED" }, { artifactId: `b-${i}-2`, evidence: "MERGED" }],
+      }).action).toBe("allow");
+    }
+    for (let i = 0; i < 5; i++) {
+      expect(cb.check("archive_artifact_for_reconciliation", batch1).action).toBe("allow");
+    }
+    expect(cb.check("archive_artifact_for_reconciliation", batch1).action).toBe("steer");
+  });
+});
