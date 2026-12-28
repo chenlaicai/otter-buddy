@@ -1,7 +1,7 @@
 ---
 id: F20261228mchcf
 title: 修复合入确认卡误拒 409 与前端「发送失败」误导覆盖（#2369）
-summary: 跨仓合入确认卡内只要出现「#5675 合入后注明关闭」这类 issue 井号引用后紧跟「合入」二字的文字，merge-target.ts 的 LABELED_PR_RE 第二分支 (?<!\d)(\d+)[ \t]?合入 就会把它当成第二个强 PR 号，导致 resolveUniqueNumber 判目标歧义返回 null，确认端点 409 拒绝；前端 handleSend 在 !response.ok 弹一次提示后 throw，又被同函数 catch 用「发送失败」二次弹窗覆盖。本次将 LABELED_PR_RE 裸号分支改为 (?<![#\d]) 排除井号前缀，并让确认失败 toast 只弹一次且透传后端原因。
+summary: 跨仓合入确认卡内只要出现「#5675 合入后注明关闭」这类 issue 井号引用后紧跟「合入」二字的文字，merge-target.ts 的 LABELED_PR_RE 第二分支 (?<!\d)(\d+)[ \t]?合入 就会把它当成第二个强 PR 号，导致 resolveUniqueNumber 判目标歧义返回 null，确认端点 409 拒绝；前端 handleSend 在 !response.ok 弹一次提示后 throw，又被同函数 catch 用「发送失败」二次弹窗覆盖。本次将 LABELED_PR_RE 裸号分支改为 (?<![#\d])(?<!#[ \t]*) 排除井号（含井号后空格）前缀、BARE_HASH_RE 放宽为 #[ \t]*(\d+) 同步收作弱来源，并让确认失败 toast 只弹一次且透传后端原因。
 change_type: bugfix
 capability_test: "n/a：解析器正则与前端错误提示分支修复，由 vitest 单测、Hono 集成测试与前端 jsdom 组件测试覆盖（merge-target.test.ts、card-confirmation.test.ts、index.card-confirm-toast.test.tsx）"
 modules:
@@ -32,7 +32,7 @@ intent:
 
 ## 方案与边界（L0 技术窄修）
 
-- **后端**：`LABELED_PR_RE` 第二分支改为 `(?<![#\d])(\d+)[ \t]?合入`。`#5675` 回归 `bareHash`（弱来源），`strong` 只含 `7217` → `number=7217`；仓库经 `outsideCodeBlocks(body)` 里正文裸链 `https://github.com/colink-group/CoLink/pull/7217` 解析为 `colink-group/colink`（`parseGitHubPrUrl` 规范小写），无需回退执行 `gh pr view` 猜默认仓。与 `merge_pr` 下游衔接已核实：`checkPrMergeable` 对 `target.repo` 同样做 `repo.toLowerCase()`（`tool-factory.ts:1310`），`matchesCardApproval` 比较 `card.repository === target.repo` 两边同为小写规范形，卡片授权链一致。
+- **后端**：`LABELED_PR_RE` 第二分支改为 `(?<![#\d])(?<!#[ \t]*)(\d+)[ \t]?合入`，`BARE_HASH_RE` 改为 `/(?:^|[^\w#])#[ \t]*(\d+)\b/g`（首轮检视建议：井号与数字间带空格如 `# 5675` 同样归弱来源，水平空白限定 `[ \t]` 避免跨行误吃下一行编号）。`#5675` 回归 `bareHash`（弱来源），`strong` 只含 `7217` → `number=7217`；仓库经 `outsideCodeBlocks(body)` 里正文裸链 `https://github.com/colink-group/CoLink/pull/7217` 解析为 `colink-group/colink`（`parseGitHubPrUrl` 规范小写），无需回退执行 `gh pr view` 猜默认仓。与 `merge_pr` 下游衔接已核实：`checkPrMergeable` 对 `target.repo` 同样做 `repo.toLowerCase()`（`tool-factory.ts:1310`），`matchesCardApproval` 比较 `card.repository === target.repo` 两边同为小写规范形，卡片授权链一致。
 - **不改范围外的东西**：不动 `MatterMergeTarget` 手动标签逻辑（`normalizeMergeTarget` / `assertMergeTargetEvidence`），不放宽两个真实 PR 号并存时的拒判（`卡内出现两个不同的明确 PR 号仍拒判` 测试原样通过），不触碰他对话认领的议题 `#2331` 多 PR 同 speak/多 submit 语义改造范围，保持既有 L2 待办绑定口径不变。
 - **前端**：`handleSend` 闭包内加局部 `failureToastShown` 标志（每次调用独立，无跨调用状态）；`!response.ok` 时尝试 `response.clone().json()` 提取 `error`（截断 160 字符）拼进提示——确认路径为 `卡片确认未受理（<status>）：<detail>`（无 detail 时回退原文案），非确认路径为 `发送失败（<status>）：<detail>`；catch 仅在 `!failureToastShown` 时兜底弹一次（确认路径兜底文案改为「卡片确认结果校验失败，请刷新确认」而非误导性的「发送失败」）。
 - **机制判定前置**：本次为收窄误伤面 + 修正前端提示去重（`narrow-fix`），不新增任何硬闸、不放宽 `merge_pr` 授权校验（`merge_pr` 仍须 `verifiedMergeCard` 匹配或搭档文字原话命中），不新增跨调用状态。`Modification-Class: narrow-fix`。
@@ -46,6 +46,10 @@ intent:
 | 确认端点端到端 200 且绑定正确跨仓 | `npx vitest run tests/bootstrap/card-confirmation.test.ts` | PASS：POST `/card-confirmations` 返回 200，库内 `verifiedMergeCard` 为 `colink-group/colink` #7217 |
 | 前端确认失败不双弹不误导 | `cd web && npx vitest run src/pages/conversation/index.card-confirm-toast.test.tsx` | PASS：`showToast` 仅 1 次，文案含 `卡片确认未受理` 与后端 `error`，无 `发送失败` 单独 toast |
 | 负向：两个真实 PR 号仍拒判 / 普通发送错误仍可见 | 同上后端测试 + `useCardBridge.test.tsx` / `index.post-sn-dedupe.test.tsx` | PASS：歧义 PR 卡仍返回 null（不误放）；非确认发送 500 仍提示一次错误、handleSend 仍 rethrow 保留附件 |
+
+## 首轮检视处置
+
+- 建议 1（`# 5675 合入` 带空格变体残留 409）：采纳，`LABELED_PR_RE` 增 `(?<!#[ \t]*)` 水平空白排除、`BARE_HASH_RE` 同步支持井号后水平空白；修复前新增用例实测返回 `null`（1 failed），修复后转绿。
 
 ## 已知残留（非阻断）
 

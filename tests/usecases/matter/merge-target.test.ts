@@ -154,6 +154,11 @@ describe('Matter merge_target 证据与写路径', () => {
     // 无按钮 pr 声明、正文写「#2306 合入后关闭」：#2306 仍是弱来源井号引用
     const weakOnly = '```html-card\n<div>#2306 合入后注明关闭</div>\n<button>合入</button>\n```';
     expect(parseMergeConfirmationTarget(weakOnly, 0)).toEqual({ number: 2306 });
+    // 首轮检视建议：井号后带空格的「# 5675 合入…」同样只作弱来源
+    const spacedHash = '```html-card\n<div># 5675 合入后注明关闭</div>\n<button onclick="otterCard.submit({ summary: \'7217合入\', data: { pr: 7217 } })">合入</button>\n```';
+    expect(parseMergeConfirmationTarget(spacedHash, 0)).toEqual({ number: 7217 });
+    const spacedWeakOnly = '```html-card\n<div># 2306 合入后关闭</div>\n<button>合入</button>\n```';
+    expect(parseMergeConfirmationTarget(spacedWeakOnly, 0)).toEqual({ number: 2306 });
   });
 
   it('卡内出现两个不同的明确 PR 号仍拒判，裸井号只在零强来源时唯一采纳', () => {
