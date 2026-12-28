@@ -503,9 +503,9 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
    *  ≤阈值）+ 尾部 append → 回锚 + 贴底写入 + 清零。红绿锚：旧实现（无 re-pin 通路）在本
    *  用例必红——append 后不置 pin、不清零。距底判定用追加前几何（distToBottomRef 快照）：
    *  若误用追加后实时几何（阈值+消息高）则必漏回锚。
-   *  阈值边界迁移（F20261228vbpin）：8px 原阈值小于最后气泡 mb-4 底外边距（16px），
+   *  阈值边界迁移：8px 原阈值小于最后气泡 mb-4 底外边距（16px），
    *  导致气泡仍露在输入框上方的位置被判离底；校准为 32px 后边界迁移为 32px（≤32 判贴底） */
-  it('F20261029repin 新消息回锚：floating 视觉贴底（距底 32px 边界，F20261228vbpin 校准）+ 尾部 append → 回锚+贴底+清零', async () => {
+  it('F20261029repin 新消息回锚：floating 视觉贴底（距底 32px 边界）+ 尾部 append → 回锚+贴底+清零', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, messages: [msg()], newMessagesCount: 3, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
@@ -554,8 +554,8 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
 
   /** 不抢滚动条：floating 离底（追加前距底 >阈值）+ append → 保持 floating、
    *  零 scrollTop 写入（浮窗计数由父层 +1 保留，见 index.tsx 消息处理）。
-   *  边界经 F20261228vbpin 阈值校准迁移为 33px（>32 最小值） */
-  it('F20261029repin 新消息不抢滚动条：floating 离底 33px（F20261228vbpin 校准）+ append → 保持 floating、零写入、无清零', async () => {
+   *  边界随视觉贴底阈值校准迁移为 33px（>32 最小值） */
+  it('F20261029repin 新消息不抢滚动条：floating 离底 33px + append → 保持 floating、零写入、无清零', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, messages: [msg()], newMessagesCount: 2, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
@@ -576,11 +576,11 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
-  /** F20261228vbpin 红锚①（衬垫死区实测复现）：bottomSpacerPx=148 时，距滚动容器最底 12px 的
+  /** 红锚①（衬垫死区实测复现）：bottomSpacerPx=148 时，距滚动容器最底 12px 的
    *  位置最后气泡底边仍在输入覆盖层顶边上方 4px（mb-4 底外边距 16px 缓冲）——视觉上贴底，
    *  旧 8px 阈值却判「离底」不恢复跟随，导致随后 append 的新消息沉进输入框背后。
    *  本用例在旧代码必红；且断言 scroll 时刻仍 floating（scroll 永不置 pin 红线不动）。 */
-  it('F20261228vbpin 视觉贴底死区回归：bottomSpacerPx=148 时距底 12px（气泡底边在输入框上方）+ 尾部 append → 回锚贴底', async () => {
+  it('视觉贴底死区回归：bottomSpacerPx=148 时距底 12px（气泡底边在输入框上方）+ 尾部 append → 回锚贴底', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], newMessagesCount: 1, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
@@ -603,10 +603,10 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
-  /** F20261228vbpin 红锚②（新视觉贴底阈值 32px 双侧边界）：≤32px（16px 气泡底外边距 + 16px 覆盖层
+  /** 红锚②（新视觉贴底阈值 32px 双侧边界）：≤32px（16px 气泡底外边距 + 16px 覆盖层
    *  顶部分割条/呼吸带）append 回锚；33px（>32px）保持 floating、零写入、不清零。
    *  上界 32px 用例在旧 8px 实现必红；下界 33px 用例在旧新实现均绿（防阈值向 100px 旧宽带漂移）。 */
-  it('F20261228vbpin 视觉贴底 32px/33px 双侧边界：32px append 回锚，33px 不抢滚动条', async () => {
+  it('视觉贴底 32px/33px 双侧边界：32px append 回锚，33px 不抢滚动条', async () => {
     // 上界：距底 32px → 回锚
     {
       const pinRef = { current: false }

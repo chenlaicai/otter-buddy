@@ -42,10 +42,11 @@ PR #2364（`F20261226jmlfx`）修的是「跳到我最近的发言」按钮的�
 
 ### 几何与状态链（真实 Chromium 实测）
 
-- `ChatView.tsx:150-158` 用 ResizeObserver 实测覆盖层高度写 `bottomSpacerPx`；`MessageList.tsx:784` 在滚动内容末尾渲染等高衬垫。覆盖层 `absolute bottom-0`（`ChatView.tsx:322`）覆盖滚动视口底部 `bottomSpacerPx` 区域。
-- 最后一条气泡根节点带 `mb-4`（16px 底外边距，`MessageList.tsx:1058`）。因此贴到 `scrollHeight` 最底（`distToBottom=0`）时，最后消息 DOM 底边位于覆盖层顶边（`overlayRect.top`）**上方 16px**；实测恒等式为 `lastMsgBottom - overlayTop = distToBottom - 16`（在 `bottomSpacerPx = overlayH` 成立时与覆盖层高度无关）。
-- `onWheel` 捕获监听 `e.deltaY < 0` 即 `takeUserControl()` 置 `pinRef.current = false`（`MessageList.tsx:679-681` → `:387-389`）。触控板两指轻触 12px 就足以脱锚。
-- 脱锚后 scroll 事件按设计不改 pin（`MessageList.tsx:571-577`），唯一自动回锚入口是新尾部 append 时 `distBeforeAppend <= NEWMSG_REPIN_PX(8)`（`MessageList.tsx:217,636`）。于是 `distBottom ∈ (8, 16]` 成了死区：**气泡底边仍在输入框顶边上方（`coveredPx ≤ 0`，肉眼完全正常），却被判不贴底**。
+- `ChatView.tsx:149-157` 用 ResizeObserver 实测覆盖层高度写 `bottomSpacerPx`（`setBottomSpacerPx` 在 `ChatView.tsx:155`）；`MessageList.tsx:788` 在滚动内容末尾渲染等高衬垫。覆盖层 `absolute bottom-0`（`ChatView.tsx:322`）覆盖滚动视口底部 `bottomSpacerPx` 区域。
+- 普通消息气泡根节点带 `mb-4`（16px 底外边距，`MessageList.tsx:1061`）。在 `bottomSpacerPx = overlayH` 成立时，普通气泡满足几何关系 `lastMsgBottom - overlayTop = distToBottom - 16`（即贴到 `scrollHeight` 最底 `distToBottom=0` 时，气泡 DOM 底边在覆盖层顶边上方 16px；`coveredPx = distToBottom - 16`，与覆盖层高度无关）。
+  - **按尾条目类型的限定**：该 `-16` 来自尾条目自身的底外边距 `marginBottom`。若最后一条是居中条目（如交棒/invoke 标记，`MessageList.tsx:954` 为 `my-1.5` 即 6px 底外边距）或产物摘要卡（`MessageList.tsx:769` 为 `my-2` 即 8px 外边距），关系变为 `lastBottom - overlayTop = distToBottom - marginBottom`（余量 6px / 8px 而非 16px），全露死区宽度相应收窄为约 2～8px。32px 阈值对这些窄余量尾条目同样覆盖（相对其底边余量略偏宽，最宽处落在覆盖层顶部缓冲带内，不丢消息）。
+- `onWheel` 捕获监听 `e.deltaY < 0` 即 `takeUserControl()` 置 `pinRef.current = false`（`MessageList.tsx:653-654` → `takeUserControl` 定义在 `:390`）。触控板两指轻触 12px 就足以脱锚。
+- 脱锚后 scroll 事件按设计不改 pin（`MessageList.tsx:570-577`，脱锚写入在 `:576`），唯一自动回锚入口是新尾部 append 时 `distBeforeAppend <= NEWMSG_REPIN_PX`（常量定义 `MessageList.tsx:220`、判定 `:639`）。于是对普通气泡 `distBottom ∈ (8, 16]` 成了死区：**气泡底边仍在输入框顶边上方（`coveredPx ≤ 0`，肉眼完全正常），却被判不贴底**。
 
 真实浏览器（Playwright + Chromium，构建产物真实渲染，拦截 API 并驱动 `/subscribe` SSE 推帧）实测对照：
 
@@ -66,7 +67,7 @@ PR #2364（`F20261226jmlfx`）修的是「跳到我最近的发言」按钮的�
 
 ## 方案与取舍
 
-- 改动：仅将 `MessageList.tsx` 的 `NEWMSG_REPIN_PX` 从 `8` 校准为 `32`（= `16px` 气泡 `mb-4` 底外边距 + `16px` 覆盖层顶部分割条/呼吸缓冲带，覆盖层分割条 `h-2 -mt-2` 位于顶沿，`ChatView.tsx:325`），并更新常量与 effect 注释说明几何口径。
+- 改动：仅将 `MessageList.tsx` 的 `NEWMSG_REPIN_PX` 从 `8` 校准为 `32`（= `16px` 气泡 `mb-4` 底外边距 + `16px` 覆盖层顶部分割条/呼吸缓冲带，覆盖层分割条 `h-2 -mt-2` 位于顶沿，`ChatView.tsx:327`），并更新常量与 effect 注释说明几何口径。
 - 为什么符合 `F20261029repin` 裁决：
   - 触发源不变：仍只在尾部 append 那一刻判定一次，滚动过程中绝不自动跳底；
   - 阈值性质：`F20261029repin` 文档「方案与取舍」明确写明「8px 阈值/采样点属 L0/L1 实现细节（獭定+留痕，搭档可否决）」，L2 裁决锁定的是「自动回底只在新消息出现时才触发」与「移除到底即回锚」；
@@ -94,12 +95,23 @@ PR #2364（`F20261226jmlfx`）修的是「跳到我最近的发言」按钮的�
 - 复现路径（浏览器）：启动隔离实例，用 Playwright 拦截 `/api/**` 提供 40 条带高度的历史消息，伪造 `XMLHttpRequest` `/subscribe` 流，依次执行：初始贴底 → `mouse.wheel(0, -12)` → 推 2 条 `entry.speak` → 刷新页面；每步读取 `[data-reply-reader-scroll]` 的 `scrollTop/scrollHeight/clientHeight` 与最后 `[data-message-id]` 的 `bottom - overlay.top`。上表 A–F 即未修复构建实测输出。
 - 单测红灯（未修复代码 + 新增红锚用例，`npx vitest run src/pages/conversation/MessageList.test.tsx`）：
   - 输出：`Tests 2 failed | 46 passed (48)`
-  - 失败 1：`F20261228vbpin 视觉贴底死区回归：bottomSpacerPx=148 时距底 12px...` → `AssertionError: 最后气泡仍露在输入框上方（距底12px）→ 新消息到达应恢复跟随: expected false to be true`
-  - 失败 2：`F20261228vbpin 视觉贴底 32px/33px 双侧边界...` → `AssertionError: 距底 32px 仍在视觉贴底带内 → 新消息恢复跟随: expected false to be true`
+  - 失败 1：`视觉贴底死区回归：bottomSpacerPx=148 时距底 12px...`（Commit 1 时标题带本文档编号前缀，delta 清理中已去除编号） → `AssertionError: 最后气泡仍露在输入框上方（距底12px）→ 新消息到达应恢复跟随: expected false to be true`
+  - 失败 2：`视觉贴底 32px/33px 双侧边界...`（同上，标题前缀已在 delta 去除） → `AssertionError: 距底 32px 仍在视觉贴底带内 → 新消息恢复跟随: expected false to be true`
   - 同轮 `scroll 事件永不置 pin`、`33px 保持 floating 零写入` 断言全部通过，证明未改动脱锚与 scroll 契约。
 
 ### 存量用例迁移说明（troubleshooting 5a 分 commit 执行）
 
 - Commit 1（`f026970f5`）：仅新增两条红锚测试，旧测试零改动，跑出上述 2 failed 红灯。
 - Commit 2：单独把 `F20261029repin` 两个边界用例从 8px/9px 迁移到 32px/33px（阈值数值变更属刻意语义迁移，非为凑绿改断言；迁移后旧代码上 32px 边界仍红），并新建本文档；不触碰 `MessageList.tsx`。
-- 修复 commit：`MessageList.tsx` 仅改 `NEWMSG_REPIN_PX` 常量与注释，**零测试文件改动**；修复后结果与真实浏览器复跑对照见 PR Verification 及本文档后续补充。
+- 修复 commit：`MessageList.tsx` 仅改 `NEWMSG_REPIN_PX` 常量与注释，**零测试文件改动**；后续 delta commit 仅清理注释/测试名中的特性编号并修订本文档锚点与公式限定，不改任何可执行代码与测试断言。
+
+### 修复后对照结果
+
+- 单测：修复后 `MessageList.test.tsx` 48/48 通过；`MessageList.test.tsx` + `index.spa-nav.test.tsx` 合计 60/60 通过；`web/` 全量 `vitest run` 94 文件 945 用例全过；`web` 下 `tsc --noEmit` 零错误、`npm run build` 成功。
+- 真实 Chromium 同流程复跑（worktree 构建产物）：微滚 12px 后来第 1 条海獭发言恢复跟随，`distBottom` 回到 `0`、气泡底边回到覆盖层顶边上方 `16px`（修复前同点为下方 `128px`）；主动上滚约 60px 后新发言保持 floating、出现「新消息 1 条 ↓」浮窗（点击后回底贴平）；滚至 `distBottom=33px` 时新发言保持 floating 不抢滚动条。
+
+## 首轮独立审视处置记录（检视獭-2372，review id 6525432400）
+
+- 严重发现 1（B10 注释编号禁绝）：采纳修复——`MessageList.tsx` 3 处与 `MessageList.test.tsx` 4 处新增注释中的 F 编号全部去除（同时清理相关测试标题中的编号后缀；原位替换不改代码行数，行号零漂移），`node scripts/check-pr-anchor-discipline.mjs` 复核退出码 0。
+- 建议发现 2（文档/PR 行号漂移）：采纳修复（让文档与 PR 可追溯性更好）——按最终 head 实测重校全部源码行号（普通气泡 `mb-4` 在 `:1061`、常量/判定在 `:220,639`、`onWheel` 在 `:653-654`、`takeUserControl` 在 `:390`、衬垫在 `:788`、分割条在 `ChatView.tsx:327`）。
+- 建议发现 3（公式未限定尾条目类型）：采纳修复（让表述更精确）——公式限定为普通气泡 `mb-4`（16px），补充居中条目（`my-1.5`=6px，`:954`）与产物摘要卡（`my-2`=8px，`:769`）的余量公式 `distToBottom - marginBottom` 及 32px 阈值对其覆盖关系说明；行为本身无需改动。
