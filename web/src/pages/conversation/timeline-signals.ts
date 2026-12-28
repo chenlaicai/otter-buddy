@@ -64,21 +64,21 @@ export function buildTimelineProjection(
   const entryKindById = new Map<string, ReturnType<typeof deriveEntryType>>()
   for (const m of messages) entryKindById.set(m.id, kindOf(m))
 
-  const isSpeech = (m: LocalMessage) => {
-    const t = kindOf(m)
-    return t === 'user' || t === 'speak'
-  }
+  // 可见性用「黑名单抑制边界」而非类型白名单：历史数据或调用方可能带 entryType='message'
+  // 等非边界值（deriveEntryType 原样透传），按 st 与边界类型判定，避免误隐藏正文。
   const isVisible = (m: LocalMessage) => {
     const t = kindOf(m)
-    return t === 'user' || t === 'speak' || t === 'system'
+    return t !== 'invoke_start' && t !== 'invoke_end' && t !== 'yield'
   }
+  // 参与上下文配对的「发言」必须是可见的非 system 消息（被隐藏的边界条目不抢占前置/后继位置）
+  const isSpeech = (m: LocalMessage) => isVisible(m) && m.st !== 'system'
 
   const resolveTargetName = (t: string) => {
     if (t === 'user') return partnerName
     return otters.find(o => o.id === t)?.name ?? t
   }
   const senderNameOf = (m: LocalMessage): string => {
-    if (kindOf(m) === 'user') {
+    if (m.st === 'user') {
       return (m.sn || '').trim() || (m.src === 'feishu' ? '飞书成员' : '') || userName?.trim() || '我'
     }
     return m.sn || otters.find(o => o.id === m.si)?.name || m.si || '獭'
@@ -122,7 +122,7 @@ export function buildTimelineProjection(
     for (let j = afterIdx + 1; j < messages.length; j++) {
       const t = kindOf(messages[j])
       if (t === 'yield') return -1
-      if ((t === 'user' || t === 'speak') && pred(messages[j])) return j
+      if (isSpeech(messages[j]) && pred(messages[j])) return j
     }
     return -1
   }
@@ -140,8 +140,8 @@ export function buildTimelineProjection(
     const fromName = m.sn || otters.find(o => o.id === m.si)?.name || m.si || '獭'
 
     // 宿主：优先本条 yield 发送者自己的上一句发言，其次上一句任意发言，都没有则降级为独立轻注记行
-    let host = findPrevRow(i, p => kindOf(p) === 'speak' && (!!m.si && p.si === m.si))
-    if (!host && m.sn) host = findPrevRow(i, p => kindOf(p) === 'speak' && senderNameOf(p) === m.sn)
+    let host = findPrevRow(i, p => p.st === 'otter' && (!!m.si && p.si === m.si))
+    if (!host && m.sn) host = findPrevRow(i, p => p.st === 'otter' && senderNameOf(p) === m.sn)
     if (!host) host = findPrevRow(i)
 
     let note: SignalNoteData
@@ -211,7 +211,7 @@ export function buildTimelineProjection(
   // 2. user 消息自身的信号目标（发言石目标）+ 后续獭发言的「承接自消息信号」
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]
-    if (kindOf(m) !== 'user') continue
+    if (m.st !== 'user') continue
     const row = rowsByIndex.get(i)
     if (row && m.yieldTargets && m.yieldTargets.length > 0) {
       row.downNotes.push({
@@ -226,13 +226,13 @@ export function buildTimelineProjection(
 
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]
-    if (kindOf(m) !== 'speak') continue
+    if (m.st !== 'otter' || !isVisible(m)) continue
     const row = rowsByIndex.get(i)
     if (!row || row.upNotes.length > 0) continue
     const prevSpeechIdx = findPrevSpeechIndex(i)
     if (prevSpeechIdx < 0) continue
     const prevMsg = messages[prevSpeechIdx]
-    if (kindOf(prevMsg) !== 'user') continue
+    if (prevMsg.st !== 'user') continue
     const rawText = (prevMsg.content || '').trim().replace(/\s+/g, ' ')
     row.upNotes.push({
       key: `from-user-${prevMsg.id}`,
@@ -293,14 +293,14 @@ export function buildTimelineProjection(
       steps: m.foldedEvents,
       anchorIdx: i,
       invokeId: m.invokeId,
-      firstSpeakIdx: kindOf(m) === 'speak' ? i : -1,
+      firstSpeakIdx: m.st === 'otter' && isVisible(m) ? i : -1,
     })
   }
   for (const [, group] of stepsByInvoke) {
     let targetIdx = group.firstSpeakIdx
     if (group.invokeId) {
       for (let j = 0; j < messages.length; j++) {
-        if (kindOf(messages[j]) === 'speak' && messages[j].invokeId === group.invokeId) targetIdx = j
+        if (isSpeech(messages[j]) && messages[j].st === 'otter' && messages[j].invokeId === group.invokeId) targetIdx = j
       }
     }
     let host = targetIdx >= 0 ? rowsByIndex.get(targetIdx) : undefined
@@ -322,7 +322,7 @@ export function buildTimelineProjection(
     const urlNeedle = r.url && r.url.trim().length > 0 ? r.url.trim() : null
     const titleNeedle = r.title && r.title.trim().length >= 6 ? r.title.trim() : null
     for (const row of rowsByIndex.values()) {
-      if (kindOf(row.message) === 'system') continue
+      if (row.message.st === 'system') continue
       const body = row.message.content || ''
       const matched = (urlNeedle && body.includes(urlNeedle)) || (titleNeedle && body.includes(titleNeedle))
       if (!matched) continue
@@ -331,12 +331,12 @@ export function buildTimelineProjection(
     }
     if (!bestHost) {
       for (const row of rowsByIndex.values()) {
-        if (kindOf(row.message) === 'system') continue
+        if (row.message.st === 'system') continue
         if ((row.message.ts || '') <= (r.createdAt ?? '')) bestHost = row
       }
       if (!bestHost) {
         for (const row of rowsByIndex.values()) {
-          if (kindOf(row.message) !== 'system') { bestHost = row; break }
+          if (row.message.st !== 'system') { bestHost = row; break }
         }
       }
     }

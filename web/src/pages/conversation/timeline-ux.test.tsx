@@ -128,6 +128,17 @@ describe('buildTimelineProjection 信号投影', () => {
 })
 
 describe('MessageList 全局无气泡与新时间线渲染', () => {
+  it('历史或非标准 entryType（如 entryType=message）按 st 正常渲染，不被白名单误隐藏', () => {
+    renderList([
+      msg({ id: 'leg-u', st: 'user', si: 'user', sn: 'chen', content: '旧用户消息', entryType: 'message' as never, yieldTargets: ['o-big'], ts: '2026-12-28T10:00:00Z' }),
+      msg({ id: 'leg-o', st: 'otter', si: 'o-big', content: '旧獭消息', entryType: 'message' as never, ts: '2026-12-28T10:00:01Z' }),
+    ])
+    expect(container.querySelectorAll('[data-message-id]').length).toBe(2)
+    expect(container.querySelector('[data-message-id="leg-u"]')).not.toBeNull()
+    expect(container.querySelector('[data-message-id="leg-o"]')).not.toBeNull()
+    expect(container.querySelector('[data-message-id="leg-u"]')?.textContent).toContain('信号发给')
+  })
+
   it('用户与海獭消息均不渲染气泡类，头像同侧左排，无居中 invoke/yield 胶囊', () => {
     renderList([
       msg({ id: 'u1', st: 'user', si: 'user', sn: 'chen', content: '开工', entryType: 'user', ts: '2026-12-28T10:00:00Z' }),
