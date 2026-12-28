@@ -7,6 +7,7 @@ import type { CardPreview } from './hooks/useCardBridge'
 import { MessageList } from './MessageList'
 import { ExecutionMachineModal } from './ExecutionMachineModal'
 import { MessageInput } from './MessageInput'
+import { FloatingMattersDock } from './FloatingMattersDock'
 import { useAttachmentStaging, type StagedAttachment } from './hooks/useAttachmentStaging'
 
 interface ChatViewProps {
@@ -400,6 +401,18 @@ export function ChatView(props: ChatViewProps) {
         />
       )}
       </ReplyReader>
+      {/* 悬浮待办台挂在 <main> 直接子级（不进 ReplyReader 流内文档，不受消息滚动影响），
+          面板/FAB/toast 全部 absolute 锚定 <main>，bottom 吸附输入覆盖层实测高度 */}
+      {props.conversation && (
+        <FloatingMattersDock
+          conversationId={props.conversationId}
+          messages={props.messages}
+          otters={props.otters}
+          linkedResources={props.linkedResources}
+          onEnsureLoaded={props.onEnsureLoaded}
+          inputOverlayRef={overlayRef}
+        />
+      )}
     </main>
   )
 }
