@@ -167,6 +167,73 @@ export function hasCardOutsideSpeak(turnAssistantText: string | undefined, clean
   return hasCardFences(turnAssistantText);
 }
 
+/**
+ * 是否存在未正常闭合的 html-card / html-card-play 围栏（误写 [/html-card]、缺闭合行、用更短或异种字符闭合）。
+ * 后果分两种：①延伸到 EOF 未闭合——末行不是闭合围栏；②被后续某条裸反引号围栏兜底闭合——
+ * 但 value 里已吞入下一张卡的 ```html-card 开围栏行（前端只渲染出一张畸形卡，其余内容进代码块）。
+ * 本判定只供 speak 成功回执附加非阻断提醒（搭档拍板软引导方向），不拒收发言。
+ */
+/** 剥掉 <pre>/<code> 示例块后再扫围栏样行，避免教程卡内嵌演示源码被当成真实吞卡。 */
+function stripCardExampleBlocks(value: string): string {
+  return value.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, "").replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, "");
+}
+
+/** 剥掉 value 中合法内嵌 markdown 围栏块（内嵌块长度必短于外层或异种字符，否则会提前闭合外层）。 */
+function stripInnerMarkdownFences(value: string, openChar: string, openLen: number): string {
+  const kept: string[] = [];
+  let inner: { ch: string; len: number } | null = null;
+  for (const rawLine of value.split("\n")) {
+    const t = rawLine.trim();
+    if (!inner) {
+      const m = t.match(/^(`{3,}|~{3,})/);
+      if (m && !(m[1][0] === openChar && m[1].length >= openLen)) {
+        inner = { ch: m[1][0], len: m[1].length };
+        continue;
+      }
+      kept.push(rawLine);
+      continue;
+    }
+    const innerClose = inner.ch === "`" ? new RegExp("^`{" + inner.len + ",}$") : new RegExp("^~{" + inner.len + ",}$");
+    if (innerClose.test(t)) inner = null;
+  }
+  return kept.join("\n");
+}
+
+function cardFenceLineRe(char: string, minLen: number, infoHtmlCard: boolean, flags = ""): RegExp {
+  const fence = char === "`" ? "`{" + minLen + ",}" : "~{" + minLen + ",}";
+  return new RegExp(infoHtmlCard
+    ? "^\\s*" + fence + "html-card(?:-play)?(?:\\s|$)"
+    : "^" + fence + "$", flags);
+}
+
+function isCardNodeClosedProperly(src: string, node: Code): boolean {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) return true; // 无位置信息 fail-open 不误报
+  const lines = src
+    .slice(start, end)
+    .split("\n")
+    .map((l) => l.replace(/^(?:\s*>\s*)+/, "").trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) return false;
+  const openFence = lines[0].match(/^(`{3,}|~{3,})/)?.[1];
+  if (!openFence) return false;
+  if (!cardFenceLineRe(openFence[0], openFence.length, false).test(lines[lines.length - 1])) return false;
+  // 末行虽被后续裸围栏闭合，但 value 已吞入围栏异常证据（先剥离 <pre>/<code> 与合法内嵌围栏示例块）：
+  // 1) 吞进了长度不短于外层开围栏的下一张卡开围栏行（注意 m 多行逐行匹配）；
+  // 2) 吞进了独立成行的 [/html-card] 误闭合标签。
+  const inner = stripInnerMarkdownFences(stripCardExampleBlocks(node.value ?? ""), openFence[0], openFence.length);
+  return !cardFenceLineRe(openFence[0], openFence.length, true, "m").test(inner)
+    && !/^\s*\[\/html-card(?:-play)?\]\s*$/m.test(inner);
+}
+
+export function hasUnclosedCardFence(body: string): boolean {
+  if (!body.includes("html-card")) return false;
+  // micromark 偏移基于剥 BOM 后的串，先剥 BOM 再切片防偏移错位（与 stripHtmlCardFences 同口径）
+  const src = body.charCodeAt(0) === 0xfeff ? body.slice(1) : body;
+  return collectCardFenceNodes(src).some((node) => !isCardNodeClosedProperly(src, node));
+}
+
 /** body 中是否含 html-card 围栏（用于 speak 入库时写入 cardSchemaVersion metadata） */
 export function hasCardFences(body: string): boolean {
   return countCardFences(body) > 0;
