@@ -3,7 +3,7 @@ import { Check, Copy, ChevronDown, ChevronRight, Dices } from 'lucide-react'
 import { Modal, ModalButton } from '../../components/Modal'
 import { OtterAvatar } from '../../components/OtterAvatar'
 import { HelpIcon } from '../../components/HelpIcon'
-import { fetchOtterProfile, getSettings } from '../../api/client'
+import { fetchOtterProfile, getSettings, listMatters, type MatterDTO } from '../../api/client'
 import type { OtterProfileDTO, ModelInfoDTO } from '@contract/api'
 import type { LocalOtter as Otter, LocalOtterSession as OtterSession } from '../../lib/mappers'
 import { sortSessionChain } from '../../lib/session-chain'
@@ -150,9 +150,42 @@ function NewConvModal(props: ModalsProps) {
   )
 }
 
+/** 归档清板提示：存续态全集与 ListMatters.openByConversation 口径对齐；纯前端提示不阻断归档 */
+const ARCHIVE_RESIDUAL_STATES = new Set(['OPEN', 'WAITING_OTTER', 'WAITING_PARTNER', 'DONE_PENDING_CONFIRM'])
+/** 弹窗内最多列出的残余 matter 条数，防长清单撑爆确认弹窗 */
+const ARCHIVE_RESIDUAL_DISPLAY_LIMIT = 8
+
+const ARCHIVE_MATTER_STATE_LABEL: Record<string, string> = {
+  OPEN: '待认领',
+  WAITING_OTTER: '獭办理中',
+  WAITING_PARTNER: '等你决定',
+  DONE_PENDING_CONFIRM: '待确认收尾',
+}
+
 function ArchiveModal(props: ModalsProps) {
   // delta：modal.type === 'archive' 时 cid 恒存在（ConversationModals 路由保证）
   const cid = props.modal.type === 'archive' ? props.modal.cid : ''
+  /** 结果与 cid 绑定存储：切换归档对象时旧响应即使迟到也不会串到新弹窗 */
+  const [residual, setResidual] = useState<{ cid: string; items: MatterDTO[] } | null>(null)
+
+  useEffect(() => {
+    if (!cid) return
+    let cancelled = false
+    listMatters(cid)
+      .then(items => {
+        if (cancelled) return
+        setResidual({ cid, items: items.filter(m => ARCHIVE_RESIDUAL_STATES.has(m.state)) })
+      })
+      .catch(() => {
+        // 只读预检失败静默降级为原确认弹窗——绝不因提示加载失败阻断归档
+      })
+    return () => { cancelled = true }
+  }, [cid])
+
+  const residualItems = residual && residual.cid === cid ? residual.items : []
+  const shownItems = residualItems.slice(0, ARCHIVE_RESIDUAL_DISPLAY_LIMIT)
+  const overflowCount = residualItems.length - shownItems.length
+
   return (
     <Modal
       isOpen
@@ -162,11 +195,48 @@ function ArchiveModal(props: ModalsProps) {
       footer={
         <>
           <ModalButton onClick={props.onClose}>取消</ModalButton>
-          <ModalButton variant="primary" onClick={() => props.onConfirmArchive(cid)}>确认归档</ModalButton>
+          <ModalButton variant="primary" onClick={() => props.onConfirmArchive(cid)}>
+            {residualItems.length > 0 ? `确认归档（留债 ${residualItems.length} 件）` : '确认归档'}
+          </ModalButton>
         </>
       }
     >
       <p className="text-sm text-stone-600">归档后对话可检索但不活跃。输入框将被禁用。</p>
+      {residualItems.length > 0 && (
+        <div
+          data-testid="archive-residual-matters"
+          className="mt-3 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900"
+        >
+          <p className="font-semibold">
+            待办板上还有 {residualItems.length} 件未闭环事项，归档后可能变成无人跟进的留债：
+          </p>
+          <ul className="mt-1.5 space-y-1.5" data-testid="archive-residual-list">
+            {shownItems.map(m => (
+              <li key={m.id} className="leading-snug">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="font-mono text-[11px] text-amber-800">M-{m.id.slice(0, 8)}</span>
+                  <span className="rounded bg-amber-100 px-1 py-0.5 text-[10px] text-amber-800">
+                    {ARCHIVE_MATTER_STATE_LABEL[m.state] ?? m.state}
+                  </span>
+                  {!m.carrierKind && (
+                    <span className="rounded bg-red-100 px-1 py-0.5 text-[10px] text-red-700">无载体</span>
+                  )}
+                </div>
+                <div className="truncate text-stone-800" title={m.title}>{m.title}</div>
+                {m.waitingFor && (
+                  <div className="truncate text-[11px] text-stone-500" title={m.waitingFor}>在等：{m.waitingFor}</div>
+                )}
+              </li>
+            ))}
+          </ul>
+          {overflowCount > 0 && (
+            <p className="mt-1 text-[11px] text-stone-600">…另有 {overflowCount} 件未在此展开</p>
+          )}
+          <p className="mt-2 text-[11px] leading-relaxed text-stone-700">
+            建议先让负责獭处置：① 补定时任务或 issue 载体；② 转为 issue 继续跟进；③ 明确标为不做（ABANDONED）。也可以直接归档留债。
+          </p>
+        </div>
+      )}
     </Modal>
   )
 }
