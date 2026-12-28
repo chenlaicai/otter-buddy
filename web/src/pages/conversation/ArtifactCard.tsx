@@ -114,23 +114,7 @@ export function ArtifactCard({ resource, pinned, onTogglePin }: {
           <Icon className="w-3 h-3" />
           {badge.label}
         </span>
-        {/* PR 状态徽章（unfurl join 投影 state 字段——曾退用
-            title.includes 猜状态，closed/draft 误显「开放中」；与 UnfurlCard 徽章同口径） */}
-        {resource.type === 'pr' && unfurl?.source === 'github-api' && unfurl.state && (
-          <span className={`text-[10px] px-1.5 py-0.5 rounded flex-shrink-0 ${
-            unfurl.state === 'MERGED' ? 'bg-lavender-400/20 text-lavender-500'
-            : unfurl.state === 'OPEN' && unfurl.isDraft === true ? 'bg-amber-400/20 text-amber-600'
-            : unfurl.state === 'OPEN' ? 'bg-teal-400/20 text-teal-600'
-            : unfurl.state === 'CLOSED' ? 'bg-stone-300/40 text-stone-500'
-            : 'bg-amber-400/20 text-amber-600'
-          }`}>
-            {unfurl.state === 'MERGED' ? '已合并'
-              : unfurl.state === 'OPEN' && unfurl.isDraft === true ? '草稿'
-              : unfurl.state === 'OPEN' ? '开放中'
-              : unfurl.state === 'CLOSED' ? '已关闭'
-              : '草稿'}
-          </span>
-        )}
+        <PrStateBadge resource={resource} />
         <span className="text-sm font-medium text-stone-700 truncate flex-1">{resource.title}</span>
         <button
           onClick={() => onTogglePin(resource.id)}
@@ -237,5 +221,163 @@ function GameEnlargeModal({ url, title, onClose }: {
         <GameEmbedPanel url={url} title={title} heightClass="h-[calc(80vh-170px)]" />
       </div>
     </Modal>
+  )
+}
+
+/** PR 状态徽章（与 UnfurlCard 同口径——只认 unfurl github-api 结构化 state，不猜 title） */
+function PrStateBadge({ resource }: { resource: LocalLinkedResource }) {
+  const unfurl = resource.unfurl
+  if (!(resource.type === 'pr' && unfurl?.source === 'github-api' && unfurl.state)) return null
+  return (
+    <span className={`text-[10px] px-1.5 py-0.5 rounded flex-shrink-0 ${
+      unfurl.state === 'MERGED' ? 'bg-lavender-400/20 text-lavender-500'
+      : unfurl.state === 'OPEN' && unfurl.isDraft === true ? 'bg-amber-400/20 text-amber-600'
+      : unfurl.state === 'OPEN' ? 'bg-teal-400/20 text-teal-600'
+      : unfurl.state === 'CLOSED' ? 'bg-stone-300/40 text-stone-500'
+      : 'bg-amber-400/20 text-amber-600'
+    }`}>
+      {unfurl.state === 'MERGED' ? '已合并'
+        : unfurl.state === 'OPEN' && unfurl.isDraft === true ? '草稿'
+        : unfurl.state === 'OPEN' ? '开放中'
+        : unfurl.state === 'CLOSED' ? '已关闭'
+        : '草稿'}
+    </span>
+  )
+}
+
+/** 挂在相关发言下方的轻量产物条（替代独立居中卡片混排）：
+ *  - 根元素携带 data-artifact-id，右下角悬浮台产物索引「定位」可直接命中并闪烁高亮
+ *  - 单行紧凑条：类型徽章 + 标题 + PR 真实状态 + diff 统计 + 打开链接 + 钉住
+ *  - fact 直接展示结论正文；file 展示首行摘要与展开全文；game 可展开内嵌玩 */
+export function InlineArtifactBar({ resource, pinned, onTogglePin }: {
+  resource: LocalLinkedResource
+  pinned: boolean
+  onTogglePin: (id: string) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const [enlarged, setEnlarged] = useState(false)
+  const badge = TYPE_BADGES[resource.type] ?? {
+    label: resource.type,
+    icon: FileText,
+    badgeClass: 'bg-stone-100 text-stone-500 border-stone-200/60',
+  }
+  const unfurl = resource.unfurl
+  const gamePath = resource.type === 'game' ? resolveGameEmbedPath(resource.url) : null
+  const snippet = firstLineSnippet(resource.content)
+
+  return (
+    <div
+      data-artifact-id={resource.id}
+      data-artifact-inline={resource.id}
+      data-artifact-anchor={resource.id}
+      className={`mt-2 max-w-full rounded-[10px] ${pinned ? 'bg-otter-50/50' : ''}`}
+      style={{ width: 'fit-content' }}
+    >
+      <div
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 8,
+          padding: '5px 12px',
+          borderRadius: 10,
+          background: 'rgba(255, 255, 255, 0.52)',
+          border: pinned ? '1px solid rgba(168, 130, 96, 0.45)' : '1px solid rgba(120, 113, 108, 0.13)',
+          maxWidth: '100%',
+        }}
+      >
+        <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 5, background: 'rgba(20,184,166,.12)', color: '#0f766e', fontWeight: 600 }}>
+          {badge.label}
+        </span>
+        <span className="text-xs font-semibold text-stone-700 truncate" style={{ maxWidth: 280 }} title={resource.title}>
+          {resource.title}
+        </span>
+        <span data-inline-pr-state=""><PrStateBadge resource={resource} /></span>
+        {resource.type === 'pr' && unfurl?.additions != null && unfurl?.deletions != null && (
+          <span className="text-[11px] text-stone-400">+{unfurl.additions} / −{unfurl.deletions}</span>
+        )}
+        {resource.url && (
+          <a
+            href={resource.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={e => e.stopPropagation()}
+            className="text-[11px] text-teal-600 hover:underline"
+          >
+            打开 ↗
+          </a>
+        )}
+        {gamePath && !expanded && (
+          <button
+            type="button"
+            onClick={() => setExpanded(true)}
+            className="text-xs text-otter-500 hover:underline"
+            data-testid="game-expand"
+          >
+            展开玩
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => onTogglePin(resource.id)}
+          className="p-0.5 rounded text-stone-400 hover:text-stone-600"
+          title={pinned ? '取消钉住' : '钉住（留在视野中）'}
+        >
+          {pinned ? <Pin className="w-3 h-3 text-otter-500" /> : <PinOff className="w-3 h-3" />}
+        </button>
+      </div>
+
+      {resource.type === 'fact' && resource.content && (
+        <p className="mt-1 text-xs text-stone-600 leading-relaxed whitespace-pre-wrap break-words max-w-xl">{resource.content}</p>
+      )}
+      {resource.type === 'file' && snippet && !expanded && (
+        <p className="mt-1 text-xs text-stone-500 leading-relaxed max-w-xl">{snippet}</p>
+      )}
+      {resource.type === 'file' && resource.content && !expanded && resource.content.length > FOLDED_SNIPPET_MAX && (
+        <div className="mt-0.5">
+          <button type="button" onClick={() => setExpanded(true)} className="text-[11px] text-stone-400 hover:text-stone-600">
+            展开全文
+          </button>
+        </div>
+      )}
+      {expanded && resource.type !== 'fact' && resource.type !== 'game' && resource.content && (
+        <p className="mt-1 text-xs text-stone-600 leading-relaxed whitespace-pre-wrap break-words max-w-xl">{resource.content}</p>
+      )}
+      {expanded && resource.type !== 'fact' && resource.type !== 'game' && (
+        <div className="mt-0.5">
+          <button type="button" onClick={() => setExpanded(false)} className="text-[11px] text-stone-400 hover:text-stone-600">
+            收起
+          </button>
+        </div>
+      )}
+
+      {gamePath && expanded && (
+        <div className="mt-1.5 w-full max-w-[480px]">
+          {!enlarged && <GameEmbedPanel url={resource.url} title={resource.title} />}
+          <div className="flex items-center gap-2.5 mt-1 text-[11px] text-stone-400">
+            <button
+              type="button"
+              onClick={() => { setExpanded(false); setEnlarged(false) }}
+              className="text-stone-400 hover:text-stone-600"
+              data-testid="game-collapse"
+            >
+              收起
+            </button>
+            <button
+              type="button"
+              onClick={() => setEnlarged(true)}
+              className="inline-flex items-center gap-0.5 text-otter-500 hover:underline"
+              data-testid="game-enlarge"
+            >
+              <Maximize2 className="w-3 h-3" />
+              放大
+            </button>
+          </div>
+          {enlarged && (
+            <GameEnlargeModal url={resource.url} title={resource.title} onClose={() => setEnlarged(false)} />
+          )}
+        </div>
+      )}
+    </div>
   )
 }

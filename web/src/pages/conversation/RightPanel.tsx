@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect, memo } from 'react'
 import { createPortal } from 'react-dom'
-import { Plus, RotateCcw, Users, Folder, Timer, Activity, Square, ClipboardList } from 'lucide-react'
+import { Plus, RotateCcw, Users, Folder, Timer, Activity, Square } from 'lucide-react'
 import type { LocalConversation as Conversation, LocalOtter as Otter, LocalOtterSession as OtterSession, LocalScheduledTask } from '../../lib/mappers'
 import { sortSessionChain } from '../../lib/session-chain'
 import { OtterAvatar } from '../../components/OtterAvatar'
@@ -8,7 +8,6 @@ import { OtterProfileCard } from '../../components/OtterProfileCard'
 import { fmtTime } from '../../lib/utils'
 import { ScheduledTaskSection } from './ScheduledTaskSection'
 import { WorkspacePanel } from './WorkspacePanel'
-import { MattersPanel } from './MattersPanel'
 import { fmtInvokeElapsed, fmtCtx, type OtterInvokeState } from '../../lib/invoke-tracker'
 
 interface RightPanelProps {
@@ -39,13 +38,11 @@ interface RightPanelProps {
   onDeleteScheduledTask: (taskId: string) => void
   onTriggerScheduledTask: (taskId: string) => void
   onViewScheduledTaskHistory: (taskId: string) => void
-  /** 待办板裁决回执路由（handleSend 的 mention 路由封装——owner 为空时默认派发） */
 }
 
-/** 右侧栏 tab 类型（resources/关键资源 tab 已退役——产物改由中间栏时间轴混排展示
- * （摘要卡 + 活类登记），手动登记/标旗/删除走对话通道，
- *  搭档拍板方案 A「彻底退役，平时主要海獭间用」） */
-type RightPanelTab = 'participants' | 'tasks' | 'workspace' | 'matters'
+/** 右侧栏 tab 类型（resources/关键资源 tab 已退役——产物改由中间栏时间轴混排展示；
+ *  待办 tab 已平移为对话区悬浮待办台 FloatingMattersDock（v6 定稿）） */
+type RightPanelTab = 'participants' | 'tasks' | 'workspace'
 
 export function RightPanel(props: RightPanelProps) {
   const [activeTab, setActiveTab] = useState<RightPanelTab>('participants')
@@ -65,7 +62,6 @@ export function RightPanel(props: RightPanelProps) {
     { id: 'participants', icon: <Users className="w-4 h-4" />, label: '参与者' },
     { id: 'tasks', icon: <Timer className="w-4 h-4" />, label: '定时任务' },
     { id: 'workspace', icon: <Folder className="w-4 h-4" />, label: '工作区' },
-    { id: 'matters', icon: <ClipboardList className="w-4 h-4" />, label: '待办' },
   ]
 
   return (
@@ -155,10 +151,6 @@ export function RightPanel(props: RightPanelProps) {
 
         {activeTab === 'workspace' && (
           <WorkspacePanel conversationId={props.conversation.id} />
-        )}
-
-        {activeTab === 'matters' && (
-          <MattersPanel conversationId={props.conversation.id} />
         )}
       </div>
     </aside>
