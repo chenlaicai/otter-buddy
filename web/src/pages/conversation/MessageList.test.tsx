@@ -1327,9 +1327,11 @@ describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
     expect(container.textContent).not.toContain('交给 user')
   })
 
-  it('獭间交棒：保持「A → 交给 B」不变', () => {
+  it('獭间交棒：以轻量 down 注记呈现目标獭，不渲染居中玻璃胶囊', () => {
     renderMsgs([msg({ id: 'y-otter', entryType: 'yield', sn: '大獭', yieldTargets: ['小獭'] })])
-    expect(container.textContent).toContain('大獭 → 交给 小獭')
+    expect(container.textContent).toContain('交棒给 小獭')
+    expect(container.querySelector('.ux-signal-note.down')).not.toBeNull()
+    expect(container.querySelector('.glass-card')).toBeNull()
   })
 
   it('旧历史条目（无说明无 L2）→ 永远中性提示看汇报正文，不受后来新事项影响', () => {
@@ -1348,6 +1350,7 @@ describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
     expect(container.textContent).not.toContain('请你拍板')
     // 图标：中性灰箭头而非绿勾（绿勾只会出现在复制按钮上）
     expect(container.querySelector('.text-emerald-500')).toBeNull()
+    expect(container.querySelector('.glass-card')).toBeNull()
   })
 
   it('带说明的非拍板交棒 → 蓝色信息图标 + 说明原文 + 处理提示，不由系统替它保证「无需操作」', () => {
@@ -1360,6 +1363,7 @@ describe('交棒给搭档条目：首屏一眼看懂是否需要操作', () => {
     expect(container.textContent).toContain('如需处理或回复，直接在本对话回复即可')
     // 说明原文里用户自己写的「无需你操作」可见，但标题不是绿勾保证
     expect(container.querySelector('.text-emerald-500')).toBeNull()
+    expect(container.querySelector('.glass-card')).toBeNull()
   })
 
   it('L2 拍板无说明 → 兜底文案不空白干标题，带操作入口提示', () => {
