@@ -40,6 +40,34 @@ describe('manage_healing_events batch_resolve 工具层', () => {
   });
   afterEach(() => { db.close(); });
 
+  it('#2367 filterSeverity 单独作为范围与叠加范围均生效（dryRun 与真实执行同口径）', async () => {
+    await repo.create(seedEvent({ id: 'evt-hi', severity: 'high', errorType: 'tool_failure' }));
+    await repo.create(seedEvent({ id: 'evt-lo', severity: 'low', errorType: 'tool_failure' }));
+    await repo.create(seedEvent({ id: 'evt-hi-other', severity: 'high', errorType: 'missing_context' }));
+
+    const preview = await tool.execute('p', { action: 'batch_resolve', filterSeverity: 'high', dryRun: true });
+    expect(preview.isError).not.toBe(true);
+    expect(JSON.parse(preview.content[0].text)).toMatchObject({ dryRun: true, matched: 2 });
+
+    const scoped = await tool.execute('s', { action: 'batch_resolve', filterSeverity: 'high', filterErrorType: 'tool_failure' });
+    expect(scoped.isError).not.toBe(true);
+    expect(JSON.parse(scoped.content[0].text)).toMatchObject({ resolved: 1, resolvedIds: ['evt-hi'] });
+    const openIds = (await repo.findAll('open')).map(e => e.id).sort();
+    expect(openIds).toEqual(['evt-hi-other', 'evt-lo']);
+  });
+
+  it('#2367 batch_resolve 收到 eventIds / severity 时给出可操作的替代参数指引', async () => {
+    await repo.create(seedEvent({ id: 'evt-keep', severity: 'high' }));
+    const byIds = await tool.execute('b1', { action: 'batch_resolve', eventIds: ['evt-keep'] });
+    expect(byIds.isError).toBe(true);
+    expect(byIds.content[0].text).toContain('action=resolve');
+
+    const alias = await tool.execute('b2', { action: 'batch_resolve', filterErrorType: 'tool_failure', severity: 'high' });
+    expect(alias.isError).toBe(true);
+    expect(alias.content[0].text).toContain('filterSeverity');
+    expect((await repo.findAll('open')).map(e => e.id)).toEqual(['evt-keep']);
+  });
+
   it('dryRun 返回匹配数不执行 resolve', async () => {
     await repo.create(seedEvent({ id: 'evt-1' }));
     await repo.create(seedEvent({ id: 'evt-2' }));
