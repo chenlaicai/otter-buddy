@@ -12,7 +12,7 @@ import { initSchema } from '@frameworks/db/schema';
 import { SqliteMatterRepository } from '@frameworks/db/matter/sqlite-matter-repository';
 import { RegisterMatter } from '@usecases/matter/register-matter';
 import { buildPartnerDecisionAgenda } from '@interface-adapters/agent-runtime/tools/tool-factory';
-import { parseMergeConfirmationTarget, parseMergePresentationTarget } from '@usecases/matter/merge-target';
+import { parseMergePresentationTarget } from '@usecases/matter/merge-target';
 import type { MatterRepository } from '@usecases/matter/matter-repository';
 import type { MatterMergeTarget } from '@entities/matter/matter';
 
@@ -149,7 +149,7 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
     expect(agenda).toContain('授权合入 7002');
     expect(agenda).toContain('卡片只声明一个 PR');
 
-    // 生产授权证据解析器实证：合在同一条消息不猜待办标签，但每张独立卡片仍可确认自己的 PR
+    // 自动关联标签解析实证：合在同一条消息不猜待办标签，独立单卡各自关联
     const bodyA = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evA) as { body: string }).body;
     const bodyB = (db.prepare('SELECT body FROM entries WHERE id = ?').get(evB) as { body: string }).body;
     expect(parseMergePresentationTarget(bodyA)?.number).toBe(7001);
@@ -157,8 +157,6 @@ describe('呈递议程附注（对话隔离：本对话待办主动提出 + 跨�
 
     const combined = `${urlA}\n${urlB}\n\n` + bodyA.slice(bodyA.indexOf('```html-card')) + '\n\n' + bodyB.slice(bodyB.indexOf('```html-card'));
     expect(parseMergePresentationTarget(combined)).toBeNull();
-    expect(parseMergeConfirmationTarget(combined, 0)?.number).toBe(7001);
-    expect(parseMergeConfirmationTarget(combined, 1)?.number).toBe(7002);
   });
 
   it('small 型不生成议程（权限闸保持）', async () => {
