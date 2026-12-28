@@ -1,7 +1,6 @@
 import { DomainError } from '@entities/errors';
 import type { MatterMergeTarget } from '@entities/matter/matter';
 import { parseGitHubPrUrl } from '@usecases/conversation/github-pr-identity';
-import { collectMarkdownCodeNodes, parseHtmlCardFences } from '@entities/conversation/html-card-markdown';
 import type { MatterMergeTargetIdentity, MatterRepository } from './matter-repository';
 
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+\/[a-z0-9._-]+$/;
@@ -53,10 +52,10 @@ function collectTargets(source: string): MatterMergeTargetIdentity[] {
 
 /** 强来源（PR URL、pr: 声明、summary 合入、PR 前缀标签）与弱来源（裸井号）分层：
  *  卡面出现 issue 引用号不制造第二个 PR 号，只有零强来源时才允许唯一裸井号充当目标。 */
-function resolveNumberEvidence(source: string, card: boolean): { strong: Set<number>; bareHash: Set<number> } {
+function resolveNumberEvidence(source: string): { strong: Set<number>; bareHash: Set<number> } {
   const cleaned = source.replace(/<!--[\s\S]*?-->|<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
   // CSS colors and fragment identifiers are not visible PR labels. Script/inline declarations can still name the PR.
-  const visible = card ? cleaned.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>|<[^>]+>/gi, '') : cleaned;
+  const visible = cleaned;
   const strong = new Set([
     ...collectTargets(cleaned).map(target => target.number),
     ...[...visible.replace(PR_URL_RE, '').matchAll(LABELED_PR_RE)].map(match => Number(match[1] ?? match[2])),
@@ -93,38 +92,12 @@ function uniqueRepository(targets: MatterMergeTargetIdentity[], number: number):
 
 /** 自动关联只提供只读提示：有唯一编号和仓库才贴标签，不猜测仓库或执行副作用。 */
 export function parseMergePresentationTarget(body: string): MatterMergeTargetIdentity | null {
-  const number = resolveUniqueNumber(resolveNumberEvidence(body, false));
+  const number = resolveUniqueNumber(resolveNumberEvidence(body));
   if (number === null) return null;
   const repository = uniqueRepository(collectTargets(body), number);
   return repository ? { host: 'github.com', repository, number } : null;
 }
 
-export function parseCardLocation(cardId: string): { originalEntryId: string; fenceIndex: number } | null {
-  const separator = cardId.lastIndexOf(':');
-  const fenceIndex = Number(cardId.slice(separator + 1));
-  if (separator <= 0 || !Number.isSafeInteger(fenceIndex) || fenceIndex < 0) return null;
-  return { originalEntryId: cardId.slice(0, separator), fenceIndex };
-}
-
-function outsideCodeBlocks(body: string): string {
-  let text = body;
-  for (const code of collectMarkdownCodeNodes(body).reverse()) {
-    const offsets = code.position;
-    if (offsets) text = `${text.slice(0, offsets.start.offset)}\n${text.slice(offsets.end.offset)}`;
-  }
-  return text;
-}
-
-/** 编号只取所点卡片；同编号的仓库提示可来自卡片或同条发言的正文，绝不借用另一张卡。 */
-export function parseMergeConfirmationTarget(body: string, index: number): { number: number; repository?: string } | null {
-  const fence = parseHtmlCardFences(body)[index];
-  if (fence?.language !== 'html-card') return null;
-  const number = resolveUniqueNumber(resolveNumberEvidence(fence.content, true));
-  if (number === null) return null;
-  const inCard = uniqueRepository(collectTargets(fence.content), number);
-  const repository = inCard === undefined ? uniqueRepository(collectTargets(outsideCodeBlocks(body)), number) : inCard;
-  return repository === null ? null : { number, repository };
-}
 
 /** 手动标签不是授权：只核形态和同会话条目是否存在。 */
 export async function assertMergeTargetEvidence(
