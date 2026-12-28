@@ -79,7 +79,7 @@ export interface CircuitBreakInfo {
 
 /**
  * 首哑信号载荷（first-dumb）。大獭新建小獭后其首次 invoke 即
- * 配额型 429 终态时挂在 TurnResult 上跨层上抛——对齐 _circuitBreak 同款跨层模式，
+ * 配额型终态时挂在 TurnResult 上跨层上抛——对齐 _circuitBreak 同款跨层模式，
  * 由 agent-invoker 检测后唤醒大獭处置（restart_otter 换模型复活 / 升级搭档）。
  */
 export interface ContentFilterInfo {

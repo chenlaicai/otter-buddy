@@ -115,6 +115,22 @@ describe("matchRateLimitError", () => {
     }
   });
 
+  it("APIG 403 Consumer is forbidden 判配额耗尽（#2336 实证原文两种包裹形态）", () => {
+    for (const msg of [
+      "LLM API error: 403 Consumer is forbidden.",
+      'Durable turn unanswered: model_error ("403 Consumer is forbidden.")',
+    ]) {
+      const m = matchRateLimitError(msg);
+      expect(m).not.toBeNull();
+      expect(m!.exhausted).toBe(true);
+    }
+  });
+
+  it("裸 403 Forbidden（无 Consumer is forbidden 完整短语）不判配额耗尽", () => {
+    expect(matchRateLimitError("LLM API error: 403 Forbidden")).toBeNull();
+    expect(matchRateLimitError("LLM API error: 403 permission denied, consumer disabled")).toBeNull();
+  });
+
   it("非配额型 403（permission denied / invalid key）不误报", () => {
     expect(matchRateLimitError('LLM API error: OpenAI API error (403): {"message":"permission denied for this resource","type":"forbidden"}')).toBeNull();
     expect(matchRateLimitError("LLM API error: OpenAI API error (403): invalid api key")).toBeNull();
@@ -128,6 +144,7 @@ describe("buildRateLimitSystemMsg", () => {
     expect(msg).toContain("检视獭");
     expect(msg).toContain("glm");
     expect(msg).toContain("配额耗尽");
+    expect(msg).not.toContain("429");
     expect(msg).toContain("改派");
     // rate_limit reference removed from system message
     expect(msg).toContain("2026-09-04 20:22");
@@ -144,6 +161,7 @@ describe("buildRateLimitSystemMsg", () => {
 describe("buildRateLimitDescription", () => {
   it("耗尽/瞬时文案区分", () => {
     expect(buildRateLimitDescription({ modelAlias: "glm", exhausted: true })).toContain("配额耗尽");
+    expect(buildRateLimitDescription({ modelAlias: "glm", exhausted: true })).not.toContain("429");
     expect(buildRateLimitDescription({ modelAlias: "glm", exhausted: false })).toContain("瞬时限流");
   });
 });

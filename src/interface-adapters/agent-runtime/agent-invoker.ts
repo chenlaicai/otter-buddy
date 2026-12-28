@@ -2563,7 +2563,7 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   /**
-   * 首哑信号处理——小獭首次 invoke 即配额型 429 终态时唤醒大獭处置。
+   * 首哑信号处理——小獭首次 invoke 即配额型终态时唤醒大獭处置。
    * 严格串行三步（方案时序保证：alert 入队必须先于 dispatch，否则大獭 buildDynamicContext 错过上下文）：
    * 1. enqueue firstDumb alert（队列，大獭 takeAll 消费）
    * 2. await 写 system entry（搭档可见留痕）
@@ -2604,7 +2604,7 @@ export class AgentInvoker implements AgentTurnPort {
       if (bigOtterIds.length === 0) return;
 
       const resetHintClause = signal.resetHint ? `，重置提示：${signal.resetHint}` : '';
-      const dispatchMessage = `[首哑告警] 你新建的小獭「${otterName}」（模型 ${signal.modelAlias}）首次发言即配额耗尽（429 终态${resetHintClause}）。\n原派工任务：${signal.originalUserMessage}\n处置决策树：\n1. 首选 restart_otter(otterId, modelAlias=<可用fallback>, summary=<任务摘要>) 原地复活，然后重新 yield 派工；\n2. 无可用 fallback / restart 失败 → 升级搭档（附决策简报）；\n3. 复活后再次 429 → 走运行中路径，不再升级。`;
+      const dispatchMessage = `[首哑告警] 你新建的小獭「${otterName}」（模型 ${signal.modelAlias}）首次发言即配额耗尽（配额终态${resetHintClause}）。\n原派工任务：${signal.originalUserMessage}\n处置决策树：\n1. 首选 restart_otter(otterId, modelAlias=<可用fallback>, summary=<任务摘要>) 原地复活，然后重新 yield 派工；\n2. 无可用 fallback / restart 失败 → 升级搭档（附决策简报）；\n3. 复活后再次配额耗尽 → 走运行中路径，不再升级。`;
       await this.agentDispatchService!.dispatch({
         conversationId: signal.conversationId,
         userMessageContent: dispatchMessage,

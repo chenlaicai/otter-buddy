@@ -349,6 +349,56 @@ describe("F20260916fst4 agent-invoker 首哑信号消费", () => {
     }
   });
 
+  it("APIG 403 Consumer is forbidden → 全链路 dispatch 大獭且告警文案写「配额终态」而非写死 429", async () => {
+    const sendEntry = mockSendEntry();
+    const orderLog: string[] = [];
+    const captured: { message?: string; source?: string } = {};
+    instrumentAlertEnqueue(orderLog);
+    try {
+      const sdkPort = {
+        invoke: async () => {
+          const err = new Error("LLM API error: 403 Consumer is forbidden.") as Error & { _modelAlias?: string };
+          err._modelAlias = "apig-deepseek-v4.1-flash";
+          throw err;
+        },
+        abort: () => {},
+        getInternalAbortReason: () => undefined,
+      } as unknown as SdkInvokePort;
+      const invoker = new AgentInvoker(
+        sdkPort,
+        mockQueryMessage(),
+        mockManageSession(),
+        mockQueryOtter({ "otter-small-1": "small", "otter-big-1": "big" }),
+        createTestLogger(),
+        undefined, undefined, undefined, undefined,
+        undefined,
+        mockConversationRepo(["otter-small-1", "otter-big-1"]),
+        undefined, undefined, undefined, undefined, undefined,
+        sendEntry,
+        mockInvokeRepo(1),
+        mockDispatchService(orderLog, captured),
+      );
+
+      await invoker.invokeConversation({
+        otterId: "otter-small-1",
+        conversationId: "conv-1",
+        userMessageContent: "请审视这份代码",
+        senderId: "otter-big-1",
+      }).catch(() => null);
+
+      await new Promise(r => setTimeout(r, 50));
+
+      expect(orderLog).toContain("dispatch");
+      expect(orderLog).toContain("enqueue");
+      expect(captured.source).toBe("system");
+      expect(captured.message).toContain("首哑告警");
+      expect(captured.message).toContain("配额终态");
+      expect(captured.message).not.toContain("429");
+    } finally {
+      healingAlertRegistry.takeAll("conv-1");
+    }
+  });
+
   it("无大獭在场 → 不 dispatch（alert 仍入队 + system entry 已发，降级仅日志）", async () => {
     const sendEntry = mockSendEntry();
     const orderLog: string[] = [];
