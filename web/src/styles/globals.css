@@ -582,7 +582,7 @@ body.modal-open .scrim { backdrop-filter: none; -webkit-backdrop-filter: none; }
   .animate-otter-breathe, .animate-otter-peek, .animate-otter-hop, .animate-otter-zz, .animate-otter-pop { animation: none }
 }
 
-/* ===== 悬浮待办台（F20261228mtdck：对话区右下角 v6 定稿） =====
+/* ===== 悬浮待办台（对话区右下角 v6 定稿） =====
    FAB 为常驻层，按 globals.css 性能宪法不叠 backdrop-filter，用 --overlay-bg 近实渐变；
    浮层为瞬态阅读层，直接用 .glass-overlay 真玻璃（--overlay-* / --hairline token）。 */
 .ux-dock-fab {

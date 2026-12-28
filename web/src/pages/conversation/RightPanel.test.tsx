@@ -96,7 +96,7 @@ describe('RightPanel tab 切换', () => {
     expect(tree).not.toBeNull()
   })
 
-  it('右栏「待办」tab 已退役并平移为对话区悬浮待办台（F20261228mtdck v6 定稿）：只余参与者/定时任务/工作区三 tab', () => {
+  it('右栏「待办」tab 已退役并平移为对话区悬浮待办台（v6 定稿）：只余参与者/定时任务/工作区三 tab', () => {
     renderPanel([], [])
     expect(container.querySelector('[data-testid="tab-matters"]')).toBeNull()
     expect(container.querySelector('[data-testid="matters-panel"]')).toBeNull()

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * FloatingMattersDock（F20261228mtdck v6 悬浮待办台）行为契约测试。
+ * FloatingMattersDock（v6 悬浮待办台）行为契约测试。
  *
  * 锁定真实数据纪律与 v6 交互承诺：
  * - 计数只算 WAITING_PARTNER（DPC 交付知会不冒充拍板）；排序按等待起点最久在前；

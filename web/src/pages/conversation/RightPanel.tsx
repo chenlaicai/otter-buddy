@@ -41,7 +41,7 @@ interface RightPanelProps {
 }
 
 /** 右侧栏 tab 类型（resources/关键资源 tab 已退役——产物改由中间栏时间轴混排展示；
- *  待办 tab 已平移为对话区悬浮待办台 FloatingMattersDock（F20261228mtdck v6 定稿）） */
+ *  待办 tab 已平移为对话区悬浮待办台 FloatingMattersDock（v6 定稿）） */
 type RightPanelTab = 'participants' | 'tasks' | 'workspace'
 
 export function RightPanel(props: RightPanelProps) {
