@@ -20,9 +20,11 @@ describe("worktree 临时副本隔离提示（防 .git 指针写穿共享 index�
     });
   }
 
-  it("明确未剥离 .git 前禁止在副本内执行 git 写命令（含会刷新 index 的状态命令）", () => {
-    const combined = readSkill("worktree-isolation") + readSkill("adversarial-review");
-    expect(combined).toContain("先移除或删除副本内的 .git");
-    expect(combined).toMatch(/未剥离 `?\.git`?[^\n]*禁止[^\n]*git/);
+  it("明确未剥离 .git 前禁止在副本内执行 git 写命令（逐文件断言，单侧退化即失败）", () => {
+    for (const skillName of ["worktree-isolation", "adversarial-review"]) {
+      const content = readSkill(skillName);
+      expect(content, skillName).toContain("先移除或删除副本内的 .git");
+      expect(content, skillName).toMatch(/未剥离 `?\.git`?[^\n]*禁止[^\n]*git/);
+    }
   });
 });
