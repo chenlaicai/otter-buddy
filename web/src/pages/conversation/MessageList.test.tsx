@@ -500,19 +500,21 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
   })
 
   /** 新消息恢复跟随（回底跟随唯一自动触发）：floating 视觉贴底（追加前距底
-   *  ≤8px）+ 尾部 append → 回锚 + 贴底写入 + 清零。红绿锚：旧实现（无 re-pin 通路）在本
+   *  ≤阈值）+ 尾部 append → 回锚 + 贴底写入 + 清零。红绿锚：旧实现（无 re-pin 通路）在本
    *  用例必红——append 后不置 pin、不清零。距底判定用追加前几何（distToBottomRef 快照）：
-   *  8px 为阈值边界（≤8 判贴底）；若误用追加后实时几何（8+消息高）则必漏回锚 */
-  it('F20261029repin 新消息回锚：floating 视觉贴底（距底 8px 边界）+ 尾部 append → 回锚+贴底+清零', async () => {
+   *  若误用追加后实时几何（阈值+消息高）则必漏回锚。
+   *  阈值边界迁移（F20261228vbpin）：8px 原阈值小于最后气泡 mb-4 底外边距（16px），
+   *  导致气泡仍露在输入框上方的位置被判离底；校准为 32px 后边界迁移为 32px（≤32 判贴底） */
+  it('F20261029repin 新消息回锚：floating 视觉贴底（距底 32px 边界，F20261228vbpin 校准）+ 尾部 append → 回锚+贴底+清零', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, messages: [msg()], newMessagesCount: 3, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
     const { root, div, rerender } = renderList(opts)
     try {
       await sleep(40)
-      const st = instrumentRW(scrollerOf(), 2000, 1332) // 追加前距底 8px（边界：≤8 判贴底）
+      const st = instrumentRW(scrollerOf(), 2000, 1308) // 追加前距底 32px（边界：≤32 判贴底）
       pinRef.current = false // mount 重置已置 true——模拟上翻后滑回底部停住
-      fireScroll() // 采样 distToBottomRef = 8
+      fireScroll() // 采样 distToBottomRef = 32
       // 红锚（触发归属）：回锚只能由新消息触发——scroll 时刻必须仍是 floating、零清零。
       // 旧实现在此就地完成「到底即回锚+清零」，这两个断言必红（终态相同但触发源不同）
       expect(pinRef.current, 'scroll 不置 pin（到底即回锚已移除）').toBe(false)
@@ -550,18 +552,19 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
-  /** 不抢滚动条：floating 离底（追加前距底 >8px）+ append → 保持 floating、
-   *  零 scrollTop 写入（浮窗计数由父层 +1 保留，见 index.tsx 消息处理）。边界用 9px（>8 最小值） */
-  it('F20261029repin 新消息不抢滚动条：floating 离底 9px + append → 保持 floating、零写入、无清零', async () => {
+  /** 不抢滚动条：floating 离底（追加前距底 >阈值）+ append → 保持 floating、
+   *  零 scrollTop 写入（浮窗计数由父层 +1 保留，见 index.tsx 消息处理）。
+   *  边界经 F20261228vbpin 阈值校准迁移为 33px（>32 最小值） */
+  it('F20261029repin 新消息不抢滚动条：floating 离底 33px（F20261228vbpin 校准）+ append → 保持 floating、零写入、无清零', async () => {
     const pinRef = { current: false }
     let cleared = 0
     const opts = { pinRef, messages: [msg()], newMessagesCount: 2, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
     const { root, div, rerender } = renderList(opts)
     try {
       await sleep(40)
-      const st = instrumentRW(scrollerOf(), 2000, 1331) // 追加前距底 9px（阈值外最小值）
+      const st = instrumentRW(scrollerOf(), 2000, 1307) // 追加前距底 33px（阈值外最小值）
       pinRef.current = false
-      fireScroll() // 采样 distToBottomRef = 9
+      fireScroll() // 采样 distToBottomRef = 33
       const writesBefore = st.writes
       rerender({ ...opts, messages: [msg(), msg({ id: 'm2', content: '新消息' })] })
       expect(pinRef.current, '追加前不在底部 → 不得抢滚动条回锚').toBe(false)
