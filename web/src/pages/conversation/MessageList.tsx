@@ -279,10 +279,9 @@ export function MessageList({
   unreadSeparatorSeq, highlightMessageId,
   userName, linkedResources, onOpenMattersDock,
 }: MessageListProps) {
-  /** 产物卡「钉住」逃生口——前端 UI 状态不落持久化（宪法 允许，
-   *  取舍见特性文档）：钉住的卡在「贴时间轴插入」的同时保持在视口底部附近可及——
-   *  实现取最简语义：钉住的卡渲染两份会违反时间轴纯净性，故钉住的卡从时间原位
-   *  高亮为「已钉住」状态即可（视觉标识 + 取消入口），不做空间位移 */
+  /** 产物「钉住」本地样式标记——前端 UI 状态不落持久化，仅切换宿主发言下
+   *  InlineArtifactBar 的高亮底色与描边（视觉标识 + 取消入口），不做空间位移、
+   *  不复制产物条、不保持在视口底部 */
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(new Set())
   const togglePin = useCallback((id: string) => {
     setPinnedIds(prev => {
@@ -307,6 +306,20 @@ export function MessageList({
     () => buildTimelineProjection(messages, otters, userName, linkedResources),
     [messages, otters, userName, linkedResources],
   )
+
+  /** 未读分隔线锚点：unreadSeparatorSeq 可能指向已折叠为注记的 invoke_start/yield。
+   *  取首个「自身或所挂边界注记覆盖该 seq」的渲染行放分隔线，确保未读起点不丢失、
+   *  也不会落在该行已挂接的未读注记之下。 */
+  const unreadDividerRowKey = useMemo(() => {
+    if (unreadSeparatorSeq == null) return null
+    const seqById = new Map(messages.map(m => [m.id, m.seq ?? 0]))
+    for (const row of timeline) {
+      let maxSeq = row.message.seq ?? 0
+      for (const id of row.linkedEntryIds) maxSeq = Math.max(maxSeq, seqById.get(id) ?? 0)
+      if (maxSeq >= unreadSeparatorSeq) return row.key
+    }
+    return null
+  }, [timeline, messages, unreadSeparatorSeq])
   /** 全部 hooks 前置于任何条件 return——旧实现 no-llm/loading/empty 分支
    *  的早退位于 hooks 声明之前，同一挂载实例上 state 切换会导致 hooks 数量变化而崩溃 */
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -748,8 +761,8 @@ export function MessageList({
             data-message-id={row.message.id}
             data-linked-entry-ids={row.linkedEntryIds.join(' ')}
           >
-            {row.kind === 'message' && unreadSeparatorSeq != null && row.message.seq === unreadSeparatorSeq && (
-              <div className="flex items-center gap-2 my-2 px-2">
+            {unreadDividerRowKey != null && row.key === unreadDividerRowKey && (
+              <div className="flex items-center gap-2 my-2 px-2" data-testid="unread-separator">
                 <div className="flex-1 h-px bg-teal-400/40" />
                 <span className="text-[10px] text-teal-500 font-medium px-2">未读消息</span>
                 <div className="flex-1 h-px bg-teal-400/40" />

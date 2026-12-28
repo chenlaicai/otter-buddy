@@ -379,6 +379,18 @@ describe('FloatingMattersDock 产物索引与目标解析', () => {
     expect($('floating-matters-return-toast')).toBeNull()
   })
 
+  it('PR 状态与 PrStateBadge 同口径：非 github-api source 的 unfurl 即使带 state 也不显示', () => {
+    renderDock({
+      linkedResources: [
+        art({ id: 'r-og', title: 'OG 兜底 PR', unfurl: { source: 'og', title: null, description: null, error: null, state: 'OPEN', isDraft: false, additions: null, deletions: null } }),
+      ],
+    })
+    click($('floating-matters-fab'))
+    click($('dock-tab-artifacts'))
+    expect(main.textContent).toContain('OG 兜底 PR')
+    expect(main.textContent).not.toContain('开放中')
+  })
+
   it('PR unfurl=MERGED 显示已合并；findDecisionTargetId 优先 sourceRef、回退简报卡与 originMessageId', () => {
     renderDock({
       linkedResources: [art({ unfurl: { source: 'github-api', title: null, description: null, error: null, state: 'MERGED', additions: 10, deletions: 2 } })],

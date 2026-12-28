@@ -216,4 +216,25 @@ describe('MessageList 全局无气泡与新时间线渲染', () => {
       expect(img.className).not.toContain('object-cover')
     }
   })
+  it('unreadSeparatorSeq 指向隐藏的 yield 或 invoke_start 时，未读分隔线不丢失', () => {
+    // 场景 A：首个未读是挂在 s1 下的 yield（seq=3），分隔线落在 s1 行内且不重复
+    renderList([
+      msg({ id: 's1', content: '前一条已读发言', entryType: 'speak', seq: 1, ts: '2026-12-28T10:00:01Z' }),
+      msg({ id: 'is1', entryType: 'invoke_start', seq: 2, ts: '2026-12-28T10:00:02Z' }),
+      msg({ id: 'y1', entryType: 'yield', yieldTargets: ['user'], seq: 3, ts: '2026-12-28T10:00:03Z' }),
+      msg({ id: 's2', content: '后一条', entryType: 'speak', seq: 4, ts: '2026-12-28T10:00:04Z' }),
+    ], { unreadSeparatorSeq: 3 })
+    expect(container.querySelectorAll('[data-testid="unread-separator"]').length).toBe(1)
+    expect(container.querySelector('[data-message-id="s1"] [data-testid="unread-separator"]')).not.toBeNull()
+
+    // 场景 B：首个未读是 invoke_start（seq=2，无挂接 yield 在 s1 上），分隔线落在下一可见行 s2 上方
+    renderList([
+      msg({ id: 's1', content: '前一条已读发言', entryType: 'speak', seq: 1, ts: '2026-12-28T10:00:01Z' }),
+      msg({ id: 'is1', entryType: 'invoke_start', seq: 2, ts: '2026-12-28T10:00:02Z' }),
+      msg({ id: 's2', content: '后一条', entryType: 'speak', seq: 4, ts: '2026-12-28T10:00:04Z' }),
+    ], { unreadSeparatorSeq: 2 })
+    expect(container.querySelectorAll('[data-testid="unread-separator"]').length).toBe(1)
+    expect(container.querySelector('[data-message-id="s2"] [data-testid="unread-separator"]')).not.toBeNull()
+    expect(container.querySelector('[data-message-id="s1"] [data-testid="unread-separator"]')).toBeNull()
+  })
 })

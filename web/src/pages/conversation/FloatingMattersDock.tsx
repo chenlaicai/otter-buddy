@@ -114,6 +114,8 @@ const ARTIFACT_TYPE_META: Record<string, { label: string; Icon: typeof FileText 
 /** PR 状态文字只认 unfurl 真实状态，未抓取时不猜（ArtifactCard 同口径） */
 function artifactPrState(resource: LocalLinkedResource): { text: string; color: string } {
   if (resource.type !== 'pr') return { text: '', color: '#78716c' }
+  // 与 PrStateBadge / UnfurlCard 同口径：只认 github-api 结构化投影，og 兜底即使带 state 也不展示
+  if (resource.unfurl?.source !== 'github-api') return { text: '', color: '#78716c' }
   const state = resource.unfurl?.state?.toUpperCase()
   if (state === 'MERGED') return { text: '已合并', color: '#0f766e' }
   if (state === 'CLOSED') return { text: '已关闭', color: '#78716c' }
