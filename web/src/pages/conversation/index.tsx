@@ -1017,6 +1017,7 @@ export default function ConversationPage() {
       [activeId]: (prev[activeId] || []).filter(m => m.id !== userMsg.id),
     }))
 
+    let failureToastShown = false
     try {
       const response = confirmation ? await api.confirmMergeCard(activeId, confirmation) : await api.sendMessage(activeId, {
         senderId: 'user', talkingStonePassedTo: targetOtterIds, body: text,
@@ -1025,7 +1026,20 @@ export default function ConversationPage() {
       })
       /** 修复：失败 rethrow 给调用方（ChatView）——此前失败只 toast 不抛出，
        *  ChatView 的 clearAll 无法区分成败，会在失败时也清空中转区、附件 blob 被 revoke、用户无法重试。 */
-      if (!response.ok) { removeTmpMsg(); showToast(confirmation ? '卡片确认未被受理，请刷新或让海獭重呈' : '发送失败', 'error'); throw new Error('sendMessage failed') }
+      if (!response.ok) {
+        removeTmpMsg()
+        let detail = ''
+        try {
+          const errBody = await response.clone().json() as { error?: unknown }
+          if (typeof errBody.error === 'string' && errBody.error.trim()) detail = errBody.error.trim().slice(0, 160)
+        } catch { /* 非 JSON 错误体退回状态码提示 */ }
+        const msg = confirmation
+          ? (detail ? `卡片确认未受理（${response.status}）：${detail}` : `卡片确认未受理（${response.status}），请刷新或让海獭重呈`)
+          : (detail ? `发送失败（${response.status}）：${detail}` : '发送失败')
+        showToast(msg, 'error')
+        failureToastShown = true
+        throw new Error('sendMessage failed')
+      }
 
       // test12：Magic Word「停下」全场急停——后端 202 { status: 'halted', halted }
       //（不落库不点火）；前端移除 tmp 气泡 + 提示，被停 invoke 的终态条目经常驻通道到达
@@ -1223,7 +1237,7 @@ export default function ConversationPage() {
     } catch (err) {
       console.error('Failed to send message:', err)
       removeTmpMsg()
-      showToast('发送失败', 'error')
+      if (!failureToastShown) showToast(confirmation ? '卡片确认结果校验失败，请刷新确认' : '发送失败', 'error')
       throw err // 失败信号传出，ChatView 据此跳过 clearAll、保留附件供重试
     }
   }, [activeId, ackActiveRead, refreshMessages, batchUpdateMessages, upsertOtterIfAbsent, syncInvokeStatesFromServer])

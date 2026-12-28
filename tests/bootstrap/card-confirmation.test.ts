@@ -88,3 +88,45 @@ it('records only the bound Web confirmation and reuses it on retry', async () =>
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+it('#2369 回归：跨仓卡内带「#issue 合入后…」文字时确认端点返回 200 并绑定正确仓库', async () => {
+  const dir = fs.mkdtempSync(`${os.tmpdir()}/card-confirmation-2369-`);
+  vi.stubEnv('OTTER_EMBEDDING', 'off');
+  const app = await boot(dir, []);
+  try {
+    const crossRepoCard = [
+      'CI 全绿了，呈终审卡。',
+      '',
+      'https://github.com/colink-group/CoLink/pull/7217',
+      '',
+      '```html-card title="#7217 合入终审：#5675 未读水位" importance="high"',
+      '<div class="wrap"><div>改动：#5675 相关问题修复</div>',
+      '<ul><li>#6247（base main-dm-v2）交叉提醒——不需要你介入</li>',
+      '<li>#5675 合入后注明关闭——不需要你介入</li></ul>',
+      `<button class="btn btn-primary" onclick="otterCard.submit({ summary: '7217合入', data: { pr: 7217 } })">授权合入（squash）</button>`,
+      '</div>', '```',
+    ].join('\n');
+    app.db.exec("INSERT INTO conversations(id,title) VALUES ('conv','fixture')");
+    app.db.prepare(`INSERT INTO entries(id,conversation_id,sequence_num,entry_type,sender_type,sender_id,body,status,created_at)
+      VALUES ('card-2369','conv',1,'speak','otter','author',?,'completed',datetime('now'))`).run(crossRepoCard);
+    const http = new Hono();
+    http.use('/api/*', identityMiddleware(cookie => cookie === 'fixture-session' ? { userId: OWNER_SESSION_USER_ID, role: 'admin' } : null));
+    http.post('/api/conversations/:id/card-confirmations', c => app.controllers.message.confirmCard(c));
+    const res = await http.request('/api/conversations/conv/card-confirmations', {
+      method: 'POST', headers: { cookie: `${SESSION_COOKIE_NAME}=fixture-session`, 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: JSON.stringify({ cardId: 'card-2369:0', pr: 7217 }),
+    });
+    await res.text();
+    expect(res.status).toBe(200);
+    const saved = app.db.prepare("SELECT body, metadata FROM entries WHERE metadata LIKE '%verifiedMergeCard%'").get() as { body: string; metadata: string } | undefined;
+    expect(saved).toBeDefined();
+    expect(saved!.body).toContain('7217合入');
+    const meta = JSON.parse(saved!.metadata);
+    expect(meta.verifiedMergeCard).toMatchObject({ host: 'github.com', repository: 'colink-group/colink', number: 7217, cardId: 'card-2369:0' });
+  } finally {
+    await app.dispose();
+    vi.unstubAllEnvs();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

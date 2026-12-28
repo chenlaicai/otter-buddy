@@ -148,6 +148,14 @@ describe('Matter merge_target 证据与写路径', () => {
     expect(parseMergeConfirmationTarget(body, 0)).toEqual({ number: 2352, repository: 'chenlaicai/otter-buddy' });
   });
 
+  it('#2369：卡内「#5675 合入后注明关闭」是 issue 引用非第二 PR 目标，跨仓卡确认正常解析', () => {
+    const cardBody = 'CI 全绿了（run 52203258356，含之前挂的 Application gate），呈更新版终审决策卡——比上一版多了 CI 修复 commit 08fe29dbd，实现逻辑与已过检视的版本完全一致。\n\nhttps://github.com/colink-group/CoLink/pull/7217\n\n```html-card title="#7217 合入终审（CI 全绿）：#5675 未读水位列分叉修复" importance="high"\n<style>\n  .kv .key { width: 88px; }\n  .risk li { margin: 3px 0; }\n  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; }\n  .sha { font-family: monospace; font-size: 11px; color: var(--ink-3); }\n</style>\n<div class="wrap">\n  <div class="head">\n    <span class="badge badge-ok">CI 全绿 · 检视 delta 通过</span>\n    <span class="sha">HEAD 08fe29dbd · colink-group/CoLink</span>\n  </div>\n  <div class="kv">\n    <div class="key">改动</div><div class="val">channel_members 分支 identityColumn \'id\'→\'user_id\'：未读水位查询 SELECT 动态列与硬编码过滤列对齐到读者身份，游标快照从行主键修正为 user_id（1 行核心 + 注释 + 测试语义更新）</div>\n    <div class="key">CI 修复</div><div class="val">08fe29dbd：补 SDK 平台 review 记录（sdkImpact=false，契约无变化）+ 水位列一致性 SDK 行为测试——实现逻辑与已过检视的 637f1cb2b 完全一致</div>\n    <div class="key">CI</div><div class="val"><span class="ok">10 pass / 1 skipping（合规跳过）</span>：Application gate 19s · quality-gate 26m · Split verify (apps) 6m43s · frontend/ops 19m · release-safety 等（run 52203258356）</div>\n    <div class="key">检视</div><div class="val">初轮 2 严重 + 3 建议全部 narrow-fix 闭环，delta 复核 0 严重 0 悬置（覆盖 637f1cb2b；08fe29dbd 为纯增量：记录+测试，本地 gate + CI 双重验证）</div>\n  </div>\n  <div class="sec">风险</div>\n  <ul class="risk">\n    <li>在途游标一次性失效：部署后首次续读收 RESOURCE_UNAVAILABLE，客户端重读即恢复，无数据风险</li>\n    <li>稳态取舍：退出频道重进不再强制重新起读（读者身份语义，沿用上次已读水位）——有异议随时叫停</li>\n  </ul>\n  <div class="sec">残留与后续</div>\n  <ul class="risk">\n    <li>#6247（base main-dm-v2，同区域改动）交叉提醒转交其作者——<b>不需要你介入</b></li>\n    <li>#5675 合入后注明关闭——<b>不需要你介入</b></li>\n    <li>合入后我做善后收尾（worktree/分支/产物/待办）——<b>不需要你介入</b></li>\n  </ul>\n  <div class="foot">revert 即完全回滚</div>\n  <div class="btns">\n    <button class="btn btn-primary" onclick="otterCard.submit({ summary: \'7217合入\', data: { pr: 7217 } })">授权合入（squash）</button>\n  </div>\n</div>\n```'.replace(/\r?\n/g, '\n');
+    expect(parseMergeConfirmationTarget(cardBody, 0)).toEqual({ number: 7217, repository: 'colink-group/colink' });
+    // 无按钮 pr 声明、正文写「#2306 合入后关闭」：#2306 仍是弱来源井号引用
+    const weakOnly = '```html-card\n<div>#2306 合入后注明关闭</div>\n<button>合入</button>\n```';
+    expect(parseMergeConfirmationTarget(weakOnly, 0)).toEqual({ number: 2306 });
+  });
+
   it('卡内出现两个不同的明确 PR 号仍拒判，裸井号只在零强来源时唯一采纳', () => {
     const twoPrs = ['```html-card', '<div>修 PR 2128，关联 PR 2352</div>',
       '<button onclick="otterCard.submit({ summary: \'2352合入\', data: { pr: 2352 } })">合入</button>', '```'].join('\n');

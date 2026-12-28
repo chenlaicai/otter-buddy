@@ -6,8 +6,8 @@ import type { MatterMergeTargetIdentity, MatterRepository } from './matter-repos
 
 const REPOSITORY_PATTERN = /^[a-z0-9._-]+\/[a-z0-9._-]+$/;
 const PR_URL_RE = /https:\/\/github\.com\/[^\s<>()[\]{}"',，。；]+/gi;
-const LABELED_PR_RE = /(?:\bPR\s*#?\s*)(\d+)\b|(?<!\d)(\d+)[ \t]?合入/gim;
-// 裸井号形如 issue 引用（如「关闭某 issue 编号」），与 PR 编号空间不同，只作弱来源，绝不据此拒卡。
+const LABELED_PR_RE = /(?:\bPR\s*#?\s*)(\d+)\b|(?<![#\d])(\d+)[ \t]?合入/gim;
+// 裸井号（含 #N 后紧跟「合入」字样，如「#5675 合入后注明关闭」）形如 issue 引用，与 PR 编号空间不同，只作弱来源，绝不据此拒卡或制造第二个强 PR 号。
 const BARE_HASH_RE = /(?:^|[^\w#])#(\d+)\b/g;
 const DECLARED_PR_RE = /\bpr(?:["']?\s*[:=]\s*|\s+)["']?(\d+)(?![\w.])/gi;
 
