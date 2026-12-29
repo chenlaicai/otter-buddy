@@ -4,7 +4,7 @@ import * as ts from "typescript";
 import type { RsiCollectContext, RsiMetricResult, RsiLevel, RsiQuality } from "./types";
 import { isTestSourceFile, yieldToEventLoop } from "./file-rules";
 
-/** B0 初始基线：后端真环 1 组 3 文件（有序排序后签名） */
+/** 初始基线参照集：后端真环 1 组 3 文件（有序排序后签名） */
 export const Q3_BASELINE_RING_FILES: readonly string[] = [
   "src/frameworks/execution/remote-execution-env.ts",
   "src/frameworks/execution/remote-execution-machine.ts",

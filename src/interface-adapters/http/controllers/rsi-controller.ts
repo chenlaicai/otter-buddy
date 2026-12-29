@@ -11,6 +11,7 @@ export class RsiController {
   constructor(
     private readonly service: RsiScanService,
     private readonly logger: Logger,
+    private readonly syncWaitTimeoutMs: number = 120_000,
   ) {}
 
   async overview(c: Context): Promise<Response> {
@@ -48,8 +49,20 @@ export class RsiController {
   async scan(c: Context): Promise<Response> {
     try {
       if (c.req.query("wait") === "1") {
-        const snapshot = await this.service.scanOnce();
-        return c.json({ ok: true, started: true, scanning: false, collectedAt: snapshot.collectedAt });
+        // 请求级有界等待：超时后后台扫描仍继续并写缓存，调用方拿到 202 后走轮询，避免请求无限挂起
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), this.syncWaitTimeoutMs);
+        });
+        try {
+          const winner = await Promise.race([this.service.scanOnce(), timeoutPromise]);
+          if (winner === "timeout") {
+            return c.json({ ok: true, started: true, scanning: true, timedOut: true }, 202);
+          }
+          return c.json({ ok: true, started: true, scanning: false, collectedAt: winner.collectedAt });
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
       }
       const r = this.service.requestManualScan();
       return c.json({ ok: true, ...r }, 202);

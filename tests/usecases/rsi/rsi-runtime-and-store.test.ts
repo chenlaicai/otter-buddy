@@ -165,7 +165,17 @@ function writeMetricsJsonl(lines: string[]): string {
   const dataDir = path.join(dir, "data");
   const mDir = path.join(dataDir, "metrics");
   fs.mkdirSync(mDir, { recursive: true });
-  fs.writeFileSync(path.join(mDir, `metrics-${new Date().toISOString().slice(0, 10)}.jsonl`), lines.join("\n") + "\n");
+  // 按样本自身 ts 的 UTC 日期分日落盘，与采集器按窗口 UTC 日期选文件的口径一致（不依赖运行时真实日期）
+  const byDate = new Map<string, string[]>();
+  for (const line of lines) {
+    const dateStr = String((JSON.parse(line) as { ts: string }).ts).slice(0, 10);
+    const bucket = byDate.get(dateStr) ?? [];
+    bucket.push(line);
+    byDate.set(dateStr, bucket);
+  }
+  for (const [dateStr, rows] of byDate) {
+    fs.writeFileSync(path.join(mDir, `metrics-${dateStr}.jsonl`), rows.join("\n") + "\n");
+  }
   return dataDir;
 }
 
@@ -183,7 +193,7 @@ describe("metrics-parser 共享直方图层与 Q10 工具退化", () => {
         slowCumLe100 += 10; slowCumInf += 10;
         pushHistogram(lines, dtIso, "agent_tool_duration_ms", { tool: "bash" }, { "100": slowCumLe100, "1000": slowCumInf, "10000": slowCumInf, "60000": slowCumInf, "+Inf": slowCumInf }, BUCKETS_MS);
       } else {
-        // 近 2h：每次 +10 次但耗时落 le=10000（10s），P90 暴涨
+        // 近 2h：每次 +10 次但耗时落 le=10000（10s），慢请求分位暴涨
         slowCumInf += 10;
         pushHistogram(lines, dtIso, "agent_tool_duration_ms", { tool: "bash" }, { "100": slowCumLe100, "1000": slowCumLe100, "10000": slowCumInf, "60000": slowCumInf, "+Inf": slowCumInf }, BUCKETS_MS);
       }

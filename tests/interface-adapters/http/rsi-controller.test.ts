@@ -8,8 +8,8 @@ import type { Logger } from "../../../src/usecases/ports/logger";
 
 const logger = { info() {}, warn() {}, error() {}, debug() {} } as unknown as Logger;
 
-function makeApp(serviceStub: Partial<RsiScanService>) {
-  const ctrl = new RsiController(serviceStub as RsiScanService, logger);
+function makeApp(serviceStub: Partial<RsiScanService>, syncWaitTimeoutMs?: number) {
+  const ctrl = new RsiController(serviceStub as RsiScanService, logger, syncWaitTimeoutMs);
   const app = new Hono();
   app.get("/api/rsi/overview", c => ctrl.overview(c));
   app.get("/api/rsi/history", c => ctrl.history(c));
@@ -59,6 +59,24 @@ describe("RsiController HTTP 契约", () => {
     expect(r2.status).toBe(200);
     expect(await r2.json()).toMatchObject({ ok: true, collectedAt: "2026-12-28T12:00:00.000Z" });
     expect(scanCalls).toBe(1);
+  });
+
+  it("POST scan ?wait=1 超过请求级等待上限时降级返回 202 且后台扫描继续", async () => {
+    let settled = false;
+    const scanOnce = vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      settled = true;
+      return { collectedAt: "2026-12-29T00:00:00.000Z" } as unknown as RsiSnapshot;
+    });
+    const app = makeApp(
+      { scanOnce: scanOnce as unknown as RsiScanService["scanOnce"] },
+      20,
+    );
+    const r = await app.request("/api/rsi/scan?wait=1", { method: "POST" });
+    expect(r.status).toBe(202);
+    expect(await r.json()).toMatchObject({ ok: true, started: true, scanning: true, timedOut: true });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    expect(settled).toBe(true);
   });
 
   it("身份策略矩阵：GET/HEAD /api/rsi/* 为 write 档，POST /api/rsi/scan 为 admin 档", () => {

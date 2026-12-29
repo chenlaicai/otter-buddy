@@ -984,7 +984,7 @@ export function readReplies<T>(conversationId: string, query: Record<string, str
   return request(`/conversations/${encodeURIComponent(conversationId)}/reply-reader?${new URLSearchParams(query)}`, { signal })
 }
 
-// ───────────────────────────── RSI v1 软指标观察面板（F20261228rsipn，独立 /api/rsi/* 命名空间） ─────────────────────────────
+// ───────────────────────────── RSI v1 软指标观察面板（独立 /api/rsi/* 命名空间） ─────────────────────────────
 
 export type RsiMetricId = 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'Q5' | 'Q6' | 'Q7' | 'Q8' | 'Q9' | 'Q10' | 'Q11' | 'Q12'
 export type RsiLevel = 'red' | 'orange' | 'yellow' | 'blue' | 'green' | 'unknown'

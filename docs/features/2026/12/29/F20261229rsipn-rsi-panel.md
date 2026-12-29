@@ -1,9 +1,9 @@
 ---
-id: F20261228rsipn
+id: F20261229rsipn
 title: RSI v1 软指标观察面板与独立 /rsi 健康子界面
 summary: 落地经多轮异模型重对抗定稿的 RSI v4 十二项软指标（Q1–Q12）采集与独立观察面板：新增 src/usecases/rsi/ 采集层与按月 JSONL 快照（data/rsi/），复用现有 PatrolWorker 末位 PatrolDuty 1h 预热与手动 POST /api/rsi/scan（admin，共享 in-flight 互斥），独立挂载 /api/rsi/*（读面 write 档）与懒加载前端 /rsi 子界面；v1 只观察不作硬闸、无综合总分、不伪造状态机倒计时，现有 /health 页面、/api/health/* 与 health_snapshots 表零改动。
 change_type: feature
-created_at: 2026-12-28
+created_at: 2026-12-29
 created_in_conversation: cf698fdc-2cfd-46d1-9afa-d6631e8cef31
 capability_test: "n/a: 纯只读观测指标与独立前端看板（不改系统提示词/模型工具路由/能力行为面），由 vitest 单测（tests/usecases/rsi/、tests/interface-adapters/http/rsi-controller.test.ts）与 web 组件测试（web/src/pages/rsi/index.test.tsx）覆盖"
 modules: [src/usecases/rsi, src/interface-adapters/http/controllers, src/interface-adapters/http, src/bootstrap, web/src/pages/rsi]
@@ -164,11 +164,11 @@ intent:
 实现与测试验证命令（在 worktree 执行；提交前与 CI 完整结果随 PR 证据包更新）：
 
 - 类型检查：`npx tsc --noEmit`（0 错误）与 `npm --prefix web run build`（含 `tsc --noEmit` + vite 构建成功）。
-- 新增后端单测：`npx vitest run tests/usecases/rsi tests/interface-adapters/http/rsi-controller.test.ts tests/interface-adapters/http/identity-middleware.test.ts tests/bootstrap/server-static-routes.test.ts` → 全绿（覆盖 Q1 假绿拦截与基线对比、Q2/Q3/Q8 AST 与守卫分类、Q4/Q5 重放边界、Q6 `tagDrift=null`、Q7 BugFix 大改、Q10 重启/首现/空档差分与低频不冒充健康、Q11 over200kRatio 与压缩过滤、JSONL 跨月/坏行/90d 清理、in-flight 互斥、失败 stale 沿用分母、读时 >2h stale、控制器 400/202/wait=1 与身份矩阵）。
+- 新增后端单测：`npx vitest run tests/usecases/rsi tests/interface-adapters/http/rsi-controller.test.ts tests/interface-adapters/http/identity-middleware.test.ts tests/bootstrap/server-static-routes.test.ts` → 全绿（覆盖 Q1 假绿拦截与基线对比、Q2/Q3/Q8 AST 与守卫分类、Q4/Q5 重放边界、Q6 `tagDrift=null`、Q7 BugFix 大改、Q10 重启/首现/空档差分与低频不冒充健康、Q11 over200kRatio 与压缩过滤、JSONL 跨月/坏行/90d 清理、in-flight 互斥、失败 stale 沿用分母、读时 >2h stale、控制器 400/202/wait=1 同步返回与超时降级 202 轮询、身份矩阵）。
   - 测试驱动修复实证：编写 `RsiScanService.scanOnce` 单测时抓到 `applyReadTimeStaleness` 在 `doScan` 阶段遍历含 Q12 的 `RSI_METRIC_IDS` 而 `collected` 仅含 Q1–Q11，导致对 `undefined` 读 `quality` 使每轮真实扫描必崩（`src/usecases/rsi/scan-service.ts`）——已改为只迭代当前 `out` 中存在的键并回归验证。
 - 前端单测：`cd web && npx vitest run src/pages/rsi/index.test.tsx src/components/TopBar.test.tsx` → 全绿（机械计数横幅、软闸标识、双基准落后提示、unavailable 不渲染 level 徽标、stale 水印与 insufficient 徽标、≥2 点画线/1 点积累中/Q3 慢变量不画平线、下钻 SOP 与表格、手动重算调用与首次 collecting 态）。
 - 全量与快速闸实测（本地 worktree，命令在括号内，退出码均为 0）：
-  - `env -u OTTER_PIXSO_TRUSTED_LOCAL npm test`：`Test Files 663 passed | 2 skipped (665)`，`Tests 8394 passed | 14 skipped (8408)`（注：宿主常驻环境变量 `OTTER_PIXSO_TRUSTED_LOCAL=1` 会让未清理 env 的既有 MCP OAuth 测试触发部署模式守卫报错，GitHub CI 无此变量，本地以 `env -u` 对齐 CI 环境验证；期间另将 `tests/app/settings-config-path.test.ts` 与 `tests/app/build-app.test.ts` 的 `startScheduler: false` 夹具补上 `startRhiWorker: false`，避免测试拆卸 `PatrolWorker.stop()` 等待首轮全量 RSI 子进程扫描超过 10s afterAll 超时，测试断言未改）。
+  - `env -u OTTER_PIXSO_TRUSTED_LOCAL npm test`：`Test Files 663 passed | 2 skipped (665)`，`Tests 8395 passed | 14 skipped (8409)`（注：宿主常驻环境变量 `OTTER_PIXSO_TRUSTED_LOCAL=1` 会让未清理 env 的既有 MCP OAuth 测试触发部署模式守卫报错，GitHub CI 无此变量，本地以 `env -u` 对齐 CI 环境验证；期间另将 `tests/app/settings-config-path.test.ts` 与 `tests/app/build-app.test.ts` 的 `startScheduler: false` 夹具补上 `startRhiWorker: false`，避免测试拆卸 `PatrolWorker.stop()` 等待首轮全量 RSI 子进程扫描超过 10s afterAll 超时，测试断言未改）。
   - `npm --prefix web test`：`Test Files 97 passed (97)`，`Tests 967 passed (967)`。
   - `env -u OTTER_PIXSO_TRUSTED_LOCAL npm run check`：exit 0（含 build、eslint 0 error、`lint:schema`、`smoke:boot`、`test:script-arg-parse`、`test:port-identity`、`test:otterbar-probe`）。
   - `npm run lint:docs`（先 `npm run build` 刷新 dist）：1305 docs OK，warnings 3（全部为存量已知枚举警告，本新文档新增 0 警告）；`node scripts/lint-intent.mjs`：本期文档 intent 与 verify_by 均 1/1；`node scripts/lint-capability-docs.mjs`：83 warnings 未超存量上限（新文档为 n/a 说明，0 新增悬空指针）；`npm run lint:criteria`、`npm run lint:skills`、`npm run lint:tool-manifest`、`npm run lint:prompt-size`、`npm run lint:date-bombs` 全部退出码 0。
