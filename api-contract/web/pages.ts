@@ -28,6 +28,7 @@ export const SPA_ROUTES: readonly SpaRoute[] = [
   { path: "/skills", label: "能力库" },
   { path: "/im", label: "IM" },
   { path: "/health", label: "健康面板" },
+  { path: "/rsi", label: "RSI 观察" },
   { path: "/activity", label: "活动" },
   { path: "/settings", label: "设置" },
 ];

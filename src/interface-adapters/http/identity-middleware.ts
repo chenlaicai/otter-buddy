@@ -161,9 +161,9 @@ export const POLICY_TABLE: readonly PolicyRule[] = [
   },
   {
     methods: ["GET", "HEAD"],
-    path: /^\/api\/(activity|health)(\/|$)/,
+    path: /^\/api\/(activity|health|rsi)(\/|$)/,
     policy: "write",
-    note: "体检/自愈/信号/派工台账与工作账本——内部运营数据面（含对话与环境信息）；处置与扫描仍按下方 admin 规则",
+    note: "体检/自愈/信号/RSI 软指标/派工台账与工作账本——内部运营数据面（含对话与环境信息）；处置与扫描仍按下方 admin 规则",
   },
   {
     methods: ["GET", "HEAD"],
@@ -194,6 +194,7 @@ export const POLICY_TABLE: readonly PolicyRule[] = [
   { methods: ["POST"], path: /^\/api\/conversations\/[^/]+\/scheduled-tasks$/, policy: "admin", note: "会话级定时任务创建" },
   { methods: ["PUT"], path: /^\/api\/conversations\/[^/]+\/workspace\/mcp-external$/, policy: "admin", note: "External 每会话 MCP 配置=基础设施级写，禁止普通用户注入工具连接" },
   { methods: ["POST"], path: /^\/api\/health\/(scan|signals)/, policy: "admin", note: "体检扫描与 healing 信号处置" },
+  { methods: ["POST"], path: /^\/api\/rsi\/scan$/, policy: "admin", note: "RSI 指标手动重算（全量 ESLint 与 git 扫描）" },
   // POST /api/connections（create）已随死端点下线，本规则休眠但保留作防御纵深——
   // 若未来误挂 POST /api/connections* 写口，仍强制 admin 档（删规则会跌入 fail-closed 兜底 write = 安全降级）
   { methods: ["POST", "DELETE"], path: /^\/api\/connections(\/|$)/, policy: "admin", note: "通道（微信/飞书 ilink）注册" },

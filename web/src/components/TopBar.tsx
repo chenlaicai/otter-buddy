@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
-import { MessageCircle, Search, Package, Settings, Activity, ClipboardList, type LucideIcon } from 'lucide-react'
+import { MessageCircle, Search, Package, Settings, Activity, ClipboardList, Gauge, type LucideIcon } from 'lucide-react'
 import { NAV_ROUTES } from '@contract/web/pages'
 import { GlassLens } from './liquid-glass/glass-lens'
 
@@ -10,6 +10,7 @@ const ICONS: Record<string, LucideIcon> = {
   '/skills': Package,
   '/im': MessageCircle,
   '/health': Activity,
+  '/rsi': Gauge,
   '/activity': ClipboardList,
   '/settings': Settings,
 }

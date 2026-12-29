@@ -20,6 +20,7 @@ const MemorySearchPage = lazy(() => import('./pages/memory/index'))
 const SkillsPage = lazy(() => import('./pages/skills/index'))
 const ImPage = lazy(() => import('./pages/im/index'))
 const HealthPage = lazy(() => import('./pages/health/index'))
+const RsiPage = lazy(() => import('./pages/rsi/index'))
 const ActivityPage = lazy(() => import('./pages/activity/index'))
 const SettingsPage = lazy(() => import('./pages/settings/index'))
 
@@ -48,6 +49,7 @@ const router = createBrowserRouter([
       { path: 'skills', element: <Suspense fallback={<LoadingFallback />}><SkillsPage /></Suspense> },
       { path: 'im', element: <Suspense fallback={<LoadingFallback />}><ImPage /></Suspense> },
       { path: 'health', element: <Suspense fallback={<LoadingFallback />}><HealthPage /></Suspense> },
+      { path: 'rsi', element: <Suspense fallback={<LoadingFallback />}><RsiPage /></Suspense> },
       { path: 'activity', element: <Suspense fallback={<LoadingFallback />}><ActivityPage /></Suspense> },
       { path: 'settings', element: <Suspense fallback={<LoadingFallback />}><SettingsPage /></Suspense> },
       // 兜底：未匹配路径重定向到对话列表

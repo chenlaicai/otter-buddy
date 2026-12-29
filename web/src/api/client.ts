@@ -983,3 +983,103 @@ export function getActivityDispatch(params?: { conversationId?: string; status?:
 export function readReplies<T>(conversationId: string, query: Record<string, string>, signal: AbortSignal): Promise<T> {
   return request(`/conversations/${encodeURIComponent(conversationId)}/reply-reader?${new URLSearchParams(query)}`, { signal })
 }
+
+// ───────────────────────────── RSI v1 软指标观察面板（独立 /api/rsi/* 命名空间） ─────────────────────────────
+
+export type RsiMetricId = 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'Q5' | 'Q6' | 'Q7' | 'Q8' | 'Q9' | 'Q10' | 'Q11' | 'Q12'
+export type RsiLevel = 'red' | 'orange' | 'yellow' | 'blue' | 'green' | 'unknown'
+export type RsiQuality = 'ok' | 'partial' | 'stale' | 'unavailable' | 'insufficient'
+export type RsiGroup = 'A' | 'B' | 'C' | 'D'
+
+export interface RsiMetricResult {
+  id: RsiMetricId
+  group: RsiGroup
+  title: string
+  summary: string
+  primaryValue: string
+  primaryNumber: number
+  trendKind: 'line' | 'none'
+  unit: string
+  level: RsiLevel
+  quality: RsiQuality
+  denominator: number
+  denominatorUnit: string
+  denominatorDetail: string
+  collectedAt: string
+  codeRef: string
+  refName: string
+  reason?: string
+  highlights: string[]
+  details: Record<string, unknown>
+  dataTimestamp?: string
+}
+
+export interface RsiBaselineInfo {
+  worktreeHead: string
+  originMain: string
+  headBehindOriginMain: number
+  headAheadOriginMain: number
+  checkedAt: string
+}
+
+export interface RsiSnapshot {
+  version: 1
+  collectedAt: string
+  codeRefWorktree: string
+  codeRefOriginMain: string
+  meta: {
+    collectedAt: string
+    codeRefWorktree: string
+    codeRefOriginMain: string
+    headBehindOriginMain: number
+    headAheadOriginMain: number
+    durationMs: number
+  }
+  metrics: Record<RsiMetricId, RsiMetricResult>
+}
+
+export interface RsiOverviewResponse {
+  status: 'ready' | 'collecting'
+  message?: string
+  scanning: boolean
+  baseline: RsiBaselineInfo | null
+  snapshot: RsiSnapshot | null
+  levelCounts: Record<RsiLevel, number>
+  okCount: number
+}
+
+export interface RsiHistoryPoint {
+  collectedAt: string
+  values: Partial<Record<RsiMetricId, number>>
+}
+
+export interface RsiHistoryResponse {
+  days: number
+  pointCount: number
+  points: RsiHistoryPoint[]
+}
+
+export interface RsiDetailResponse {
+  metric: RsiMetricResult | null
+  collectedAt: string | null
+  history: Array<{ collectedAt: string; value: number }>
+}
+
+export async function fetchRsiOverview(): Promise<RsiOverviewResponse> {
+  return request<RsiOverviewResponse>('/rsi/overview')
+}
+
+export async function fetchRsiHistory(days = 7): Promise<RsiHistoryResponse> {
+  return request<RsiHistoryResponse>(`/rsi/history?days=${encodeURIComponent(String(days))}`)
+}
+
+export async function fetchRsiDetail(metric: RsiMetricId): Promise<RsiDetailResponse> {
+  return request<RsiDetailResponse>(`/rsi/detail?metric=${encodeURIComponent(metric)}`)
+}
+
+export type RsiScanResponse =
+  | { ok: true; started: boolean; scanning: boolean; collectedAt?: string }
+
+export async function triggerRsiScan(wait = false): Promise<RsiScanResponse> {
+  return request<RsiScanResponse>(`/rsi/scan${wait ? '?wait=1' : ''}`, { method: 'POST' })
+}

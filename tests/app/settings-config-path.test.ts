@@ -89,6 +89,7 @@ describe("buildApp --config：设置写回落点", () => {
       staticRoot: false,
       syncAuth: false,
       startScheduler: false,
+      startRhiWorker: false, // 关闭后台巡检（含 RSI 全量扫描 duty），避免拆卸等待子进程扫描
     });
     withIdentity(built.app);
   }, 180_000);
