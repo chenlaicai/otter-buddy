@@ -44,17 +44,14 @@ function renderReady(props: { messages: LocalMessage[]; pinInitial?: boolean; co
             <div key={id} data-message-id={id} data-content-top={top}>条目 {id}</div>
           ))}
         </div>
-        <div data-chat-input-overlay style={{ position: 'absolute', bottom: 0 }} />
         <div data-testid="composer-tools"><JumpToMyLastButton /></div>
       </ReplyReader>
     </div>
   }
   const utils = render(<Root />)
   const list = utils.container.querySelector<HTMLElement>('[data-reply-reader-scroll]')!
-  Object.defineProperty(list, 'clientHeight', { value: 400, configurable: true })
-  list.getBoundingClientRect = () => ({ top: LIST_TOP, bottom: LIST_TOP + 400, height: 400 } as DOMRect)
-  const overlay = chatRootRef.current!.querySelector<HTMLElement>('[data-chat-input-overlay]')!
-  overlay.getBoundingClientRect = () => ({ top: OVERLAY_TOP, bottom: LIST_TOP + 400, height: 90 } as DOMRect)
+  Object.defineProperty(list, 'clientHeight', { value: OVERLAY_TOP - LIST_TOP, configurable: true })
+  list.getBoundingClientRect = () => ({ top: LIST_TOP, bottom: OVERLAY_TOP, height: OVERLAY_TOP - LIST_TOP } as DOMRect)
   const apply = () => {
     for (const el of list.querySelectorAll<HTMLElement>('[data-message-id]')) {
       const contentTop = Number(el.dataset.contentTop ?? 0)

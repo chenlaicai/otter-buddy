@@ -1,5 +1,5 @@
 import { ReplyQuote } from "./ReplyReader"
-import { useEffect, useLayoutEffect, useRef, useState, useCallback, createContext, useContext, useMemo, isValidElement, type CSSProperties, type ComponentProps, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback, createContext, useContext, useMemo, isValidElement, type ComponentProps, type RefObject } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Element as HastElement } from 'hast'
@@ -239,13 +239,6 @@ interface MessageListProps {
    *  几何快照升级为意图驱动状态机——共享 ref 透传形状不变（index 新消息计数/发言回底直读写） */
   pinRef: RefObject<boolean>
   newMessagesCount?: number
-  /** 底部衬垫高度（px）——输入覆盖层实高，由 ChatView ResizeObserver 实测。
-   *  旧方案是视口 paddingBottom 写死 170px（单行输入实高 ~72px → 滚到底时最后一条消息
-   *  悬在输入框上方 ~98px 死区；附件/错误行超高时反向压住消息底部）。新方案：视口零 padding
-   * （视口恒定成果保持），预留搬到滚动内容末尾等高衬垫——衬垫随覆盖层实高
-   *  动态变化，pinned 用户由既有贴底补偿保持齐平（衬垫长高也是内容长高，contentObserver
-   *  兑底），floating 用户不打扰 */
-  bottomSpacerPx?: number
   /** 回锚清零回调——floating→pinned 转换时清 newMessagesCount。
    *  背景：浮窗计数此前只有「点浮窗/发言」两个清零入口，均要求按钮可点；输入覆盖层
    * 遮挡按钮后清零路径全断，计数僵死（左栏红点已被聚焦 ack 消掉，
@@ -274,7 +267,7 @@ interface MessageListProps {
 
 export function MessageList({
   messages, state, onStopStream, onRetryMessage, onRetry, onGoToSettings, otters,
-  conversationId, pinRef, newMessagesCount = 0, bottomSpacerPx = 0, onJumpToBottom, onPinnedToBottom, onLoadMore,
+  conversationId, pinRef, newMessagesCount = 0, onJumpToBottom, onPinnedToBottom, onLoadMore,
   loadingMore, hasMoreBefore = false, loadMoreError = false,
   unreadSeparatorSeq, highlightMessageId,
   userName, linkedResources, onOpenMattersDock,
@@ -604,7 +597,7 @@ export function MessageList({
    *  （≤32px）→ 回锚 pinned + 贴底 + 清浮窗计数。
    *  语义裁决（搭档 10/29）：「到底即回锚」移除后，自动回底仅由新消息触发——
    *  用户停在哪都不被滚动事件打扰；只有新消息到来且人恰在底部，跟随才恢复。
-   *  阈值 32px：16px 气泡 mb-4 底外边距 + 16px 覆盖层顶部缓冲带；
+   *  阈值 32px：16px 气泡 mb-4 底外边距 + 16px 视觉贴底容差；
    *  不用 100px 近底宽带，也不在 scroll 事件中触发（旧设计「宽松回锚=善意」已作废）。
    *  距底判定读 distToBottomRef（追加前几何快照）而非实时 DOM：useLayoutEffect 运行时
    *  新消息已入 DOM（React 先变异后跑 layout effect，与 paint 无关），实时距底已含追加
@@ -718,9 +711,7 @@ export function MessageList({
   }
 
   return (
-    // 视口 paddingBottom 写死 170px 已删——预留搬到滚动内容末尾等高衬垫
-    // （下方 bottomSpacer div）。视口 clientHeight 恒定（根治成果）不可回退：
-    // 任何「改视口高度」的补偿路径都会重新引入 clamp 跳动机制链
+    // 消息区根容器：flex-1 min-h-0 独立占满底部输入分区上方的全部高度，内部滚动容器滚动
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden relative">
       {loadingMore && (
         <div className="text-center py-2 text-xs text-stone-400">加载中...</div>
@@ -792,11 +783,6 @@ export function MessageList({
             )}
           </div>
         ))}
-        {/* 底部衬垫——高度 = 输入覆盖层实高（bottomSpacerPx，ChatView
-            ResizeObserver 实测后透传）。渲染在 contentRef（内容包裹 div）末尾：衬垫是滚动
-            内容的一部分，contentObserver 能观测其长高/缩短，pinned 用户由既有贴底补偿保持
-            齐平（与消息长高同一路径），floating 用户不被打扰。aria-hidden：无语义内容 */}
-        {bottomSpacerPx > 0 && <div aria-hidden="true" data-testid="bottom-spacer" style={{ height: bottomSpacerPx }} />}
         </div>
       </div>
       {newMessagesCount > 0 && onJumpToBottom && (
@@ -812,18 +798,9 @@ export function MessageList({
             }
             onJumpToBottom()
           }}
-          // 几何修复：bottom-4 → bottomSpacerPx+16 内联（浮窗抬到输入覆盖层
-          // 上方，与底部衬垫联动——覆盖层实高即 bottomSpacerPx）；z-10 → z-20（脱离
-          // 覆盖层的 z-10 同层后来居上遮挡——同族问题：覆盖层透明区域照吃命中测试）。
-          // 抬升后浮窗悬于输入框上方 16px（微信/Telegram 风格），覆盖层长高（卡片预览展开）
-          // 时随衬垫同步上移；CSS clamp 在矮视口优先保留 8px 顶边距，不让顶部被裁切。
-          // 常量 44px = 按钮高 36px（py-2×2 + text-sm 行高 20）+ 顶边距 8px，无需新增 observer/状态
-          className="absolute left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full shadow-glow text-sm text-white transition hover:scale-105"
-          style={{
-            background: 'linear-gradient(135deg,#A88260,#8B6F47)',
-            bottom: 'var(--badge-bottom)',
-            '--badge-bottom': `clamp(8px, ${bottomSpacerPx + 16}px, calc(100% - 44px))`,
-          } as CSSProperties}
+          // 消息区本身在底部输入分区上方独立占位，浮窗相对消息区根容器 bottom=16px 即悬于输入区上方
+          className="absolute left-1/2 -translate-x-1/2 bottom-4 z-20 px-4 py-2 rounded-full shadow-glow text-sm text-white transition hover:scale-105"
+          style={{ background: 'linear-gradient(135deg,#A88260,#8B6F47)' }}
         >
           新消息 {newMessagesCount} 条 ↓
         </button>

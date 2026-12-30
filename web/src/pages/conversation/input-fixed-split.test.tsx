@@ -8,8 +8,7 @@
  * 测试面：
  * - 分割条拖动 → 玻璃框固定高度变化（clamp 上下限）→ 松手持久化 localStorage
  * - mount 恢复持久化高度（异常值回退默认）
- * - overlay 实高 → bottomSpacerPx 透传给 MessageList（动态衬垫数据源）
- * - MessageList 渲染等高衬垫（bottomSpacerPx>0）且视口无写死 padding
+ * - 输入区为 <main> 底部流内固定分区（非 absolute），不再向 MessageList 传 bottomSpacerPx
  * - 输入内容不改变边界（textarea 多行 → 玻璃框高度不变）
  *
  * jsdom 无布局引擎：overlay 实高经 ResizeObserver stub fire 模拟；
@@ -20,7 +19,6 @@ import { render, act } from '@testing-library/react'
 import { createRef } from 'react'
 
 vi.mock('./MessageList', () => ({
-  // 记录 lastProps：断言 bottomSpacerPx 透传（spacer 渲染本体在 MessageList.test.tsx 直测）
   MessageList: vi.fn(() => <div data-testid="message-list-stub" />),
 }))
 vi.mock('../../api/client', async (importOriginal) => {
@@ -36,24 +34,12 @@ import type { LocalConversation, LocalOtter, LocalMessage } from '../../lib/mapp
 
 const messageListMock = vi.mocked(MessageList)
 
-let roInstances: { cb: ResizeObserverCallback; el: Element | null }[] = []
-class ROStub {
-  cb: ResizeObserverCallback
-  el: Element | null = null
-  constructor(cb: ResizeObserverCallback) { this.cb = cb; roInstances.push(this) }
-  observe(target: Element) { this.el = target }
-  disconnect() {}
-  unobserve() {}
-}
-
 beforeEach(() => {
-  roInstances = []
   messageListMock.mockClear()
   window.localStorage.clear()
-  ;(globalThis as Record<string, unknown>).ResizeObserver = ROStub
 })
 afterEach(() => {
-  delete (globalThis as Record<string, unknown>).ResizeObserver
+  vi.restoreAllMocks()
 })
 
 function renderChatView() {
@@ -84,17 +70,6 @@ function glassBox(container: HTMLElement): HTMLElement {
   const box = container.querySelector('.glass-input')?.parentElement as HTMLElement | null
   expect(box, '玻璃框外层固定高容器应存在').toBeTruthy()
   return box!
-}
-
-/** 触发 overlay ResizeObserver 回调（模拟 overlay 实高变化） */
-function fireOverlayRO(container: HTMLElement, h: number) {
-  const overlay = container.querySelector('[role="separator"]')?.parentElement as HTMLElement
-  expect(overlay, 'overlay 容器应存在').toBeTruthy()
-  const ro = [...roInstances].reverse().find(r => r.el === overlay)
-  expect(ro, '应有观测 overlay 的 RO').toBeTruthy()
-  act(() => {
-    ro!.cb([{ target: overlay, contentRect: { width: 800, height: h } } as unknown as ResizeObserverEntry], ro as unknown as ResizeObserver)
-  })
 }
 
 describe('F20261016inbs 分割条拖动 + 持久化', () => {
@@ -153,7 +128,7 @@ describe('F20261016inbs 分割条拖动 + 持久化', () => {
   it('clamp 上限（容器高 55%）：上拖过大不无限长高', () => {
     const { container } = renderChatView()
     // jsdom clientHeight=0 → stub main（overlay 的父容器）高 600 → max = 330。
-    // 层级：main > overlay(absolute) > splitter
+    // 层级：main > composer(流内固定分区) > splitter
     const splitter = container.querySelector('[role="separator"]') as HTMLElement
     const main = splitter.parentElement!.parentElement as HTMLElement
     Object.defineProperty(main, 'clientHeight', { configurable: true, get: () => 600 })
@@ -178,21 +153,17 @@ describe('F20261016inbs 分割条拖动 + 持久化', () => {
   })
 })
 
-describe('F20261016inbs 动态衬垫（overlay 实高 → bottomSpacerPx）', () => {
-  it('overlay RO 回调 → bottomSpacerPx 透传给 MessageList（取整）', () => {
+describe('底部流内固定分区（替代原覆盖层 + 动态衬垫）', () => {
+  it('输入区容器在 <main> 文档流内（非 absolute）且为 shrink-0，MessageList 不再接收 bottomSpacerPx', () => {
     const { container } = renderChatView()
-    fireOverlayRO(container, 200.4)
-    expect(messageListMock).toHaveBeenCalled()
+    const splitter = container.querySelector('[role="separator"]') as HTMLElement
+    const composer = splitter.parentElement as HTMLElement
+    expect(composer.parentElement?.tagName).toBe('MAIN')
+    expect(composer.className.split(/\s+/)).not.toContain('absolute')
+    expect(composer.className.split(/\s+/)).toContain('shrink-0')
     const lastCall = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]
-    expect(lastCall?.[0].bottomSpacerPx).toBe(200)
-  })
-
-  it('衬垫随 overlay 实高动态变化（附件行出现 → overlay 长高 → 衬垫同步）', () => {
-    const { container } = renderChatView()
-    fireOverlayRO(container, 240) // 附件行出现，overlay 从 ~200 长到 240
-    fireOverlayRO(container, 200) // 附件移除
-    const lastCall = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]
-    expect(lastCall?.[0].bottomSpacerPx).toBe(200)
+    const props = lastCall?.[0] as unknown as Record<string, unknown> | undefined
+    expect(props && 'bottomSpacerPx' in props).toBe(false)
   })
 })
 

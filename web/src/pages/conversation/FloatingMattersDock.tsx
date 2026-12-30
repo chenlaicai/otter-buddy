@@ -10,7 +10,7 @@
  * - 「再看看」只是组件内存态单行折叠（刷新即失、不写 localStorage/DB），tooltip 明示不改待办状态。
  * - 「回来继续拍」轻胶囊挂在 ChatView <main> 内（稳定容器，不随浮层关闭销毁），5s 自动消失，点击重开。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Inbox, ChevronDown, ChevronRight, X, ArrowUpRight, Pause, CircleCheck, Check,
   GitPullRequest, FileText, Lightbulb, Gamepad2, ExternalLink,
@@ -133,7 +133,6 @@ export interface FloatingMattersDockProps {
   otters: LocalOtter[]
   linkedResources?: LocalLinkedResource[]
   onEnsureLoaded?: (messageId: string, maxBatches?: number) => Promise<boolean>
-  inputOverlayRef: RefObject<HTMLDivElement | null>
   /** 外部请求打开浮层的信号计数（递增即打开「待办」tab——供发言下方拍板注记点击唤起） */
   openSignal?: number
 }
@@ -144,7 +143,6 @@ export function FloatingMattersDock({
   otters,
   linkedResources,
   onEnsureLoaded,
-  inputOverlayRef,
   openSignal,
 }: FloatingMattersDockProps) {
   const { matters, loading, recentClosed } = useMatters(conversationId || null)
@@ -152,7 +150,7 @@ export function FloatingMattersDock({
   const [tab, setTab] = useState<'todo' | 'artifacts'>('todo')
   /** 本地「再看看」折叠态（仅内存态，不落持久化、不改 matter 状态） */
   const [heldIds, setHeldIds] = useState<ReadonlySet<string>>(() => new Set())
-  const [overlayHeight, setOverlayHeight] = useState(0)
+  const [composerHeight, setComposerHeight] = useState(0)
   const [mainHeight, setMainHeight] = useState(0)
   const [returnCount, setReturnCount] = useState<number | null>(null)
   /** 独立等待时钟：每分钟一跳 + 回前台立即校正（沿用旧面板，防挂置多日等待时长冻结） */
@@ -162,12 +160,12 @@ export function FloatingMattersDock({
   const toastTimerRef = useRef<number | null>(null)
   const flashTimerRef = useRef<number | null>(null)
 
-  // 输入覆盖层与 <main> 实高观测——FAB 动态吸附输入覆盖层上方 10px，浮层位于 FAB 上方 10px
+  // 面板 maxHeight 预算读输入分区与 <main> 高度；FAB/面板/toast 的 bottom 定位纯 CSS 相对输入分区，不靠测高
   useEffect(() => {
-    const overlay = inputOverlayRef.current
-    const main = rootRef.current?.closest('main') ?? overlay?.parentElement ?? null
+    const main = rootRef.current?.closest('main') ?? null
+    const composer = rootRef.current?.closest('[data-chat-composer]') ?? rootRef.current?.parentElement ?? null
     const measure = () => {
-      if (overlay) setOverlayHeight(Math.round(overlay.getBoundingClientRect().height))
+      if (composer) setComposerHeight(Math.round(composer.getBoundingClientRect().height))
       if (main) setMainHeight(Math.round(main.getBoundingClientRect().height))
     }
     measure()
@@ -176,10 +174,10 @@ export function FloatingMattersDock({
       return () => window.removeEventListener('resize', measure)
     }
     const ro = new ResizeObserver(measure)
-    if (overlay) ro.observe(overlay)
+    if (composer) ro.observe(composer)
     if (main) ro.observe(main)
     return () => ro.disconnect()
-  }, [inputOverlayRef])
+  }, [])
 
   // 独立等待时钟
   useEffect(() => {
@@ -240,8 +238,8 @@ export function FloatingMattersDock({
   }, [])
 
   const getMainEl = useCallback((): HTMLElement | null => {
-    return rootRef.current?.closest('main') ?? inputOverlayRef.current?.closest('main') ?? null
-  }, [inputOverlayRef])
+    return rootRef.current?.closest('main') ?? null
+  }, [])
 
   const flashTarget = useCallback((el: HTMLElement) => {
     if (flashTimerRef.current != null) window.clearTimeout(flashTimerRef.current)
@@ -348,10 +346,8 @@ export function FloatingMattersDock({
   }, [])
 
   const windowFloor = messages.length ? messages[0].ts : ''
-  const fabBottom = overlayHeight + 10
-  const panelBottom = fabBottom + 34 + 10
-  const toastBottom = fabBottom + 34 + 8
-  const panelMaxHeight = mainHeight > 0 ? Math.max(160, mainHeight - panelBottom - 12) : 480
+  // 面板 bottom = calc(100% + 54px)：相对输入分区顶沿上方 54px（10 间距 + 34 FAB + 10 间距）
+  const panelMaxHeight = mainHeight > 0 ? Math.max(160, mainHeight - (composerHeight + 54) - 12) : 480
 
   const renderApprovalCard = (m: MatterDTO) => {
     const primarySmall = (
@@ -443,7 +439,7 @@ export function FloatingMattersDock({
       <button
         type="button"
         className={`ux-dock-fab${open ? ' is-open' : ''}`}
-        style={{ bottom: fabBottom }}
+        style={{ bottom: 'calc(100% + 10px)' }}
         aria-expanded={open}
         aria-label="打开悬浮待办"
         title={approvals.length
@@ -471,7 +467,7 @@ export function FloatingMattersDock({
       {/* 浮层：原生 .glass-overlay 材质（瞬态真玻璃） */}
       <div
         className={`ux-dock-panel glass-overlay${open ? ' is-open' : ''}`}
-        style={{ bottom: panelBottom, maxHeight: panelMaxHeight }}
+        style={{ bottom: 'calc(100% + 54px)', maxHeight: panelMaxHeight }}
         aria-hidden={!open}
         role="dialog"
         aria-label="事项与产物"
@@ -668,12 +664,12 @@ export function FloatingMattersDock({
         )}
       </div>
 
-      {/* 「回来继续拍」轻胶囊：挂在 <main> 内，收起浮层后独立于浮层存活 */}
+      {/* 「回来继续拍」轻胶囊：与 FAB 同包含块，收起浮层后独立于浮层存活 */}
       {returnCount !== null && (
         <button
           type="button"
           className="ux-dock-toast"
-          style={{ bottom: toastBottom }}
+          style={{ bottom: 'calc(100% + 52px)' }}
           data-testid="floating-matters-return-toast"
           onClick={() => {
             if (toastTimerRef.current != null) window.clearTimeout(toastTimerRef.current)
