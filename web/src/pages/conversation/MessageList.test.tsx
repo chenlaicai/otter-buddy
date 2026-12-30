@@ -371,7 +371,6 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     /** 回锚清零回调 */
     onPinnedToBottom?: () => void
     /** 底部衬垫高度（输入覆盖层实高） */
-    bottomSpacerPx?: number
     onLoadMore?: () => void
     hasMoreBefore?: boolean
     loadingMore?: boolean
@@ -393,7 +392,6 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
         newMessagesCount={opts.newMessagesCount}
         onJumpToBottom={opts.onJumpToBottom}
         onPinnedToBottom={opts.onPinnedToBottom}
-        bottomSpacerPx={opts.bottomSpacerPx}
         onLoadMore={opts.onLoadMore}
         hasMoreBefore={opts.hasMoreBefore}
         loadingMore={opts.loadingMore}
@@ -453,19 +451,16 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
-  /** 浮窗几何修复——按钮 bottom 必须抬到输入覆盖层（bottomSpacerPx）之上，
-   * 否则被覆盖层（absolute bottom-0 z-10）遮挡点不到（同族）。修复前 bottom 固定 16px */
-  it('F20261027nmbf 几何：浮窗 bottom = 衬垫高+16，抬升到输入覆盖层上方（修复前 bottom 僵 16px 被覆盖）', async () => {
+  /** 输入分区改为流内底部固定后，浮窗相对独立占位的消息区 bottom-4（16px）即恒在输入区上方 */
+  it('F20261027nmbf 几何：跳底浮窗 bottom-4（16px）贴在独立消息区内底部，不再依赖衬垫补偿', async () => {
     const pinRef = { current: false }
-    const { root, div } = renderList({ pinRef, newMessagesCount: 1, bottomSpacerPx: 96, onJumpToBottom: () => {} })
+    const { root, div } = renderList({ pinRef, newMessagesCount: 1, onJumpToBottom: () => {} })
     try {
       const btn = Array.from(div.querySelectorAll('button')).find(b => b.textContent?.includes('新消息'))
       expect(btn, '应渲染跳底按钮').toBeTruthy()
-      // 修复后：bottom = 96 + 16 = 112px，高于输入覆盖层实高（96px），不再被遮挡；
-      // z-20 高于覆盖层 z-10，命中测试不再被透明覆盖层吞掉
-      expect((btn as HTMLElement).style.bottom, 'bottom 应读取原生 clamp 变量').toBe('var(--badge-bottom)')
-      expect((btn as HTMLElement).style.getPropertyValue('--badge-bottom'), '常规空间 bottom=衬垫+16，同时钳住上沿').toBe('clamp(8px, 112px, calc(100% - 44px))')
-      expect((btn as HTMLElement).className, 'z 应高于覆盖层 z-10').toContain('z-20')
+      expect((btn as HTMLElement).className.split(/\s+/)).toContain('bottom-4')
+      expect((btn as HTMLElement).style.getPropertyValue('--badge-bottom')).toBe('')
+      expect((btn as HTMLElement).className).toContain('z-20')
     } finally {
       act(() => { root.unmount() })
       div.remove()
@@ -576,14 +571,12 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     }
   })
 
-  /** 红锚①（衬垫死区实测复现）：bottomSpacerPx=148 时，距滚动容器最底 12px 的
-   *  位置最后气泡底边仍在输入覆盖层顶边上方 4px（mb-4 底外边距 16px 缓冲）——视觉上贴底，
-   *  旧 8px 阈值却判「离底」不恢复跟随，导致随后 append 的新消息沉进输入框背后。
-   *  本用例在旧代码必红；且断言 scroll 时刻仍 floating（scroll 永不置 pin 红线不动）。 */
-  it('视觉贴底死区回归：bottomSpacerPx=148 时距底 12px（气泡底边在输入框上方）+ 尾部 append → 回锚贴底', async () => {
+  /** 红锚①（视觉贴底死区回归）：距滚动容器最底 12px（≤32px 阈值）处 append 回锚；
+   *  且断言 scroll 时刻仍 floating（scroll 永不置 pin 红线不动）。 */
+  it('视觉贴底死区回归：距底 12px（气泡底边在输入区上方）+ 尾部 append → 回锚贴底', async () => {
     const pinRef = { current: false }
     let cleared = 0
-    const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], newMessagesCount: 1, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
+    const opts = { pinRef, messages: [msg()], newMessagesCount: 1, onJumpToBottom: () => {}, onPinnedToBottom: () => { cleared++ } }
     const { root, div, rerender } = renderList(opts)
     try {
       await sleep(40)
@@ -611,7 +604,7 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     {
       const pinRef = { current: false }
       let cleared = 0
-      const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
+      const opts = { pinRef, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
       const { root, div, rerender } = renderList(opts)
       try {
         await sleep(40)
@@ -631,7 +624,7 @@ describe('F20261008scpg scroll-pin 状态机（意图驱动贴底 + 程序写入
     {
       const pinRef = { current: false }
       let cleared = 0
-      const opts = { pinRef, bottomSpacerPx: 148, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
+      const opts = { pinRef, messages: [msg()], onPinnedToBottom: () => { cleared++ } }
       const { root, div, rerender } = renderList(opts)
       try {
         await sleep(40)

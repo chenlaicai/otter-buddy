@@ -10,7 +10,7 @@
  * - 产物索引只展示 active 混排类型、状态只认 unfurl、窗口外不渲染假「定位」。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { act, type RefObject } from 'react'
+import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { FloatingMattersDock, findDecisionTargetId } from './FloatingMattersDock'
 import { useMatters } from './hooks/useMatters'
@@ -93,7 +93,6 @@ function renderDock(opts: {
     loading: false,
     recentClosed: opts.recentClosed ?? [],
   })
-  const ref: RefObject<HTMLDivElement | null> = { current: overlay }
   act(() => {
     root.render(
       <FloatingMattersDock
@@ -106,7 +105,6 @@ function renderDock(opts: {
         otters={[{ id: 'otter-1', name: '大獭' } as LocalOtter]}
         linkedResources={opts.linkedResources ?? []}
         onEnsureLoaded={ensureLoaded}
-        inputOverlayRef={ref}
         openSignal={opts.openSignal}
       />,
     )
@@ -336,18 +334,18 @@ describe('FloatingMattersDock 定位与回来胶囊', () => {
     expect($('floating-matters-panel')!.classList.contains('is-open')).toBe(false)
   })
 
-  it('FAB 与浮层 bottom 吸附输入覆盖层高度上方（10px / 54px），覆盖层变高经 ResizeObserver 同步上移', () => {
+  it('FAB 与浮层 bottom 以 CSS 相对输入分区顶沿锚定（calc(100% + 10px / 54px)），不随像素测高变化', () => {
     renderDock({ matters: [] })
     const fab = $('floating-matters-fab')!
     const panel = $('floating-matters-panel')!
-    expect(fab.style.bottom).toBe('138px')
-    expect(panel.style.bottom).toBe('182px')
+    expect(fab.style.bottom).toBe('calc(100% + 10px)')
+    expect(panel.style.bottom).toBe('calc(100% + 54px)')
     act(() => {
       overlayHeightMock = 200
       roCallback?.()
     })
-    expect(fab.style.bottom).toBe('210px')
-    expect(panel.style.bottom).toBe('254px')
+    expect(fab.style.bottom, '即使观测尺寸变化，FAB bottom 仍是 CSS 相对值而非像素推算').toBe('calc(100% + 10px)')
+    expect(panel.style.bottom).toBe('calc(100% + 54px)')
   })
 })
 

@@ -116,13 +116,13 @@ for (const width of [414, 1190]) {
     await expect(scroller.locator('[data-message-id="loaded-anchor"]')).toBeVisible()
     await expect(button).toBeVisible()
 
-    // 覆盖层直接子节点契约保持不变（分割条 + 输入容器 = 2）
-    const overlayLoc = page.locator('[data-chat-input-overlay]')
+    // 底部流内输入分区契约：分割条与输入框均在分区内
+    const overlayLoc = page.locator('[data-chat-composer]')
     const overlayBefore = await overlayLoc.evaluate(overlay => ({
-      count: overlay.children.length,
+      hasSplitter: !!overlay.querySelector('[role="separator"]'),
       height: overlay.getBoundingClientRect().height,
     }))
-    expect(overlayBefore.count).toBe(2)
+    expect(overlayBefore.hasSplitter).toBe(true)
 
     // 按钮收在输入框玻璃工具行内，纯图标无长文字，不撑高覆盖层、不压消息区
     await expect(page.locator('.glass-input').getByTestId('jump-my-last')).toHaveCount(1)

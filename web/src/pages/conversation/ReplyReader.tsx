@@ -188,13 +188,11 @@ export function ReplyReader({ conversationId, messages, chatRoot, pinRef, ensure
     }, durationMs)
   }
 
-  /** 消息区未被悬浮输入覆盖层遮挡的安全可视带（左右留 16px / 12px 呼吸边距）。 */
+  /** 消息区安全可视带（上下留 16px / 12px 呼吸边距；输入分区在流内下方，列表底边即安全边界）。 */
   function safeBand(list: HTMLElement): { top: number; bottom: number } {
     const listRect = list.getBoundingClientRect()
-    const overlay = chatRoot.current?.querySelector<HTMLElement>('[data-chat-input-overlay]')
-    const overlayTop = overlay?.getBoundingClientRect().top
     const top = listRect.top + 16
-    const bottom = overlayTop != null && overlayTop > top ? Math.min(listRect.bottom, overlayTop) - 12 : listRect.bottom
+    const bottom = listRect.bottom - 12
     return { top, bottom: Math.max(top + 1, bottom) }
   }
 

@@ -14,8 +14,7 @@
  * - 卡片可收缩（min-h-0——flex 子元素默认 min-height:auto 不收缩）+ 内容区
  *   overflow-y-auto（内部滚动）
  * - 按钮行 shrink-0（封顶挤压时发送/拒绝按钮恒可见——首要目标是按钮可点）
- * - 衬垫机制契约不变：RO 观测 overlay 实高（封顶 clamp 后的实高），spacer 同步——
- *   封顶不改代码，锁「机制未被破坏」回归锚
+ * - 底部流内分区契约：shrink-0 非 absolute，向 MessageList 传递无 bottomSpacerPx
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, act } from '@testing-library/react'
@@ -37,24 +36,12 @@ import type { CardPreview } from './hooks/useCardBridge'
 
 const messageListMock = vi.mocked(MessageList)
 
-let roInstances: { cb: ResizeObserverCallback; el: Element | null }[] = []
-class ROStub {
-  cb: ResizeObserverCallback
-  el: Element | null = null
-  constructor(cb: ResizeObserverCallback) { this.cb = cb; roInstances.push(this) }
-  observe(target: Element) { this.el = target }
-  disconnect() {}
-  unobserve() {}
-}
-
 beforeEach(() => {
-  roInstances = []
   messageListMock.mockClear()
   window.localStorage.clear()
-  ;(globalThis as Record<string, unknown>).ResizeObserver = ROStub
 })
 afterEach(() => {
-  delete (globalThis as Record<string, unknown>).ResizeObserver
+  vi.restoreAllMocks()
 })
 
 /** 大卡片预览：summary 近上限（500 字符，html-card.ts CARD_SUMMARY_MAX_CHARS）+ 展开 JSON */
@@ -92,17 +79,9 @@ function renderChatView(cardPreview?: CardPreview | null) {
 }
 
 function overlayEl(container: HTMLElement): HTMLElement {
-  const el = container.querySelector('.absolute.bottom-0') as HTMLElement | null
-  expect(el, '覆盖层容器应存在').toBeTruthy()
+  const el = container.querySelector('[data-chat-composer]') as HTMLElement | null
+  expect(el, '底部输入分区容器应存在').toBeTruthy()
   return el!
-}
-
-function fireOverlayRO(el: HTMLElement, h: number) {
-  const ro = [...roInstances].reverse().find(r => r.el === el)
-  expect(ro, '应有观测 overlay 的 RO').toBeTruthy()
-  act(() => {
-    ro!.cb([{ target: el, contentRect: { width: 800, height: h } } as unknown as ResizeObserverEntry], ro as unknown as ResizeObserver)
-  })
 }
 
 describe('F20261019ovmh 覆盖层总高封顶（类名契约——布局语义由 e2e/截图承载）', () => {
@@ -148,13 +127,13 @@ describe('F20261019ovmh 覆盖层总高封顶（类名契约——布局语义�
     expect(scrollArea.contains(sendBtn), '按钮必须在滚动区外（不被内容滚动带走）').toBe(false)
   })
 
-  it('衬垫机制契约不变：RO 观测 overlay 实高（封顶后实高=clamp 值）→ bottomSpacerPx 同步', () => {
+  it('底部流内分区契约：shrink-0 非 absolute，封顶后由 flex 流直接让出上方消息高度（无 bottomSpacerPx）', () => {
     const { container } = renderChatView(BIG_CARD)
-    const overlay = overlayEl(container)
-    // 模拟封顶生效后的实高（如 main 600px → 封顶 360px；未封顶自然高度本会是 550+）
-    fireOverlayRO(overlay, 360)
-    const spacer = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]?.[0].bottomSpacerPx
-    expect(spacer, '衬垫按 overlay 实际实高（封顶 clamp 后）同步——不会按未封顶自然高度错位').toBe(360)
+    const el = overlayEl(container)
+    expect(el.className.split(/\s+/)).toContain('shrink-0')
+    expect(el.className.split(/\s+/)).not.toContain('absolute')
+    const lastProps = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]?.[0] as unknown as Record<string, unknown> | undefined
+    expect(lastProps && 'bottomSpacerPx' in lastProps).toBe(false)
   })
 
   it('分割条语义不变：恒为输入区（含卡片）顶沿，role=separator 仍是 overlay 首子元素', () => {

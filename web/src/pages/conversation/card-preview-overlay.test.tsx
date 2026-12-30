@@ -14,7 +14,7 @@
  * - 卡片消失 → bottomSpacerPx 回落
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, act } from '@testing-library/react'
+import { render } from '@testing-library/react'
 import { createRef } from 'react'
 
 vi.mock('./MessageList', () => ({
@@ -87,17 +87,9 @@ function renderChatView(cardPreview?: CardPreview | null) {
 }
 
 function overlayEl(container: HTMLElement): HTMLElement {
-  const el = container.querySelector('.absolute.bottom-0') as HTMLElement | null
-  expect(el, '覆盖层容器应存在').toBeTruthy()
+  const el = container.querySelector('[data-chat-composer]') as HTMLElement | null
+  expect(el, '底部输入分区容器应存在').toBeTruthy()
   return el!
-}
-
-function fireOverlayRO(el: HTMLElement, h: number) {
-  const ro = [...roInstances].reverse().find(r => r.el === el)
-  expect(ro, '应有观测 overlay 的 RO').toBeTruthy()
-  act(() => {
-    ro!.cb([{ target: el, contentRect: { width: 800, height: h } } as unknown as ResizeObserverEntry], ro as unknown as ResizeObserver)
-  })
 }
 
 describe('F20261016pcov 卡片预览槽位进覆盖层', () => {
@@ -146,15 +138,11 @@ describe('F20261016pcov 卡片预览槽位进覆盖层', () => {
     expect(onReject).toHaveBeenCalledTimes(1)
   })
 
-  it('衬垫含卡片：卡片出现 → overlay RO 实高含卡片 → bottomSpacerPx 同步给 MessageList', () => {
+  it('卡片在流内底部输入分区内（非悬浮）且不向 MessageList 传 bottomSpacerPx', () => {
     const { container, rerender } = renderChatView(null)
     const overlay = overlayEl(container)
-    // 无卡片：overlay 实高 = 分割条 + 输入区
-    fireOverlayRO(overlay, 150)
-    const spacerWithCard0 = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]?.[0].bottomSpacerPx
-    expect(spacerWithCard0).toBe(150)
+    expect(overlay.className.split(/\s+/)).not.toContain('absolute')
 
-    // 卡片出现：overlay 长高（模拟 RO 报 280 = 150 + 卡片 130）
     const conversation = { id: 'conv-1', title: 't', status: 'active' } as unknown as LocalConversation
     const pinRef = createRef<boolean>() as React.MutableRefObject<boolean>
     pinRef.current = true
@@ -167,18 +155,18 @@ describe('F20261016pcov 卡片预览槽位进覆盖层', () => {
         cardPreview={CARD_PREVIEW} onConfirmCard={vi.fn()} onRejectCard={vi.fn()}
       />,
     )
-    const overlay2 = overlayEl(container)
-    expect(overlay2.querySelector('[data-testid="card-preview"]'), 'rerender 后卡片仍在覆盖层内').toBeTruthy()
-    fireOverlayRO(overlay2, 280)
-    const spacerWithCard = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]?.[0].bottomSpacerPx
-    expect(spacerWithCard, '衬垫随 overlay 实高（含卡片）同步').toBe(280)
+    const composer = overlayEl(container)
+    expect(composer.querySelector('[data-testid="card-preview"]'), 'rerender 后卡片仍在输入分区内').toBeTruthy()
+    expect(composer.className.split(/\s+/)).toContain('shrink-0')
+    const lastProps = messageListMock.mock.calls[messageListMock.mock.calls.length - 1]?.[0] as unknown as Record<string, unknown> | undefined
+    expect(lastProps && 'bottomSpacerPx' in lastProps).toBe(false)
   })
 
-  it('无卡片时行为不变（回归锚：卡片块不渲染，overlay 结构与 F20261016inbs 一致）', () => {
+  it('无卡片时不渲染卡片块，分割条与输入框结构保持', () => {
     const { container } = renderChatView(null)
     expect(container.querySelector('[data-testid="card-preview"]')).toBeNull()
-    const overlay = overlayEl(container)
-    // 子元素只有分割条 + 输入区容器
-    expect(overlay.children.length).toBe(2)
+    const composer = overlayEl(container)
+    expect(composer.children[0].getAttribute('role')).toBe('separator')
+    expect(composer.querySelector('.glass-input')).toBeTruthy()
   })
 })

@@ -113,20 +113,17 @@ export function ChatView(props: ChatViewProps) {
   const staging = useAttachmentStaging(props.conversationId || null)
   // 对话动作状态（全部执行机共用 central 台账）
   const [showMachineModal, setShowMachineModal] = useState(false)
-  /** 输入覆盖层容器 ref——ResizeObserver 观测目标（实高含分割条+附件行+玻璃框+
-   *  底部提示行），实高变化时同步 bottomSpacerPx 给 MessageList 做等高衬垫。首帧 mount 前
-   *  为 null（0px 兜底），mount 后立即触发（无内容时玻璃框实高 = inputHeight，衬垫即就位） */
-  const overlayRef = useRef<HTMLDivElement>(null)
+  /** 底部流内输入分区 ref——作为分割条/输入框容器与包含块，读取父级 <main> 高度做比例 clamp */
+  const composerRef = useRef<HTMLDivElement>(null)
   /** 分割条拖动中的输入框高度——与输入内容无关（固定边界拍板），仅拖动/恢复时变化 */
   const [inputHeight, setInputHeight] = useState(INPUT_HEIGHT_DEFAULT)
-  const [bottomSpacerPx, setBottomSpacerPx] = useState(0)
   const [dockOpenSignal, setDockOpenSignal] = useState(0)
 
   /** mount/首帧：恢复持久化高度（需 overlay 已挂载才能 clamp 容器比例上限）。
    * -恢复也过卡片态收紧 clamp——卡片在场时存的旧高度（可能超收紧上限）
    *  开场即收回，不等首次拖动 */
   useEffect(() => {
-    const overlay = overlayRef.current
+    const overlay = composerRef.current
     if (!overlay) return
     setInputHeight(clampInputHeight(loadInputHeight(overlay), overlay))
   }, [])
@@ -138,7 +135,7 @@ export function ChatView(props: ChatViewProps) {
   const [cardFloorPx, setCardFloorPx] = useState(0)
   const cardId = props.cardPreview?.cardId ?? null
   useEffect(() => {
-    const overlay = overlayRef.current
+    const overlay = composerRef.current
     if (!overlay) return
     const { limit, floor } = cardAwareInputLimit(overlay)
     cardLimitRef.current = limit
@@ -146,19 +143,6 @@ export function ChatView(props: ChatViewProps) {
     setInputHeight(h => Math.min(h, limit))
   }, [cardId])
 
-  /** overlay 实高 → bottomSpacerPx：动态衬垫的单一数据源。依赖 [inputHeight] 重跑无妨
-   *  （ResizeObserver.observe 同一目标幂等）；RO 回调在内容真实变化时同步，不依赖 deps */
-  useEffect(() => {
-    const overlay = overlayRef.current
-    if (typeof ResizeObserver === 'undefined' || !overlay) return
-    const ro = new ResizeObserver(entries => {
-      const entry = entries[entries.length - 1]
-      const h = entry?.contentRect?.height ?? 0
-      setBottomSpacerPx(Math.round(h))
-    })
-    ro.observe(overlay)
-    return () => ro.disconnect()
-  }, [inputHeight])
 
   /** 分割条拖动：pointerdown 捕获起点 → window 级 pointermove（拖出分割条热区仍跟踪，
    *  setPointerCapture 在 iframe/边界场景不可靠，window 监听 + pointerup 兜底更稳）→
@@ -173,7 +157,7 @@ export function ChatView(props: ChatViewProps) {
   useEffect(() => { inputHeightRef.current = inputHeight }, [inputHeight])
   const handleSplitterPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
-    const overlay = overlayRef.current
+    const overlay = composerRef.current
     if (!overlay) return
     const startY = e.clientY
     const startHeight = inputHeightRef.current
@@ -214,11 +198,8 @@ export function ChatView(props: ChatViewProps) {
   ).join('、')
 
   return (
-    // relative 显式锚定输入覆盖层（absolute bottom-0）的 containing block。
-    // 背景：dev 下 .glass 的标准 backdrop-filter（建 CB）锚 main 内盒；build 压缩丢弃标准
-    // 属性只留 -webkit-（不建 CB）→ 覆盖层漂到外层 wrapper 底、探出 main 13px、死区 38px
-    // （CI 实测，检视獭发现；本地 dev 25px 绿是环境差异掩盖的断言失实）。relative 使两
-    // 环境一致锚 main，不依赖 backdrop-filter 副作用。
+    // relative 作为消息区内部浮窗与 ReplyReader 绝对定位提示的 containing block；
+    // 底部输入分区已改为流内 shrink-0 子项，不再靠 absolute 叠在 main 底部。
     <main ref={chatRoot} className="relative min-w-0 flex-1 glass rounded-3xl flex flex-col overflow-hidden">
       <ReplyReader key={props.conversationId} conversationId={props.conversationId} messages={props.messages} chatRoot={chatRoot} pinRef={props.pinRef} ensureLoaded={props.onEnsureLoaded}>
       {/* Chat Header */}
@@ -303,31 +284,18 @@ export function ChatView(props: ChatViewProps) {
         highlightMessageId={props.highlightMessageId}
         userName={props.userName}
         linkedResources={props.linkedResources}
-        bottomSpacerPx={bottomSpacerPx}
         onOpenMattersDock={() => setDockOpenSignal(n => n + 1)}
       />
 
-      {/* Input：覆盖层 + 固定边界——absolute 悬浮底部，脱离
-          文档流不挤压消息列表；顶部 8px 分割条热区（可拖），实高经 ResizeObserver 同步给
-          MessageList 做等高衬垫（旧写死 170px 预留已删，死区归零）。
-          卡片预览槽位也在覆盖层内（分割条下方、输入框上方）。
-          ：覆盖层总高封顶容器高的 60%——把卡片迁入后，短视口
-          + 大卡片（数据 JSON 展开态最坏 ~550px）+ 输入框拉满（55%）叠加可吃掉整个消息区。
-          封顶用 max-h-[60%]（百分比锚 containing block = main，非 60vh——矮窗口里 vh 可能
-          大于 main 实高，overflow-hidden 的 main 会直接裁掉溢出部分，把 bug 换个形态带回来）。
-          常规态消息区恒留 ≥40%（极端态——矮视口装不下卡片地板时宁溢出不裁按钮，见
-          cardAwareInputLimit）。溢出时卡片内容区内部滚动；输入让步/卡片地板见 几何。
-          衬垫机制零改动自动正确：RO 观测 overlay 实高，max-h clamp 后实高 = 封顶值，衬垫
-          同步封顶——不会出现衬垫按未封顶自然高度算、消息被吞进 overlay 背后的错位。
-          ⚠️ 容器不加 overflow-hidden：分割条热区（h-2 -mt-2）靠负 margin 探出 overlay 顶沿
-          8px，容器级裁切会把热区连同 hit-test 一起裁掉（拖拽失效，e2e 场景 2/3 实证）；
-          溢出收敛由卡片自身 min-h-0 + overflow-hidden 承担（flex 收缩不需要容器裁切） */}
-      <div ref={overlayRef} data-chat-input-overlay className="absolute bottom-0 left-0 right-0 z-10 max-h-[60%] flex flex-col">
-        {/* 分割条热区：输入区顶沿，拖动改变固定高度（仅拖动可变——输入内容不改变边界）。
-            卡片在分割条下方：分割条永远在整个输入区（含卡片）的顶沿，拖动语义不变 */}
+      {/* 底部流内输入分区：作为 <main> flex 列的最后一个 shrink-0 子元素固定在底部，
+          上方消息区 flex-1 min-h-0 独立滚动，滚动视口底边与输入分区顶边天然齐平（不再悬浮遮挡）。
+          保留 max-h-[60%] 与卡片态收紧 clamp：大卡片 + 高输入时总高不超过 main 的 60%，
+          消息区恒留 ≥40% 可视高度，卡片内容区内部滚动、发送/拒绝按钮恒可见。 */}
+      <div ref={composerRef} data-chat-composer className="relative z-10 shrink-0 max-h-[60%] flex flex-col">
+        {/* 分割条热区：输入分区顶沿流内热区（不向上负 margin 压消息区），拖动改变输入框固定高度 */}
         <div
           onPointerDown={handleSplitterPointerDown}
-          className="group relative h-2 -mt-2 cursor-row-resize touch-none z-20 shrink-0"
+          className="group relative h-2 cursor-row-resize touch-none z-20 shrink-0"
           role="separator"
           aria-orientation="horizontal"
           aria-label="拖动调整输入框高度"
@@ -338,18 +306,7 @@ export function ChatView(props: ChatViewProps) {
             <GripHorizontal className="w-4 h-2 text-stone-300 opacity-0 group-hover:opacity-100 transition-opacity" aria-hidden="true" />
           </span>
         </div>
-        {/* 卡片提交预览槽位（强制且永久，无直接发送开关）：summary 全文 +
-            data JSON 全文默认可见。根治（搭档 10-16 报告「交互卡片触发的回答点不了」）：
-            旧位置是 main 文档流子元素（MessageList 后 flex-shrink-0），与 起的输入
-            覆盖层（absolute bottom-0 z-10）叠放——覆盖层透明但命中测试照吃，把发送/拒绝
-            按钮的点击全吞了；卡片弹出还会压矮消息视口。现挪进覆盖层内（分割条下方、输入
-            框上方）：覆盖层实高自然含卡片（ResizeObserver 同步给 MessageList 做等高衬垫，
-            三笔账一次结清：按钮可点 + 衬垫含卡片 + 卡片不再压视口）。
-            按钮行恒可见（检视獭-1552 实测打脸过绝对承诺：卡片 min-h-0 可塌到 0，按钮随之
-            被裁——处置改为 JS 几何：卡片在场时输入有效上限动态收紧、给卡片留地板，见
-            cardAwareInputLimit）。卡片地板动态设 minHeight（封顶零和下若 60% 预算装
-            不下地板，宁可让 overlay 溢出 main 底也不裁按钮——保消息区优先，
-            保按钮可点优先，两个保障不因封顶互相牺牲） */}
+        {/* 卡片提交预览槽位：位于分割条下方、输入框上方，随输入分区一起在流内占据底部空间 */}
         {props.cardPreview && (
           <div data-testid="card-preview" className="mx-1 mb-2 rounded-2xl border border-amber-200/60 bg-amber-50/90 px-4 py-3 flex-shrink flex flex-col min-h-0 overflow-hidden" style={{ minHeight: cardFloorPx }}>
             <div className="flex items-start gap-1.5 text-[11px] text-amber-700 mb-2 shrink-0">
@@ -395,6 +352,18 @@ export function ChatView(props: ChatViewProps) {
           onDismissUploadError={() => staging.setUploadError(null)}
           toolbarExtra={<JumpToMyLastButton />}
         />
+        {/* 悬浮待办台挂在流内输入分区（relative）内，FAB/面板/toast 以 CSS bottom:calc(100% + …)
+            相对分区顶沿定位，不依赖 JS 测量分区高度 */}
+        {props.conversation && (
+          <FloatingMattersDock
+            conversationId={props.conversationId}
+            messages={props.messages}
+            otters={props.otters}
+            linkedResources={props.linkedResources}
+            onEnsureLoaded={props.onEnsureLoaded}
+            openSignal={dockOpenSignal}
+          />
+        )}
       </div>
       {showMachineModal && (
         <ExecutionMachineModal
@@ -403,19 +372,6 @@ export function ChatView(props: ChatViewProps) {
         />
       )}
       </ReplyReader>
-      {/* 悬浮待办台挂在 <main> 直接子级（不进 ReplyReader 流内文档，不受消息滚动影响），
-          面板/FAB/toast 全部 absolute 锚定 <main>，bottom 吸附输入覆盖层实测高度 */}
-      {props.conversation && (
-        <FloatingMattersDock
-          conversationId={props.conversationId}
-          messages={props.messages}
-          otters={props.otters}
-          linkedResources={props.linkedResources}
-          onEnsureLoaded={props.onEnsureLoaded}
-          inputOverlayRef={overlayRef}
-          openSignal={dockOpenSignal}
-        />
-      )}
     </main>
   )
 }

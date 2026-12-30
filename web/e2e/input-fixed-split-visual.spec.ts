@@ -3,7 +3,7 @@
  *
  * 不依赖后端 API：page.route 拦截全部 /api 请求并 mock 成「空对话列表」，直接
  * 渲染 ChatView。验证面：
- *   1. 默认边界：玻璃框固定高 120px，消息视口无写死 padding，衬垫 ≈ overlay 实高
+ *   1. 默认边界：玻璃框固定高 120px，消息滚动视口底边与流内输入分区顶边齐平
  *   2. 拖分割条：高度变化 + clamp [64, 55%] + 松手 localStorage 持久化
  *   3. 重载恢复：持久化高度在新会话生效
  *   4. 输入内容不改变边界（多行 → 玻璃框高度不变，textarea 内部滚动）
@@ -11,8 +11,8 @@
  *   6. 视觉截图（人审证据）
  * 7+8. 卡片预览进覆盖层：发送/拒绝按钮真 hit-test 可点（旧 bug 被透明
  *        overlay 吞点击）+ 衬垫含卡片高
- * 9. 覆盖层总高封顶：短视口+大卡片 → overlay ≤ main 60% + 卡片内部滚动
- * + 按钮恒可见 + 衬垫按封顶后实高
+ * 9. 输入分区总高封顶：短视口+大卡片 → composer ≤ main 60% + 卡片内部滚动
+ * + 按钮恒可见 + 消息滚动视口与输入分区零重叠
  */
 import { test, expect } from '@playwright/test'
 
@@ -114,7 +114,7 @@ async function measure(page: import('@playwright/test').Page) {
   return page.evaluate(() => {
     const glass = document.querySelector('.glass-input') as HTMLElement | null
     const textarea = document.querySelector('textarea') as HTMLElement | null
-    const overlay = glass?.closest('.absolute.bottom-0') as HTMLElement | null
+    const overlay = glass?.closest('[data-chat-composer]') as HTMLElement | null
     const spacer = document.querySelector('[data-testid="bottom-spacer"]') as HTMLElement | null
     return {
       glassH: glass?.getBoundingClientRect().height ?? 0,
@@ -127,15 +127,57 @@ async function measure(page: import('@playwright/test').Page) {
 }
 
 test.describe('F20261016inbs 输入框固定边界（vite 隔离实例）', () => {
-  test('1+6: 默认边界 120px + 衬垫就位 + 截图', async ({ page }) => {
+  test('1+6: 默认边界 120px + 底部流内分区（无衬垫） + 截图', async ({ page }) => {
     await openConversation(page)
     const m = await measure(page)
     // 玻璃框（含 padding）固定高 120
     expect(m.glassBoxH).toBe(120)
-    // 衬垫 ≈ overlay 实高（overlay = 分割条 8 - 上移 2 + 固定容器 120 + 外层 pt-2 pb-5）
-    expect(m.spacerH).toBeGreaterThan(0)
-    expect(Math.abs(m.spacerH - m.overlayH)).toBeLessThanOrEqual(2)
+    // 流内底部固定分区：滚动视口底边与输入分区顶边齐平，不再渲染等高衬垫
+    const geo = await page.evaluate(() => {
+      const sc = document.querySelector('[data-reply-reader-scroll]') as HTMLElement
+      const composer = document.querySelector('[data-chat-composer]') as HTMLElement
+      return { scBottom: sc.getBoundingClientRect().bottom, composerTop: composer.getBoundingClientRect().top }
+    })
+    expect(Math.abs(geo.scBottom - geo.composerTop)).toBeLessThanOrEqual(1)
+    expect(m.spacerH).toBe(0)
     await page.screenshot({ path: 'test-results/inbs-1-default.png', fullPage: false })
+  })
+
+  test('1b: 待办悬浮按钮恒吸附流内输入分区上方，拉高输入框后仍在输入框上方且面板不压输入区', async ({ page }) => {
+    await openConversation(page)
+    const measureFab = () => page.evaluate(() => {
+      const composer = document.querySelector('[data-chat-composer]') as HTMLElement
+      const fab = document.querySelector('[data-testid="floating-matters-fab"]') as HTMLElement
+      const glass = document.querySelector('.glass-input') as HTMLElement
+      return {
+        composerTop: composer.getBoundingClientRect().top,
+        fabBottom: fab.getBoundingClientRect().bottom,
+        glassTop: glass.getBoundingClientRect().top,
+      }
+    })
+    const m1 = await measureFab()
+    expect(Math.abs(m1.composerTop - m1.fabBottom - 10)).toBeLessThanOrEqual(1.5)
+    expect(m1.fabBottom).toBeLessThan(m1.glassTop)
+
+    const splitter = page.locator('[role="separator"]')
+    const box = await splitter.boundingBox()
+    await page.mouse.move(box!.x + 100, box!.y + box!.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box!.x + 100, box!.y - 100, { steps: 8 })
+    await page.mouse.up()
+    await page.waitForTimeout(300)
+    const m2 = await measureFab()
+    expect(Math.abs(m2.composerTop - m2.fabBottom - 10)).toBeLessThanOrEqual(1.5)
+    expect(m2.fabBottom).toBeLessThan(m2.glassTop)
+
+    await page.locator('[data-testid="floating-matters-fab"]').click()
+    await page.waitForTimeout(250)
+    const panelGeo = await page.evaluate(() => {
+      const p = document.querySelector('[data-testid="floating-matters-panel"]')!.getBoundingClientRect()
+      const composer = document.querySelector('[data-chat-composer]')!.getBoundingClientRect()
+      return { panelBottom: p.bottom, panelTop: p.top, composerTop: composer.top }
+    })
+    expect(panelGeo.panelBottom).toBeLessThanOrEqual(panelGeo.composerTop)
   })
 
   test('2: 拖分割条 → clamp + 持久化', async ({ page }) => {
@@ -216,7 +258,7 @@ test.describe('F20261016inbs 输入框固定边界（vite 隔离实例）', () =
       const msgs = document.querySelectorAll('[data-message-id]')
       const last = msgs[msgs.length - 1] as HTMLElement
       const glass = document.querySelector('.glass-input') as HTMLElement
-      const overlay = glass.closest('.absolute.bottom-0') as HTMLElement
+      const overlay = glass.closest('[data-chat-composer]') as HTMLElement
       const scroller = (() => { const el0 = document.querySelector('[data-message-id]'); let el = el0 as HTMLElement | null; while (el && !el.classList.contains('overflow-y-auto')) el = el.parentElement; return el! })()
       const main = scroller.closest('main') as HTMLElement
       const mcs = getComputedStyle(main)
@@ -224,19 +266,20 @@ test.describe('F20261016inbs 输入框固定边界（vite 隔离实例）', () =
       return {
         gap: Math.round(glass.getBoundingClientRect().top - last.getBoundingClientRect().bottom),
         distToBottom: Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight),
+        scrollerBottom: Math.round(scroller.getBoundingClientRect().bottom),
+        composerTop: Math.round(overlay.getBoundingClientRect().top),
         overlayBottom: Math.round(overlay.getBoundingClientRect().bottom),
         mainInnerBottom: Math.round(mainInnerBottom),
         overlayAnchoredToMain: Math.abs(overlay.getBoundingClientRect().bottom - mainInnerBottom) <= 1,
       }
     })
-    // 结构断言（环境无关，锚定后 dev/prod 一致）：overlay 底 == main 内盒底。
-    // 旧 bug（检视獭发现，CI 实测 38px）：build 压缩丢标准 backdrop-filter → 覆盖层
-    // 漂到外层 wrapper（探出 main 13px）；main 显式 relative 后两环境都锚 main 内盒
-    expect(m.overlayAnchoredToMain, '覆盖层必须锚定 main 内盒底（dev/prod 一致，不依赖 backdrop-filter 副作用）').toBe(true)
+    // 流内底部固定分区底边 == main 内盒底，且消息滚动视口底边 == 输入分区顶边（零重叠）
+    expect(m.overlayAnchoredToMain, '输入分区必须落在 main 文档流内盒底').toBe(true)
+    expect(Math.abs(m.scrollerBottom - m.composerTop), '消息滚动视口底边应与输入分区顶边齐平').toBeLessThanOrEqual(1)
     expect(m.distToBottom).toBe(0)
-    // 语义断言：gap = 消息 mb-4(16px) + overlay 顶部 pt-2(8px) + 圆整 1 ≈ 25px（旧 bug 98px 死区）。
-    // 阈值 ≤30px：任何超出意味着预留/实高错位又回来了
-    expect(m.gap).toBeLessThanOrEqual(30)
+    // 语义断言：gap = 消息 mb-4(16px) + 分割条 h-2(8px) + MessageInput pt-2(8px) ≈ 32px（旧 bug 98px 死区）
+    expect(m.gap).toBeLessThanOrEqual(40)
+    expect(m.gap).toBeGreaterThanOrEqual(0)
     await page.screenshot({ path: 'test-results/inbs-5-no-deadzone.png' })
   })
 })
@@ -295,18 +338,17 @@ test.describe('F20261016pcov 卡片预览进覆盖层（vite 隔离实例）', (
     const inOverlay = await page.evaluate(() => {
       const card0 = document.querySelector('[data-testid="card-preview"]')
       const glass = document.querySelector('.glass-input')
-      return !!card0 && !!glass && glass.closest('.absolute.bottom-0')!.contains(card0)
+      return !!card0 && !!glass && glass.closest('[data-chat-composer]')!.contains(card0)
     })
     expect(inOverlay, '预览卡必须是输入覆盖层的子元素').toBe(true)
 
-    // 衬垫含卡片：overlay 实高（分割条+预览卡+输入区）≈ 消息列表末尾衬垫
-    const pad = await page.evaluate(() => {
-      const glass = document.querySelector('.glass-input') as HTMLElement
-      const overlay = glass.closest('.absolute.bottom-0') as HTMLElement
-      const spacer = document.querySelector('[data-testid="bottom-spacer"]') as HTMLElement
-      return { overlayH: overlay.getBoundingClientRect().height, spacerH: spacer.getBoundingClientRect().height }
+    // 卡片在流内输入分区内：消息滚动视口底边仍在输入分区（含卡片）顶边之上，无重叠
+    const geo = await page.evaluate(() => {
+      const sc = document.querySelector('[data-reply-reader-scroll]') as HTMLElement
+      const composer = document.querySelector('[data-chat-composer]') as HTMLElement
+      return { scBottom: sc.getBoundingClientRect().bottom, composerTop: composer.getBoundingClientRect().top }
     })
-    expect(Math.abs(pad.spacerH - pad.overlayH), '衬垫应等于 overlay 实高（含预览卡）').toBeLessThanOrEqual(2)
+    expect(Math.abs(geo.scBottom - geo.composerTop), '卡片预览展开时消息视口仍与输入分区零重叠').toBeLessThanOrEqual(1)
 
     // 真点击 → 回执发出（html-card-reply 路由卡片作者）+ 预览消失
     await page.locator('button', { hasText: '发送' }).click({ timeout: 5_000 })
@@ -374,7 +416,7 @@ test.describe('F20261027nmbf 新消息浮窗几何与点击命中（真实浏览
     return page.evaluate(() => {
       const scroller = document.querySelector('main div.overflow-y-auto') as HTMLElement
       const badge = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes('新消息')) as HTMLElement
-      const overlay = document.querySelector('main .absolute.bottom-0') as HTMLElement
+      const overlay = document.querySelector('main [data-chat-composer]') as HTMLElement
       const r = badge.getBoundingClientRect()
       const sr = scroller.getBoundingClientRect()
       const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
@@ -387,7 +429,7 @@ test.describe('F20261027nmbf 新消息浮窗几何与点击命中（真实浏览
         scroller: { top: sr.top, bottom: sr.bottom, height: sr.height },
         badge: { top: r.top, bottom: r.bottom, height: r.height },
         computedBottom: parseFloat(getComputedStyle(badge).bottom),
-        overlayTop: overlay.getBoundingClientRect().top,
+        composerTop: overlay.getBoundingClientRect().top,
         hit: hit === badge || badge.contains(hit),
         hitAll,
       }
@@ -398,7 +440,7 @@ test.describe('F20261027nmbf 新消息浮窗几何与点击命中（真实浏览
     await page.setViewportSize({ width: 900, height: 700 })
     const { badge } = await openFloatingBadge(page)
     const m = await badgeGeometry(page)
-    expect(m.badge.bottom, `浮窗底 ${m.badge.bottom} 应高于覆盖层顶 ${m.overlayTop}`).toBeLessThanOrEqual(m.overlayTop - 15)
+    expect(m.badge.bottom, `浮窗底 ${m.badge.bottom} 应高于输入分区顶 ${m.composerTop}`).toBeLessThanOrEqual(m.composerTop - 15)
     expect(m.badge.top).toBeGreaterThanOrEqual(m.scroller.top)
     expect(m.hit, '中心命中浮窗自身而非覆盖层').toBe(true)
     await page.screenshot({ path: 'test-results/nmbf-11a-normal.png', fullPage: false })
@@ -406,20 +448,17 @@ test.describe('F20261027nmbf 新消息浮窗几何与点击命中（真实浏览
     await expect(page.getByRole('button', { name: /新消息 \d+ 条/ })).toHaveCount(0)
   })
 
-  test('11b: 矮窗口大输入覆盖层下浮窗仍完整可见、可点、不回显负 bottom', async ({ page }) => {
-    await page.setViewportSize({ width: 640, height: 260 })
+  test('11b: 矮窗口大输入框下浮窗仍在独立消息区内完整可见、可点', async ({ page }) => {
+    await page.setViewportSize({ width: 640, height: 360 })
     await page.addInitScript(() => localStorage.setItem('otter.chat.inputHeight', '2000'))
-    const { badge, scroller } = await openFloatingBadge(page)
+    const { badge } = await openFloatingBadge(page)
     const m = await badgeGeometry(page)
-    const spacer = await scroller.locator('[data-testid="bottom-spacer"]').evaluate(el => (el as HTMLElement).offsetHeight)
-    const preferredBottom = spacer + 16
-    const clampCeiling = m.scroller.height - 44
-    console.log('[nmbf-clamp-evidence]', { ...m, spacer, preferredBottom, clampCeiling })
-    expect(preferredBottom, `首选 bottom ${preferredBottom} 必须高于触顶线 ${clampCeiling}，用例才真正压到 clamp 绑定态`).toBeGreaterThan(clampCeiling)
-    expect(m.computedBottom, '计算 bottom 应钳在触顶线，而非保留首选值或变负').toBeCloseTo(clampCeiling, 1)
-    expect(m.badge.top, `钳位后顶 ${m.badge.top} 不得越过消息区顶 ${m.scroller.top}`).toBeGreaterThanOrEqual(m.scroller.top + 7)
+    console.log('[nmbf-short-evidence]', JSON.stringify(m))
+    expect(m.computedBottom, '浮窗 bottom 固定 16px 位于消息区内底部').toBeCloseTo(16, 1)
+    expect(m.badge.top, `浮窗顶 ${m.badge.top} 不得越过消息区顶 ${m.scroller.top}`).toBeGreaterThanOrEqual(m.scroller.top)
     expect(m.badge.bottom).toBeLessThanOrEqual(m.scroller.bottom)
-    expect(m.hitAll, '触顶绑定态允许与覆盖层部分重叠，但按钮顶/中/底均须命中自身').toBe(true)
+    expect(m.badge.bottom, `浮窗底 ${m.badge.bottom} 应高于输入分区顶 ${m.composerTop}`).toBeLessThanOrEqual(m.composerTop - 8)
+    expect(m.hitAll, '按钮顶/中/底均须命中自身').toBe(true)
     await page.screenshot({ path: 'test-results/nmbf-11b-short.png', fullPage: false })
     await badge.click()
     await expect(page.getByRole('button', { name: /新消息 \d+ 条/ })).toHaveCount(0)
@@ -443,7 +482,7 @@ test.describe('F20261019ovmh-R2 卡片态输入让步（检视獭-1552 严重 1 
   async function measureR2(page: import('@playwright/test').Page) {
     return page.evaluate(() => {
       const main = document.querySelector('main')!
-      const overlay = document.querySelector('.absolute.bottom-0')!
+      const overlay = document.querySelector('[data-chat-composer]')!
       const card = document.querySelector('[data-testid="card-preview"]')!
       const inputBox = document.querySelector('.glass-input')!.parentElement!
       const sendBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent === '发送') as HTMLElement
@@ -538,10 +577,10 @@ test.describe('F20261019ovmh 覆盖层总高封顶（vite 隔离实例）', () =
 
     const m = await page.evaluate(() => {
       const main = document.querySelector('main') as HTMLElement
-      const overlay = document.querySelector('.absolute.bottom-0') as HTMLElement
+      const overlay = document.querySelector('[data-chat-composer]') as HTMLElement
       const card = document.querySelector('[data-testid="card-preview"]') as HTMLElement
       const scrollArea = card.querySelector('.overflow-y-auto') as HTMLElement
-      const spacer = document.querySelector('[data-testid="bottom-spacer"]') as HTMLElement
+      const scroller = document.querySelector('[data-reply-reader-scroll]') as HTMLElement
       const btns = Array.from(document.querySelectorAll('button'))
       const sendBtn = btns.find(b => b.textContent === '发送') as HTMLElement | undefined
       const r = sendBtn!.getBoundingClientRect()
@@ -549,7 +588,8 @@ test.describe('F20261019ovmh 覆盖层总高封顶（vite 隔离实例）', () =
       return {
         mainH: main.getBoundingClientRect().height,
         overlayH: overlay.getBoundingClientRect().height,
-        spacerH: spacer.getBoundingClientRect().height,
+        scrollerBottom: scroller.getBoundingClientRect().bottom,
+        composerTop: overlay.getBoundingClientRect().top,
         scrollClientH: scrollArea.clientHeight,
         scrollScrollH: scrollArea.scrollHeight,
         btnVisibleInViewport: r.top >= 0 && r.bottom <= window.innerHeight && r.height > 0,
@@ -565,8 +605,8 @@ test.describe('F20261019ovmh 覆盖层总高封顶（vite 隔离实例）', () =
     // 按钮行恒可见可点（成果不被封顶回退）
     expect(m.btnVisibleInViewport, '发送按钮应在视口内').toBe(true)
     expect(m.btnHit, '发送按钮应可命中').toBe(true)
-    // 衬垫按封顶后实高同步（RO 观测的是 clamp 后的实高——无「衬垫按自然高度算」的错位）
-    expect(Math.abs(m.spacerH - m.overlayH), '衬垫应等于 overlay 封顶后实高').toBeLessThanOrEqual(2)
+    // 封顶后流内布局仍保证消息滚动视口与输入分区零重叠
+    expect(Math.abs(m.scrollerBottom - m.composerTop), '消息滚动视口底边应与封顶后输入分区顶边齐平').toBeLessThanOrEqual(1)
 
     await page.screenshot({ path: 'test-results/ovmh-9-maxed.png' })
   })
