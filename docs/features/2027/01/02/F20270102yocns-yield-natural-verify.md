@@ -89,4 +89,5 @@ if (input.explicitExits.length && !explicit && input.settled.type === "input" &&
 
 - 失败用例固化 commit：`87ba74266`（仅新增 `tests/frameworks/agent/durable-prompt-outcome.test.ts`，修复前运行 3 失败 2 通过；两个主要失败均抛出原文 `Yield requested termination but the original SDK run has no verified successful end`，直接定位 `durable-prompt-outcome.ts:37`；另 1 个失败为 >512 任务后 `hasNaturalAnswer` 返回 false）。
 - 修复后同一测试文件（断言零改动）5/5 通过，并连同 `room-task-commit.test.ts`（2 通过）、`yield-exit-evidence.test.ts`（7 通过）、`tests/usecases/conversation/yield-teams-checkpoint.test.ts`（24 通过）全部绿。
+- 第 1 轮对抗审视建议发现处置（与修复分属不同 commit）：检视獭指出跨 run witness 用例原注释称「as DurableSession.explicitYieldExits holds」但用例构造的是前驱 run 的 witness（生产为后继 run 混入）。按 5a 约定仅修订测试注释表述并在此说明理由，未改动任何测试断言（用例对被测代码路径等价、红跑判别力不变，已由检视者独立复跑确认）。
 - 真实库不变量核验：只读查询 `data/durable-sessions/*.sqlite`，805/805 与 99/99 命中 `byTaskId` 溯源谓词。

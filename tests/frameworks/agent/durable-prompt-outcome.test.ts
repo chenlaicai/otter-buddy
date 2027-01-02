@@ -221,7 +221,9 @@ describe("settleDurablePromptOutcome", () => {
     expect(otherSettled).toMatchObject({ type: "input", status: "done" });
     expect(witnesses).toHaveLength(1);
 
-    // Same witness list accumulated across runs on the conversation, as DurableSession.explicitYieldExits holds.
+    // Shared witness list containing another run's real witness, as DurableSession.explicitYieldExits holds.
+    // Production mixes in successor-run witnesses after submission.wait; verification matches witnesses by
+    // entry/answer/slot, so membership of a non-matching run's witness is equivalent regardless of ordering.
     await fixture.attachTools(fixture.conversation, witnesses, "invoke-cross-witness-b");
     fixture.model.setResponses([fauxAssistantMessage("original run natural answer")]);
     const submission = await fixture.conversation.submit({ type: "input", content: "original natural run" }, ctx);
