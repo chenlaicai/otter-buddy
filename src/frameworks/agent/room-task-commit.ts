@@ -1,6 +1,6 @@
 import {
   SubmissionSettled, defineDoc, defineDocFamily, defineTask,
-  type Cursor, type ConversationId, type EntryId, type SubmissionId, type TaskId, type Tx,
+  type ConversationId, type EntryId, type SubmissionId, type TaskId, type Tx,
 } from "@earendil-works/pi-durable";
 
 export type RoomAssignment = {
@@ -55,21 +55,15 @@ export const RoomWorkflowTask = defineTask<{ key: string }, { phase: "awaitHost"
 });
 
 export async function hasNaturalAnswer(tx: Tx, conversationId: ConversationId, answer: EntryId): Promise<boolean> {
-  let cursor: Cursor | undefined;
-  let matches = 0;
-  // Bound the transaction; inability to prove uniqueness must not produce a result.
-  for (let pageIndex = 0; pageIndex < 8; pageIndex++) {
-    const page = await tx.scanTasks({ conversationId, kind: "pi.generation", status: "terminal" }, 64, cursor);
-    for (const task of page.items) {
-      const outcome = task.state.status === "terminal" && task.state.outcome;
-      const result = outcome && outcome.status === "completed" && outcome.result;
-      if (result && typeof result === "object" && !Array.isArray(result) && result.entryId === answer) matches++;
-    }
-    if (matches > 1) return false;
-    cursor = page.next;
-    if (!cursor) return matches === 1;
-  }
-  return false;
+  // Exact provenance lookup: pi-durable stamps byTaskId on generation-appended entries.
+  // Paging terminal generations under a fixed page budget falsely returns false on long sessions.
+  const entry = await tx.entry(answer);
+  if (!entry || entry.conversationId !== conversationId || entry.byTaskId === undefined) return false;
+  const task = await tx.task(entry.byTaskId);
+  if (!task || task.kind !== "pi.generation" || task.conversationId !== conversationId || task.state.status !== "terminal") return false;
+  const outcome = task.state.outcome;
+  const result = outcome.status === "completed" && outcome.result;
+  return !!(result && typeof result === "object" && !Array.isArray(result) && result.entryId === answer);
 }
 
 export const RoomRetirement = defineDoc<{ retired: boolean }>({
