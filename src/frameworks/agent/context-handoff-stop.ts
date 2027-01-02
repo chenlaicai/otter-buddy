@@ -68,6 +68,8 @@ export class ContextHandoffStopController {
   private thresholdTokens?: number;
   private signal?: { ctxTokens: number; threshold: number };
 
+  constructor(private readonly onError?: (error: unknown) => void) {}
+
   setThreshold(next: number | undefined): void {
     this.thresholdTokens = next;
   }
@@ -90,24 +92,33 @@ export class ContextHandoffStopController {
     api: HookApi,
     context: Context,
   ): Promise<{ tasks: ReturnType<typeof hookTask>[] } | undefined> {
-    // 已置位短路：本次 prompt 一旦决定交接，后续工具轮（含 terminate 边界启动的
-    // follow-on run 首个工具轮）直接停车，不再在旧世扩张工具链。
-    if (this.signal) {
-      return { tasks: [hookTask(ContextHandoffStopTask, { ctxTokens: this.signal.ctxTokens })] };
+    try {
+      // 已置位短路：本次 prompt 一旦决定交接，后续工具轮（含 terminate 边界启动的
+      // follow-on run 首个工具轮）直接停车，不再在旧世扩张工具链。此短路先于 yield 检查：
+      // 若 follow-on 仍执行了 yield，orchestrator 在非 no_yield 分支优先走 yield 完成链，
+      // 本次不消费 _contextHandoff，后续由下一 invoke 边界水位检查兜底。
+      if (this.signal) {
+        return { tasks: [hookTask(ContextHandoffStopTask, { ctxTokens: this.signal.ctxTokens })] };
+      }
+      const threshold = this.thresholdTokens;
+      if (threshold === undefined) return undefined;
+      const entry = await api.entry(assistant, context);
+      // 本轮已调 yield：正常交棒优先，不拦截，由既有 yield 收尾链完成本轮。
+      if (calledYieldTool(entry?.model ?? [])) return undefined;
+
+      // this.ctxTokens 是 assistant message_end 时已提交的 usage；其后的 toolResult
+      // 尾量（可能很大）还没进 usage，用 estimateContextTokens 补尾量防漏检暴涨。
+      const view = await conversation.context(context);
+      const projectedCtx = Math.max(lastCtxTokens ?? 0, estimateContextTokens(view.messages).tokens);
+      if (projectedCtx <= threshold) return undefined;
+
+      this.signal = { ctxTokens: projectedCtx, threshold };
+      return { tasks: [hookTask(ContextHandoffStopTask, { ctxTokens: projectedCtx })] };
+    } catch (error) {
+      // pi-durable hooks.each 会把抛错吞成 extension_error（宿主未接 onReport），
+      // 在钩子内自捕获并显式落 warn 日志，本轮跳过换世检查但可追溯。
+      try { this.onError?.(error); } catch { /* 日志回调异常不再外抛 */ }
+      return undefined;
     }
-    const threshold = this.thresholdTokens;
-    if (threshold === undefined) return undefined;
-    const entry = await api.entry(assistant, context);
-    // 本轮已调 yield：正常交棒优先，不拦截，由既有 yield 收尾链完成本轮。
-    if (calledYieldTool(entry?.model ?? [])) return undefined;
-
-    // this.ctxTokens 是 assistant message_end 时已提交的 usage；其后的 toolResult
-    // 尾量（可能很大）还没进 usage，用 estimateContextTokens 补尾量防漏检暴涨。
-    const view = await conversation.context(context);
-    const projectedCtx = Math.max(lastCtxTokens ?? 0, estimateContextTokens(view.messages).tokens);
-    if (projectedCtx <= threshold) return undefined;
-
-    this.signal = { ctxTokens: projectedCtx, threshold };
-    return { tasks: [hookTask(ContextHandoffStopTask, { ctxTokens: projectedCtx })] };
   }
 }

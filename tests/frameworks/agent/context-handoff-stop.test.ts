@@ -215,6 +215,24 @@ describe("ContextHandoffStopController 与信号组装边界", () => {
     expect(ctrl.consumeSignal()).toBeUndefined();
   });
 
+  it("钩子内部抛错被自捕获：调用 onError 并返回 undefined，不置位信号、不向 pi-durable 外抛", async () => {
+    const errors: unknown[] = [];
+    const ctrl = new ContextHandoffStopController((e) => errors.push(e));
+    ctrl.setThreshold(100);
+    const boom = new Error("entry-store-boom");
+    const api = { entry: async () => { throw boom; } } as unknown as HookApi;
+    const conversation = { context: async () => ({ messages: [] }) } as unknown as Conversation;
+    const result = await ctrl.afterTools(assistantEntryId, conversation, 50_000, api, BACKGROUND_CONTEXT);
+    expect(result).toBeUndefined();
+    expect(errors).toEqual([boom]);
+    expect(ctrl.consumeSignal()).toBeUndefined();
+
+    // 即使 onError 自身抛错也不外抛
+    const ctrl2 = new ContextHandoffStopController(() => { throw new Error("logger-boom"); });
+    ctrl2.setThreshold(100);
+    await expect(ctrl2.afterTools(assistantEntryId, conversation, 50_000, api, BACKGROUND_CONTEXT)).resolves.toBeUndefined();
+  });
+
   it("信号组装：轮内信号优先于 length；非 length 无信号不触发；受限档 threshold undefined 不触发；lockKey 原样透传", () => {
     const base = { lastStopReason: "length", ctxTokens: 250_000, threshold: 240_000, lockKey: "session:room:c1:o1" };
     expect(buildContextHandoffResult({ ...base, signal: { ctxTokens: 241_111, threshold: 240_000 } })).toEqual({

@@ -191,6 +191,32 @@ describe("锁外统一换世与自动续跑", () => {
     expect(h.lockCalls).toEqual([]);
   });
 
+  it("并发去重空跑不消耗护栏槽位：多次跳过重复换世后，真实换世仍可用满 3 次窗口配额", async () => {
+    let activeId = "sess-current";
+    const h = buildInvoker({ activeSessionId: () => activeId });
+    const i = internals(h.invoker);
+    let gen = 0;
+    i.unifiedHandoff = async () => session(`sess-new-${++gen}`);
+    (h.invoker as unknown as { invokeConversationInner: (p: InvokeConversationParams) => Promise<unknown> }).invokeConversationInner = async () => ({ invokeId: "inv-cont", messageId: "inv-cont", duration: 1 });
+
+    // 5 次并发去重（turnStartSessionId 已落后于当前 active）均跳过 unifiedHandoff，不应消耗护栏计数
+    for (let n = 0; n < 5; n++) {
+      const r = await i.handleContextHandoffSignal(signal, { otterId: "otter-1", conversationId: "conv-1", senderId: "u", turnStartSessionId: "sess-stale" });
+      expect(r?.invokeId).toBe("inv-cont");
+    }
+    expect(gen).toBe(0);
+
+    // 随后真实换世仍可连续触发 3 次，第 4 次才触顶暂停
+    for (let n = 0; n < 3; n++) {
+      activeId = "sess-current"; // 每次真实换世后模拟回到未变世（或保持相同起点）
+      const r = await i.handleContextHandoffSignal(signal, { otterId: "otter-1", conversationId: "conv-1", senderId: "u", turnStartSessionId: activeId });
+      expect(r?.invokeId).toBe("inv-cont");
+    }
+    expect(gen).toBe(3);
+    const fourth = await i.handleContextHandoffSignal(signal, { otterId: "otter-1", conversationId: "conv-1", senderId: "u", turnStartSessionId: activeId });
+    expect(fourth).toBeNull();
+  });
+
   it("护栏：30 分钟窗口最多 3 次自动换世，第 4 次停止并写明确中文系统提示；正常 yield 清零计数", async () => {
     const h = buildInvoker();
     const i = internals(h.invoker);
@@ -199,10 +225,10 @@ describe("锁外统一换世与自动续跑", () => {
     (h.invoker as unknown as { invokeConversationInner: (p: InvokeConversationParams) => Promise<unknown> }).invokeConversationInner = async () => ({ invokeId: "inv-cont", messageId: "inv-cont", duration: 1 });
 
     for (let n = 0; n < 3; n++) {
-      const r = await i.handleContextHandoffSignal(signal, { otterId: "otter-1", conversationId: "conv-1", senderId: "u", turnStartSessionId: `sess-gen-${n}` });
+      const r = await i.handleContextHandoffSignal(signal, { otterId: "otter-1", conversationId: "conv-1", senderId: "u", turnStartSessionId: "sess-old" });
       expect(r?.invokeId).toBe("inv-cont");
     }
-    // 前 3 次无会话切换（active 仍是 sess-old），但每次信号仍触发 unifiedHandoff——第 4 次护栏拦截
+    // 前 3 次 turnStartSessionId 与 active（sess-old）相同、真实触发 unifiedHandoff——第 4 次护栏拦截
     const fourth = await i.handleContextHandoffSignal(signal, { otterId: "otter-1", conversationId: "conv-1", senderId: "u" });
     expect(fourth).toBeNull();
     expect(h.systemBodies.some(b => b.includes("已暂停自动重启"))).toBe(true);

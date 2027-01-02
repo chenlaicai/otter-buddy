@@ -2328,14 +2328,14 @@ export class AgentInvoker implements AgentTurnPort {
     params: { otterId: string; conversationId: string; senderId: string; onSSEEvent?: (event: SSEEvent) => void; turnStartSessionId?: string },
   ): Promise<AgentTurnResult | null> {
     const { otterId, conversationId } = params;
-    if (!this.handoffState.tryConsumeContextAutoHandoff(otterId)) {
-      await this.notifyContextHandoff(conversationId, '🔄 连续自动交接后上下文仍迅速触顶，已暂停自动重启（30 分钟内最多 3 次），请检查任务或手动处理。');
-      return null;
-    }
-
     const currentSessionId = () => this.manageSession.getActiveSession(otterId).then(s => s?.id).catch(() => undefined);
     const alreadyHandedOff = params.turnStartSessionId !== undefined && await currentSessionId() !== params.turnStartSessionId;
     if (!alreadyHandedOff) {
+      // 并发去重空跑不消耗护栏槽位：仅真实发起换世前才计数。
+      if (!this.handoffState.tryConsumeContextAutoHandoff(otterId)) {
+        await this.notifyContextHandoff(conversationId, '🔄 连续自动交接后上下文仍迅速触顶，已暂停自动重启（30 分钟内最多 3 次），请检查任务或手动处理。');
+        return null;
+      }
       const ready = await this.runContextUnifiedHandoff(otterId, conversationId, signal, params.turnStartSessionId, currentSessionId);
       if (!ready) return null;
     }

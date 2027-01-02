@@ -81,7 +81,7 @@ export class DurableSession {
   private lastEnvCwd?: string;
   private readonly deferredTools: string[];
   private readonly otterExtension: ReturnType<typeof defineExtension>;
-  private readonly contextHandoffStop = new ContextHandoffStopController();
+  private readonly contextHandoffStop = new ContextHandoffStopController((error) => this.options.logger.warn("context-handoff afterTools failed, skip this round", { error: String(error) }));
   private toolSearchExtension?: ReturnType<typeof defineExtension>;
   private currentInvokeId?: string;
   private readonly replyEvidence = new DurableReplyEvidence();
