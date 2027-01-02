@@ -7,6 +7,7 @@ capability_test: "n/a: 运行时控制流与锁时序，以可控假模型流 + 
 doc_type: feature
 tags: [context, handoff, session, watermark, durable]
 modules:
+  - src/frameworks/agent/context-handoff-stop.ts
   - src/frameworks/agent/durable-session.ts
   - src/frameworks/agent/pi-session-factory.ts
   - src/interface-adapters/agent-runtime/agent-invoker.ts
@@ -80,7 +81,7 @@ intent:
 
 ### 1. 工具轮边界检测与干净停车（`src/frameworks/agent/durable-session.ts`）
 
-- 新增极简任务 `ContextHandoffStopTask`（放 `durable-session.ts` 或同目录小文件）：用 `pi-durable` 导出的 `defineTask` 定义（`index.d.ts:26`），`name: "otter.context-handoff-stop", version: 1`，唯一 phase 立即 `runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { terminate: true } } }), context)`（匹配 `afterToolsDecision` 白名单 `generation.js:890-898`），注册进 `otterExtension` 的 `tasks` 数组（同文件 `:130` 已有 `RoomWorkflowTask` 注册先例）。
+- 新增极简任务 `ContextHandoffStopTask` 与 `ContextHandoffStopController`（实现放新文件 `src/frameworks/agent/context-handoff-stop.ts`，避免 `durable-session.ts` 超 450 行 `max-lines`）：用 `pi-durable` 导出的 `defineTask` 定义（`index.d.ts:26`），`name: "otter.context-handoff-stop", version: 1`，唯一 phase 立即 `runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: { terminate: true } } }), context)`（匹配 `afterToolsDecision` 白名单 `generation.js:890-898`），注册进 `otterExtension` 的 `tasks` 数组（同文件 `:130` 已有 `RoomWorkflowTask` 注册先例）。
 - 阈值注入与状态复位：`DurableSession.updateOptions`（`:266`）增加可选参数 `contextHandoffThresholdTokens?: number`；`pi-session-factory` 在每次 `session.updateOptions`（`pi-session-factory.ts:1510`）时，仅按 `options?.externalProfile !== 'restricted'`（与现有 invoke 边界水位 `:509` 同一条口径，房间会话也满足）注入 `ctxWindowProvider.getOtterHandoffThresholdTokens(otterId)`，否则注入 `undefined`。`DurableSession` 内部不判断会话类型。`DurableSession` 在每次 `preparePrompt`（`durable-session.ts:280`）开始清空 `contextHandoffSignal?: { ctxTokens: number; threshold: number }`，防池化 session 跨 invoke 残留。
 - 在现有 `hook(GenerationTask, ...)`（`:108-117`）增加 `afterTools` 钩子（以箭头函数闭包捕获外层 `DurableSession` 的 `this`，与 `:108` 现有 `beforeRequest` 写法一致，不依赖钩子对象的方法 `this` 绑定；签名 `afterTools(assistant: EntryId, results: readonly EntryId[], api: HookApi, context: Context)`，见 `pi-durable/dist/harness/types.d.ts:1080`）：
   1. **已置位短路（处置第二轮建议发现 2）**：若 `this.contextHandoffSignal` 已非空，直接返回 `{ tasks: [hookTask(ContextHandoffStopTask, { ctxTokens: this.contextHandoffSignal.ctxTokens })] }`——本次 prompt 内一旦决定交接，后续任何工具轮（含终止边界启动的 follow-on run 的首个工具轮）都立即停车，不再扩张多轮工具调用。
@@ -119,8 +120,8 @@ intent:
 
 ### 4. 锁外统一换世与续跑（`src/interface-adapters/agent-runtime/agent-invoker.ts`）
 
-- 消费点：`invokeConversationInner` 的 `turn` 回调内、`recoverTurnResult` 与 `selfRestart` 消费块之后、`lastCtxTokens` 写回之前（`agent-invoker.ts:678-694`），调 `handleContextHandoffSignal(turnResult._contextHandoff, narrowParams, currentInvokeId, externalProfile)`；返回非空则 `return this.withAdditionalDelta(handoffed, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false)`（只在外层合并一次前段增量）。
-- 若 `handleContextHandoffSignal` 返回 `null`（仅护栏触顶或锁冲突且拿不到新世时）：照常完成 `:688-692` 的 `lastCtxTokens` 写回后返回 `turnResult`（旧 invoke 已是 `completed` 非 running），时间线上已有步骤 1 写入的明确中文系统提示条目，搭档或后续消息触发下一 invoke 时有据可依。
+- 消费点（实现落点微调，语义等价）：`recoverTurnResult` 内部、`handleAutomaticRecoverySignals` 之前检查 `turnResult._contextHandoff`（`recoverTurnResult` 位于 `turn` 回调内、`lastCtxTokens` 写回之前，`agent-invoker.ts:660,845`），调 `handleContextHandoffSignal`；返回非空则走 `recoverTurnResult` 返回值经 `invokeConversationInner` 外层既有的 `if (retried) return this.withAdditionalDelta(retried, turnResult.tokenUsageDelta, ...)` 统一合并前段增量（与熔断/自重启同一出口，只合并一次，不增主闭包 eslint 复杂度）。`guard_abort`/`_circuitBreak` 在 orchestrator 已被 `classifyExit` 分到非 `no_yield` 分支，与 `_contextHandoff` 互斥，不会抢占熔断。
+- 若 `handleContextHandoffSignal` 返回 `null`（仅护栏触顶或锁冲突且拿不到新世时）：`recoverTurnResult` 继续走原 `handleAutomaticRecoverySignals`（无熔断/过滤信号时返回 `null`），自然落回主闭包完成 `lastCtxTokens` 写回后返回 `turnResult`（旧 invoke 已是 `completed` 非 running），时间线上已有明确中文系统提示条目，搭档或后续消息触发下一 invoke 时有据可依。
 - `handleContextHandoffSignal` 步骤（其 `params` 形参窄化为 `{ otterId, conversationId, senderId, onSSEEvent }`）：
   1. **护栏判定（内存态，在 `src/interface-adapters/agent-runtime/handoff-support.ts` `HandoffState` 增独立 Map `contextAutoHandoffWindows` 与方法）**：当前 30 分钟窗口计数 ≥3 → 写系统提示「连续自动交接后上下文仍迅速触顶，已暂停自动重启，请检查任务或手动处理」并返回 `null`；若 <3，先 `recordContextAutoHandoff` +1 再继续（窗口内最多 3 次自动换世）。该 Map 独立于 `consecutiveFailCount`，不被 `noteHandoffOutcome` 清掉。清零观测点复用 `agent-invoker.ts:855` `callbacks.completeYieldedInvoke` 回调：先调 `this.handoffState.clearContextAutoHandoffs(input.otterId)` 再委托原实现。
   2. **并发已换世去重（处置第二轮建议发现 3，补齐旧 session id 数据来源）**：在 `invokeConversationInner` 发起本次 `turn` 前记录 `turnStartSessionId = (await this.manageSession.getActiveSession(otterId))?.id`（`active.id` 即 `otter_sessions.id`，与既有 `resolveHandoffLineage` 的 `oldSessionId: active.id` 同一字段，`agent-invoker.ts:1918-1928`）。在步骤 2 再读一次 `manageSession.getActiveSession(otterId)?.id`：若 `turnStartSessionId` 已定义且当前 `id !== turnStartSessionId`，说明本次 invoke 运行期间或结束后已有其他路径完成了换世，跳过本次 `unifiedHandoff` 直接进入第 4 步在新世续跑。
@@ -211,6 +212,35 @@ intent:
 
 ## 验证
 
+### 最简实现检查
+
+已过最简检查：复用 pi-durable 原生 `afterTools`/`terminate` 与 `unifiedHandoff` 全套封装，不新增 DB 表/字段、不加配置开关、不改阈值或锁超时常量。控制器与 `ContextHandoffStopTask` 收进单个 100 行级小模块 `context-handoff-stop.ts`（`DurableSession` 仅做接线、阈值 setter 与信号 getter），信号组装收敛为纯函数 `buildContextHandoffResult`，未引入新依赖或平行交接链。
+
+### 验收标准（断言化）
+
+| 场景 | 操作 | 预期结果 |
+|---|---|---|
+| 工具轮超阈值干净停车（外部可观察行为） | `npx vitest run tests/frameworks/agent/context-handoff-stop.test.ts` | PASS；超线轮 `faux.state.callCount === 1`（无下一次模型请求）、assistant toolCall 与 toolResult id 一一配对、`consumeContextHandoffSignal()` 首次非空二次为空 |
+| 排队 followUp 的 follow-on 首工具轮短路（外部可观察行为） | `npx vitest run tests/frameworks/agent/context-handoff-stop.test.ts` | PASS；第 2 轮工具内把阈值抬至 10,000,000 后 follow-on 仍停车，`callCount === 2`、排队文本持久化于上下文、信号仍非空 |
+| 池化复位与阈值清除语义 | `npx vitest run tests/frameworks/agent/context-handoff-stop.test.ts` | PASS；残留信号不跨 prompt 泄漏；省略键保持阈值、显式 undefined 清除阈值 |
+| `length` 截断不再原地 no_yield 重试 | `npx vitest run tests/usecases/conversation/agent-turn-orchestrator/context-handoff-park.test.ts` | PASS；`attempts === 1`、invoke `status` 落 `completed`、零 `entry.retry`/`turn.complete`/`invoke.end`、`_contextHandoff` 与 tokenUsageDelta 原样返回 |
+| 锁外走完整 `unifiedHandoff` 且锁 key 同源 | `npx vitest run tests/interface-adapters/context-handoff-invoker.test.ts` | PASS；真实 `unifiedHandoff` 收到 `session:room:conv-1:otter-1` 锁 key、走叙事合成与 `restartSession`；续跑参数仅 7 个白名单键；30 分钟 3 次护栏与并发世代去重按预期生效 |
+| 类型/代码与测试门禁/文档 intent 门禁 | `npx tsc --noEmit -p tsconfig.json`、`npx eslint <改动文件>`、`npm run lint:tests`、`node scripts/lint-intent.mjs` | 全部退出码 0，无 error |
+
+### 实际验证证据（2027-01-02 已执行）
+
+- `npm run build`：通过（tsc + tsc-alias + connector closure check + 打包全过；worktree 的 `node_modules` 按仓库既有 worktree 惯例软链主仓依赖目录，前端 `web/dist` 亦已在 alpha 启动时构建）。
+- 新增 A 类确定性测试 **3 个文件 17 条用例全部 PASS**：
+  - `tests/frameworks/agent/context-handoff-stop.test.ts`（7 条，真实 `DurableSession` + pi-durable Harness + 临时 SQLite + `faux` 可控模型流）：超线干净停车且工具结果配对完整、未超线正常两轮完成、池化跨 invoke 信号复位与省略/显式 undefined 阈值语义、followUp 触发 follow-on 时的已置位短路（第 2 轮工具内抬高阈值至 1000 万仍停车且模型请求恒为 2 次）、`length` 超线后 L2 兜底组装；控制器含 `yield` 跳过与信号组装优先级单测。
+  - `tests/usecases/conversation/agent-turn-orchestrator/context-handoff-park.test.ts`（2 条）：`no_yield` 主分支与 `handleYieldRetry` 窄口保险均不原地重试、invoke 标 `completed`、不发终态/retry 事件、tokenUsage 落账并透传 `_contextHandoff`。
+  - `tests/interface-adapters/context-handoff-invoker.test.ts`（8 条）：端到端真实 `unifiedHandoff` 验证 `lockKey` 透传与叙事合成/换世/续跑；`recoverTurnResult` 白名单 7 键（原参数塞满 `triggerMessageId/batchMaxSeq/images/yieldEntryId/assignmentRole/exactHandoffClaim` 验证零泄漏）；并发世代去重；30 分钟 3 次护栏 + `completeYieldedInvoke` 清零恢复；`conflict` 不裸重启（未换世写中文提示返回 null / 已被他人换世直接续跑）；非冲突异常 `selfRestartBareFallback` 保底续跑；`HandoffState` 显式时间戳窗口过期/跨 otter 隔离与 `PiSessionFactory.acquireSessionLock` 自定义锁 key 真实工厂测试。
+- 存量回归：`tests/interface-adapters/` 全目录 **103 文件 1103 PASS / 1 skipped / 0 FAIL**；orchestrator、`unified-handoff`、`durable-speak-yield`、`handoff-deadlink-smoke`、`durable-compaction-budget` 等合计 21 文件 223 PASS；新构建 `dist` 后 `durable-runtime`/`image-externalizer`/`native-mcp-peer` 全过。唯一 `mcp-oauth.test.ts > does not load shared authorization...` 失败在主仓未改基线（`/Users/orca/ai/otter-buddy`）逐字复现（期望 stderr `disabled outside`，实际 `Select an enabled OAuth-eligible HTTPS MCP...`），与本次改动无关。
+- 门禁：`npx tsc --noEmit` 零错；改动源码与测试文件 `eslint` 零错；`npm run lint:tests`、`npm run lint:date-bombs`、`node scripts/check-criteria.mjs`、`node scripts/lint-intent.mjs` 全部 PASS。
+- alpha 隔离实例真启动冒烟：`scripts/alpha.sh start --quick` 在独立端口 3184 成功启动并通过 `/api/settings` 健康探针，启动日志无 `SqliteError`/`fatal`，随后 `scripts/alpha.sh stop` 正常停止。
+- **未执行项（如实标注）**：alpha 上驱动真实模型跑满 24 万 token 的长工具任务（验证节 6 原设想）未执行——需要真实模型消耗约 24 万输入 token 且依赖模型采样不确定性，不作为开 PR 前置依赖；对应路径已由上述可控模型流 + 真实 pi-durable/真实 `unifiedHandoff` 测试覆盖，合入后可由搭档在真实长任务上直接观察。
+
+### 原计划测试设计对照（1–5 已落地）
+
 1. **真实 `pi-durable` Harness + 临时 SQLite 集成测试**（参照 `tests/frameworks/agent/durable-compaction-budget.test.ts:40-70` 的 fake SSE wire + `createModels` 先例，可控 usage 序列）：
    - **主场景（inbox 无排队输入）**：同一 prompt 多轮工具调用，前轮 ctxTokens < 阈值（235k），某轮 > 阈值（242,269），断言超线轮全部工具真实完成并落库、toolResult 配对完整、下一次模型请求从未发出（mock 请求计数）、`DurableSession.prompt` 正常 resolve 不抛错、`consumeContextHandoffSignal()` 返回 `{ ctxTokens, threshold }` 且二次读取为空。
    - **终止边界带排队 followUp（锁定建议发现 2 窗口）**：超线工具轮执行期间向 inbox 投入 1 条 `followUp` 用户输入 → 断言该用户消息最终持久化在上下文条目中（不丢）、若触发 follow-on run 其进入的首个工具轮被「已置位短路」立即停车（不出现连续多轮工具调用）、`session.prompt` 最终正常 resolve 后信号仍存在且 `result.contextHandoff` 照常产出并触发换世流程。
@@ -228,11 +258,12 @@ intent:
 
 | 文件 | 操作 | 说明 |
 |---|---|---|
-| `src/frameworks/agent/durable-session.ts`（含任务定义或拆小文件） | 修改 | 定义并注册 `ContextHandoffStopTask`；`GenerationTask` hooks 增 `afterTools`；`updateOptions`/`preparePrompt`/`consumeContextHandoffSignal` 管理 per-prompt 信号 |
+| `src/frameworks/agent/context-handoff-stop.ts` | 新增 | `ContextHandoffStopTask`、`ContextHandoffStopController`（afterTools 判定/已置位短路/yield 跳过/尾量估算）、纯函数 `buildContextHandoffResult`（轮内信号优先 + `length` 超阈值兜底） |
+| `src/frameworks/agent/durable-session.ts` | 修改 | 接线 `afterTools` 钩子并注册任务；`updateOptions`/`preparePrompt`/`consumeContextHandoffSignal` 管理 per-prompt 阈值与信号 |
 | `src/frameworks/agent/pi-session-factory.ts` | 修改 | `acquireSessionLock` 支持可选 `lockKey`；`updateOptions` 注入阈值；组装结果时把信号与超阈值 `length` 归一为带 `lockKey` 的 `contextHandoff`（invoke 池锁 `:1155` 加锁逻辑不变） |
 | `src/usecases/ports/sdk-invoke-port.ts` | 修改 | `acquireSessionLock?(otterId: string, lockKey?: string)`；结果类型加可选 `contextHandoff?: { ctxTokens: number; threshold: number; lockKey: string }` |
 | `src/usecases/conversation/agent-turn-orchestrator/types.ts` | 修改 | `TurnResult` 增 `_contextHandoff?` |
 | `src/usecases/conversation/agent-turn-orchestrator/orchestrator.ts` | 修改 | `no_yield` 块内 `tryCompleteInvoke` 之后识别 `result.contextHandoff` 并按 5 步有界收敛收尾返回 `_contextHandoff`；`handleYieldRetry` 窄口保险 |
 | `src/interface-adapters/agent-runtime/agent-invoker.ts` | 修改 | `unifiedHandoff` 透传可选 `lockKey`；`invokeConversationInner` 消费 `_contextHandoff`（`handleContextHandoffSignal`：护栏、并发去重、带 `lockKey` 换世、白名单续跑）；`completeYieldedInvoke` 包装清零计数 |
 | `src/interface-adapters/agent-runtime/handoff-support.ts` | 修改（仅内存态） | `HandoffState` 增独立 `contextAutoHandoffWindows` Map 与查询/记录/清零方法 |
-| `tests/...`（对应上述模块目录） | 新增/修改 | 上述验证节 1–5 全部确定性测试 |
+| `tests/frameworks/agent/context-handoff-stop.test.ts`、`tests/usecases/conversation/agent-turn-orchestrator/context-handoff-park.test.ts`、`tests/interface-adapters/context-handoff-invoker.test.ts` | 新增 | 上述验证节 1–4 的 17 条确定性测试（真实 `DurableSession`/pi-durable 与真实 `unifiedHandoff` 覆盖） |

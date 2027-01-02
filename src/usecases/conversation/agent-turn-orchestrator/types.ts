@@ -10,7 +10,7 @@ import type { RoomUserAttempt } from "../entry-repository";
 import type { FailureReturn } from "@usecases/ports/yield-routing";
 import type { Logger } from "@usecases/ports/logger";
 import type { AgentMetricsPort } from "@usecases/ports/agent-metrics-port";
-import type { AgentStreamEvent } from "@usecases/ports/sdk-invoke-port";
+import type { AgentStreamEvent, ContextHandoffSignalData } from "@usecases/ports/sdk-invoke-port";
 import type { AbortUnderlyingError } from "./exit-classifier";
 
 /** 携带工具调用计数的 Error（abort 路径跨层传递用） */
@@ -41,6 +41,8 @@ export interface InvokeResultShape {
   /** 末条 assistant 消息的 stopReason（透传自 buildInvokeResult）。
    *  length=输出被 token 上限截断——no_yield 失败文案据此区分「真没 yield」与「开口即截断」 */
   lastStopReason?: string;
+  /** 运行中上下文触顶停车信号（非失败收尾，跳过 no_yield 重试） */
+  contextHandoff?: ContextHandoffSignalData;
 }
 
 /** Attempt 执行结果 */
@@ -117,6 +119,8 @@ export interface TurnResult {
   tokenUsage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   /** degenerate 二次退化时携带，agent-invoker 执行熔断重启 */
   _circuitBreak?: CircuitBreakInfo;
+  /** 非失败换世停车结果——由 agent-invoker 在锁外触发 unifiedHandoff 并续跑 */
+  _contextHandoff?: ContextHandoffSignalData;
   /** 首哑 429 信号，agent-invoker 唤醒大獭处置 */
   _firstDumb?: FirstDumbInfo;
   /** 内容过滤终态，agent-invoker 换一次模型或唤醒大獭。 */

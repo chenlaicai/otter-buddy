@@ -35,6 +35,7 @@ import { admitLegacyTeamInput as admitLegacyInput, isLiveTool as isLiveInput, re
 import { RoomWorkflowTask } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 import { buildAgentChange } from "./durable-agent-change";
+import { ContextHandoffStopController, ContextHandoffStopTask } from "./context-handoff-stop";
 
 import type { DurablePromptOptions, DurableSessionOptions, DurableSessionState } from "./durable-session-types";
 export type { DurablePromptOptions, DurableSessionOptions, DurableSessionState, DurableToolBundle } from "./durable-session-types";
@@ -80,6 +81,7 @@ export class DurableSession {
   private lastEnvCwd?: string;
   private readonly deferredTools: string[];
   private readonly otterExtension: ReturnType<typeof defineExtension>;
+  private readonly contextHandoffStop = new ContextHandoffStopController();
   private toolSearchExtension?: ReturnType<typeof defineExtension>;
   private currentInvokeId?: string;
   private readonly replyEvidence = new DurableReplyEvidence();
@@ -94,11 +96,13 @@ export class DurableSession {
     this.currentInvokeId = options.invokeId;
     this.hasBoundInvoke = options.invokeId !== undefined;
     this.contextWindow = options.model.contextWindow;
+    this.contextHandoffStop.setThreshold(options.contextHandoffThresholdTokens);
     this.deferredTools = options.tools.customTools.filter(t => options.tools.toolExposure?.[t.name] === "deferred").map(t => t.name);
     this.otterExtension = defineExtension({
       name: options.room ? `otter:${options.otterId}` : "otter",
       // Why: Durable executes the one prompt compiled at the invoke boundary; it must
       // not reconstruct policy from legacy identity, skill, or MCP side channels.
+      tasks: [ContextHandoffStopTask],
       sections: [section("otter", () => this.renderedPrompt, { tag: false })],
       tools: this.customToolRegistrations().map(tool => options.tools.toolExposure?.[tool.name] === "deferred" ? { ...tool, deferred: true as const } : tool),
       hooks: [hook(ToolTask, {
@@ -112,6 +116,7 @@ beforeRequest: async ({ messages }, api, context) => {
           if (proof) return { messages: appendReplyCandidates(base, proof) };
           return projected;
         },
+        afterTools: (assistant, _results, api, context) => this.contextHandoffStop.afterTools(assistant, this.conversation, this.ctxTokens, api, context),
       })],
     });
     this.codingTools = options.machinePool
@@ -263,11 +268,16 @@ beforeRequest: async ({ messages }, api, context) => {
     return () => { this.listeners.delete(listener); };
   }
 
-  updateOptions(next: { currentInvokeId?: string; renderedPrompt?: string }): void {
+  updateOptions(next: { currentInvokeId?: string; renderedPrompt?: string; contextHandoffThresholdTokens?: number }): void {
     this.currentInvokeId = next.currentInvokeId;
     this.hasBoundInvoke = true;
     if (next.renderedPrompt !== undefined) this.renderedPrompt = next.renderedPrompt;
+    // Why 用 in 判断：池命中处只刷 currentInvokeId（省略该键=保持），而 invoke 入口
+    // 显式传 undefined（如受限档）必须清掉池内上一轮的旧阈值。
+    if ("contextHandoffThresholdTokens" in next) this.contextHandoffStop.setThreshold(next.contextHandoffThresholdTokens);
   }
+
+  consumeContextHandoffSignal(): { ctxTokens: number; threshold: number } | undefined { return this.contextHandoffStop.consumeSignal(); }
 
   get mcpInstructions(): string {
     return this.options.mcp?.instructions() ?? "";
@@ -275,6 +285,7 @@ beforeRequest: async ({ messages }, api, context) => {
 
   private async preparePrompt(options: DurablePromptOptions | undefined, stream: DurableEventStream, context: Context): Promise<PromptPreparation> {
     this.invocationTokens = undefined;
+    this.contextHandoffStop.resetForPrompt();
     const scope = otterInvokeStorage.getStore();
     const invokeId = this.hasBoundInvoke ? this.currentInvokeId : (this.options.invokeId ?? this.options.register.currentInvokeId);
     if (!invokeId) throw new Error("Durable prompt requires currentInvokeId");

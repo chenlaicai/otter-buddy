@@ -30,6 +30,8 @@ export interface DurableToolBundle {
 }
 
 export interface DurableSessionOptions {
+  /** 非外部受限会话的交接触发线（已用 token 绝对值）；undefined 表示不做轮内停车 */
+  contextHandoffThresholdTokens?: number;
   handoffWriteFence?: HandoffWriteFence;
   otterId: string;
   file: string;
