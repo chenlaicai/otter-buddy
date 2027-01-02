@@ -61,7 +61,7 @@ intent:
 ## 目标
 
 - **T1**：非外部受限会话在单 invoke 工具循环内 `ctxTokens > handoffThresholdTokens` 时，当前工具轮全部完成后、下一次模型请求发出前自动停车（`terminate`），不打断执行中的工具、不产生残缺 toolCall/toolResult，本轮已含 `yield` 时不拦截正常交棒。
-- **T2**：停车后或贴窗 `length` 超阈值后，锁外统一走 `unifiedHandoff(otterId)` 换世（私聊与房间共用同一入口，交接冻结锁与当前上下文实际池锁同源），并自动以 continuation 提示在新世代续跑原任务。全程不出现 `no_yield` 原地重试、不弹「输出被截断」失败报错、不留下 `running` 状态的 invoke。
+- **T2**：停车后或贴窗 `length` 超阈值后，锁外统一走 `unifiedHandoff` 的**完整默认换世动作**（持锁一致快照 → 机械档案四件套 → 叙事合成（含兜底模型、超时与失败/截断 fail-closed 自动降级机械档案）→ 封存旧 session 换新 session → 发进度系统消息），私聊与房间共用同一入口，交接冻结锁与当前上下文实际池锁同源；换世完成后自动以 continuation 提示在新世代续跑原任务。全程不出现 `no_yield` 原地重试、不弹「输出被截断」失败报错、不留下 `running` 状态的 invoke。
 - **T3**：异常循环有界——同一獭 30 分钟窗口内连续自动换世最多 3 次仍未正常 `yield` 完成时，停止自动交接并写明确系统提示说明原因。
 
 ## 非目标
@@ -72,9 +72,7 @@ intent:
 
 ## 未决问题
 
-- **换世摘要策略（呈拍板卡片二选一，默认推荐 A）**：
-  - A（推荐）：轮内自动交接走 `synthesizePast: false` 机械档案秒级换世。原因：`HANDOFF_LOCK_WAITER_TIMEOUT_MS` 为 120s（`session-helpers.ts:145`），而叙事合成超时 `NARRATIVE_SYNTHESIS_TIMEOUT_MS` 为 300s（`narrative-synthesis-engine.ts:23`，`agent-invoker.ts:1724` 竞态默认同为 300s）——若叙事合成超过 120s，交接持锁期间排队的 invoke 会先撞锁 waiter 超时；机械档案秒级完成可避开这一锁预算矛盾，且本次事故 09:13 的叙事合成已发生过超时降级机械档案。
-  - B：轮内自动交接走 `synthesizePast: true` 叙事档案，同时将轮内交接合成预算显式收紧到 ≤60s（超时走既有 `buildMechanicalArchive` 降级），避免撞上 120s 锁 waiter 超时。
+- **无**。上下文交接直接复用 `unifiedHandoff` 已封装好的一整套换世动作（叙事总结 + 超时/失败自动降级机械档案 + 进度反馈），不拆出摘要策略供人选择、不新造合成预算（搭档 2027-01-02 11:02 明确口径，entry `8441e04f-d94f-4b3e-943f-d8368a849efc`）。
 
 ## 方案设计
 
@@ -126,7 +124,7 @@ intent:
 - `handleContextHandoffSignal` 步骤（其 `params` 形参窄化为 `{ otterId, conversationId, senderId, onSSEEvent }`）：
   1. **护栏判定（内存态，在 `src/interface-adapters/agent-runtime/handoff-support.ts` `HandoffState` 增独立 Map `contextAutoHandoffWindows` 与方法）**：当前 30 分钟窗口计数 ≥3 → 写系统提示「连续自动交接后上下文仍迅速触顶，已暂停自动重启，请检查任务或手动处理」并返回 `null`；若 <3，先 `recordContextAutoHandoff` +1 再继续（窗口内最多 3 次自动换世）。该 Map 独立于 `consecutiveFailCount`，不被 `noteHandoffOutcome` 清掉。清零观测点复用 `agent-invoker.ts:855` `callbacks.completeYieldedInvoke` 回调：先调 `this.handoffState.clearContextAutoHandoffs(input.otterId)` 再委托原实现。
   2. **并发已换世去重（处置第二轮建议发现 3，补齐旧 session id 数据来源）**：在 `invokeConversationInner` 发起本次 `turn` 前记录 `turnStartSessionId = (await this.manageSession.getActiveSession(otterId))?.id`（`active.id` 即 `otter_sessions.id`，与既有 `resolveHandoffLineage` 的 `oldSessionId: active.id` 同一字段，`agent-invoker.ts:1918-1928`）。在步骤 2 再读一次 `manageSession.getActiveSession(otterId)?.id`：若 `turnStartSessionId` 已定义且当前 `id !== turnStartSessionId`，说明本次 invoke 运行期间或结束后已有其他路径完成了换世，跳过本次 `unifiedHandoff` 直接进入第 4 步在新世续跑。
-  3. **执行统一换世**：`await this.unifiedHandoff(otterId, conversationId, { trigger: '水位', synthesizePast: <按拍板 A/B，推荐 false>, progressEntry: true, lockKey: signal.lockKey })`（`lockKey` 直接取自 `result.contextHandoff.lockKey`，不在此重算）。
+  3. **执行统一换世（调用 `unifiedHandoff` 完整默认动作，不拆内部开关）**：`await this.unifiedHandoff(otterId, conversationId, { trigger: '水位', synthesizePast: true, progressEntry: true, lockKey: signal.lockKey })`（`lockKey` 直接取自 `result.contextHandoff.lockKey`，不在此重算；`synthesizePast` 显式传 `true` 即手动/invoke 边界水位交接的同一默认行为——走完整的「进度提示 → 叙事总结（含兜底模型与 300s 超时上限、`runShadowSynthesis` fail-closed）→ 异常/超时/截断自动降级机械档案 → `restartSession` 封存换世」管线，不绕过总结、不自设 60s 预算）。
      - 不传 `accepted`（`admitWatermarkHandoff` 依赖 `yieldEntryId`，轮内路径没有也不伪造 yield 条目）；`unifiedHandoff` 自带 `isInProgress` 防重入（抛 `DomainError(code='conflict')`，`agent-invoker.ts:1358-1360`）、换世前 `clearLastCtxTokens`、合成失败/超时降级机械档案、失败经 `manageSession.restartSession` 走 `resetForHandoff` 锁旁路。
      - 失败兜底分流：**`conflict` 冲突类错误（含 `isInProgress` 409 或锁冲突）绝不走 `selfRestartBareFallback` 裸重启覆盖他人**——捕获后复查 `manageSession.getActiveSession(otterId)?.id !== turnStartSessionId`：已换世则直接进入第 4 步续跑；未换世则写一条中文系统提示（「上下文已达阈值，自动交接与其他交接任务冲突暂未执行，系统将在后续触发时重试」）并返回 `null`。非冲突类异常（如换世自身非预期故障）才走 `selfRestartBareFallback`（`:2306`）保底，保底也失败则写系统提示并返回 `null`。
   4. **白名单参数续跑（严禁 `...params` spread）**：显式构造字面量调用递归 `invokeConversationInner`：
@@ -151,7 +149,7 @@ intent:
 
 ## 风险与约束
 
-- **R1 锁窗口排队**：交接持当前上下文池锁期间，同一上下文的新 invoke 在 `handoffMode`（120s 超时）排队。选未决问题 A（机械档案）时换世仅数秒；选 B 时已将合成预算收紧到 ≤60s，两者均低于 120s waiter 超时，不会误伤排队 invoke。
+- **R1 锁窗口排队（与现有全部 `unifiedHandoff` 路径同一契约，不改常量）**：交接持当前上下文池锁期间（含叙事合成阶段，`unifiedHandoff` 在 `agent-invoker.ts:1413` 先取锁、后跑合成、finally 放锁），同一上下文的新 invoke 按 `handoffMode`（`HANDOFF_LOCK_WAITER_TIMEOUT_MS = 120_000`）排队。现有手动/invoke 边界水位交接本就带着 300s 叙事合成上限在跑同一 120s waiter 规则（正常合成实测 20–65s，最大真实案例 146s，见 `agent-invoker.ts:1710-1711` 注释）；极端合成超 120s 时排队 invoke 的锁等待可能超时，按既有锁超时错误路径返回（不会死锁、不会破坏 session），交接自身仍正常完成并释放锁。前端在等待期间有 `sendProgress`（「⏳ …上下文已满，正在重启獭生并封装前世档案…」）进度系统消息可见。本方案不改这两个既有超时常量。
 - **R2 循环触顶后的恢复体验**：30 分钟内 3 次自动换世仍未正常 yield 会暂停自动换世并写系统提示，不再静默报错；后续搭档发消息或点重试时，新 invoke 仍会因 `lastCtxTokens` 超阈值走既有 invoke 边界水位检查（若已超线）触发一次常规换世——这是既有行为，不会卡死。
 - **R3 尾量估算偏低估**：`estimateContextTokens` 对极密中文按 `chars/3.5` 估算 trailing toolResult 可能偏低；有阈值（24 万）到窗口顶（26.21 万）约 2.2 万缓冲 + L2 `length` 同信号兜底，不会导致不可恢复截断。
 - **R4 换世期间用户新消息**：工具轮执行期间到达的消息走既有 pi-durable 队列与未读注入，集成测试验证换世窗口消息不丢、不双跑副作用。
@@ -209,7 +207,7 @@ intent:
     - 发现 3（并发已换世去重缺旧 session id）：**采纳**——明确在 turn 前与去重检查点两次读取 `manageSession.getActiveSession(otterId)?.id` 比对（锚定 `resolveHandoffLineage` 的 `oldSessionId: active.id` 真实字段），同时明确 `conflict` 类错误不走裸重启兜底（方案设计 4）。
     - 发现 4（`afterTools` 内 `usage` 变量来源未写明）：**采纳**——明确用既有 `this.ctxTokens` getter（`durable-session.ts:472-475`，内部走 `contextTokensFromUsage`）替代未定义变量 `usage`，补导入子路径与每轮 O(n) 估算成本取舍说明（方案设计 1）。
 - **第三轮 delta 复核（commit `578769312`，同一检视獭）**：结论 **`approve`**——4 条建议全部闭环（检视獭特别确认发现 1 的信号自带 `lockKey` 优于原建议、发现 2 的 `durable-session.ts:326` `waitForIdle` 源码注释实证了「follow-on run 排空后才返回」的严格串行保证），未引入新的严重问题，重对抗门维持 `确认治本`，前后 `git status --short` 均 clean。附带非阻塞提示：实现时 `afterTools` 的「已置位短路」与 `preparePrompt`「每次新 prompt 清信号」两条逻辑须一并交付（验证节「池化复位」用例已锁定）。
-- **定稿状态**：方案审视与重对抗门均已通过，待搭档拍板摘要策略（A/B）后进入实现。
+- **定稿状态**：方案审视与重对抗门均已通过；搭档于 2027-01-02 11:02 裁定取消 A/B 摘要策略选择——上下文交接就是封装好的一整套复杂动作（总结 + 降级机械等），直接调完整 `unifiedHandoff`（entry `8441e04f-d94f-4b3e-943f-d8368a849efc`）。方案据此删除未决问题与 60s 合成预算设计，进入开工确认阶段。
 
 ## 验证
 
