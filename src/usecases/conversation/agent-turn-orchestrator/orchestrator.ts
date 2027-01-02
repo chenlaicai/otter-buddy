@@ -135,6 +135,7 @@ export class AgentTurnOrchestrator {
         );
         if (completedResult) return completedResult;
         if (driver.isUserAborted(currentInput.invokeId)) reason = { kind: 'user_abort', toolCallCount };
+        else if (result.contextHandoff) return this.completeContextHandoffPark(currentInput, result, { callbacks, startTime, tokenUsageDelta, tokenUsageComplete });
       }
 
       const committed = reason.kind === 'user_abort' ? undefined : await callbacks.getInvokeById(currentInput.invokeId);
@@ -291,6 +292,32 @@ export class AgentTurnOrchestrator {
   ): Promise<void> {
     if (!usage) return;
     await callbacks.updateInvokeTokenUsage?.(invokeId, usage.input, usage.output, usage.cacheRead, usage.cacheWrite);
+  }
+
+  /** 上下文触顶停车收尾：invoke 标 completed 防滞留 running，不伪造 turn.complete/invoke_end 也不原地重试。 */
+  private async completeContextHandoffPark(
+    input: TurnInput,
+    result: InvokeResultShape,
+    ctx: { callbacks: TurnCallbacks; startTime: number; tokenUsageDelta?: TurnResult["tokenUsageDelta"]; tokenUsageComplete: boolean },
+  ): Promise<TurnResult> {
+    this.terminalInvokes.add(input.invokeId);
+    await ctx.callbacks.updateInvokeStatus(input.invokeId, 'completed');
+    if (ctx.tokenUsageComplete) await this.persistCompletedTurnTokenUsage(ctx.callbacks, input.invokeId, ctx.tokenUsageDelta);
+    this.recordInvokeModelSafe(ctx.callbacks, input.invokeId, result.modelAlias);
+    this.logger.info('Agent invocation parked for context handoff', {
+      otterId: input.otterId,
+      invokeId: input.invokeId,
+      ctxTokens: result.contextHandoff?.ctxTokens,
+      threshold: result.contextHandoff?.threshold,
+    });
+    return {
+      invokeId: input.invokeId,
+      duration: Date.now() - ctx.startTime,
+      tokenUsage: result.tokenUsage,
+      tokenUsageDelta: ctx.tokenUsageDelta,
+      tokenUsageComplete: ctx.tokenUsageComplete,
+      _contextHandoff: result.contextHandoff,
+    };
   }
 
   /** Route by classified exit reason */
@@ -1077,6 +1104,7 @@ export class AgentTurnOrchestrator {
 
   /** Handle yield retry: 系统提醒 + 同 invoke 重试 */
   private async handleYieldRetry(ctx: RouteContext): Promise<TurnResult | null> {
+    if (ctx.result.contextHandoff) return this.completeContextHandoffPark(ctx.input, ctx.result, ctx);
     if (ctx.input.retryCount === 0) {
       // 首轮 no_yield：系统提醒 + entry.retry + 重试（speak 内容若已有，entries 天然保留）
       const otter = await ctx.callbacks.getOtterById(ctx.input.otterId);

@@ -20,6 +20,25 @@ export class HandoffState {
    *  current session → ctx 继续涨 → 再触发再失败。连续 2 次失败则强制跳过合成直接机械档案，
    *  断「再试一次同样超窗」的循环；成功后清零） */
   private readonly consecutiveFailCount = new Map<string, number>();
+  /** 运行中上下文触顶自动换世窗口计数（独立于熔断 consecutiveFailCount，正常 yield 才清零） */
+  private readonly contextAutoHandoffWindows = new Map<string, { count: number; resetAt: number }>();
+
+  /** 30 分钟窗口内最多允许 3 次自动换世；有余量则预占一格并返回 true */
+  tryConsumeContextAutoHandoff(otterId: string, now: number = Date.now()): boolean {
+    const windowMs = 30 * 60 * 1000;
+    const entry = this.contextAutoHandoffWindows.get(otterId);
+    if (!entry || now >= entry.resetAt) {
+      this.contextAutoHandoffWindows.set(otterId, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (entry.count >= 3) return false;
+    entry.count += 1;
+    return true;
+  }
+
+  clearContextAutoHandoffs(otterId: string): void {
+    this.contextAutoHandoffWindows.delete(otterId);
+  }
 
   getLastCtxTokens(otterId: string): number | undefined {
     return this.lastCtxTokens.get(otterId);

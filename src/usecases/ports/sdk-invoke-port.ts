@@ -29,8 +29,17 @@ export interface AgentStreamEvent {
 /** Re-export SDK 精确类型，供需要 discriminated union narrowing 的消费方使用 */
 export type { AgentSessionEvent };
 
+/** 运行中上下文触顶停车信号（纯运行时透传，不落 DB）。lockKey 由 PiSessionFactory 按实际池锁同源给出。 */
+export interface ContextHandoffSignalData {
+  ctxTokens: number;
+  threshold: number;
+  lockKey: string;
+}
+
 /** Agent 执行结果（与 Pi 的 AgentRunResult 结构匹配） */
 export interface AgentRunResult {
+  /** 工具轮边界超阈值停车或贴窗 length 超阈值时携带——由上层锁外统一换世 */
+  contextHandoff?: ContextHandoffSignalData;
   text: string;
   /** 锁超时后已交给持有者 SDK 队列，本次未执行模型。 */
   queued?: boolean;
@@ -144,8 +153,8 @@ export interface SdkInvokePort {
    *  不走 invoke/锁/池/共享 jsonl。modelOverride（可选）= 合成跟随新世模型。
    *  可选：mock 场景缺省时调用方降级（机械档案兜底）。 */
   runCompactionSynthesis?(otterId: string, prompt: string, modelOverride?: string): Promise<SynthesisRunResult>;
-  /** 统一交接——获取 per-otter 锁（冻结窗口；waiter 超时交接模式 120s）。可选 */
-  acquireSessionLock?(otterId: string): Promise<() => void>;
+  /** 统一交接——获取 per-otter 锁（冻结窗口；waiter 超时交接模式 120s）。可选；lockKey 用于对齐房间等上下文池锁 */
+  acquireSessionLock?(otterId: string, lockKey?: string): Promise<() => void>;
   /** 统一交接——只读当前 session 全部 entries（jsonl 切片原料；空/缺失返回 undefined）。可选 */
   readCurrentSessionEntries?(otterId: string, conversationId?: string): Promise<SessionEntryLike[] | undefined>;
   /** 当前 session jsonl 文件绝对路径（保留段截断标记的原文落点锚）。

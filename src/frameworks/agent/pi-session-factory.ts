@@ -128,6 +128,8 @@ import { resolveSynthesisThinkingLevelMap, pickSynthesisThinkingLevel, isSynthes
 import type { AgentSessionStore } from "./agent-session-store";
 import { classifyGuardIntercept } from "./guard-intercept-escalation";
 import type { DynamicContext } from "@usecases/ports/sdk-invoke-port";
+import type { ContextHandoffSignalData } from "@usecases/ports/sdk-invoke-port";
+import { buildContextHandoffResult } from "./context-handoff-stop";
 import type { SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
 import { getLastUsage } from "./context-tokens";
 import { DEFAULT_CIRCUIT_BREAKER_CONFIG } from "./tool-call-circuit-breaker";
@@ -257,6 +259,8 @@ export interface AgentRunResult {
   _selfRestart?: { otterId: string; conversationId: string; summary?: string; modelAlias?: string; synthesizePast?: boolean };
   /** 末条 assistant 消息的 stopReason（length=生成被 token 上限截断） */
   lastStopReason?: string;
+  /** 运行中上下文超阈值停车信号（锁外统一走 unifiedHandoff） */
+  contextHandoff?: ContextHandoffSignalData;
 }
 
 
@@ -543,6 +547,31 @@ export class PiSessionFactory implements AgentGateway {
   private poolKey(otterId: string, conversationId?: string): string {
     return this.roomRuntime.isRoom(conversationId) ? `room:${conversationId}:${otterId}` : otterId;
   }
+
+  private attachSessionContextHandoff(
+    result: AgentRunResult,
+    session: DurableAgentSession,
+    otterId: string,
+    conversationId: string,
+    threshold: number | undefined,
+  ): void {
+    const contextHandoff = buildContextHandoffResult({
+      signal: session.consumeContextHandoffSignal?.(),
+      lastStopReason: result.lastStopReason,
+      ctxTokens: result.ctxTokens,
+      threshold,
+      lockKey: `session:${this.poolKey(otterId, conversationId)}`,
+    });
+    if (contextHandoff) result.contextHandoff = contextHandoff;
+  }
+
+  private contextHandoffThresholdFor(otterId: string, externalProfile?: string): number | undefined {
+    if (externalProfile === 'restricted') return undefined;
+    const alias = this.cfg.otterConfigProvider.getConfig(otterId)?.modelAlias;
+    return this.cfg.modelPool?.getHandoffThresholdTokens(alias);
+  }
+
+
 
   getExecutionRoute(conversationId: string): { mode: 'room'; epoch: number } | undefined {
     return this.roomRuntime.route(conversationId);
@@ -1044,8 +1073,8 @@ export class PiSessionFactory implements AgentGateway {
   /** 死链修复：交接冻结锁实现（此前端口声明可选但唯一实现体缺该方法 →
    *  冻结窗口静默跳过 → 并发竞态）。取 invoke 同源的 per-otter 锁；交接模式开启后
    *  后续 waiter 超时自动延长至交接级别（120s，SimpleLockManager.setHandoffMode）。 */
-  async acquireSessionLock(otterId: string): Promise<() => void> {
-    const key = `session:${otterId}`;
+  async acquireSessionLock(otterId: string, lockKey?: string): Promise<() => void> {
+    const key = lockKey ?? `session:${otterId}`;
     this.lockManager.setHandoffMode(key, true);
     let acquired = false;
     try {
@@ -1509,7 +1538,8 @@ export class PiSessionFactory implements AgentGateway {
           /** prompt 前 arm 首字节超时（覆盖排队+prefill 静默，此前区间无任何兜底） */
           armFirstByte();
           /** 每 invoke 在 submit 前替换完整 system 面，池命中与 restart 走同一契约。 */
-          session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt });
+          const contextHandoffThreshold = this.contextHandoffThresholdFor(otterId, options?.externalProfile);
+          session.updateOptions({ currentInvokeId: options?.currentInvokeId, renderedPrompt, contextHandoffThresholdTokens: contextHandoffThreshold });
           /** 多模态 images 透传（机制层不做策略；SDK 按模型 input 自动降级）。
    *  空对象省略：undefined 与 {images:[]} 等价走纯文本路径 */
           const roomUserNaturalEnd = await session.prompt(fullMessage, this.dispatchPromptOptions(options, toolContext), durableStream, BACKGROUND_CONTEXT);
@@ -1520,6 +1550,7 @@ export class PiSessionFactory implements AgentGateway {
           result.roomTeamNaturalEnd = session.roomTeamNaturalEnd;
           result.tokenUsageDelta = session.tokenUsage;
           result.lastStopReason = session.lastStopReason;
+          this.attachSessionContextHandoff(result, session, otterId, conversationId, contextHandoffThreshold);
           result.outputGuardMetadata = outputGuard.getMetadata();
           result.modelAlias = this.getModelAliasForLog(otterId);
 

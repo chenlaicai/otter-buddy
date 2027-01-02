@@ -17,7 +17,7 @@ import { isCommittedSelfYield } from "@entities/conversation/exact-resume-key";
 import { MissingYieldPublisherError, type YieldCommitted } from "@usecases/ports/yield-routing";
 import type { HandoffDegradeReason } from "@frameworks/agent/session-slicer";
 import { HANDOFF_DEGRADE_REASON_TEXT, isCompactionOnlyEntries, KEEP_SPEAK_COUNT } from "@frameworks/agent/session-slicer";
-import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult } from "@usecases/ports/sdk-invoke-port";
+import type { SdkInvokePort, AgentStreamEvent, DynamicContext, SynthesisRunResult, ContextHandoffSignalData } from "@usecases/ports/sdk-invoke-port";
 import type { SendEntry } from "@usecases/conversation/send-entry";
 import type { QueryMessage } from "@usecases/conversation/query-message";
 import type { ManageSession } from "@usecases/otter/manage-session";
@@ -637,6 +637,8 @@ export class AgentInvoker implements AgentTurnPort {
     const turnInput = this.buildTurnInput(params, currentInvokeId, startTime);
 
     // invokeId 进 trace scope（onEvent 回调与收尾日志自动携带）
+    // 轮开始前快照 active 世代 id——停车后锁外换世前再读一次，若期间已被其他路径换世则去重跳过重复换世。
+    const turnStartSessionId = externalProfile ? undefined : (await this.manageSession.getActiveSession(otterId).catch(() => null))?.id;
     const turn = runWithTrace({ messageId: currentInvokeId }, async () => {
       // 用闭包捕获自重启信号（orchestrator 不透传未知字段）
       // 扩展 modelAlias 字段——配额耗尽时应急切模型
@@ -657,7 +659,7 @@ export class AgentInvoker implements AgentTurnPort {
        * restart + 写 circuit_break 事件 + 全新 invoke（新入口重新 buildDynamicContext，前情摘要随新 session.summary 注入）。
        */
       // 同 invoke 的 attempts 由 orchestrator 累加真实增量；递归重启的各段在下方合并。
-      const retried = await this.recoverTurnResult(turnResult, params, emitEvent);
+      const retried = await this.recoverTurnResult(turnResult, params, emitEvent, turnStartSessionId);
       if (retried) return this.withAdditionalDelta(retried, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false);
 
       /**
@@ -840,8 +842,20 @@ export class AgentInvoker implements AgentTurnPort {
   }
 
   /** 彻底切换：系统消息唯一落点 = entries（system entry），messages 停写 */
-  private async recoverTurnResult(turnResult: TurnResult, params: Parameters<typeof this.handleAutomaticRecoverySignals>[1], emitEvent: (event: SSEEvent) => void) {
+  private async recoverTurnResult(
+    turnResult: TurnResult,
+    params: Parameters<typeof this.handleAutomaticRecoverySignals>[1],
+    emitEvent: (event: SSEEvent) => void,
+    turnStartSessionId?: string,
+  ): Promise<AgentTurnResult | null> {
     if (turnResult.endUnconfirmed) return { ...turnResult, messageId: turnResult.invokeId };
+    // 上下文触顶停车：池锁已随 session.prompt 返回在 finally 释放，此处锁外走完整 unifiedHandoff；
+    // 护栏触顶/冲突未换世时返回 null 落回主闭包写回 lastCtxTokens 并返回当前 turnResult。
+    if (turnResult._contextHandoff) {
+      const { otterId, conversationId, senderId, onSSEEvent } = params;
+      const handoffed = await this.handleContextHandoffSignal(turnResult._contextHandoff, { otterId, conversationId, senderId, onSSEEvent, turnStartSessionId });
+      if (handoffed) return handoffed;
+    }
     return this.handleAutomaticRecoverySignals(turnResult, params, emitEvent);
   }
 
@@ -852,7 +866,11 @@ export class AgentInvoker implements AgentTurnPort {
   > {
     const sendEntry = this.sendEntry!;
     return {
-      completeYieldedInvoke: (input, name, attempt) => sendEntry.completeYieldedInvoke(input, name, attempt),
+      completeYieldedInvoke: (input, name, attempt) => {
+        // 正常交棒完成说明未陷死循环，清零运行中自动换世窗口计数。
+        this.handoffState.clearContextAutoHandoffs(input.otterId);
+        return sendEntry.completeYieldedInvoke(input, name, attempt);
+      },
       markRoomUserEndUnconfirmed: (input,body) => sendEntry.markRoomUserEndUnconfirmed(input,body),
       completeRoomUserInvoke: (input,name,attempt) => sendEntry.completeRoomUserInvoke(input,name,attempt),
       getInvokeById: async (invokeId: string) => {
@@ -1351,6 +1369,8 @@ export class AgentInvoker implements AgentTurnPort {
       /** 需求变更（2026-09-20）：交接进度系统消息通道（前端 entry.system SSE 消费）。
        *  缺省 true；测试可注入 false 关闭。 */
       progressEntry?: boolean;
+      /** 与当前上下文实际池锁同源的锁 key（缺省回退 session:${otterId}） */
+      lockKey?: string;
     },
   ): Promise<OtterSession> {
     const { trigger, selfSummary, synthesizePast, modelAlias, progressEntry = true } = params;
@@ -1410,7 +1430,7 @@ export class AgentInvoker implements AgentTurnPort {
     //  永久 409 conflict（acquireSessionLock 超时路径正是本 PR 激活的）。
     let releaseLock: (() => void) | undefined;
     try {
-      releaseLock = await this.agentInvoke.acquireSessionLock?.(otterId);
+      releaseLock = await this.agentInvoke.acquireSessionLock?.(otterId, params.lockKey);
 
       // ---- 原料收集（持锁后快照一致）----
       const workspacePath = this.workspaceGateway?.getWorkspacePath(conversationId);
@@ -2303,6 +2323,95 @@ export class AgentInvoker implements AgentTurnPort {
   /** 自重启裸重启保底——清水位状态再换世（同手动降级收口语义），
    *  防旧世 ctxTokens 残留 → 下轮 invoke 误判超阈值 → 二次换世。抽出以守 handleSelfRestartSignal
    *  max-statements 上限。 */
+  private async handleContextHandoffSignal(
+    signal: ContextHandoffSignalData,
+    params: { otterId: string; conversationId: string; senderId: string; onSSEEvent?: (event: SSEEvent) => void; turnStartSessionId?: string },
+  ): Promise<AgentTurnResult | null> {
+    const { otterId, conversationId } = params;
+    const currentSessionId = () => this.manageSession.getActiveSession(otterId).then(s => s?.id).catch(() => undefined);
+    const alreadyHandedOff = params.turnStartSessionId !== undefined && await currentSessionId() !== params.turnStartSessionId;
+    if (!alreadyHandedOff) {
+      // 并发去重空跑不消耗护栏槽位：仅真实发起换世前才计数。
+      if (!this.handoffState.tryConsumeContextAutoHandoff(otterId)) {
+        await this.notifyContextHandoff(conversationId, '🔄 连续自动交接后上下文仍迅速触顶，已暂停自动重启（30 分钟内最多 3 次），请检查任务或手动处理。');
+        return null;
+      }
+      const ready = await this.runContextUnifiedHandoff(otterId, conversationId, signal, params.turnStartSessionId, currentSessionId);
+      if (!ready) return null;
+    }
+
+    // 白名单参数递归续跑（严禁 spread params）：不继承 triggerMessageId/batchMaxSeq/images/yieldEntryId 等单次触发态。
+    return this.invokeConversationInner({
+      otterId,
+      conversationId,
+      userMessageContent: '[系统] 你的上下文已达到交接阈值，系统已自动完成世代交接并封存前世档案。请阅读新世起始档案与当前工作区状态，从原任务中断的位置继续推进（不要重复已完成的修改或外部副作用）；若任务已完成，请直接 speak 汇报结果并 yield 交棒。',
+      senderId: params.senderId,
+      onSSEEvent: params.onSSEEvent,
+      retryCount: 0,
+      manualRetry: false,
+    });
+  }
+
+  private async runContextUnifiedHandoff(
+    otterId: string,
+    conversationId: string,
+    signal: ContextHandoffSignalData,
+    turnStartSessionId: string | undefined,
+    currentSessionId: () => Promise<string | undefined>,
+  ): Promise<boolean> {
+    try {
+      await this.unifiedHandoff(otterId, conversationId, {
+        trigger: '水位',
+        synthesizePast: true,
+        progressEntry: true,
+        lockKey: signal.lockKey,
+      });
+      return true;
+    } catch (err) {
+      return this.recoverContextHandoffFailure(err, otterId, conversationId, turnStartSessionId, currentSessionId);
+    }
+  }
+
+  private async recoverContextHandoffFailure(
+    err: unknown,
+    otterId: string,
+    conversationId: string,
+    turnStartSessionId: string | undefined,
+    currentSessionId: () => Promise<string | undefined>,
+  ): Promise<boolean> {
+    // conflict 冲突绝不裸重启覆盖他人：先复查是否已被对方换世，已换世则直接续跑，否则写提示交回。
+    const conflict = isSessionLockConflictError(err) || (err instanceof DomainError && err.kind === 'conflict');
+    if (conflict) {
+      const nowId = await currentSessionId();
+      if (nowId !== undefined && nowId !== turnStartSessionId) return true;
+      await this.notifyContextHandoff(conversationId, '🔄 上下文已达阈值，自动交接与其他交接任务冲突暂未执行，系统将在后续触发时重试。');
+      return false;
+    }
+    this.handoffState.noteHandoffOutcome(otterId, 'synthesis-failed');
+    this.logger.warn('[context-handoff] unified handoff failed, falling back to bare restart', {
+      otterId, error: err instanceof Error ? err.message : String(err),
+    });
+    try {
+      await this.selfRestartBareFallback(otterId, undefined, undefined);
+      return true;
+    } catch (restartErr) {
+      this.logger.error('[context-handoff] bare restart fallback failed', restartErr instanceof Error ? restartErr : new Error(String(restartErr)), { otterId });
+      await this.notifyContextHandoff(conversationId, '⚠️ 上下文已达阈值，自动交接与保底重启均未成功，请手动重启或稍后重试。');
+      return false;
+    }
+  }
+
+  private async notifyContextHandoff(conversationId: string, body: string): Promise<void> {
+    try {
+      const sysMsg = await this.sendSystemEntry(conversationId, body);
+      this.messageBroadcaster?.broadcastEvent(conversationId, {
+        event: 'entry.system', data: { entryId: sysMsg.id, content: sysMsg.body, sequenceNum: sysMsg.sequenceNum, createdAt: sysMsg.createdAt },
+      });
+    } catch (err) {
+      this.logger.warn('[context-handoff] system entry failed (non-fatal)', { conversationId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   private async selfRestartBareFallback(
     otterId: string,
     summary: string | undefined,
