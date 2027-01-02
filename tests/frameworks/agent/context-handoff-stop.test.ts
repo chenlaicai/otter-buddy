@@ -258,7 +258,7 @@ describe("contextHandoffExtension 注册回归", () => {
         customTools: [],
         extraTools: [],
       });
-      // 与 RoomRuntimeManager.#installActor 完全同构：逐扩展装入共享 Registry
+      // 与房间运行时安装参与者的逻辑完全同构：逐扩展装入共享 Registry
       for (const extension of change.extensions as Extension[]) registry.install(extension);
     }
     expect(registry.snapshot().installed().filter(e => e.name === "context-handoff-stop")).toHaveLength(1);
