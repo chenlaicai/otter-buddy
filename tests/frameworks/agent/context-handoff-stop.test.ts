@@ -5,10 +5,11 @@ import path from "node:path";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { fauxProvider, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { EntryId, HookApi, SubmissionDraft } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, type AgentChange, type EntryId, type Extension, type HookApi, type SubmissionDraft } from "@earendil-works/pi-durable";
 import { DurableSession } from "@frameworks/agent/durable-session";
 import { DurableEventStream } from "@frameworks/agent/durable-event-stream";
-import { ContextHandoffStopController, buildContextHandoffResult } from "@frameworks/agent/context-handoff-stop";
+import { contextHandoffExtension, ContextHandoffStopController, buildContextHandoffResult } from "@frameworks/agent/context-handoff-stop";
+import { buildAgentChange } from "@frameworks/agent/durable-agent-change";
 import type { LegacyTool } from "@frameworks/agent/durable-tool-registry";
 import { createInvokeRegister } from "@frameworks/agent/tool-builder";
 import type { Conversation } from "@earendil-works/pi-durable";
@@ -242,5 +243,25 @@ describe("ContextHandoffStopController 与信号组装边界", () => {
     expect(buildContextHandoffResult({ ...base, lastStopReason: "stop", signal: undefined })).toBeUndefined();
     expect(buildContextHandoffResult({ ...base, ctxTokens: 240_000, signal: undefined })).toBeUndefined();
     expect(buildContextHandoffResult({ ...base, threshold: undefined, signal: { ctxTokens: 300_000, threshold: 240_000 } })).toBeUndefined();
+  });
+});
+
+describe("contextHandoffExtension 注册回归", () => {
+  it("房间多獭共享 Registry：两只獭的 AgentChange 扩展依次 install 不触发同名 task 重复注册", () => {
+    const registry = createRegistry();
+    for (const otterId of ["small", "big"]) {
+      const change: AgentChange = buildAgentChange({
+        options: { room: {} as never, otterId, model: { provider: "faux", id: "faux", contextWindow: 1000 }, tools: { codingTools: [], customTools: [] }, cwd: process.cwd() } as never,
+        codingExtension: defineExtension({ name: `otter-coding:${otterId}` }),
+        otterExtension: defineExtension({ name: `otter:${otterId}` }),
+        codingTools: { tools: [] },
+        customTools: [],
+        extraTools: [],
+      });
+      // 与 RoomRuntimeManager.#installActor 完全同构：逐扩展装入共享 Registry
+      for (const extension of change.extensions as Extension[]) registry.install(extension);
+    }
+    expect(registry.snapshot().installed().filter(e => e.name === "context-handoff-stop")).toHaveLength(1);
+    expect(registry.snapshot().installed().find(e => e.name === "context-handoff-stop")).toBe(contextHandoffExtension);
   });
 });

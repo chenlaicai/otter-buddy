@@ -35,7 +35,7 @@ import { admitLegacyTeamInput as admitLegacyInput, isLiveTool as isLiveInput, re
 import { RoomWorkflowTask } from "./room-task-commit";
 import { buildDurableHarnessOptions } from "./durable-harness-options";
 import { buildAgentChange } from "./durable-agent-change";
-import { ContextHandoffStopController, ContextHandoffStopTask } from "./context-handoff-stop";
+import { contextHandoffExtension, ContextHandoffStopController } from "./context-handoff-stop";
 
 import type { DurablePromptOptions, DurableSessionOptions, DurableSessionState } from "./durable-session-types";
 export type { DurablePromptOptions, DurableSessionOptions, DurableSessionState, DurableToolBundle } from "./durable-session-types";
@@ -102,7 +102,6 @@ export class DurableSession {
       name: options.room ? `otter:${options.otterId}` : "otter",
       // Why: Durable executes the one prompt compiled at the invoke boundary; it must
       // not reconstruct policy from legacy identity, skill, or MCP side channels.
-      tasks: [ContextHandoffStopTask],
       sections: [section("otter", () => this.renderedPrompt, { tag: false })],
       tools: this.customToolRegistrations().map(tool => options.tools.toolExposure?.[tool.name] === "deferred" ? { ...tool, deferred: true as const } : tool),
       hooks: [hook(ToolTask, {
@@ -131,6 +130,7 @@ beforeRequest: async ({ messages }, api, context) => {
       ? defineExtension({ name: `otter-coding:${options.otterId}`, tools: this.codingTools.tools })
       : this.codingTools as never;
     this.registry = createRegistry();
+    this.registry.install(contextHandoffExtension);
     this.registry.install(this.codingExtension); this.registry.install(this.otterExtension);
     if (options.room) this.registry.install(defineExtension({ name: "room-workflow", tasks: [RoomWorkflowTask] }));
   }

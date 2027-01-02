@@ -1,5 +1,6 @@
 import { defineExtension, type AgentChange, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { DurableSessionOptions } from "./durable-session-types";
+import { contextHandoffExtension } from "./context-handoff-stop";
 
 type AgentChangeInput = {
   options: DurableSessionOptions;
@@ -18,8 +19,8 @@ export function buildAgentChange(input: AgentChangeInput): AgentChange {
     model: { provider: options.model.provider, modelId: options.model.id },
     ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel as never } : {}),
     extensions: options.room
-      ? [codingExtension, otterExtension, ...(toolSearchExtension ? [toolSearchExtension] : []), ...(options.mcp ? [defineExtension({ name: `mcp-native:${options.otterId}`, tools: extraTools })] : [])]
-      : { add: [codingExtension, otterExtension, ...(toolSearchExtension ? [toolSearchExtension] : []), ...(options.mcp ? [defineExtension({ name: "mcp-native", tools: extraTools })] : [])] },
+      ? [codingExtension, otterExtension, contextHandoffExtension, ...(toolSearchExtension ? [toolSearchExtension] : []), ...(options.mcp ? [defineExtension({ name: `mcp-native:${options.otterId}`, tools: extraTools })] : [])]
+      : { add: [codingExtension, otterExtension, contextHandoffExtension, ...(toolSearchExtension ? [toolSearchExtension] : []), ...(options.mcp ? [defineExtension({ name: "mcp-native", tools: extraTools })] : [])] },
     tools: [
       ...(codingTools.tools ?? []).filter(tool => options.tools.codingTools.includes(tool.name)),
       ...customTools.filter(tool => options.tools.toolExposure?.[tool.name] !== "deferred"),

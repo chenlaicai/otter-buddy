@@ -1,4 +1,4 @@
-import { defineTask, hookTask, type Conversation, type EntryId, type HookApi } from "@earendil-works/pi-durable";
+import { defineExtension, defineTask, hookTask, type Conversation, type EntryId, type HookApi } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type { Message } from "@earendil-works/pi-ai";
@@ -48,6 +48,16 @@ export const ContextHandoffStopTask = defineTask<{ ctxTokens: number }, { phase:
       outcome: { status: "aborted" },
     }), context);
   },
+});
+
+/**
+ * 任务注册扩展：扩展名固定（不按 otterId 区分）。
+ * 房间多獭共享同一 Registry 时，`Registry.install` 按扩展名原位替换，
+ * 避免 `otter:${otterId}` 各自携带同名 task 导致重复注册报错。
+ */
+export const contextHandoffExtension = defineExtension({
+  name: "context-handoff-stop",
+  tasks: [ContextHandoffStopTask],
 });
 
 function calledYieldTool(messages: readonly Message[]): boolean {
