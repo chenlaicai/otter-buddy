@@ -277,7 +277,7 @@ intent:
     3. **建议发现 3（`model[0]` 不稳健）→ 采纳**：改为遍历 `entry?.model ?? []` 全部消息。
     4. **建议发现 4（循环护栏与 `unifiedHandoff` 成功路径关系含糊）→ 采纳并写死口径**：计数存 `HandoffState` 独立 Map `contextAutoHandoffWindows`（`noteHandoffOutcome` 不清它）；递增点定为每次自动换世前、递归前（实例 Map 跨递归存活）；清零观测点定为 `agent-invoker.ts:855` `completeYieldedInvoke` 回调；触顶规则统一为「窗口内计数 ≥3 即拦截，故窗口内最多 3 次自动换世」。
     5. **建议发现 5（用例 4 未显式断言投影含本轮 toolResult）→ 采纳**：用例 4 增加对钩子内 `conversation.context` 投影尾部含本轮 toolResult marker 的显式断言。
-- **Delta 复核（同一检视獭）**：（待复核后补录）
+- **Delta 复核（同一检视獭-轮内交接方案 / glm-flash，复核 `2c3acb974`）**：结论 **`approve`（通过）**。5 条发现逐条核验均已真实落实，新引入锚点全部属实，未发现新严重发现；检视全程只读，worktree 无检视方改动。检视獭收工后已由召唤者解散并核实在场名册。
 
 ## 验证
 
