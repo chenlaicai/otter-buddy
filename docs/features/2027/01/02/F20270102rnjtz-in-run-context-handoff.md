@@ -145,7 +145,7 @@ intent:
   - `pi-session-factory.ts` 组装 `AgentRunResult`（`pi-session-factory.ts:1516` 附近）时读取该信号挂到 `result.contextHandoff`（或提供 `consumeContextHandoffSignal()` 读取即清），随结果链路传递。
 - **`afterTools` 钩子判定逻辑**（挂在 `durable-session.ts:108` 现有 `hook(GenerationTask, ...)` 内，与 `beforeRequest` 并列）：
   1. 守卫：`options.room` 或本 prompt 未配置 `contextHandoff.thresholdTokens` → 直接返回 `undefined`。
-  2. 本轮是否含 `yield`：用 `await api.entry(assistant, context)` 读取已提交 assistant 条目（`HookApi.entry` 签名见 `pi-durable/dist/harness/types.d.ts:1037`，避免依赖 `promptWatch` watch 投递时序），若 `model[0].content` 中存在 `type === "toolCall" && name === "yield"` 的块 → 返回 `undefined`（让模型完成正常交棒，下一 invoke 边界水位自会接管）。
+  2. 本轮是否含 `yield`：用 `await api.entry(assistant, context)` 读取已提交 assistant 条目（`HookApi.entry` 签名见 `pi-durable/dist/harness/types.d.ts:1037`，避免依赖 `promptWatch` watch 投递时序），遍历 `entry?.model ?? []` 全部消息（`EntryRecord.model?: readonly Message[]` 可缺省，见 `pi-durable/dist/types.d.ts:446-466`，禁写死 `model[0]`）的 `content`，若存在 `type === "toolCall" && name === "yield"` 的块 → 返回 `undefined`（让模型完成正常交棒，下一 invoke 边界水位自会接管）。
   3. 计算上下文量：
      - 基准：`assistantCtx = contextTokensFromUsage(usage)`（`durable-event-stream.ts:174-176`，`input + output + cacheRead + cacheWrite`，与既有 `session.ctxTokens` 和 `handoffState` 口径完全一致）；
      - 工具输出尾量估算：取 `(await this.conversation.context(context)).messages`（只读投影）计算 `estimateContextTokens`（`pi-ai` 既有工具，内部用最后一条 assistant usage + 其后 `toolResult` 估算增量，见 `pi-ai/dist/utils/estimate.js`），记 `estimatedCtx`；`projectedCtx = Math.max(assistantCtx, estimatedCtx)`。
@@ -157,30 +157,50 @@ intent:
 ### 2. 信号跨层透传与禁止原地重试
 
 - **端口与类型扩展**（纯运行时类型，不落 DB）：
-  - `AgentRunResult`（`src/frameworks/agent/pi-session-factory.ts:245` 附近）增加可选字段 `contextHandoff?: { ctxTokens: number; threshold: number; reason: string }`；`sdk-invoke-port.ts` 对应返回类型同步声明（若类型定义在 sdk-invoke-port 则以定义处为准）。
-  - `TurnResult`（`src/usecases/conversation/agent-turn-orchestrator/types.ts:119` 的 `_circuitBreak` 跨层模式旁）增加 `_contextHandoff?: { ctxTokens: number; threshold: number; originalUserMessage: string }`；`TurnResult` 若未带 `ctxTokens`/`lastStopReason`，从 attempt `result` 显式透传至 orchestrator 判定处，禁止另造第二套 token 统计。
-- **orchestrator 主循环插入点**（`src/usecases/conversation/agent-turn-orchestrator/orchestrator.ts:125-140`）：
-  - 在 `classifyExit(...)` 之后、进入 `routeByReason`（尤其是 `case 'no_yield'` → `handleYieldRetry`）之前插入分支；且放在 `tryCompleteInvoke` 成功检查之后（`reason.kind === 'no_yield'` 且存在已提交 `yield` 时 `tryCompleteInvoke` 已返回 completed 结果，轮到不了交接分支，双保险防吞交棒）：
-    - 条件：`result.contextHandoff` 非空，**或**（`result.lastStopReason === 'length'` 且 `result.ctxTokens` 与本次 `driver` 提供的交接阈值 `threshold` 均已知且 `result.ctxTokens > threshold`）。
-    - 动作：记录 info 日志（含 `otterId, invokeId, ctxTokens, threshold, source, lastStopReason`），**不调用** `finalizeInvokeFailed` / `finalizeInvokeFailedWithTsp`，**不发送** `entry.failed` 或「输出被 token 上限截断」系统报错；正常结算本 invoke 已产生的 tokenUsage 增量后返回 `{ invokeId, duration, tokenUsageDelta, _contextHandoff: { ctxTokens, threshold, originalUserMessage: input.originalUserMessage } }` 上抛。
-  - 注意 invoke 行终态：当前 invoke 行（`invokes` 表）以何种状态收尾由实现阶段对齐 `tryCompleteInvoke`/`finalizeInvoke` 的非失败收尾接口（目标：invoke 状态为已完成/已交接而非 failed，时间线显示交接进度系统消息而非红色失败气泡）。实现时核对 `finalizeInvokeFailed` 与正常完成路径，避免留下永久 running 的 invoke 记录。
-- **纵深保险（窄口，不叠新闸）**：`handleYieldRetry`（`orchestrator.ts:1079`）入口若发现 `ctx.result.lastStopReason === 'length'` 且 `ctx` 内可取得最新 `ctxTokens > threshold`，同样不执行 `retryCount===0` 原地重试而改返回 `_contextHandoff` 信号（防未来其他调用路径绕过主路由）。除此一处复用外不新增其他重试拦截点。
+  - attempt 返回类型（orchestrator 内 `result` 的类型 `InvokeResultShape` / `sdk-invoke-port.ts` 的 `AttemptResult` 及 `pi-session-factory.ts` `AgentRunResult`，实现时对齐它们的继承/别名关系在共同类型源上加一处）增加可选字段 `contextHandoff?: { ctxTokens: number; threshold: number; reason?: string }`。
+  - `TurnResult`（`src/usecases/conversation/agent-turn-orchestrator/types.ts:119` 的 `_circuitBreak` 跨层模式旁）增加 `_contextHandoff?: { ctxTokens: number; threshold: number }`；`TurnResult` 若未带 `ctxTokens`/`lastStopReason`，从 attempt `result` 显式透传至 orchestrator 判定处，禁止另造第二套 token 统计。
+- **orchestrator 主循环插入点**（`src/usecases/conversation/agent-turn-orchestrator/orchestrator.ts:132-138` 的 `if (reason.kind === 'no_yield')` 块内）：
+  - L1 的 terminate 结束与 L2 的 `length` 结束在 `classifyExit` 下均为 `reason.kind === 'no_yield'`（`exit-classifier.ts:93`），因此分支直接放在该块内、`tryCompleteInvoke` 返回空（`if (completedResult) return completedResult;` 之后）与 `user_abort` 重分类之后，位于 `recordFailedAttempt`（`orchestrator.ts:161`）之前：
+    - 条件：`reason.kind === 'no_yield'` 且（`result.contextHandoff` 非空，**或**（`result.lastStopReason === 'length'` 且 `result.ctxTokens` 与本次 `driver` 提供的交接阈值 `threshold` 均已知且 `result.ctxTokens > threshold`））。已提交 `yield` 时 `tryCompleteInvoke` 已在上一行返回 completed 结果，绝不走到本分支。
+    - **明确收尾序列（全部采用现有 `callbacks`/私有方法，对齐 `handleQueued` `orchestrator.ts:318-336` 的「非 yield 有界收敛」先例，不虚构接口、不留 running）**：
+      1. `this.terminalInvokes.add(currentInput.invokeId)`——加入 `orchestrator.ts:44` 既有终态防重入集合，保证后续任何 fail/abort 终态化入口对该 invoke 幂等跳过；
+      2. `await callbacks.updateInvokeStatus(currentInput.invokeId, 'completed')`——`types.ts:170` 既有回调（实现 `agent-invoker.ts:864-865` → `send-entry.ts:515`）。invoke 行状态枚举仅 `running | completed | failed | aborted`，此处语义与 `handleQueued`（`orchestrator.ts:321-325` 注释「completed 在此只表示本次等待有界收敛，不代表 yield 或模型已发言」）完全一致；
+      3. 账本与模型归属：`if (tokenUsageComplete) await this.persistCompletedTurnTokenUsage(callbacks, currentInput.invokeId, tokenUsageDelta)`（既有私有方法 `orchestrator.ts:287-295` → `callbacks.updateInvokeTokenUsage`）+ `this.recordInvokeModelSafe(callbacks, currentInput.invokeId, result.modelAlias)`（与 `:162` 同款）。**不调用** `recordAttempt(..., outcome: 'success')`（避免把非 yield 的有界收敛伪计为成功 attempt 污染成功率口径）；
+      4. 时间线 / SSE：**不发** `turn.complete`、**不发** `callbacks.emitInvokeEnd`，也不写 failed `invoke_end` 条目。理由同 `handleQueued` 注释（`orchestrator.ts:319`「不伪造 turn.complete / invoke_end，防止链误读成一次已完成的 hop」）——防止链/`sse-settle-waiter` 把停车段误读为已完成 hop 提前关流。本 invoke 行的用户可见进度由紧随的 `unifiedHandoff`（`progressEntry: true`）交接系统条目与下一新世 invoke 自己的 `invoke_end`/`turn.complete` 承担；
+      5. 返回 `TurnResult`：`{ invokeId: currentInput.invokeId, duration: Date.now() - startTime, tokenUsage: result.tokenUsage, tokenUsageDelta, tokenUsageComplete, _contextHandoff: { ctxTokens, threshold } }`。`executeTurn` 直接返回该对象给 `settleTurn`（`agent-invoker.ts:653` 的 `turnResult`），中间无字段剥离映射。
+  - **handleYieldRetry 窄口保险**：`handleYieldRetry`（`orchestrator.ts:1079`）入口若发现 `ctx.result.lastStopReason === 'length'` 且可取得 `ctxTokens > threshold`，同样按上述第 1–5 步收尾并返回 `_contextHandoff`（防未来其他调用路径绕过主路由）。除此一处复用外不新增其他重试拦截点。
 
 ### 3. 锁外换世与自动续跑（`src/interface-adapters/agent-runtime/agent-invoker.ts`）
 
-- **信号捕获**：优先直接读取 `settleTurn` 返回的 `turnResult._contextHandoff`（与 `turnResult._circuitBreak` 同款跨层上抛，`types.ts:119` 模式），避免新增旁路闭包。消费位置在 `invokeConversationInner` 的 `turn` 回调内、`recoverTurnResult` 返回空之后、`selfRestart` 消费块同级（`agent-invoker.ts:660-682`），并同样经过 `withAdditionalDelta` 合并前段 tokenUsage。
+- **信号捕获与消费位置**：直接读取 `settleTurn` 返回的 `turnResult._contextHandoff`（与 `turnResult._circuitBreak` 同款跨层上抛，`types.ts:119` 模式）。消费位置在 `invokeConversationInner` 的 `turn` 回调内、`recoverTurnResult` 返回空之后、`selfRestart` 消费块之后、`lastCtxTokens` 写回与 `return { ...turnResult, messageId: turnResult.invokeId }`（`agent-invoker.ts:678-694`）之前：
+  - 若 `turnResult._contextHandoff` 存在，调用 `handleContextHandoffSignal(turnResult._contextHandoff, narrowParams, currentInvokeId)`；返回非空时执行 `return this.withAdditionalDelta(handoffed, turnResult.tokenUsageDelta, turnResult.tokenUsageComplete !== false)`（合并口径与 `agent-invoker.ts:681` 自重启完全一致——内层不提前加前段增量，外层只合并一次，不重复计 token）。
+  - 若 `handleContextHandoffSignal` 返回 `null`（护栏/忽略条件不接管），继续往下走完既有 `lastCtxTokens` 写回（`:688-692`，超线 `ctxTokens` 会写回 `handoffState`，后续外部触发的新 invoke 仍走既有 invoke 边界水位），然后正常返回 `turnResult`（该 invoke 行已被 orchestrator 收敛为 `completed`，不残留 running）。
 - **`handleContextHandoffSignal` 步骤**：
-  1. **忽略条件**：`externalProfile` 受限、`roomRoute` 房间路由、麻将入座（`this.mahjongSeatQuery?.isSeated(otterId)`）命中时返回 `null`，回退原有收尾（不在牌局/受限会话换世）。
-  2. **并发撞车去重（同獭世代已换则不二次换世）**：先读当前最新 session（`manageSession` 既有查询方法）。若其 `id` 已不同于本次 invoke 绑定的 session id（例如手动重启或另一路水位交接刚完成换世），跳过 `unifiedHandoff`，直接用现有新世进入第 4 步续跑。
-  3. **循环护栏（复用现有 handoff 状态，不建 DB 表）**：利用 `handoffState` 内存态增加 `consecutiveContextAutoHandoffs` 与窗口起点时间（仅内存，重启归零；同时扩展 `handoff-state.ts` 或 `agent-invoker.ts` 实际承载 `handoffState` 的类）：同一獭 **30 分钟内连续因上下文自动交接 ≥3 次且期间无一次正常 `yield` 完成**，停止自动交接并发送一条系统消息说明「连续自动交接后上下文仍迅速触顶，已暂停自动重启，请检查任务或手动处理」。正常 `yield` 完成（`tryCompleteInvoke` 成功）时清零该计数。
-     - 防无限递归的第二层保护：递归 `invokeConversationInner` 仅在 `unifiedHandoff`（或检测到外部已完成换世）成功后执行一次；若本次换世后首轮仍超阈值，会再次回到本函数并由上述 3 次上限截停。
+  1. **不接管条件（排除面 + 护栏触顶）**：命中 `externalProfile` 受限、`roomRoute` 房间路由、麻将入座（`this.mahjongSeatQuery?.isSeated(otterId)`），**或**循环护栏触顶（见第 3 步）时：先通过 `sendEntry`（或既有 `sendSystem` 通道）写一条明确的中文系统提示条目说明不自动交接的具体原因（例如「连续自动交接后上下文仍迅速触顶，已暂停自动重启，请检查任务或手动处理」或「当前会话类型不支持运行中自动交接」），再返回 `null`（invoke 行已是 `completed` 有界收敛，时间线上有明确解释条目，不静默停住、不裸重启、不在牌局/受限会话换世）。
+  2. **并发撞车去重（同獭世代已换则不二次换世）**：先读当前最新 session（`manageSession` 既有查询方法）。若其 `id` 已不同于本次 invoke 绑定的 session id（例如手动重启或另一路水位交接刚完成换世），跳过 `unifiedHandoff`，直接用现有新世进入第 5 步续跑（该情形视同已换世，参与第 3 步计数递增）。
+  3. **循环护栏（明确口径与跨递归生命周期，`src/interface-adapters/agent-runtime/handoff-support.ts` `HandoffState`）**：
+     - 状态形态：在 `HandoffState`（内存态 per-otter 类，`handoff-support.ts:16`）新增私有 `contextAutoHandoffWindows = new Map<string, { count: number; windowStart: number }>()`，配套方法 `getContextAutoHandoffCount(otterId)` / `recordContextAutoHandoff(otterId)`（窗口超 30 分钟时自动滚动重置为新窗口 count=1）/ `clearContextAutoHandoffs(otterId)`。**该 Map 独立于 `consecutiveFailCount`，不被 `noteHandoffOutcome('succeeded')` / `clearHandoffFailures` / `unifiedHandoff` 清零**——`unifiedHandoff` 成功路径只调 `noteHandoffOutcome('succeeded')`（`agent-invoker.ts:1646`），不会误清本护栏计数。
+     - 生命周期与跨递归存活：计数存在 `this.handoffState` 实例上，**不放在 `invokeConversationInner` 局部变量里**（递归每次会重建局部变量导致计数永远为 1），跨递归 `invokeConversationInner` 持续累积；仅服务重启时随内存归零（代价已在取舍表 G 项披露）。
+     - 判定与递增时机：**当前窗口计数 ≥3 即拦截，递增在每次换世前进行**——进入函数先查 `getContextAutoHandoffCount(otterId)`，若 ≥3（当前 30 分钟窗口内已自动交接 3 次仍未完成一次正常 `yield`）→ 按第 1 步触顶分支处理，不再执行第 4 次换世；若 <3，先调 `recordContextAutoHandoff(otterId)` 把计数 +1，再执行第 4 步换世与第 5 步续跑。即窗口内最多执行 3 次自动换世与 3 次续跑尝试。
+     - 清零观测点（复用现有回调，不给 `TurnResult` 加新字段）：`agent-invoker.ts:855` 的 `callbacks.completeYieldedInvoke` 实现由 `(input, name, attempt) => sendEntry.completeYieldedInvoke(input, name, attempt)` 改为先调用 `this.handoffState.clearContextAutoHandoffs(input.otterId)` 再委托原方法。该回调由 `orchestrator.ts:215` `completeRunningAttempt` 在正常 `yield` 完成路径调用，是 `agent-invoker` 层现成的「一次正常 yield 完成」精确观测位。
   4. **执行换世**：`await this.unifiedHandoff(otterId, conversationId, { trigger: '水位', synthesizePast: <按未决问题 1 拍板值，推荐 false>, progressEntry: true })`。
-     - 锁安全：`invokeConversationInner` 此处 `PiSessionFactory.invoke` 的 per-otter 锁已在 `finally` 释放（`agent-invoker.ts:2243-2247` 实证）；`unifiedHandoff` 入口 `isInProgress` 防重入、内部 `acquireSessionLock` 自动进入 `handoffMode`（120s waiter 超时与禁 steal，`pi-session-factory.ts:1047-1070`）、入口即 `clearLastCtxTokens`（`agent-invoker.ts:1375`）、完成经 `manageSession.restartSession(..., reason='compaction', 'handoff')` 走 `resetForHandoff` 锁旁路（`agent-invoker.ts:1631-1636`）。不存在自死锁与二次 restart（`handleCircuitBreakSignal` 曾踩过的「幽灵世代」教训）。
-     - 失败降级：若 `unifiedHandoff` 抛非锁冲突错误，参照 `handleSelfRestartSignal` 使用 `selfRestartBareFallback`（裸重启保底，`agent-invoker.ts:2306`）保证「能换世就不死在旧世」；若因锁冲突/`inProgress` conflict 失败，不裸重启覆盖他人，直接查询当前 session 并尝试续跑（若仍无法获得可用新世，则降级返回原结果并记录 warn，由下一次外部触发或人工消息驱动）。
-  5. **自动续跑（continuation 而非重放原指令）**：
-     - 递归调用 `this.invokeConversationInner({ ...params, retryCount: 0, manualRetry: false, userMessageContent: continuationMessage })`，其中 `continuationMessage` 明确语义（防把「继续」当成新任务或重放副作用指令）：
-       `[系统] 你的上下文已达到交接阈值，系统已自动完成獭生交接并封存前世档案。请阅读新世起始档案与当前工作区状态，从原任务中断的位置继续推进（不要重复已完成的修改或外部副作用）；若任务已完成，请直接 speak 汇报结果并 yield 交棒。`
-     - 用 `withAdditionalDelta` 将前段 `turnResult.tokenUsageDelta` 合并进递归返回结果（与 `handleSelfRestartSignal`/`handleCircuitBreakSignal` 完全同构）。
+     - 锁安全（经检视核验属实）：invoke 锁包裹 `_invokeInternal` 全程并在 `finally` 释放（`pi-session-factory.ts:1163-1171`），普通会话池锁 key 为 `otterId`（`:543-546`）与 `acquireSessionLock` 的 `session:${otterId}` 同源；`invokeConversationInner` 此处 invoke 已返回，锁已释放。`unifiedHandoff` 入口 `isInProgress` 防重入、内部 `acquireSessionLock` 自动进入 `handoffMode`（120s waiter 超时与禁 steal）、入口即 `clearLastCtxTokens`、完成走 `resetForHandoff` 锁旁路（`agent-invoker.ts:1631-1636`）。不存在自死锁与二次 restart。
+     - 失败降级：若 `unifiedHandoff` 抛非锁冲突错误，参照 `handleSelfRestartSignal` 使用 `selfRestartBareFallback`（裸重启保底，`agent-invoker.ts:2306`）保证「能换世就不死在旧世」；若因锁冲突/`inProgress` conflict 失败，不裸重启覆盖他人，查询当前 session 并尝试续跑（若仍无法获得可用新世，则写系统提示说明交接暂未完成并返回 `turnResult`，该 invoke 行已是 `completed` 不残留 running）。
+  5. **自动续跑（显式白名单参数构造，禁止 `...params` spread）**：
+     - `handleContextHandoffSignal` 的 `params` 形参在签名处**窄化**为 `{ otterId: string; conversationId: string; senderId: string; onSSEEvent?: (event: SSEEvent) => void }`（调用点也显式按该窄类型传值）。续跑递归调用**显式构造参数对象字面量**，不使用 `...params` spread：
+       ```ts
+       await this.invokeConversationInner({
+         otterId,
+         conversationId,
+         userMessageContent: continuationMessage,
+         senderId: narrowParams.senderId,
+         onSSEEvent: narrowParams.onSSEEvent,
+         retryCount: 0,
+         manualRetry: false,
+       })
+       ```
+     - **必须清除/不继承的字段（对照 `InvokeConversationParams` 全字段 `agent-turn-port.ts:29-65` 与 `agent-invoker.ts:469`）**：`triggerMessageId`（防新 invoke 二次绑定同一触发消息导致 `sse-settle-waiter.ts` 精确收敛重复触发）、`batchMaxSeq`（防未读游标二次推进）、`images`（防图片随续跑重发）、`yieldEntryId` 与 `assignmentRole`（防旧链派工键污染新世 invoke 的 yield 投影）、以及 `exactHandoffClaim`、`exactSignalClaim`、`serialYield`、`onYieldCommitted`、`watermarkSelfSummary` 等所有未在白名单内出现的字段一律不传入。`invokeConversationInner` 入口会为本次调用新建独立 invoke 行与新 `invokeId`，与前段已收敛的 invokeId 不冲突。
+     - `continuationMessage` 文案：`[系统] 你的上下文已达到交接阈值，系统已自动完成獭生交接并封存前世档案。请阅读新世起始档案与当前工作区状态，从原任务中断的位置继续推进（不要重复已完成的修改或外部副作用）；若任务已完成，请直接 speak 汇报结果并 yield 交棒。`
      - 外层 `unifiedHandoff` 返回的 session 其 `summary` 经 `buildDynamicContext` 自动注入新 invoke（`agent-invoker.ts:547-552` 机制），无需手工把档案正文塞进 continuation 消息。
 
 ## 影响范围
@@ -195,7 +215,7 @@ intent:
 
 - **R1 换世锁窗口与同獭消息排队**：交接持锁期间其他发往该獭的 invoke 在 per-otter 锁上排队（`handoffMode` 下 waiter 超时 120s）。若选叙事合成且超过 120s，排队 invoke 可能 `SessionLockConflictError`——这是推荐未决问题 1 选机械档案（`synthesizePast: false`）的核心原因。跨獭不受影响（锁粒度 per-otter，`session:${otterId}`）。
 - **R2 交接失败/合成失败**：`unifiedHandoff` 内置合成失败/超时降级 `buildMechanicalArchive`（`agent-invoker.ts:1605-1625`），交接本身仍完成；极端换世管线异常走 `selfRestartBareFallback` 保底，不再让用户面对截断报错死等。风险：机械档案相比叙事档案信息浓缩度低，长任务续跑依赖档案中的最近保留段与文件轨迹、openMatters 清单——由既有七段机械供料承担，可在真实长任务中观察续跑质量。
-- **R3 刚换世又超阈值的循环**：若初始档案本身巨大或模型持续单次吞入超大工具结果（如反复读取超大文件），理论上可在数轮内反复触线。由「30 分钟连续 ≥3 次未正常 yield 完成即暂停并告警」的护栏截停，最坏用户代价是看到一条明确暂停提示而非无限换世刷屏。
+- **R3 刚换世又超阈值的循环**：若初始档案本身巨大或模型持续单次吞入超大工具结果（如反复读取超大文件），理论上可在数轮内反复触线。由「30 分钟窗口内已自动交接满 3 次后再次触线即暂停并写系统提示」的护栏截停，最坏用户代价是看到一条明确暂停提示而非无限换世刷屏。
 - **R4 工具轮尾部估算误差**：`estimateContextTokens` 按字符 3.5/token 估算 trailing toolResult，对极密中文可能偏低估。缓解：阈值（24 万）与窗口顶（26.21 万）之间有约 2.2 万 token 缓冲 + L2 `length` 超阈值兜底，不会在漏估一次时直接变成不可恢复的报错。
 - **R5 并发用户 steer/消息在停车窗口到达**：工具轮仍在执行的几秒内到达的用户消息走 pi-durable 既有 `whenBusy` 队列；换世后 `resetForHandoff` 与新 invoke 未读注入负责消化，集成测试必须覆盖「停车信号设置后、换世完成前收到新用户消息」不丢消息、不双跑副作用。
 
@@ -246,9 +266,18 @@ intent:
 | `length` 残余处理 | 仅在 `lastStopReason==='length'` 且超阈值时并入 `_contextHandoff`，禁原地重试 | F. 对所有 `length` 一律自动换世；或原样走 `no_yield` 重试 | 对 `length` 一律换世会把「模型单次 maxTokens 输出写满但上下文很空」的正常截断也变成换世（扩大影响面）；维持 `no_yield` 重试则在 258k 满会话上必败（本案实证重试即二次截断）。按「`length` + 超水位」联合条件精准覆盖上下文型截断。 |
 | 不新建持久化/配置面 | 不新增 DB 字段/表、不新增配置开关（**省事声明同段自证**） | G. 新增 `context_handoff_state` 表或独立 `inRunHandoffEnabled` 开关与冷却时间字段 | **省掉的是什么、有没有主人**：省掉了跨进程重启持久化冷却计数与新开关测试矩阵，代价是服务重启会清零「30 分钟连续自动交接」内存计数——这个代价由「单次失控循环最多多跑 3 轮」承担，且服务重启本身已中断当前 run，不会因此造成无限空转，用户不会为这份「省事」付出失控代价。反之加表加开关会引入新 schema 迁移与误拦闸（搭档近期明确反对）。改动量小只是附带结果，推荐理由是根因覆盖与避免新增状态出错面。 |
 
-### 决策史与重对抗门记录（待填）
+### 决策史与重对抗门记录
 
-- 重对抗门与首轮对抗审视合并执行（同一检视獭、异模型 `glm-flash`），结论与逐条处置留痕于本节（方案定稿前补全）。
+- **首轮（合并轮，检视獭-轮内交接方案 / glm-flash，方案 commit `a0e1081f0`）**：
+  - **重对抗门结论：`确认治本`**。检视獭确认四问/三问/P0 齐备且非空话，判定本方案是把 9/20（F20260920uhuc）降低的检查密度恢复到轮内工具边界、修复根因链第 3 环（`length` 被误当 `no_yield`），非叠补丁；钩子内不换世、统一走 `unifiedHandoff` 符合「压缩=交接」历史决策。
+  - **方案审视总体结论：`request-changes`**（2 严重 + 3 建议）。对抗后未击穿的关键面（检视獭亲自核验属实）：根因链 4 环节全部锚点、afterTools terminate 白名单与工具完成后停车、`DurableSession.prompt` 对 terminate 无 yield 正常 resolve 不抛错、per-otter 锁在 `_invokeInternal` finally 释放无自死锁、orchestrator 插入点可行、`sdk-invoke-port.ts:42,56,64` 已有 `ctxTokens`/`lastStopReason`、`durable-compaction-budget.test.ts` fake SSE + 真实 Harness 测试先例可复用。
+  - **逐条处置**（全部采纳并已在正文落实）：
+    1. **严重发现 1（续跑递归 `...params` 参数继承污染）→ 采纳修复**：删除「与 `handleSelfRestartSignal` 完全同构（含 spread）」表述；`handleContextHandoffSignal` 的 `params` 窄化为 4 字段，续跑 `invokeConversationInner` 改用显式白名单对象字面量构造，正文逐项列出禁继承字段（`triggerMessageId`/`batchMaxSeq`/`images`/`yieldEntryId`/`assignmentRole` 等）及各自污染机理，并在验证节增加参数白名单断言。
+    2. **严重发现 2（invoke 行非失败终态收尾无现成接口）→ 采纳修复**：删除「实现时核对非失败收尾接口」留白；明确采用 `handleQueued`（`orchestrator.ts:318-336`）有界收敛模式：精确插入点（`no_yield` 块内 `tryCompleteInvoke` 之后、`recordFailedAttempt` 之前）+ `terminalInvokes.add` + `callbacks.updateInvokeStatus('completed')` + `persistCompletedTurnTokenUsage`/`recordInvokeModelSafe` + 不发 `turn.complete`/`emitInvokeEnd`（附链误读防护理由）+ 返回含 `_contextHandoff` 的完整 `TurnResult`；不接管分支补写系统提示条目说明原因。
+    3. **建议发现 3（`model[0]` 不稳健）→ 采纳**：改为遍历 `entry?.model ?? []` 全部消息。
+    4. **建议发现 4（循环护栏与 `unifiedHandoff` 成功路径关系含糊）→ 采纳并写死口径**：计数存 `HandoffState` 独立 Map `contextAutoHandoffWindows`（`noteHandoffOutcome` 不清它）；递增点定为每次自动换世前、递归前（实例 Map 跨递归存活）；清零观测点定为 `agent-invoker.ts:855` `completeYieldedInvoke` 回调；触顶规则统一为「窗口内计数 ≥3 即拦截，故窗口内最多 3 次自动换世」。
+    5. **建议发现 5（用例 4 未显式断言投影含本轮 toolResult）→ 采纳**：用例 4 增加对钩子内 `conversation.context` 投影尾部含本轮 toolResult marker 的显式断言。
+- **Delta 复核（同一检视獭）**：（待复核后补录）
 
 ## 验证
 
@@ -257,15 +286,17 @@ intent:
      - **用例 1（主场景复现）**：同一 invoke 内连续多轮工具调用，前若干轮 `usage` 对应 ctxTokens 低于阈值（如 235k），某轮超过阈值（242,269 > 240,000），再下一轮 mock 才会返回 `length`——断言：超阈值那一轮的所有工具均真实执行完成、assistant/toolResult 配对完整、**下一次模型请求从未发出**（mock 请求计数断言）、run 以 terminate 正常结束、`DurableSession.prompt` 正常 resolve 不抛错、结果携带 `contextHandoff` 信号。
      - **用例 2（池化复位）**：同一 `DurableSession` 实例第二次 `prompt` 在阈值未设置/低水位下正常跑完，不残留上一 prompt 的 `contextHandoffSignal`。
      - **用例 3（本轮含 yield）**：超阈值轮中工具列表包含 `yield` 时，`afterTools` 返回 `undefined`，run 按既有 `yield` 交棒流程结束，不返回 `contextHandoff` 强制停车。
-     - **用例 4（尾量暴冲）**：assistant usage 为 239k（未超阈值），紧随的工具结果极大，使 `estimateContextTokens` 估算后 `projectedCtx` 超阈值 → 断言同样在下一模型请求前停车。
+     - **用例 4（尾量暴冲 + 投影时点显式断言）**：assistant usage 为 239k（未超阈值），紧随的工具结果极大，使 `estimateContextTokens` 估算后 `projectedCtx` 超阈值 → 断言同样在下一模型请求前停车；并额外显式断言：钩子内读取的 `(await this.conversation.context(context)).messages` 尾部确实包含本轮刚提交的 toolResult 条目（用本轮 toolResult 的已知文本长度/marker 断言，防止估算路径静默退化为仅看 assistant usage）。
    - **orchestrator 单元测试**（mock driver/callbacks）：
      - `result.contextHandoff` 存在 → 不进入 `handleYieldRetry`（不发 `no_yield` 系统提醒、不发 `entry.retry`、不终态化 failed），返回 `_contextHandoff` 且 `tokenUsageDelta` 保留。
      - 无 `contextHandoff` 但 `lastStopReason === 'length'` 且 `ctxTokens > threshold` → 同样转入 `_contextHandoff`；而 `lastStopReason === 'length'` 但 `ctxTokens` 低于阈值 → 维持原 `no_yield` 行为（负向对照）。
      - 已提交 `yield` 的结果 → `tryCompleteInvoke` 优先返回 completed，不返回 `_contextHandoff`。
+     - **invoke 行收尾断言（对应严重发现 2）**：触发 `_contextHandoff` 时，旧 invoke 行在 DB 中 `status === 'completed'`（非 running、非 failed），`callbacks.updateInvokeTokenUsage` 已以本段 `tokenUsageDelta` 调用，未发出 `turn.complete` SSE 与 `emitInvokeEnd`，未发出 `entry.retry` 或失败 `invoke_end` 条目。
    - **`agent-invoker` 交接信号处理测试**（mock `unifiedHandoff` / `manageSession`）：
      - 正常路径：在 invoke 锁释放后调用 `unifiedHandoff`（断言调用时本 invoke 的 session 锁已释放，`unifiedHandoff` 能经 `acquireSessionLock` 正常获取不死锁），随后用 continuation 消息递归 invoke 且 `retryCount=0`，tokenUsage 合并正确。
      - 并发已换世：若发现当前 session id 已非本次旧 session，跳过 `unifiedHandoff` 直接在新世续跑（不双换世）。
-     - 循环护栏：连续第 3 次未正常 yield 完成又触线时暂停并写系统提示，不第 4 次递归；正常 `yield` 后计数清零。
+     - 循环护栏：当前 30 分钟窗口内已记录 3 次上下文自动交接后第 4 次触线时，不再调 `unifiedHandoff`、不递归，写暂停系统提示并返回非 running 终态；窗口内正常 `yield`（触发 `completeYieldedInvoke`）后计数清零；`unifiedHandoff` 成功本身不清零该计数。
+     - **续跑参数白名单断言（对应严重发现 1）**：外层传入完整含 `triggerMessageId`、`batchMaxSeq`、`images`、`yieldEntryId`、`assignmentRole`、`exactHandoffClaim` 的 params 触发续跑时，断言递归 `invokeConversationInner` 实际收到的参数对象中以上字段全部不存在，仅含 `otterId/conversationId/userMessageContent/senderId/onSSEEvent/retryCount=0/manualRetry=false`。
      - 排除面：`room` / `externalProfile='restricted'` / `isSeated=true` 不触发轮内换世。
 2. **真实服务行为验证（alpha 隔离实例 `scripts/alpha.sh`，独立数据根）**：配置低阈值测试模型或使用真实 `k3.2-flash` 构造持续读大文件的工具任务，使单 invoke 工具轮内上下文越过 24 万，观察：无 `stopReason=length` 报错条目、自动出现交接进度条目与新世代、新世首 invoke 自动携带 continuation 继续原任务并 `speak`/`yield`。
 
@@ -280,5 +311,5 @@ intent:
 | `src/usecases/conversation/agent-turn-orchestrator/types.ts` | 修改 | `TurnResult` 增加 `_contextHandoff?`（及所需 `ctxTokens`/`threshold` 透传类型核对） |
 | `src/usecases/conversation/agent-turn-orchestrator/orchestrator.ts` | 修改 | 主循环在 `tryCompleteInvoke` 后、`routeByReason`/`handleYieldRetry` 前识别上下文交接信号并返回非失败 `_contextHandoff`；`handleYieldRetry` 窄口防重保险；正常结算本 invoke token 用量与非失败 invoke 状态 |
 | `src/interface-adapters/agent-runtime/agent-invoker.ts` | 修改 | `invokeConversationInner` 消费 `_contextHandoff`（`recoverTurnResult` 之后/自重启同级）：并发已换世去重、循环护栏、`unifiedHandoff`（失败裸重启保底）、continuation 递归续跑与 `withAdditionalDelta` |
-| `src/interface-adapters/agent-runtime/handoff-state.ts`（或实际 `handoffState` 类所在文件） | 修改（仅内存态） | 承载内存态 `consecutiveContextAutoHandoffs` 计数与正常 `yield` 清零逻辑（无 DB） |
+| `src/interface-adapters/agent-runtime/handoff-support.ts`（`HandoffState`） | 修改（仅内存态） | 承载 `contextAutoHandoffWindows` 窗口计数 Map 及记录/查询/清零方法（独立于 `consecutiveFailCount`，不被 `noteHandoffOutcome` 清掉；无 DB）；`agent-invoker.ts:855` `completeYieldedInvoke` 回调内调用清零 |
 | 测试：`tests/frameworks/agent/...`、`tests/usecases/conversation/...`、`tests/interface-adapters/...` | 新增/修改 | 上述验证节 1 的全部确定性测试用例 |
