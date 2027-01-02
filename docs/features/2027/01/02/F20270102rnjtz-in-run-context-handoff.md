@@ -208,6 +208,8 @@ intent:
     - 发现 2（terminate 边界 `applyBoundary("final")` 会消费排队输入并 `startRun` follow-on run）：**采纳，如实覆盖窗口并加「已置位短路」**。经复核 `generation.js:1125-1131`、`inbox.js:35-70` 与 `durable-session.ts:326` `waitForIdle` 确认检视机理成立（不成立的部分：不会导致交接信号丢失或用户输入丢失，但确实会在残余窗口内多发模型请求，原稿「下一次模型请求从未发出」表述过满）。处置：`afterTools` 首步加信号已置位短路使 follow-on run 首个工具轮即停；文档如实写明残余窗口的触发条件、输入持久化保留与不丢信号保证，并把验证节断言拆为「inbox 空时零后续模型请求」与「inbox 有排队 followUp 时不扩张、不丢输入、信号仍触发换世」两条（方案设计 1、验证 1）。
     - 发现 3（并发已换世去重缺旧 session id）：**采纳**——明确在 turn 前与去重检查点两次读取 `manageSession.getActiveSession(otterId)?.id` 比对（锚定 `resolveHandoffLineage` 的 `oldSessionId: active.id` 真实字段），同时明确 `conflict` 类错误不走裸重启兜底（方案设计 4）。
     - 发现 4（`afterTools` 内 `usage` 变量来源未写明）：**采纳**——明确用既有 `this.ctxTokens` getter（`durable-session.ts:472-475`，内部走 `contextTokensFromUsage`）替代未定义变量 `usage`，补导入子路径与每轮 O(n) 估算成本取舍说明（方案设计 1）。
+- **第三轮 delta 复核（commit `578769312`，同一检视獭）**：结论 **`approve`**——4 条建议全部闭环（检视獭特别确认发现 1 的信号自带 `lockKey` 优于原建议、发现 2 的 `durable-session.ts:326` `waitForIdle` 源码注释实证了「follow-on run 排空后才返回」的严格串行保证），未引入新的严重问题，重对抗门维持 `确认治本`，前后 `git status --short` 均 clean。附带非阻塞提示：实现时 `afterTools` 的「已置位短路」与 `preparePrompt`「每次新 prompt 清信号」两条逻辑须一并交付（验证节「池化复位」用例已锁定）。
+- **定稿状态**：方案审视与重对抗门均已通过，待搭档拍板摘要策略（A/B）后进入实现。
 
 ## 验证
 
